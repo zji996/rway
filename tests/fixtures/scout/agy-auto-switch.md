@@ -9,7 +9,7 @@
 6. [crates/delegate/src/supervise.rs](crates/delegate/src/supervise.rs#L1021-L1217) :: `resume_transient` / `escalate` / `supervise` / `compute_tokens` (L1021-L1094, L1200-L1217, L1901-L1980, L2312-L2344) — 写手/只读中途耗尽同进程换号接力（至多 1 次，`agy_account_handoff`）、`escalate` 设 `freshAgySession` 并清旧切换记录、`compute_tokens` 按 session 分段求和、`AuthRefresh` 探本 run 钉号并写 `authFailedAt`。
 7. [crates/delegate/src/review.rs](crates/delegate/src/review.rs#L772-L852) :: `check_extra_quota` / `run_accept_and_review` (L772-L852, L3506-L3590, L3642-L3645, L3891-L3984, L5071-L5090) — 非续接审查设 `freshAgySession` 并清旧切换记录、主审耗尽先完整模板换号重审 1 次再 fallback、`check_extra_quota` 改看本池当前号并复用统一池匹配、返工轮接力附 `verdict_file`。
 8. [crates/delegate/src/usage.rs](crates/delegate/src/usage.rs#L1897-L1911) :: `model_matches_pool` (L1897-L1911) — 改调统一池匹配函数。
-9. [crates/delegate-tui/src/main.rs](file:///home/zji/.cache/delegate-tui/src/main.rs#L274-L316) :: `QuotaCmd` / `main` / `data.rs` / `model.rs` / `ui.rs` / `ui_quota.rs` — 定时刷新改走 15m 节流入口（仅手动 `Q` 强制）、展示 `autoSwitch` 摘要与 `auto`/`handoff` 一行。
+9. [crates/delegate-tui/src/main.rs](file:///home/dev/.cache/delegate-tui/src/main.rs#L274-L316) :: `QuotaCmd` / `main` / `data.rs` / `model.rs` / `ui.rs` / `ui_quota.rs` — 定时刷新改走 15m 节流入口（仅手动 `Q` 强制）、展示 `autoSwitch` 摘要与 `auto`/`handoff` 一行。
 10. [crates/delegate/src/agy_accounts.rs](crates/delegate/src/agy_accounts.rs#L4886-L4912) & [tests/test_delegate_agy_sticky.py](tests/test_delegate_agy_sticky.py#L222-L469) — 既有测试断言「缓存 0% 静默回退到 active」，移除 0% 回退后须同步更新。
 11. [skills/delegate/references/agy-accounts.md](skills/delegate/references/agy-accounts.md#L1-L45) & `CHANGELOG.md` — 补自动选号一节（禁写主机/账号/邮箱）与 `## Unreleased` 一条。
 
@@ -22,7 +22,7 @@
   - 完整门禁：`./scripts/verify.sh`
 
 ### 3. 与说明不符之处
-1. **方案文件位置**：`.local/plan/agy-auto-switch-plan.md` 与 `agy-auto-switch-carbon-review.md` 被 git 忽略，不在当前 worktree 内，位于主仓库 `/home/zji/.local/share/aia-skills/.local/plan/`。
+1. **方案文件位置**：`.local/plan/agy-auto-switch-plan.md` 与 `agy-auto-switch-carbon-review.md` 被 git 忽略，不在当前 worktree 内，位于主仓库 `/home/dev/.local/share/aia-skills/.local/plan/`。
 2. **TUI 刷新路径**：方案称 TUI 直接调 `refresh_all_quotas`，实际 `delegate-tui` 是独立 crate，通过子进程执行 `delegate agy account list --quota --json`（`crates/delegate-tui/src/data.rs:192-196`）；要区分定时节流与手动 `Q` 强制，需在 `agy account list` 区分（如非强制参数或定时走节流标志）。
 3. **既有测试冲突**：`agy_accounts.rs:4886-4912` 与 `tests/test_delegate_agy_sticky.py:222,366` 均强断言「钉住槽位缓存 0% 时静默切回 active」，移除该分支后这 3 处测试会红，需同步改写。
 
@@ -87,10 +87,10 @@
 #### 5. 状态透传、卡片与 TUI
 - [crates/delegate/src/runs.rs](crates/delegate/src/runs.rs#L976-L986) & [L1055-L1057](crates/delegate/src/runs.rs#L1055-L1057) — 自动把 `meta`/`summary` 中的 `agyAccountSwitch`/`reviewAgyAccountSwitch` 透传到 `status` JSON。
 - [crates/delegate/src/output.rs](crates/delegate/src/output.rs#L1035-L1044) & [crates/delegate/src/card.rs](crates/delegate/src/card.rs#L3667-L3673) / [L3861-L3870](crates/delegate/src/card.rs#L3861-L3870) — 直接调 `agy_accounts::format_account_switch_line`。
-- [crates/delegate-tui/src/model.rs](file:///home/zji/.cache/delegate-tui/src/model.rs#L703-L719) :: `AgyAccountSwitchInfo` (L703-L719)、`AgyAccountsState` (L1634-L1644)。
-- [crates/delegate-tui/src/data.rs](file:///home/zji/.cache/delegate-tui/src/data.rs#L178-L208) :: `fetch_agy_accounts`、`refresh_agy_quota`、`parse_agy_account_switch` (L1433-L1451)、`parse_agy_accounts_value` (L3888)。
-- [crates/delegate-tui/src/main.rs](file:///home/zji/.cache/delegate-tui/src/main.rs#L260-L318) & [L642-L692](file:///home/zji/.cache/delegate-tui/src/main.rs#L642-L692) & [L913](file:///home/zji/.cache/delegate-tui/src/main.rs#L913) — `quota_refresh_every` 当前硬编码 600s；定时（L690）与手动 `Q`（L913）目前共用 `QuotaCmd::RefreshAll`。
-- [crates/delegate-tui/src/ui_quota.rs](file:///home/zji/.cache/delegate-tui/src/ui_quota.rs#L549-L559) & [crates/delegate-tui/src/ui.rs](file:///home/zji/.cache/delegate-tui/src/ui.rs#L1803-L1818) — 账号页顶部 meta 行与 run 详情切换行渲染。
+- [crates/delegate-tui/src/model.rs](file:///home/dev/.cache/delegate-tui/src/model.rs#L703-L719) :: `AgyAccountSwitchInfo` (L703-L719)、`AgyAccountsState` (L1634-L1644)。
+- [crates/delegate-tui/src/data.rs](file:///home/dev/.cache/delegate-tui/src/data.rs#L178-L208) :: `fetch_agy_accounts`、`refresh_agy_quota`、`parse_agy_account_switch` (L1433-L1451)、`parse_agy_accounts_value` (L3888)。
+- [crates/delegate-tui/src/main.rs](file:///home/dev/.cache/delegate-tui/src/main.rs#L260-L318) & [L642-L692](file:///home/dev/.cache/delegate-tui/src/main.rs#L642-L692) & [L913](file:///home/dev/.cache/delegate-tui/src/main.rs#L913) — `quota_refresh_every` 当前硬编码 600s；定时（L690）与手动 `Q`（L913）目前共用 `QuotaCmd::RefreshAll`。
+- [crates/delegate-tui/src/ui_quota.rs](file:///home/dev/.cache/delegate-tui/src/ui_quota.rs#L549-L559) & [crates/delegate-tui/src/ui.rs](file:///home/dev/.cache/delegate-tui/src/ui.rs#L1803-L1818) — 账号页顶部 meta 行与 run 详情切换行渲染。
 
 ---
 

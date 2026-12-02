@@ -1,16 +1,24 @@
 #!/usr/bin/env bash
-# Update AIA-skills on other machines over SSH: fast-forward their checkout and submodules, rerun
+# Update rway on other machines over SSH: fast-forward their checkout and submodules, rerun
 # install.sh (which also fetches the binaries matching the new bin.sha256) and, on rpi-channel hosts,
 # pi-kit's pinned rpi. Hosts run in parallel; one line each.
 #
 #   sync-hosts.sh [--dir <remote path>] [<user@host>...] [-- <install.sh args>]
 #
-# Without hosts, reads ~/.config/aia-skills/hosts (one user@host per line, # comments allowed).
+# Without hosts, reads ~/.config/rway/hosts (fallback: ~/.config/aia-skills/hosts; one user@host per line, # comments allowed).
 # The remote checkout must already exist (first time: run bootstrap.sh there). Exit 1 if any host failed.
 set -euo pipefail
 
-HOSTS_FILE="${AIA_SKILLS_HOSTS_FILE:-$HOME/.config/aia-skills/hosts}"
-remote_dir='~/.local/share/aia-skills'
+if [ -n "${RWAY_HOSTS_FILE:-}" ]; then
+  HOSTS_FILE="$RWAY_HOSTS_FILE"
+elif [ -n "${AIA_SKILLS_HOSTS_FILE:-}" ]; then
+  HOSTS_FILE="$AIA_SKILLS_HOSTS_FILE"
+elif [ -f "$HOME/.config/rway/hosts" ]; then
+  HOSTS_FILE="$HOME/.config/rway/hosts"
+else
+  HOSTS_FILE="$HOME/.config/aia-skills/hosts"
+fi
+remote_dir='~/.local/share/rway'
 hosts=()
 install_args=()
 
@@ -33,12 +41,12 @@ fi
 expected=$(git -C "$(dirname "$0")/.." rev-parse --short origin/main 2>/dev/null || true)
 quoted_args=""
 ((${#install_args[@]})) && quoted_args=$(printf ' %q' "${install_args[@]}")
-# The remote side prints its HEAD and the delegate version last, so the summary can show them.
+# The remote side prints its HEAD and the rway version last, so the summary can show them.
 # Submodules follow the pull; an rpi-channel host also installs pi-kit's newly pinned rpi.
 remote="set -e; cd $remote_dir; git pull --ff-only -q; git submodule update --init -q;
 ./scripts/install.sh$quoted_args >/dev/null;
 if [ \"\$(cat ~/.config/pi-kit/channel 2>/dev/null)\" = rpi ]; then sh third_party/pi-kit/install.sh --channel rpi >/dev/null; fi;
-echo \"\$(git rev-parse --short HEAD) \$(skills/delegate/bin/delegate --version 2>/dev/null || echo 'delegate missing')\""
+echo \"\$(git rev-parse --short HEAD) \$(skill/bin/rway --version 2>/dev/null || skills/delegate/bin/delegate --version 2>/dev/null || echo 'rway missing')\""
 
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT

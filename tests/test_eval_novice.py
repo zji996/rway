@@ -250,7 +250,7 @@ class EvalNoviceUnitTests(unittest.TestCase):
         self.assertIn("--no-extensions", argv)
 
     def test_fixtures_and_skill_md_are_valid(self):
-        self.assertEqual(EVAL_NOVICE.validate_skill_md(ROOT / "skills" / "delegate" / "SKILL.md"), [])
+        self.assertEqual(EVAL_NOVICE.validate_skill_md(ROOT / "skill" / "SKILL.md"), [])
         scenarios = EVAL_NOVICE.load_scenarios(ROOT / "evals" / "novice-fixtures")
         ids = [s["id"] for s in scenarios]
         self.assertEqual(

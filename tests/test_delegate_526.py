@@ -125,7 +125,7 @@ class Delegate526Tests(unittest.TestCase):
         self.assertIn("验收未覆盖：Dockerfile", self.cli("apply", first["run"]).stdout)
 
     def test_hook_mixed_command_and_pure_wait(self):
-        hook = ROOT / "skills/delegate/hooks/claude-code-background.py"
+        hook = ROOT / "skill/hooks/claude-code-background.py"
         hook_env = {k: v for k, v in os.environ.items() if k not in ("PI_DELEGATE_ACTIVE", "DELEGATE_AGENT")}
         def check(command):
             out = subprocess.check_output([sys.executable, str(hook)], input=json.dumps({

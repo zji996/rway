@@ -36,7 +36,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_FIXTURES_DIR = ROOT / "evals" / "novice-fixtures"
-SKILL_MD_PATH = ROOT / "skills" / "delegate" / "SKILL.md"
+SKILL_MD_PATH = ROOT / "skill" / "SKILL.md"
 
 CALLER_ENV = (
     "DELEGATE_CALLER",
@@ -131,38 +131,42 @@ class ScenarioResult:
 
 
 def resolve_delegate_binary(repo_root: Path = ROOT) -> Path:
-    env_bin = os.environ.get("DELEGATE_BIN")
-    if env_bin:
-        candidate = Path(env_bin).resolve()
-        if os.access(candidate, os.X_OK):
-            return candidate
-        raise RuntimeError(f"DELEGATE_BIN is not executable: {candidate}")
+    for env_key in ("RWAY_BIN", "DELEGATE_BIN"):
+        env_bin = os.environ.get(env_key)
+        if env_bin:
+            candidate = Path(env_bin).resolve()
+            if os.access(candidate, os.X_OK):
+                return candidate
+            raise RuntimeError(f"{env_key} is not executable: {candidate}")
 
-    crate = repo_root / "crates" / "delegate"
+    crate = repo_root / "crates" / "rway"
     if (crate / "Cargo.toml").is_file() and shutil.which("cargo"):
         built = subprocess.run(
-            ["cargo", "build", "--locked", "--quiet", "--message-format=json-render-diagnostics"],
-            cwd=crate,
+            ["cargo", "build", "--locked", "--quiet", "-p", "rway", "--message-format=json-render-diagnostics"],
+            cwd=repo_root,
             stdout=subprocess.PIPE,
             text=True,
         )
         if built.returncode != 0:
-            raise RuntimeError("cargo build of crates/delegate failed")
+            raise RuntimeError("cargo build of crates/rway failed")
         for line in built.stdout.splitlines():
             event = json.loads(line)
             if (
                 event.get("reason") == "compiler-artifact"
                 and event.get("executable")
-                and event["target"]["name"] == "delegate"
+                and event["target"]["name"] == "rway"
             ):
                 return Path(event["executable"]).resolve()
-        raise RuntimeError("cargo build of crates/delegate produced no delegate executable")
+        raise RuntimeError("cargo build of crates/rway produced no rway executable")
 
-    fallback = (repo_root / "skills" / "delegate" / "bin" / "delegate").resolve()
-    if os.access(fallback, os.X_OK):
-        return fallback
+    for fallback in (
+        (repo_root / "skill" / "bin" / "rway").resolve(),
+        (repo_root / "skill" / "bin" / "delegate").resolve(),
+    ):
+        if os.access(fallback, os.X_OK):
+            return fallback
     raise RuntimeError(
-        f"{fallback} is missing: install cargo, set DELEGATE_BIN, or run scripts/fetch-binary.sh delegate"
+        f"{repo_root / 'skill' / 'bin' / 'rway'} is missing: install cargo, set RWAY_BIN/DELEGATE_BIN, or run scripts/fetch-binary.sh rway"
     )
 
 
@@ -196,7 +200,7 @@ def _live_state_workers(state_home: Path) -> list[int]:
             continue
         try:
             comm = (proc / name / "comm").read_bytes().strip()
-            if not comm.startswith(b"delegate"):
+            if not comm.startswith((b"rway", b"delegate")):
                 continue
             env = (proc / name / "environ").read_bytes()
             if needle in env:
@@ -1152,7 +1156,7 @@ def analyze_trajectory(
         if not has_git_ground_truth and step.exit_code == 0:
             for seg, _ in clauses:
                 is_commit, uses_file = _git_commit_clause_info(seg)
-                if is_commit and not uses_file and "Delegate-Run:" not in step.command:
+                if is_commit and not uses_file and "Delegate-Run:" not in step.command and "Rway-Run:" not in step.command:
                     wasted.append(
                         WastedStep(
                             category="commit_missing_trailer",
@@ -1202,7 +1206,7 @@ def analyze_trajectory(
                     capture_output=True,
                     text=True,
                 ).stdout
-                if "Delegate-Run:" not in body:
+                if "Delegate-Run:" not in body and "Rway-Run:" not in body:
                     wasted.append(
                         WastedStep(
                             category="commit_missing_trailer",
@@ -1244,7 +1248,7 @@ def verify_final_state(ctx: ScenarioContext) -> tuple[dict[str, bool], list[str]
         if sha in ctx.hook_commits:
             continue
         body = ctx._git("log", "-1", "--format=%B", sha)
-        if "Delegate-Run:" in body:
+        if "Delegate-Run:" in body or "Rway-Run:" in body:
             trailer_count += 1
     trailer_ok = trailer_count >= min_trailers
     checks["delegate_run_trailer"] = trailer_ok
@@ -1407,7 +1411,8 @@ def format_report(results: list[ScenarioResult], mode: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Memoryless novice replay benchmark for delegate skill")
+    parser = argparse.ArgumentParser(description="Memoryless novice replay benchmark for rway skill")
+    parser.add_argument("--scripted", action="store_true", help="Run zero-token deterministic scripted replay (default)")
     parser.add_argument("--model", help="Run with a real controller model via `pi` (excluded from verify.sh)")
     parser.add_argument("--scenario", action="append", help="Run only the given scenario id (repeatable)")
     parser.add_argument("--fixtures", type=Path, default=DEFAULT_FIXTURES_DIR, help="Path to novice-fixtures dir")

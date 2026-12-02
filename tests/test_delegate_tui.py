@@ -145,7 +145,8 @@ class DelegateTuiTests(unittest.TestCase):
                 'printf "bin-%s" "$name" > "target/release/$name"\n'
             )
             cargo.chmod(0o755)
-            fetch_env = {**env, "PATH": f"{fake}:{os.environ['PATH']}"}
+            fetch_env = {k: v for k, v in env.items() if k != "CARGO_TARGET_DIR"}
+            fetch_env["PATH"] = f"{fake}:{os.environ['PATH']}"
             fetched = subprocess.run(["bash", str(FETCH), "--build", "demo"], capture_output=True, text=True, env=fetch_env)
             self.assertEqual(fetched.returncode, 0, fetched.stdout + fetched.stderr)
             self.assertEqual((skill / "bin/demo").read_bytes(), b"bin-demo")

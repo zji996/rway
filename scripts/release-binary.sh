@@ -23,15 +23,18 @@
 set -euo pipefail
 
 # Test fixtures may override the checkout; normal releases use this script's repository.
-REPO_ROOT="${AIA_SKILLS_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+REPO_ROOT="${RWAY_REPO_ROOT:-${AIA_SKILLS_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}}"
 TARGETS=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
-FORGEJO_API="${FORGEJO_API:-https://git.aiatechco.com:31443/api/v1/repos/zji996/AIA-skills}"
-GITHUB_REPO="${GITHUB_REPO:-zji996/AIA-skills}"
+FORGEJO_API="${FORGEJO_API:-https://git.aiatechco.com:31443/api/v1/repos/zji996/rway}"
+GITHUB_REPO="${GITHUB_REPO:-zji996/rway}"
 FORGEJO_TOKEN_FILE="${FORGEJO_TOKEN_FILE:-$HOME/.config/edge-gateway/forgejo-repoctl-token}"
 if [ -z "${FORGEJO_TOKEN:-}" ] && [ -r "$FORGEJO_TOKEN_FILE" ]; then
   FORGEJO_TOKEN="$(tr -d '\r\n' < "$FORGEJO_TOKEN_FILE")"
 fi
-FORGEJO_TOKEN_SSH_FILE="$HOME/.config/aia-skills/forgejo-token-ssh"
+FORGEJO_TOKEN_SSH_FILE="$HOME/.config/rway/forgejo-token-ssh"
+if [ ! -r "$FORGEJO_TOKEN_SSH_FILE" ] && [ -r "$HOME/.config/aia-skills/forgejo-token-ssh" ]; then
+  FORGEJO_TOKEN_SSH_FILE="$HOME/.config/aia-skills/forgejo-token-ssh"
+fi
 if [ -z "${FORGEJO_TOKEN_SSH:-}" ] && [ -r "$FORGEJO_TOKEN_SSH_FILE" ]; then
   FORGEJO_TOKEN_SSH="$(tr -d '\r\n' < "$FORGEJO_TOKEN_SSH_FILE")"
 fi
@@ -55,11 +58,27 @@ usage() {
 }
 (( $# >= 2 )) || usage
 ACTION=$1 SKILL=$2
-DIR="$REPO_ROOT/skills/$SKILL"
-[ -f "$DIR/SKILL.md" ] || { echo "Invalid or missing skill: $SKILL" >&2; exit 2; }
 frontmatter_value() {
   sed -n '/^---$/,/^---$/p' "$1" | sed -n "s/^[[:space:]]*$2:[[:space:]]*//p" | head -1 | tr -d '"'
 }
+SKILL_REL=""
+if [ -f "$REPO_ROOT/skill/SKILL.md" ]; then
+  SINGLE_NAME="$(frontmatter_value "$REPO_ROOT/skill/SKILL.md" name)"
+  if [ "$SKILL" = "$SINGLE_NAME" ] || [ "$SKILL" = "rway" ] || [ "$SKILL" = "delegate" ]; then
+    DIR="$REPO_ROOT/skill"
+    SKILL_REL="skill"
+    SKILL="$SINGLE_NAME"
+  fi
+fi
+if [ -z "$SKILL_REL" ]; then
+  DIR="$REPO_ROOT/skills/$SKILL"
+  SKILL_REL="skills/$SKILL"
+fi
+[ -f "$DIR/SKILL.md" ] || { echo "Invalid or missing skill: $SKILL" >&2; exit 2; }
+IS_WORKSPACE=0
+if [ -f "$REPO_ROOT/Cargo.toml" ] && grep -q '^\[workspace\]' "$REPO_ROOT/Cargo.toml"; then
+  IS_WORKSPACE=1
+fi
 refresh_meta() {
   NAME="$(frontmatter_value "$DIR/SKILL.md" binary)"
   EXTRA_BINARIES="$(frontmatter_value "$DIR/SKILL.md" extra-binaries | tr ',[]' '   ')"
@@ -98,7 +117,7 @@ bump() {
       bins+=("$extra")
     done
   fi
-  python3 - "$REPO_ROOT" "$SKILL" "$VERSION" "$target_spec" "$allow_empty" "${bins[@]}" <<'PY'
+  python3 - "$REPO_ROOT" "$SKILL" "$SKILL_REL" "$VERSION" "$target_spec" "$allow_empty" "${bins[@]}" <<'PY'
 import datetime
 import re
 import sys
@@ -106,14 +125,15 @@ from pathlib import Path
 
 repo = Path(sys.argv[1])
 skill = sys.argv[2]
-old_ver = sys.argv[3]
-spec = sys.argv[4]
-allow_empty = sys.argv[5] == "1"
-bins = sys.argv[6:]
+skill_rel = sys.argv[3]
+old_ver = sys.argv[4]
+spec = sys.argv[5]
+allow_empty = sys.argv[6] == "1"
+bins = sys.argv[7:]
 
 m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", old_ver)
 if not m:
-    sys.exit(f"Invalid current version in skills/{skill}/SKILL.md: {old_ver!r}")
+    sys.exit(f"Invalid current version in {skill_rel}/SKILL.md: {old_ver!r}")
 maj, minor, patch = map(int, m.groups())
 if spec == "patch":
     new_ver = f"{maj}.{minor}.{patch + 1}"
@@ -220,7 +240,7 @@ if changelog.is_file():
             new_changelog_text = "".join(rebuilt)
 
 # Validate all crate files before writing any file.
-skill_md = repo / "skills" / skill / "SKILL.md"
+skill_md = repo / skill_rel / "SKILL.md"
 skill_text = skill_md.read_text(encoding="utf-8")
 fm_match = re.match(r"\A(---\s*\n)(.*?)(\n---\s*\n)", skill_text, re.S)
 if not fm_match:
@@ -246,6 +266,9 @@ if n_sub != 1:
 new_skill_text = fm_match.group(1) + new_fm_body + fm_match.group(3) + skill_text[fm_match.end():]
 
 crate_updates = []
+root_lock = repo / "Cargo.lock"
+root_lock_text = root_lock.read_text(encoding="utf-8") if root_lock.is_file() else None
+root_lock_changed = False
 for b in bins:
     cargo_toml = repo / "crates" / b / "Cargo.toml"
     if not cargo_toml.is_file():
@@ -260,18 +283,26 @@ for b in bins:
     if n_ct != 1:
         sys.exit(f"Could not update version {old_ver} in {cargo_toml}")
     crate_updates.append((cargo_toml, new_ct))
+    pattern = re.compile(
+        r'(\[\[package\]\]\s*\nname\s*=\s*"' + re.escape(b) + r'"\s*\nversion\s*=\s*")'
+        + re.escape(old_ver)
+        + r'(")',
+        re.M,
+    )
     cargo_lock = repo / "crates" / b / "Cargo.lock"
     if cargo_lock.is_file():
         cl_text = cargo_lock.read_text(encoding="utf-8")
-        pattern = re.compile(
-            r'(\[\[package\]\]\s*\nname\s*=\s*"' + re.escape(b) + r'"\s*\nversion\s*=\s*")'
-            + re.escape(old_ver)
-            + r'(")',
-            re.M,
-        )
         new_cl, n_cl = pattern.subn(rf"\g<1>{new_ver}\g<2>", cl_text, count=1)
         if n_cl == 1:
             crate_updates.append((cargo_lock, new_cl))
+    elif root_lock_text is not None:
+        new_rl, n_rl = pattern.subn(rf"\g<1>{new_ver}\g<2>", root_lock_text, count=1)
+        if n_rl == 1:
+            root_lock_text = new_rl
+            root_lock_changed = True
+
+if root_lock_changed and root_lock_text is not None:
+    crate_updates.append((root_lock, root_lock_text))
 
 # Apply updates atomically in order.
 skill_md.write_text(new_skill_text, encoding="utf-8")
@@ -294,25 +325,32 @@ if [ "$ACTION" = "bump" ]; then
   exit 0
 fi
 
-[ -n "$NAME" ] || { echo "skills/$SKILL declares no binary" >&2; exit 2; }
+[ -n "$NAME" ] || { echo "$SKILL_REL declares no binary" >&2; exit 2; }
 
 build() {
-  local bin crate target
+  local bin crate target built_bin
   rm -rf "$DIST" && mkdir -p "$DIST"
   for bin in "${BINARIES[@]}"; do
     crate="$REPO_ROOT/crates/$bin"
     for target in "${TARGETS[@]}"; do
       rustup target add "$target" >/dev/null
       # Pure Rust with no C dependencies: rust-lld links a static musl binary for any target.
-      (cd "$crate" && env "CARGO_TARGET_$(echo "$target" | tr 'a-z-' 'A-Z_')_LINKER=rust-lld" \
-        cargo build --release --locked -q --target "$target")
-      install -m 755 "$crate/target/$target/release/$bin" "$DIST/$bin-$target"
+      if [ "$IS_WORKSPACE" -eq 1 ]; then
+        (cd "$REPO_ROOT" && env "CARGO_TARGET_$(echo "$target" | tr 'a-z-' 'A-Z_')_LINKER=rust-lld" \
+          cargo build --release --locked -q -p "$bin" --target "$target")
+        built_bin="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/$target/release/$bin"
+      else
+        (cd "$crate" && env "CARGO_TARGET_$(echo "$target" | tr 'a-z-' 'A-Z_')_LINKER=rust-lld" \
+          cargo build --release --locked -q --target "$target")
+        built_bin="${CARGO_TARGET_DIR:-$crate/target}/$target/release/$bin"
+      fi
+      install -m 755 "$built_bin" "$DIST/$bin-$target"
     done
   done
   (cd "$DIST" && LC_ALL=C sha256sum ./* | sed 's| \./| |') > "$DIR/bin.sha256"
   echo "Built $TAG into ${DIST#"$REPO_ROOT"/}:"
   cat "$DIR/bin.sha256"
-  echo "Next: commit skills/$SKILL/bin.sha256 with the version bump, push, then: $0 publish $SKILL"
+  echo "Next: commit $SKILL_REL/bin.sha256 with the version bump, push, then: $0 publish $SKILL"
 }
 
 check_tag_points_to_head() {
@@ -346,13 +384,27 @@ check_head_on_origin_main() {
 
 verify() {
   local bin crate cargo_version head
-  local dirty_paths=("skills/$SKILL")
-  local tracked_files=("skills/$SKILL/bin.sha256")
+  local dirty_paths=("$SKILL_REL")
+  local tracked_files=("$SKILL_REL/bin.sha256")
+  if [ "$IS_WORKSPACE" -eq 1 ]; then
+    [ -f "$REPO_ROOT/Cargo.lock" ] || {
+      echo "Missing root Cargo.lock" >&2; return 1;
+    }
+    dirty_paths+=("Cargo.toml" "Cargo.lock")
+    tracked_files+=("Cargo.lock")
+  fi
   for bin in "${BINARIES[@]}"; do
     crate="$REPO_ROOT/crates/$bin"
-    [ -f "$crate/Cargo.toml" ] && [ -f "$crate/Cargo.lock" ] || {
-      echo "Missing crates/$bin/Cargo.toml or Cargo.lock" >&2; return 1;
-    }
+    if [ "$IS_WORKSPACE" -eq 1 ]; then
+      [ -f "$crate/Cargo.toml" ] || {
+        echo "Missing crates/$bin/Cargo.toml" >&2; return 1;
+      }
+    else
+      [ -f "$crate/Cargo.toml" ] && [ -f "$crate/Cargo.lock" ] || {
+        echo "Missing crates/$bin/Cargo.toml or Cargo.lock" >&2; return 1;
+      }
+      tracked_files+=("crates/$bin/Cargo.lock")
+    fi
     cargo_version="$(python3 - "$crate/Cargo.toml" <<'PY'
 import sys
 import tomllib
@@ -364,7 +416,6 @@ PY
       echo "SKILL.md version $VERSION differs from crates/$bin/Cargo.toml $cargo_version" >&2; return 1;
     }
     dirty_paths+=("crates/$bin")
-    tracked_files+=("crates/$bin/Cargo.lock")
   done
   [ -z "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=all -- "${dirty_paths[@]}")" ] || {
     echo "Commit all changes in ${dirty_paths[*]} before publishing" >&2; return 1;
@@ -398,7 +449,7 @@ publish() {
     curl -fsS -o /dev/null -X POST -H "Authorization: token $FORGEJO_TOKEN" "$FORGEJO_API/push_mirrors-sync" \
       || echo "  [Forgejo] push mirror sync request failed; waiting for the periodic sync" >&2
   fi
-  notes="$NAME $VERSION: static Linux builds (musl). Checksums: skills/$SKILL/bin.sha256 at $TAG."
+  notes="$NAME $VERSION: static Linux builds (musl). Checksums: $SKILL_REL/bin.sha256 at $TAG."
   if gh auth status >/dev/null 2>&1; then
     # The GitHub mirror receives the tag from the primary repository; wait for it rather than race.
     for _ in $(seq 60); do
@@ -436,7 +487,7 @@ publish() {
       curl -fsS "${auth[@]}" -X POST "$FORGEJO_API/releases/$id/assets?name=$(basename "$file")" \
         -F "attachment=@$file" >/dev/null || { echo "  [Forgejo] upload failed: $(basename "$file")" >&2; return 1; }
     done
-    echo "  [Forgejo] ${FORGEJO_API%/api/v1/repos/*}/zji996/AIA-skills/releases/tag/$TAG"
+    echo "  [Forgejo] ${FORGEJO_API%/api/v1/repos/*}/zji996/rway/releases/tag/$TAG"
   else
     echo "  [Forgejo] skipped: set FORGEJO_TOKEN, FORGEJO_TOKEN_FILE or FORGEJO_TOKEN_SSH to publish there too (optional; GitHub is the primary source)"
   fi
@@ -444,7 +495,10 @@ publish() {
 
 commit_release() {
   local bin
-  local files=("skills/$SKILL/SKILL.md" "skills/$SKILL/bin.sha256")
+  local files=("$SKILL_REL/SKILL.md" "$SKILL_REL/bin.sha256")
+  if [ "$IS_WORKSPACE" -eq 1 ] && [ -f "$REPO_ROOT/Cargo.lock" ]; then
+    files+=("Cargo.lock")
+  fi
   for bin in "${BINARIES[@]}"; do
     files+=("crates/$bin/Cargo.toml")
     if [ -f "$REPO_ROOT/crates/$bin/Cargo.lock" ]; then

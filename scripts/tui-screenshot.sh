@@ -13,7 +13,7 @@ usage() {
   cat <<'EOF'
 Usage: scripts/tui-screenshot.sh [OPTIONS]
 
-Render delegate-tui via `delegate-tui --dump-html` and headless Chromium (Playwright)
+Render rway-tui via `rway-tui --dump-html` and headless Chromium (Playwright)
 to real PNG screenshots, printing one absolute PNG path per line on stdout.
 
 Options:
@@ -21,9 +21,9 @@ Options:
                        e.g. --size 80x24,120x38,160x45
   --tab <TABS>         Tab(s) to capture: work|overview|quota|events|all
                        (default: work; also accepts comma-separated list)
-  --snapshot <JSON>    Read snapshot JSON file instead of live delegate snapshot
+  --snapshot <JSON>    Read snapshot JSON file instead of live rway snapshot
   --out-dir <DIR>      Output directory for PNGs (default: temp dir under /tmp)
-  --bin <PATH>         Path to delegate-tui binary (auto-detected if omitted)
+  --bin <PATH>         Path to rway-tui binary (auto-detected if omitted)
   -h, --help           Show this help and exit
 
 Examples:
@@ -101,14 +101,14 @@ resolve_bin() {
   fi
 
   local candidates=()
-  local rel="$REPO_ROOT/crates/delegate-tui/target/release/delegate-tui"
-  local dbg="$REPO_ROOT/crates/delegate-tui/target/debug/delegate-tui"
+  local target_dir="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+  local rel="$target_dir/release/rway-tui"
+  local dbg="$target_dir/debug/rway-tui"
   [ -x "$rel" ] && candidates+=("$rel")
   [ -x "$dbg" ] && candidates+=("$dbg")
-  if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-    [ -x "$CARGO_TARGET_DIR/release/delegate-tui" ] && candidates+=("$CARGO_TARGET_DIR/release/delegate-tui")
-    [ -x "$CARGO_TARGET_DIR/debug/delegate-tui" ] && candidates+=("$CARGO_TARGET_DIR/debug/delegate-tui")
-  fi
+  [ -x "$REPO_ROOT/skill/bin/rway-tui" ] && candidates+=("$REPO_ROOT/skill/bin/rway-tui")
+  [ -x "$target_dir/release/delegate-tui" ] && candidates+=("$target_dir/release/delegate-tui")
+  [ -x "$target_dir/debug/delegate-tui" ] && candidates+=("$target_dir/debug/delegate-tui")
 
   local best=""
   local cand
@@ -122,21 +122,25 @@ resolve_bin() {
     return
   fi
 
+  if command -v rway-tui >/dev/null 2>&1; then
+    command -v rway-tui
+    return
+  fi
   if command -v delegate-tui >/dev/null 2>&1; then
     command -v delegate-tui
     return
   fi
 
   if command -v cargo >/dev/null 2>&1; then
-    echo "tui-screenshot: building delegate-tui (debug)..." >&2
-    cargo build --manifest-path "$REPO_ROOT/crates/delegate-tui/Cargo.toml" >&2
+    echo "tui-screenshot: building rway-tui (debug)..." >&2
+    (cd "$REPO_ROOT" && cargo build -p rway-tui) >&2
     if [ -x "$dbg" ]; then
       printf '%s\n' "$dbg"
       return
     fi
   fi
 
-  echo "tui-screenshot: delegate-tui binary not found; pass --bin <path> or build crates/delegate-tui first" >&2
+  echo "tui-screenshot: rway-tui binary not found; pass --bin <path> or build with cargo build -p rway-tui" >&2
   exit 1
 }
 

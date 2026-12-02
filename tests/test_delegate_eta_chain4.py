@@ -21,7 +21,7 @@ from pathlib import Path
 
 import test_delegate as fixtures
 
-STOP_HOOK = Path(__file__).resolve().parent.parent / "skills" / "delegate" / "hooks" / "claude-code-stop.py"
+STOP_HOOK = Path(__file__).resolve().parent.parent / "skill" / "hooks" / "claude-code-stop.py"
 
 
 def iso_from_epoch(ts: int) -> str:

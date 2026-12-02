@@ -23,11 +23,7 @@ INSTALL_HOOKS = ROOT / "scripts/install-git-hooks.sh"
 INSTALL_CLAUDE_HOOKS = ROOT / "scripts/install-claude-hooks.sh"
 INSTALL_AGY_HOOKS = ROOT / "scripts/install-agy-hooks.sh"
 BOOTSTRAP = ROOT / "scripts/bootstrap.sh"
-SNAPSHOT = ROOT / "skills/agent-handoff/scripts/handoff-snapshot.sh"
-AUDIT = ROOT / "skills/repo-governance/scripts/audit-context.py"
-BACKGROUND_HOOK = ROOT / "skills/delegate/hooks/claude-code-background.py"
-ADR_INDEX = ROOT / "skills/repo-governance/scripts/adr-index.py"
-ADR_ARCHIVE = ROOT / "skills/repo-governance/scripts/adr-archive.py"
+BACKGROUND_HOOK = ROOT / "skill/hooks/claude-code-background.py"
 
 _DELEGATE_BIN_CACHE: Path | None = None
 
@@ -100,58 +96,110 @@ class ScriptTests(unittest.TestCase):
         home = self.work / "home"
         env = {**os.environ, "HOME": str(home)}
         for _ in range(2):
-            self.assertEqual(self.run_script(INSTALL, "agent-handoff", env=env).returncode, 0)
-        link = home / ".agents/skills/agent-handoff"
-        self.assertEqual(link.resolve(), ROOT / "skills/agent-handoff")
+            self.assertEqual(self.run_script(INSTALL, "rway", env=env).returncode, 0)
+        link = home / ".agents/skills/rway"
+        self.assertEqual(link.resolve(), ROOT / "skill")
         link.unlink()
         link.mkdir()
         (link / "keep.txt").write_text("keep")
-        result = self.run_script(INSTALL, "--force", "agent-handoff", env=env)
+        result = self.run_script(INSTALL, "--force", "rway", env=env)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((link / "keep.txt").read_text(), "keep")
 
     def test_install_force_replaces_only_foreign_links(self):
         home = self.work / "home"
-        link = home / ".agents/skills/agent-handoff"
+        link = home / ".agents/skills/rway"
         link.parent.mkdir(parents=True)
         link.symlink_to(self.work / "another-skill")
         env = {**os.environ, "HOME": str(home)}
-        self.assertNotEqual(self.run_script(INSTALL, "agent-handoff", env=env).returncode, 0)
+        self.assertNotEqual(self.run_script(INSTALL, "rway", env=env).returncode, 0)
         self.assertEqual(os.readlink(link), str(self.work / "another-skill"))
-        self.assertEqual(self.run_script(INSTALL, "agent-handoff", "--force", env=env).returncode, 0)
-        self.assertEqual(link.resolve(), ROOT / "skills/agent-handoff")
+        self.assertEqual(self.run_script(INSTALL, "rway", "--force", env=env).returncode, 0)
+        self.assertEqual(link.resolve(), ROOT / "skill")
 
-    def test_install_installs_delegate_to_all_primary_dirs_and_respects_exclude_agents_pi(self):
+    def test_install_installs_rway_with_compat_symlinks_and_respects_exclude_agents_pi(self):
         home = self.work / "home"
         shared = home / ".agents/skills"
         shared.mkdir(parents=True)
-        (shared / "agent-delegation").symlink_to(ROOT / "skills/agent-delegation")
         (home / ".codex/skills").mkdir(parents=True)
-        (home / ".codex/skills/delegate").symlink_to(ROOT / "skills/delegate")
-        # Pre-4.0 name whose checkout still holds a cache directory after the rename.
-        leftover = ROOT / f"skills/zz-renamed-skill-test-{os.getpid()}"
-        (leftover / "scripts/__pycache__").mkdir(parents=True)
-        self.addCleanup(shutil.rmtree, leftover, True)
-        (home / ".codex/skills/pi-delegation").symlink_to(leftover)
+        (home / ".codex/skills/rway").symlink_to(ROOT / "skill")
         env = {**os.environ, "HOME": str(home)}
-        result = self.run_script(INSTALL, "delegate", "repo-governance", env=env)
+        result = self.run_script(INSTALL, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        # delegate now installs into all primary skill dirs (including ~/.agents/skills & ~/.rpi/agent/skills)
-        # and prunes old redundant per-agent links + renamed leftovers.
+        # rway installs into all primary skill dirs (including ~/.agents/skills & ~/.rpi/agent/skills)
+        # and prunes redundant per-agent links.
         for primary in (".agents/skills", ".claude/skills", ".gemini/config/skills", ".rpi/agent/skills"):
-            self.assertEqual((home / primary / "delegate").resolve(), ROOT / "skills/delegate")
-            self.assertEqual((home / primary / "repo-governance").resolve(), ROOT / "skills/repo-governance")
-        self.assertFalse((home / ".codex/skills/delegate").is_symlink())
-        self.assertFalse((home / ".codex/skills/pi-delegation").is_symlink())
-        self.assertFalse((shared / "agent-delegation").is_symlink())
-        self.assertFalse((home / ".codex/skills/repo-governance").exists())
-        self.assertFalse((home / ".kilo/skills/repo-governance").exists())
+            self.assertEqual((home / primary / "rway").resolve(), ROOT / "skill")
+        self.assertFalse((home / ".codex/skills/rway").is_symlink())
         # Pre-existing ~/.codex triggers Codex hook installation automatically.
         codex_hooks = home / ".codex/hooks.json"
         self.assertTrue(codex_hooks.is_file(), "expected ~/.codex/hooks.json when ~/.codex pre-existed")
         codex_doc = json.loads(codex_hooks.read_text(encoding="utf-8"))
         self.assertIn("Stop", codex_doc["hooks"])
         self.assertIn("PreToolUse", codex_doc["hooks"])
+        self.assertIn("skills/rway/bin/rway", codex_doc["hooks"]["Stop"][0]["hooks"][0]["command"])
+
+        # Isolated rway repo with skill/bin/{rway,rway-tui}: unconditionally verify compat symlinks,
+        # --copy isolation (source skill/bin untouched), --no-compat-delegate, and --uninstall.
+        iso_repo = self.work / "iso-rway"
+        (iso_repo / "scripts").mkdir(parents=True)
+        shutil.copy2(INSTALL, iso_repo / "scripts/install.sh")
+        (iso_repo / "skill/bin").mkdir(parents=True)
+        (iso_repo / "skill/SKILL.md").write_text(
+            "---\nname: rway\ndescription: 测试时使用。Use when testing.\n"
+            "metadata:\n  version: \"7.0.0\"\n  binary: rway\n  extra-binaries: [rway-tui]\n---\n",
+            encoding="utf-8",
+        )
+        for name in ("rway", "rway-tui"):
+            b = iso_repo / "skill/bin" / name
+            b.write_text("#!/bin/sh\nexit 0\n")
+            b.chmod(0o755)
+
+        home_iso = self.work / "home-iso"
+        iso_env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
+        iso_env["HOME"] = str(home_iso)
+        res_iso = self.run_script(iso_repo / "scripts/install.sh", env=iso_env)
+        self.assertEqual(res_iso.returncode, 0, res_iso.stdout + res_iso.stderr)
+        self.assertEqual(os.readlink(iso_repo / "skill/bin/delegate"), "rway")
+        self.assertEqual(os.readlink(iso_repo / "skill/bin/delegate-tui"), "rway-tui")
+        self.assertEqual(os.readlink(home_iso / ".local/bin/rway"), str(iso_repo / "skill/bin/rway"))
+        self.assertEqual(os.readlink(home_iso / ".local/bin/rway-tui"), str(iso_repo / "skill/bin/rway-tui"))
+        self.assertEqual(os.readlink(home_iso / ".local/bin/delegate"), "rway")
+        self.assertEqual(os.readlink(home_iso / ".local/bin/delegate-tui"), "rway-tui")
+
+        # --copy --no-compat-delegate must NOT remove compat symlinks in source skill/bin,
+        # only in the copied skill dir and ~/.local/bin.
+        res_copy_no_compat = self.run_script(iso_repo / "scripts/install.sh", "--copy", "--no-compat-delegate", env=iso_env)
+        self.assertEqual(res_copy_no_compat.returncode, 0, res_copy_no_compat.stdout + res_copy_no_compat.stderr)
+        self.assertEqual(os.readlink(iso_repo / "skill/bin/delegate"), "rway")
+        self.assertEqual(os.readlink(iso_repo / "skill/bin/delegate-tui"), "rway-tui")
+        copied_bin = home_iso / ".agents/skills/rway/bin"
+        self.assertTrue((copied_bin / "rway").is_file())
+        self.assertTrue((copied_bin / "rway-tui").is_file())
+        self.assertFalse((copied_bin / "delegate").exists() or (copied_bin / "delegate").is_symlink())
+        self.assertFalse((copied_bin / "delegate-tui").exists() or (copied_bin / "delegate-tui").is_symlink())
+        self.assertTrue((home_iso / ".local/bin/rway").is_symlink())
+        self.assertTrue((home_iso / ".local/bin/rway-tui").is_symlink())
+        self.assertFalse((home_iso / ".local/bin/delegate").is_symlink())
+        self.assertFalse((home_iso / ".local/bin/delegate-tui").is_symlink())
+
+        # --link --no-compat-delegate removes source skill/bin compat symlinks while keeping rway/rway-tui.
+        res_link_no_compat = self.run_script(iso_repo / "scripts/install.sh", "--no-compat-delegate", env=iso_env)
+        self.assertEqual(res_link_no_compat.returncode, 0, res_link_no_compat.stdout + res_link_no_compat.stderr)
+        self.assertTrue((iso_repo / "skill/bin/rway").is_file())
+        self.assertTrue((iso_repo / "skill/bin/rway-tui").is_file())
+        self.assertFalse((iso_repo / "skill/bin/delegate").is_symlink())
+        self.assertFalse((iso_repo / "skill/bin/delegate-tui").is_symlink())
+        self.assertTrue((home_iso / ".local/bin/rway").is_symlink())
+        self.assertTrue((home_iso / ".local/bin/rway-tui").is_symlink())
+
+        # Re-enable compat symlinks, then verify --uninstall cleans all skill dirs & ~/.local/bin links.
+        self.assertEqual(self.run_script(iso_repo / "scripts/install.sh", "--compat-delegate", env=iso_env).returncode, 0)
+        self.assertEqual(os.readlink(home_iso / ".local/bin/delegate"), "rway")
+        res_un = self.run_script(iso_repo / "scripts/install.sh", "--uninstall", env=iso_env)
+        self.assertEqual(res_un.returncode, 0, res_un.stdout + res_un.stderr)
+        for name in ("rway", "rway-tui", "delegate", "delegate-tui"):
+            self.assertFalse((home_iso / ".local/bin" / name).is_symlink(), f"leaked ~/.local/bin/{name}")
 
         # Skills declaring `exclude-agents: pi` still skip ~/.agents/skills and ~/.rpi/agent/skills.
         mini_repo = self.work / "mini-pi-exclude"
@@ -170,63 +218,111 @@ class ScriptTests(unittest.TestCase):
         for directory in (".codex", ".cursor", ".claude", ".kilo"):
             self.assertEqual((home_ex / directory / "skills/no-pi").resolve(), mini_repo / "skills/no-pi")
 
+    def test_install_external_cargo_target_dir_upgrade_and_uninstall(self):
+        iso_repo = self.work / "ext-target-repo"
+        (iso_repo / "scripts").mkdir(parents=True)
+        shutil.copy2(INSTALL, iso_repo / "scripts/install.sh")
+        (iso_repo / "skill").mkdir(parents=True)
+        (iso_repo / "skill/SKILL.md").write_text(
+            "---\nname: rway\ndescription: 测试时使用。Use when testing.\n"
+            "metadata:\n  version: \"7.0.0\"\n  binary: rway\n  extra-binaries: [rway-tui]\n---\n",
+            encoding="utf-8",
+        )
+        ext_target = self.work / "shared-cargo-target"
+        (ext_target / "debug").mkdir(parents=True)
+        for name in ("rway", "rway-tui"):
+            p = ext_target / "debug" / name
+            p.write_text("#!/bin/sh\nexit 0\n")
+            p.chmod(0o755)
+
+        home = self.work / "home-ext-target"
+        env = {**os.environ, "HOME": str(home), "CARGO_TARGET_DIR": str(ext_target)}
+        # 1. Install with only external CARGO_TARGET_DIR binaries -> links ~/.local/bin to CARGO_TARGET_DIR.
+        res1 = self.run_script(iso_repo / "scripts/install.sh", env=env)
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        self.assertEqual(os.readlink(home / ".local/bin/rway"), str(ext_target / "debug/rway"))
+        self.assertEqual(os.readlink(home / ".local/bin/rway-tui"), str(ext_target / "debug/rway-tui"))
+        self.assertEqual(os.readlink(home / ".local/bin/delegate"), "rway")
+        self.assertEqual(os.readlink(home / ".local/bin/delegate-tui"), "rway-tui")
+
+        # 2. --uninstall must clean external CARGO_TARGET_DIR links cleanly.
+        res_un = self.run_script(iso_repo / "scripts/install.sh", "--uninstall", env=env)
+        self.assertEqual(res_un.returncode, 0, res_un.stdout + res_un.stderr)
+        for name in ("rway", "rway-tui", "delegate", "delegate-tui"):
+            self.assertFalse((home / ".local/bin" / name).is_symlink(), f"leftover ~/.local/bin/{name}")
+
+        # 3. Reinstall from CARGO_TARGET_DIR, then add skill/bin/{rway,rway-tui} and re-run without --force:
+        #    owned_local_bin_target must allow upgrading old CARGO_TARGET_DIR links to skill/bin/.
+        self.assertEqual(self.run_script(iso_repo / "scripts/install.sh", env=env).returncode, 0)
+        (iso_repo / "skill/bin").mkdir(parents=True)
+        for name in ("rway", "rway-tui"):
+            p = iso_repo / "skill/bin" / name
+            p.write_text("#!/bin/sh\nexit 0\n")
+            p.chmod(0o755)
+        res_up = self.run_script(iso_repo / "scripts/install.sh", env=env)
+        self.assertEqual(res_up.returncode, 0, res_up.stdout + res_up.stderr)
+        self.assertEqual(os.readlink(home / ".local/bin/rway"), str(iso_repo / "skill/bin/rway"))
+        self.assertEqual(os.readlink(home / ".local/bin/rway-tui"), str(iso_repo / "skill/bin/rway-tui"))
+
     def test_install_removes_redundant_links_and_uninstalls_only_owned(self):
         home = self.work / "home"
         kilo = home / ".kilo/skills"
         kilo.mkdir(parents=True)
-        (kilo / "repo-governance").symlink_to(ROOT / "skills/repo-governance")
+        (kilo / "rway").symlink_to(ROOT / "skill")
         foreign = home / ".agents/skills/foreign"
         foreign.mkdir(parents=True)
         env = {**os.environ, "HOME": str(home)}
-        self.assertEqual(self.run_script(INSTALL, "repo-governance", env=env).returncode, 0)
-        self.assertFalse((kilo / "repo-governance").is_symlink())
+        self.assertEqual(self.run_script(INSTALL, "rway", env=env).returncode, 0)
+        self.assertFalse((kilo / "rway").is_symlink())
         result = self.run_script(INSTALL, "--uninstall", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse((home / ".agents/skills/repo-governance").is_symlink())
-        self.assertFalse((home / ".claude/skills/repo-governance").is_symlink())
+        self.assertFalse((home / ".agents/skills/rway").is_symlink())
+        self.assertFalse((home / ".claude/skills/rway").is_symlink())
+        self.assertFalse((home / ".local/bin/rway").is_symlink())
+        self.assertFalse((home / ".local/bin/delegate").is_symlink())
         self.assertTrue(foreign.is_dir())
 
     def test_install_copy_mode_reports_outdated_and_switches_back_to_link(self):
         home = self.work / "home"
         env = {**os.environ, "HOME": str(home)}
-        self.assertEqual(self.run_script(INSTALL, "--copy", "agent-handoff", env=env).returncode, 0)
-        copy = home / ".agents/skills/agent-handoff"
+        self.assertEqual(self.run_script(INSTALL, "--copy", "rway", env=env).returncode, 0)
+        copy = home / ".agents/skills/rway"
         self.assertTrue(copy.is_dir() and not copy.is_symlink())
-        marker = (copy / ".aia-skills-install").read_text()
-        self.assertIn(f"source={ROOT / 'skills'}", marker)
-        self.assertIn("version=2.1.3", marker)
-        self.assertTrue((copy / "scripts/handoff-snapshot.sh").is_file())
+        marker = (copy / ".rway-install").read_text()
+        self.assertIn(f"source={ROOT / 'skill'}", marker)
+        self.assertIn("version=7.0.0", marker)
+        self.assertTrue((copy / "hooks/claude-code-stop.py").is_file())
         self.assertNotIn("outdated", self.run_script(INSTALL, "--status", env=env).stdout)
-        (copy / ".aia-skills-install").write_text(marker.replace("version=2.1.3", "version=0.1.0"))
+        (copy / ".rway-install").write_text(marker.replace("version=7.0.0", "version=0.1.0"))
         self.assertIn("outdated", self.run_script(INSTALL, "--status", env=env).stdout)
-        self.assertEqual(self.run_script(INSTALL, "agent-handoff", env=env).returncode, 0)
-        self.assertEqual(copy.resolve(), ROOT / "skills/agent-handoff")
+        self.assertEqual(self.run_script(INSTALL, "rway", env=env).returncode, 0)
+        self.assertEqual(copy.resolve(), ROOT / "skill")
         self.assertTrue(copy.is_symlink())
 
     def test_install_recovers_copy_and_link_after_replacement_failure(self):
         home = self.work / "home"
         env = {**os.environ, "HOME": str(home)}
-        dest = home / ".agents/skills/agent-handoff"
-        self.assertEqual(self.run_script(INSTALL, "--copy", "agent-handoff", env=env).returncode, 0)
+        dest = home / ".agents/skills/rway"
+        self.assertEqual(self.run_script(INSTALL, "--copy", "rway", env=env).returncode, 0)
         (dest / "sentinel").write_text("old copy")
         failed = {**env, "AIA_SKILLS_TEST_FAIL_REPLACE": "after_backup"}
-        for args in (("--copy", "agent-handoff"), ("agent-handoff",)):
+        for args in (("--copy", "rway"), ("rway",)):
             result = self.run_script(INSTALL, *args, env=failed)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual((dest / "sentinel").read_text(), "old copy")
             self.assertFalse(dest.is_symlink())
-            self.assertEqual(list(dest.parent.glob(".agent-handoff.stage.*")), [])
+            self.assertEqual(list(dest.parent.glob(".rway.stage.*")), [])
 
     def test_install_recovers_link_after_replacement_failure(self):
         home = self.work / "home"
         env = {**os.environ, "HOME": str(home)}
-        dest = home / ".agents/skills/agent-handoff"
-        self.assertEqual(self.run_script(INSTALL, "agent-handoff", env=env).returncode, 0)
-        result = self.run_script(INSTALL, "--copy", "agent-handoff",
+        dest = home / ".agents/skills/rway"
+        self.assertEqual(self.run_script(INSTALL, "rway", env=env).returncode, 0)
+        result = self.run_script(INSTALL, "--copy", "rway",
                                  env={**env, "AIA_SKILLS_TEST_FAIL_REPLACE": "after_backup"})
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(dest.is_symlink())
-        self.assertEqual(dest.resolve(), ROOT / "skills/agent-handoff")
+        self.assertEqual(dest.resolve(), ROOT / "skill")
 
     def binary_fixture(self, name):
         repo = self.work / name
@@ -452,7 +548,7 @@ class ScriptTests(unittest.TestCase):
         fake_home = self.work / "home-release"
         fake_home.mkdir()
         env = {
-            **os.environ,
+            **{k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"},
             "HOME": str(fake_home),
             "PATH": f"{fake}:{os.environ['PATH']}",
             "AIA_SKILLS_REPO_ROOT": str(repo),
@@ -519,8 +615,12 @@ class ScriptTests(unittest.TestCase):
             path = fake / name
             path.write_text(body)
             path.chmod(0o755)
-        env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}",
-               "AIA_SKILLS_REPO_ROOT": str(repo), "AIA_SKILLS_RELEASES": "http://invalid.local"}
+        env = {
+            **{k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"},
+            "PATH": f"{fake}:{os.environ['PATH']}",
+            "AIA_SKILLS_REPO_ROOT": str(repo),
+            "AIA_SKILLS_RELEASES": "http://invalid.local",
+        }
         old = skill / "bin/demo"
         old.parent.mkdir()
         old.write_bytes(b"old")
@@ -542,15 +642,123 @@ class ScriptTests(unittest.TestCase):
         cargo = fake / "cargo"
         cargo.write_text("#!/bin/sh\nmkdir -p target/release\nprintf local-build > target/release/demo\n")
         cargo.chmod(0o755)
-        env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}",
-               "AIA_SKILLS_REPO_ROOT": str(repo), "AIA_SKILLS_REQUIRE_VERIFIED": "1"}
+        env = {
+            **{k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"},
+            "PATH": f"{fake}:{os.environ['PATH']}",
+            "AIA_SKILLS_REPO_ROOT": str(repo),
+            "AIA_SKILLS_REQUIRE_VERIFIED": "1",
+        }
         result = self.run_script(FETCH, "--build", "demo", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((skill / "bin/.demo.installed").read_text(), f"source-verified 1.2.3 {checksum}\n")
 
+    def test_workspace_rway_release_bump_verify_and_fetch_build(self):
+        repo = self.work / "rway-ws-release"
+        skill = repo / "skill"
+        skill.mkdir(parents=True)
+        (repo / "Cargo.toml").write_text(
+            '[workspace]\nresolver = "2"\nmembers = ["crates/rway", "crates/rway-tui"]\n',
+            encoding="utf-8",
+        )
+        (repo / "Cargo.lock").write_text(
+            'version = 4\n\n'
+            '[[package]]\nname = "rway"\nversion = "7.0.0"\n\n'
+            '[[package]]\nname = "rway-tui"\nversion = "7.0.0"\n',
+            encoding="utf-8",
+        )
+        (skill / "SKILL.md").write_text(
+            '---\nname: rway\ndescription: 测试时使用。Use when testing.\n'
+            'metadata:\n  version: "7.0.0"\n  binary: rway\n  extra-binaries: [rway-tui]\n---\n',
+            encoding="utf-8",
+        )
+        for crate_name in ("rway", "rway-tui"):
+            cdir = repo / "crates" / crate_name
+            cdir.mkdir(parents=True)
+            (cdir / "Cargo.toml").write_text(
+                f'[package]\nname = "{crate_name}"\nversion = "7.0.0"\n',
+                encoding="utf-8",
+            )
+        (repo / "CHANGELOG.md").write_text(
+            "# Changelog\n\n## Unreleased\n\n- `rway`：根级 Workspace 发版回归测试。\n",
+            encoding="utf-8",
+        )
+        (repo / ".gitignore").write_text("target/\ndist/\nskill/bin/\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        self.git_commit(repo)
+
+        fake = self.work / "fake-ws-cargo"
+        fake.mkdir()
+        (fake / "rustup").write_text("#!/bin/sh\nexit 0\n")
+        (fake / "rustup").chmod(0o755)
+        (fake / "cargo").write_text(
+            "#!/bin/sh\n"
+            "pkg=''\n"
+            "target=''\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    -p) pkg=\"$2\"; shift 2 ;;\n"
+            "    --target) target=\"$2\"; shift 2 ;;\n"
+            "    *) shift ;;\n"
+            "  esac\n"
+            "done\n"
+            "if [ -n \"$target\" ]; then\n"
+            "  mkdir -p \"target/$target/release\"\n"
+            "  printf 'ws-%s-%s' \"$pkg\" \"$target\" > \"target/$target/release/$pkg\"\n"
+            "else\n"
+            "  case \"$(uname -m)\" in aarch64|arm64) host=aarch64-unknown-linux-musl;; *) host=x86_64-unknown-linux-musl;; esac\n"
+            "  mkdir -p target/release\n"
+            "  printf 'ws-%s-%s' \"$pkg\" \"$host\" > \"target/release/$pkg\"\n"
+            "fi\n"
+        )
+        (fake / "cargo").chmod(0o755)
+
+        base_env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
+        env = {
+            **base_env,
+            "PATH": f"{fake}:{os.environ['PATH']}",
+            "RWAY_REPO_ROOT": str(repo),
+            "RWAY_REQUIRE_VERIFIED": "1",
+        }
+
+        # 1. bump updates skill/SKILL.md, both crates/*/Cargo.toml, unified root Cargo.lock, and CHANGELOG.md.
+        bumped = self.run_script(RELEASE, "bump", "rway", "minor", env=env)
+        self.assertEqual(bumped.returncode, 0, bumped.stdout + bumped.stderr)
+        self.assertIn("Bumped rway: 7.0.0 -> 7.1.0", bumped.stdout)
+        self.assertIn('version: "7.1.0"', (skill / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn('version = "7.1.0"', (repo / "crates/rway/Cargo.toml").read_text(encoding="utf-8"))
+        self.assertIn('version = "7.1.0"', (repo / "crates/rway-tui/Cargo.toml").read_text(encoding="utf-8"))
+        lock_text = (repo / "Cargo.lock").read_text(encoding="utf-8")
+        self.assertIn('name = "rway"\nversion = "7.1.0"', lock_text)
+        self.assertIn('name = "rway-tui"\nversion = "7.1.0"', lock_text)
+        self.assertRegex((repo / "CHANGELOG.md").read_text(encoding="utf-8"), r"## rway 7\.1\.0 - \d{4}-\d{2}-\d{2}")
+
+        # 2. build creates dist/rway-v7.1.0 and skill/bin.sha256 for both rway & rway-tui across targets.
+        built = self.run_script(RELEASE, "build", "rway", env=env)
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        sha_text = (skill / "bin.sha256").read_text(encoding="utf-8")
+        for binary in ("rway", "rway-tui"):
+            for target in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"):
+                self.assertIn(f"  {binary}-{target}", sha_text)
+
+        # 3. commit & verify passes against unified root Cargo.lock and skill/bin.sha256.
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        self.git_commit(repo)
+        verified = self.run_script(RELEASE, "verify", "rway", env=env)
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+
+        # 4. fetch-binary.sh --build (defaulting to single-skill rway with no positional arg) builds
+        #    and verifies both rway and rway-tui from root workspace.
+        fetched = self.run_script(FETCH, "--build", env=env)
+        self.assertEqual(fetched.returncode, 0, fetched.stdout + fetched.stderr)
+        self.assertTrue((skill / "bin/rway").read_bytes().startswith(b"ws-rway-"))
+        self.assertTrue((skill / "bin/rway-tui").read_bytes().startswith(b"ws-rway-tui-"))
+        self.assertTrue((skill / "bin/.rway.installed").read_text().startswith("source-verified 7.1.0 "))
+        self.assertTrue((skill / "bin/.rway-tui.installed").read_text().startswith("source-verified 7.1.0 "))
+
     def test_bootstrap_clones_with_fallback_then_updates(self):
         upstream = self.work / "upstream"
-        for part in ("scripts", "skills"):
+        for part in ("scripts", "skill"):
             shutil.copytree(ROOT / part, upstream / part, ignore=shutil.ignore_patterns("__pycache__"))
         git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
@@ -558,16 +766,16 @@ class ScriptTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(upstream), *args], env=git_env, check=True, capture_output=True)
         home = self.work / "home"
         checkout = self.work / "checkout"
-        env = {**git_env, "HOME": str(home), "AIA_SKILLS_PRIMARY": str(self.work / "missing.git"),
-               "AIA_SKILLS_MIRROR": str(upstream)}
-        result = self.run_script(BOOTSTRAP, "--dir", checkout, "agent-handoff", env=env)
+        env = {**git_env, "HOME": str(home), "RWAY_PRIMARY": str(self.work / "missing.git"),
+               "RWAY_MIRROR": str(upstream)}
+        result = self.run_script(BOOTSTRAP, "--dir", checkout, "rway", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Clone failed", result.stderr)
-        self.assertEqual((home / ".agents/skills/agent-handoff").resolve(), checkout / "skills/agent-handoff")
+        self.assertEqual((home / ".agents/skills/rway").resolve(), checkout / "skill")
         (upstream / "NEW.md").write_text("update\n")
         for args in (["add", "-A"], ["commit", "-q", "-m", "v2"]):
             subprocess.run(["git", "-C", str(upstream), *args], env=git_env, check=True, capture_output=True)
-        result = self.run_script(BOOTSTRAP, "--dir", checkout, "agent-handoff", env=env)
+        result = self.run_script(BOOTSTRAP, "--dir", checkout, "rway", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((checkout / "NEW.md").is_file())
         (self.work / "occupied").mkdir()
@@ -591,7 +799,7 @@ class ScriptTests(unittest.TestCase):
         for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "kit"]):
             git(pi_kit, *args)
         upstream = self.work / "upstream"
-        for part in ("scripts", "skills"):
+        for part in ("scripts", "skill"):
             shutil.copytree(ROOT / part, upstream / part, ignore=shutil.ignore_patterns("__pycache__"))
         git(upstream, "init", "-q", "-b", "main")
         git(upstream, "submodule", "add", "-q", str(pi_kit), "third_party/pi-kit")
@@ -602,19 +810,19 @@ class ScriptTests(unittest.TestCase):
         home = self.work / "home"
         checkout = self.work / "checkout"
         log = self.work / "pi-kit.log"
-        env = {**git_env, "HOME": str(home), "AIA_SKILLS_PRIMARY": str(upstream),
-               "AIA_SKILLS_MIRROR": str(self.work / "missing.git"), "PI_KIT_LOG": str(log)}
-        result = self.run_script(BOOTSTRAP, "--dir", checkout, "agent-handoff", env=env)
+        env = {**git_env, "HOME": str(home), "RWAY_PRIMARY": str(upstream),
+               "RWAY_MIRROR": str(self.work / "missing.git"), "PI_KIT_LOG": str(log)}
+        result = self.run_script(BOOTSTRAP, "--dir", checkout, "rway", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((checkout / "third_party/pi-kit/install.sh").exists())
         self.assertFalse(log.exists())
-        result = self.run_script(BOOTSTRAP, "--dir", checkout, "--with-pi", "agent-handoff", env=env)
+        result = self.run_script(BOOTSTRAP, "--dir", checkout, "--with-pi", "rway", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((checkout / "third_party/pi-kit/install.sh").is_file())
-        result = self.run_script(BOOTSTRAP, "--dir", checkout, "--with-pi-sync", "agent-handoff", env=env)
+        result = self.run_script(BOOTSTRAP, "--dir", checkout, "--with-pi-sync", "rway", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(log.read_text().splitlines(), ["--additive", "--sync"])
-        self.assertEqual((home / ".agents/skills/agent-handoff").resolve(), checkout / "skills/agent-handoff")
+        self.assertEqual((home / ".agents/skills/rway").resolve(), checkout / "skill")
 
     def test_check_rejects_invalid_metadata_and_links(self):
         repository = self.work / "repository"
@@ -713,59 +921,10 @@ class ScriptTests(unittest.TestCase):
         ok = self.run_script(check)
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
-    def test_check_budget_overage_warns_and_exits_zero_unless_strict(self):
-        repository = self.work / "budget-repo"
-        (repository / "scripts").mkdir(parents=True)
-        shutil.copy2(CHECK, repository / "scripts/check.sh")
-        gov_scripts = repository / "skills/repo-governance/scripts"
-        gov_scripts.mkdir(parents=True)
-        shutil.copy2(AUDIT, gov_scripts / "audit-context.py")
-        (repository / "evals").mkdir()
-        (repository / "evals/repo-governance.md").write_text("# repo-governance\n")
-        (repository / "README.md").write_text(
-            "| **`repo-governance`** | `skills/repo-governance/` | gov |\n"
-        )
-        (repository / ".repo-governance.json").write_text(
-            json.dumps({"budgets": {"skills/*/SKILL.md": 10}})
-        )
-        skill_file = repository / "skills/repo-governance/SKILL.md"
-        skill_file.write_text(
-            "---\nname: repo-governance\n"
-            "description: 测试时使用。Use when testing.\n"
-            "metadata:\n  version: \"1.0.0\"\n---\n\n"
-            + ("超出预算的内容测试。" * 20) + "\n",
-            encoding="utf-8",
-        )
-        check = repository / "scripts/check.sh"
-
-        # Default: budget overage prints WARN but exits 0.
-        advisory = self.run_script(check)
-        self.assertEqual(advisory.returncode, 0, advisory.stdout + advisory.stderr)
-        self.assertIn("WARN skills/repo-governance/SKILL.md", advisory.stdout)
-
-        # --strict flag: fails with exit 1.
-        strict_flag = self.run_script(check, "--strict")
-        self.assertNotEqual(strict_flag.returncode, 0, strict_flag.stdout)
-        self.assertIn("WARN skills/repo-governance/SKILL.md", strict_flag.stdout)
-
-        # AIA_SKILLS_STRICT_BUDGET=1 env var: fails with exit 1.
-        strict_env = self.run_script(check, env={**os.environ, "AIA_SKILLS_STRICT_BUDGET": "1"})
-        self.assertNotEqual(strict_env.returncode, 0, strict_env.stdout)
-        self.assertIn("WARN skills/repo-governance/SKILL.md", strict_env.stdout)
-
-        # True correctness error (broken link) still fails in default mode.
-        skill_file.write_text(
-            skill_file.read_text(encoding="utf-8") + "\n[broken](missing.md)\n",
-            encoding="utf-8",
-        )
-        broken = self.run_script(check)
-        self.assertNotEqual(broken.returncode, 0)
-        self.assertIn("broken link", broken.stderr)
-
     def test_verify_runs_gates_in_order_and_stops_on_failure(self):
         repo = self.work / "gate"
         (repo / "scripts").mkdir(parents=True)
-        (repo / "crates/delegate").mkdir(parents=True)
+        (repo / "crates/rway").mkdir(parents=True)
         shutil.copy2(VERIFY, repo / "scripts/verify.sh")
         (repo / "scripts/eval-novice.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
         check = repo / "scripts/check.sh"
@@ -831,202 +990,6 @@ class ScriptTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), *args], env=env, check=True, capture_output=True)
         return repo
 
-    def test_handoff_snapshot_collects_facts(self):
-        repo = self.git_repo()
-        (repo / "AGENTS.md").write_text("# rules\n")
-        run = repo / ".local/run/pi/20260101-000000-review"
-        run.mkdir(parents=True)
-        (run / "meta.json").write_text("{}")
-        (run / "exit_code").write_text("0")
-        fallback_env = {
-            **os.environ,
-            "DELEGATE_BIN": "",
-            "DELEGATE_COLAB_STATUS_FILE": str(self.work / "no-colab-status.json"),
-        }
-        result = self.run_script(SNAPSHOT, "--repo", repo, env=fallback_env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("first commit", result.stdout)
-        self.assertIn("`AGENTS.md`", result.stdout)
-        self.assertIn("?? AGENTS.md", result.stdout)
-        self.assertIn("20260101-000000-review 已结束，结果未读取", result.stdout)
-        new_run = repo / ".local/run/delegate/20260102-000000-build"
-        new_run.mkdir(parents=True)
-        (new_run / "meta.json").write_text("{}")
-        (new_run / "exit_code").write_text("0")
-        self.assertIn("20260102-000000-build 已结束，结果未读取",
-                      self.run_script(SNAPSHOT, "--repo", repo, env=fallback_env).stdout)
-        (new_run / ".delivered").touch()
-        (run / ".delivered").touch()
-        self.assertNotIn("review", self.run_script(SNAPSHOT, "--repo", repo, env=fallback_env).stdout)
-        tree = repo.parent / "wt"
-        tree.mkdir()
-        # Any JSON formatting: the Python delegate writes ", "/": ", the Rust one compact separators.
-        for separators in ((", ", ": "), (",", ":")):
-            meta = {"mode": "write", "worktree": {"source": str(repo), "path": str(tree)}}
-            (run / "meta.json").write_text(json.dumps(meta, separators=separators))
-            out = self.run_script(SNAPSHOT, "--repo", repo, env=fallback_env).stdout
-            self.assertIn(f"20260101-000000-review 的 worktree 改动未合并：{tree}", out)
-            self.assertIn("delegate land 或 clean", out)
-            (run / "meta.json").write_text(json.dumps({**meta, "mode": "read-only"}, separators=separators))
-            self.assertNotIn("未合并", self.run_script(SNAPSHOT, "--repo", repo, env=fallback_env).stdout)  # a snapshot to read
-            (run / "meta.json").write_text(json.dumps(meta, separators=separators))
-        (run / ".applied").touch()
-        self.assertNotIn("review", self.run_script(SNAPSHOT, "--repo", repo, env=fallback_env).stdout)
-
-    def test_handoff_snapshot_decodes_escaped_worktree_path(self):
-        repo = self.git_repo()
-        tree = self.work / 'tree-"quote"-\\backslash'
-        tree.mkdir()
-        run = repo / ".local/run/delegate/escaped"
-        run.mkdir(parents=True)
-        (run / "meta.json").write_text(json.dumps({"mode": "write", "worktree": {"path": str(tree)}}))
-        (run / "exit_code").write_text("0")
-        (run / ".delivered").touch()
-        fallback_env = {
-            **os.environ,
-            "DELEGATE_BIN": "",
-            "DELEGATE_COLAB_STATUS_FILE": str(self.work / "no-colab-status.json"),
-        }
-        result = self.run_script(SNAPSHOT, "--repo", repo, env=fallback_env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"escaped 的 worktree 改动未合并：{tree}", result.stdout)
-
-    def test_handoff_snapshot_uses_board_resume_and_flags_active_colab(self):
-        repo = self.git_repo()
-        mock_delegate = self.work / "mock-delegate"
-        mock_delegate.write_text(
-            "#!/usr/bin/env bash\n"
-            "if [ \"${1:-}\" = \"board\" ] && [ \"${2:-}\" = \"--resume\" ]; then\n"
-            "  echo 'Board 恢复摘要 · 推进中卡片 1 · 待合入交付 0'\n"
-            "  echo '- [W01] 示例卡片 · 推进中'\n"
-            "  exit 0\n"
-            "fi\n"
-            "exit 1\n"
-        )
-        mock_delegate.chmod(0o755)
-        colab_file = self.work / "colab-status.json"
-        colab_file.write_text(json.dumps({
-            "balance": 88.5,
-            "usageRate": 1.96,
-            "activeAssignments": 1,
-            "sessions": [{"name": "train-a100", "gpu": "A100", "runName": "exp-1"}],
-        }))
-        env = {
-            **os.environ,
-            "DELEGATE_BIN": str(mock_delegate),
-            "DELEGATE_COLAB_STATUS_FILE": str(colab_file),
-        }
-        result = self.run_script(SNAPSHOT, "--repo", repo, env=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("委派推进链（delegate board --resume）", result.stdout)
-        self.assertIn("Board 恢复摘要 · 推进中卡片 1", result.stdout)
-        self.assertIn("Colab 活跃 GPU", result.stdout)
-        self.assertIn("活跃实例 1 个", result.stdout)
-        self.assertIn("delegate colab stop", result.stdout)
-
-        # Idle Colab should not emit the active GPU warning.
-        colab_file.write_text(json.dumps({"balance": 88.5, "usageRate": 0.0, "activeAssignments": 0, "sessions": []}))
-        idle_result = self.run_script(SNAPSHOT, "--repo", repo, env=env)
-        self.assertEqual(idle_result.returncode, 0, idle_result.stderr)
-        self.assertNotIn("Colab 活跃 GPU", idle_result.stdout)
-
-        # Non-numeric or malformed colab-status.json must degrade silently without aborting the ledger.
-        for bad_payload in (
-            json.dumps({
-                "balance": "not-a-number",
-                "usageRate": "unknown",
-                "activeAssignments": "unknown",
-                "accounts": [{"activeAssignments": "bad", "balance": "bad"}],
-            }),
-            "{broken-json",
-        ):
-            colab_file.write_text(bad_payload)
-            bad_res = self.run_script(SNAPSHOT, "--repo", repo, env=env)
-            self.assertEqual(bad_res.returncode, 0, bad_res.stderr)
-            self.assertIn("验证状态：", bad_res.stdout)
-            self.assertIn("下一步行动：", bad_res.stdout)
-            self.assertNotIn("Colab 活跃 GPU", bad_res.stdout)
-
-    def test_audit_context_reports_drift(self):
-        repo = self.git_repo()
-        result = self.run_script(AUDIT, "--repo", repo)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("AGENTS.md: missing", result.stdout)
-        self.assertIn(".local/ is not ignored", result.stdout)
-        (repo / ".gitignore").write_text(".local/\n")
-        (repo / "AGENTS.md").write_text("line\n" * 5 + "[doc](docs/missing.md)\n")
-        (repo / "docs").mkdir()
-        (repo / "docs/current.md").write_text("# 下一步\n" + "".join(f"{i}. item\n" for i in range(1, 8)) +
-                                               "# Notes\n- not counted\n")
-        result = self.run_script(AUDIT, "--repo", repo, "--max-entry-tokens", "3")
-        self.assertRegex(result.stdout, r"AGENTS.md: ~\d+ tokens \(> 3\)")
-        self.assertIn("broken link: docs/missing.md", result.stdout)
-        self.assertIn("7 next actions", result.stdout)
-        (repo / "AGENTS.md").write_text("# ok\n")
-        (repo / "docs/current.md").write_text("# Next steps\n- one\n")
-        result = self.run_script(AUDIT, "--repo", repo)
-        self.assertEqual(result.returncode, 0, result.stdout)
-
-    def test_audit_context_reports_bloat_and_names_that_do_not_exist(self):
-        repo = self.git_repo()
-        (repo / ".gitignore").write_text(".local/\n")
-        (repo / "Makefile").write_text("check:\n\ttrue\ndev-up dev-down:\n\ttrue\n")
-        (repo / "src/pkg").mkdir(parents=True)
-        (repo / "src/pkg/mod.py").write_text("")
-        (repo / "docs/decision").mkdir(parents=True)
-        (repo / "docs/decision/0001-a.md").write_text("# a\n")
-        (repo / "AGENTS.md").write_text(
-            "Run `make check`, `make dev-up`, `make te-*` and `make gone`.\n"
-            "See `src/pkg/mod.py`, `pkg/mod.py`, `src/pkg/old.py`, `src/missing/`, `async/await`, `3/5`, "
-            "`.local/plan/plan.md`, `a/.../b`.\n"
-            "```bash\nmake vanished\n```\n")
-        (repo / "docs/current.md").write_text(
-            "# Now\nRead `decision/0001-a.md`.\n" + "".join(f"- 2026-01-0{i} shipped\n" for i in range(1, 8))
-            + "x" * 11 * 1024 + "\n")
-        out = self.run_script(AUDIT, "--repo", repo).stdout
-        self.assertRegex(out, r"docs/current.md: ~\d+ tokens \(> 2500\)")
-        self.assertIn("docs/current.md: 7 dated entries (> 5)", out)
-        missing = sorted(re.findall(r"names `([^`]+)`", out))
-        self.assertEqual(missing, ["make gone", "make vanished", "src/missing/", "src/pkg/old.py"])
-        out = self.run_script(AUDIT, "--repo", repo, "--max-current-kb", "16", "--max-dated-items", "10").stdout
-        self.assertNotIn("KB (>", out)
-        self.assertNotIn("dated entries", out)
-
-    def test_audit_token_estimate_counts_cjk_ascii_and_mixed_text(self):
-        spec = importlib.util.spec_from_file_location("audit_context", AUDIT)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        self.assertEqual(module.estimate_tokens("中文かな한글，。"), 8)
-        self.assertEqual(module.estimate_tokens("abcde"), 2)
-        self.assertEqual(module.estimate_tokens("中abcde文"), 4)
-
-    def test_audit_config_glob_cli_override_and_report(self):
-        repo = self.git_repo()
-        (repo / "AGENTS.md").write_text("abcd" * 8)
-        (repo / "docs").mkdir()
-        (repo / "docs/current.md").write_text("abcd" * 4)
-        (repo / "skills/demo").mkdir(parents=True)
-        (repo / "skills/demo/SKILL.md").write_text("中文" * 6)
-        (repo / ".repo-governance.json").write_text(json.dumps({
-            "budgets": {"AGENTS.md": 7, "docs/current.md": 3, "skills/*/SKILL.md": 10},
-            "maxNextActions": 1,
-        }))
-        result = self.run_script(AUDIT, "--repo", repo, "--only", "entry,current,budget")
-        self.assertIn("AGENTS.md: ~8 tokens (> 7)", result.stdout)
-        self.assertIn("docs/current.md: ~4 tokens (> 3)", result.stdout)
-        self.assertIn("skills/demo/SKILL.md: ~12 tokens (> 10)", result.stdout)
-        result = self.run_script(AUDIT, "--repo", repo, "--only", "entry,current,budget",
-                                 "--max-entry-tokens", "9", "--max-current-tokens", "5",
-                                 "--fail-on", "budget")
-        self.assertNotIn("AGENTS.md: ~", result.stdout)
-        self.assertNotIn("docs/current.md: ~", result.stdout)
-        self.assertIn("skills/demo/SKILL.md: ~12 tokens", result.stdout)
-        self.assertEqual(result.returncode, 1)
-        result = self.run_script(AUDIT, "--repo", repo, "--report")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertLess(result.stdout.index("skills/demo/SKILL.md"), result.stdout.index("AGENTS.md"))
-        self.assertIn("every-session baseline: ~12 tokens", result.stdout)
-
     def test_background_hook_denies_only_foreground_blocking_delegate_calls(self):
         hook_env = {k: v for k, v in os.environ.items() if k not in ("PI_DELEGATE_ACTIVE", "DELEGATE_AGENT")}
         def decision(command, background=False, tool="Bash"):
@@ -1036,17 +999,28 @@ class ScriptTests(unittest.TestCase):
             return json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] if result.stdout else "allow"
 
         d = "$" + "D"  # keeps this file's own text from looking like an invocation
-        deny = [f"~/.claude/skills/delegate/bin/delegate wait --max 9m", f'{d} run --accept "make check" "x"',
-                f'${{D}} reply impl --wait "fix"', 'ssh h "~/s/bin/delegate wait r1"', f"{d} run --help; {d} wait",
-                f"{d} run --prompt-file - <<'EOF'\nfix it\nEOF"]
+        deny = [
+            "~/.claude/skills/delegate/bin/delegate wait --max 9m",
+            "~/.claude/skills/rway/bin/rway wait --max 9m",
+            "rway wait --any",
+            "delegate wait --any",
+            f'{d} run --accept "make check" "x"',
+            f'${{D}} reply impl --wait "fix"',
+            'ssh h "~/s/bin/delegate wait r1"',
+            'ssh h "~/s/bin/rway wait r1"',
+            f"{d} run --help; {d} wait",
+            f"{d} run --prompt-file - <<'EOF'\nfix it\nEOF",
+        ]
         allow = [f'{d} start --read-only "x"', f'{d} reply impl "more"', f"{d} status; {d} result r", f"{d} wait --help",
                  'git commit -m "a bare delegate wait now collects only this session"',
+                 'git commit -m "a bare rway wait now collects only this session"',
                  f"python3 - <<'EOF'\ncases = ['{d} wait', '{d} run x']\nEOF\necho done"]
         for command in deny:
             self.assertEqual(decision(command), "deny", command)
         for command in allow:
             self.assertEqual(decision(command), "allow", command)
         self.assertEqual(decision(f"{d} wait", background=True), "allow")
+        self.assertEqual(decision("rway wait", background=True), "allow")
         self.assertEqual(decision(f"{d} wait", tool="Read"), "allow")
 
     def test_background_hook_reply_message_is_not_command_or_option(self):
@@ -1079,6 +1053,7 @@ class ScriptTests(unittest.TestCase):
         t = "time" + "out"  # keeps this file's own text from looking like an invocation
         deny = [f"{t} 110 cargo xtask docs-audit 2>&1 | tail -1", f"cd /r && {t} 170 pnpm exec vitest run a.ts",
                 f"{t} -k 5 300 cargo test -p x", f"{t} 900 delegate lane 'pnpm check:web'",
+                f"{t} 900 rway lane 'pnpm check:web'",
                 f"X=1 {t} 60s env A=2 /usr/bin/cargo build", f"{t} 120 npx playwright test"]
         allow = [f"{t} 20 delegate status", f"{t} 3000 git fetch", "cargo build -p x",
                  f"rg -n '{t} 110 cargo' docs", f'git commit -m "no {t} 110 cargo"',
@@ -1270,151 +1245,11 @@ class ScriptTests(unittest.TestCase):
         for cmd in allow_cmds:
             self.assertEqual(run_hook(cmd, background=False)[0], "allow", cmd)
 
-    def test_audit_exact_budget_overrides_a_glob_written_after_it(self):
-        repo = self.git_repo()
-        (repo / "AGENTS.md").write_text("ok")
-        (repo / "docs").mkdir()
-        (repo / "docs/big.md").write_text("abcd" * 20)
-        (repo / ".repo-governance.json").write_text(
-            '{"budgets": {"docs/big.md": 30, "docs/*.md": 5}}')
-        result = self.run_script(AUDIT, "--repo", repo, "--report")
-        self.assertIn("docs/big.md: ~20 tokens / 30", result.stdout)
-
-    def test_audit_counts_a_symlinked_entry_file_once(self):
-        repo = self.git_repo()
-        (repo / "AGENTS.md").write_text("abcd" * 8)
-        (repo / "CLAUDE.md").symlink_to("AGENTS.md")
-        result = self.run_script(AUDIT, "--repo", repo, "--report")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("every-session baseline: ~8 tokens", result.stdout)
-        self.assertNotIn("CLAUDE.md", result.stdout)
-
-    def test_audit_only_and_configured_current_limits(self):
-        repo = self.git_repo()
-        (repo / "AGENTS.md").write_text("ok")
-        (repo / "docs").mkdir()
-        (repo / "docs/current.md").write_text("# Next steps\n- one\n- two\n- 2026-01-01 done\n")
-        (repo / ".repo-governance.json").write_text(json.dumps({
-            "maxNextActions": 1, "maxDatedItems": 0, "staleDays": 0,
-        }))
-        result = self.run_script(AUDIT, "--repo", repo, "--only", "current")
-        self.assertIn("3 next actions (> 1)", result.stdout)
-        self.assertIn("1 dated entries (> 0)", result.stdout)
-        result = self.run_script(AUDIT, "--repo", repo, "--only", "budget")
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertNotIn("next actions", result.stdout)
-        result = self.run_script(AUDIT, "--repo", repo, "--only", "current",
-                                 "--max-dated-items", "2", "--stale-days", "99999")
-        self.assertNotIn("dated entries", result.stdout)
-        self.assertNotIn("last changed", result.stdout)
-
-    def test_audit_provisional_markers_must_have_a_register_row(self):
-        repo = self.git_repo()
-        (repo / "AGENTS.md").write_text("ok")
-        (repo / "docs").mkdir()
-        (repo / "docs/convergence.md").write_text(
-            "| 编号 | 现状 |\n| --- | --- |\n| C01 | 包名误导 |\n")
-        (repo / "src.rs").write_text("// PROVISIONAL(C01): keep\nfn a() {}\n// PROVISIONAL(C09): gone\n")
-        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
-        result = self.run_script(AUDIT, "--repo", repo, "--only", "provisional")
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("WARN src.rs:3: PROVISIONAL(C09) has no row", result.stdout)
-        self.assertNotIn("C01", result.stdout)
-        (repo / "src.rs").write_text("// PROVISIONAL(C01): keep\n")
-        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
-        self.assertEqual(self.run_script(AUDIT, "--repo", repo, "--only", "provisional").returncode, 0)
-
-    def test_audit_legacy_limits_warn_and_still_apply(self):
-        repo = self.git_repo()
-        (repo / "AGENTS.md").write_text("line\n" * 3)
-        (repo / "docs").mkdir()
-        (repo / "docs/current.md").write_text("x" * 2048)
-        result = self.run_script(AUDIT, "--repo", repo, "--max-agents-lines", "2",
-                                 "--max-current-kb", "1", "--only", "entry,current")
-        self.assertIn("3 lines (> 2)", result.stdout)
-        self.assertIn("2 KB (> 1)", result.stdout)
-        self.assertIn("DEPRECATED --max-agents-lines", result.stderr)
-        self.assertIn("DEPRECATED --max-current-kb", result.stderr)
-
-    def test_audit_rejects_invalid_config_with_exit_two(self):
-        repo = self.git_repo()
-        config = repo / ".repo-governance.json"
-        for value in ('{', '{"budgets":{"AGENTS.md":true}}', '{"maxNextActions":"5"}'):
-            config.write_text(value)
-            result = self.run_script(AUDIT, "--repo", repo)
-            self.assertEqual(result.returncode, 2)
-            self.assertEqual(len(result.stderr.splitlines()), 1)
-            self.assertIn(".repo-governance.json", result.stderr)
-
     def test_check_uses_token_budget_without_line_warning(self):
         text = CHECK.read_text()
         self.assertNotIn("MAX_SKILL_LINES", text)
         self.assertIn("--only budget", text)
         self.assertNotIn("SKILL.md has", text)
-
-    def test_adr_index_is_generated_from_each_adr_status_line(self):
-        repo = self.git_repo()
-        (repo / ".gitignore").write_text(".local/\n")
-        (repo / "AGENTS.md").write_text("# ok\n")
-        adr = repo / "docs/decision"
-        adr.mkdir(parents=True)
-        (adr / "0001-a.md").write_text("# ADR 0001: 第一 | 决定\n\n状态: active（见 0002）\n")
-        (adr / "0002-b.md").write_text("# ADR-0002: Second\n\n- **Status**: Accepted（2026-06-23）\n")
-        (adr / "0003-c.md").write_text("# 0003 Third\n\n- 状态：superseded by ADR 0002\n")
-        (adr / "0004-d.md").write_text("# Fourth\n\nno status here\n")
-        (adr / "INDEX.md").write_text("# Index\n\nintro\n")
-        self.assertEqual(self.run_script(ADR_INDEX, "--repo", repo).returncode, 2)  # no markers: not managed
-        (adr / "INDEX.md").write_text("# Index\n\nintro\n<!-- adr-index:start -->\nold\n<!-- adr-index:end -->\ntail\n")
-        stale = self.run_script(ADR_INDEX, "--repo", repo)
-        self.assertEqual(stale.returncode, 1)
-        audit = self.run_script(AUDIT, "--repo", repo)
-        self.assertIn("INDEX.md: out of date", audit.stdout)
-        self.assertEqual(audit.returncode, 1)
-        self.assertEqual(self.run_script(AUDIT, "--repo", repo, "--fail-on", "links,names").returncode, 0)
-        self.assertEqual(self.run_script(AUDIT, "--repo", repo, "--fail-on", "nope").returncode, 2)
-        self.assertEqual(self.run_script(ADR_INDEX, "--repo", repo, "--write").returncode, 0)
-        text = (adr / "INDEX.md").read_text()
-        self.assertIn("| 0001 | [第一 \\| 决定](0001-a.md) | active（见 0002） |", text)
-        self.assertIn("| 0002 | [Second](0002-b.md) | Accepted（2026-06-23） |", text)
-        self.assertIn("| 0003 | [Third](0003-c.md) | superseded by ADR 0002 |", text)
-        self.assertIn("| 0004 | [Fourth](0004-d.md) | （未标状态） |", text)
-        self.assertTrue(text.startswith("# Index\n\nintro\n") and text.endswith("\ntail\n"))
-        self.assertEqual(self.run_script(ADR_INDEX, "--repo", repo).returncode, 0)
-        self.assertEqual(self.run_script(AUDIT, "--repo", repo).returncode, 0)
-
-    def test_adr_archive_moves_marks_and_relinks(self):
-        repo = self.git_repo()
-        adr = repo / "docs/decision"
-        (adr / "history").mkdir(parents=True)
-        (repo / "docs/reference").mkdir()
-        (adr / "0010-main.md").write_text("# 0010：主\n\n状态：Accepted\n\n见 [0011](0011-amend.md#决策)。\n")
-        (adr / "0012-other.md").write_text("# 0012：另一\n\n状态：Accepted\n")
-        (adr / "0011-amend.md").write_text(
-            "# 0011：修订\n\n状态：Accepted（2026-10-01）\n\n修订 [0010](0010-main.md)，"
-            "参考 [x](../reference/x.md)、[web](https://example.com/a.md)。\n")
-        (adr / "history/0001-old.md").write_text("# 0001：旧\n\n状态：Superseded\n")
-        (adr / "history/INDEX.md").write_text("| 旧 ADR | 原状态 | Superseded by |\n| --- | --- | --- |\n| 0001 旧 | Accepted | 0010 |\n\n尾注\n")
-        (repo / "docs/reference/x.md").write_text("[a](../decision/0011-amend.md) [b](../decision/0010-main.md)\n")
-        (repo / "docs/page.html").write_text('<a href="decision/0011-amend.md#k">k</a>\n')
-        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
-        dry = self.run_script(ADR_ARCHIVE, "--repo", repo, "11=10,12")
-        self.assertEqual(dry.returncode, 0, dry.stderr)
-        self.assertIn("dry run", dry.stdout)
-        self.assertTrue((adr / "0011-amend.md").exists())
-        self.assertEqual(self.run_script(ADR_ARCHIVE, "--repo", repo, "11=11").returncode != 0, True)
-        done = self.run_script(ADR_ARCHIVE, "--repo", repo, "--write", "11=10,12")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        moved = (adr / "history/0011-amend.md").read_text()
-        self.assertIn("状态：Superseded（原状态：Accepted（2026-10-01）；并入 [ADR 0010](../0010-main.md)、[ADR 0012](../0012-other.md)）", moved)
-        self.assertIn("修订 [0010](../0010-main.md)", moved)
-        self.assertIn("[x](../../reference/x.md)", moved)
-        self.assertIn("(https://example.com/a.md)", moved)
-        self.assertIn("[0011](history/0011-amend.md#决策)", (adr / "0010-main.md").read_text())
-        self.assertEqual((repo / "docs/reference/x.md").read_text(),
-                         "[a](../decision/history/0011-amend.md) [b](../decision/0010-main.md)\n")
-        self.assertIn('href="decision/history/0011-amend.md#k"', (repo / "docs/page.html").read_text())
-        index = (adr / "history/INDEX.md").read_text()
-        self.assertIn("| 0001 旧 | Accepted | 0010 |\n| 0011 修订 | Accepted（2026-10-01） | 0010、0012 |\n\n尾注", index)
 
     def test_install_claude_hooks_replaces_legacy_stop_hooks_and_is_idempotent(self):
         settings = self.work / "claude-settings.json"
@@ -1489,12 +1324,15 @@ class ScriptTests(unittest.TestCase):
         data = json.loads(hooks.read_text(encoding="utf-8"))
         self.assertIn("lint-checker", data)
         self.assertEqual(data["lint-checker"]["PostToolUse"][0]["hooks"][0]["command"], "./lint.sh")
+        # Legacy "delegate" Stop entry is cleaned while unrelated PostToolUse under "delegate" is preserved.
         self.assertIn("PostToolUse", data["delegate"])
-        stop_entries = data["delegate"]["Stop"]
+        self.assertNotIn("Stop", data["delegate"])
+        stop_entries = data["rway"]["Stop"]
         self.assertEqual(len(stop_entries), 1)
         self.assertEqual(stop_entries[0]["type"], "command")
         self.assertIn("hook check --format agy", stop_entries[0]["command"])
-        pre_entries = data["delegate"]["PreToolUse"]
+        self.assertIn("skills/rway/bin/rway", stop_entries[0]["command"])
+        pre_entries = data["rway"]["PreToolUse"]
         self.assertEqual(len(pre_entries), 1)
         self.assertEqual(pre_entries[0]["matcher"], "run_command")
         self.assertIn("claude-code-background.py", pre_entries[0]["hooks"][0]["command"])
@@ -1505,24 +1343,25 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertEqual(backup.read_text(encoding="utf-8"), original)
         data2 = json.loads(hooks.read_text(encoding="utf-8"))
-        self.assertEqual(len(data2["delegate"]["Stop"]), 1)
-        self.assertEqual(len(data2["delegate"]["PreToolUse"]), 1)
+        self.assertEqual(len(data2["rway"]["Stop"]), 1)
+        self.assertEqual(len(data2["rway"]["PreToolUse"]), 1)
 
-        # --uninstall removes delegate Stop/PreToolUse while preserving user hooks and extra events.
+        # --uninstall removes rway Stop/PreToolUse while preserving user hooks and extra events.
         removed = self.run_script(INSTALL_AGY_HOOKS, "--hooks", hooks, "--uninstall")
         self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
         data3 = json.loads(hooks.read_text(encoding="utf-8"))
         self.assertIn("lint-checker", data3)
+        self.assertNotIn("rway", data3)
         self.assertNotIn("Stop", data3["delegate"])
         self.assertNotIn("PreToolUse", data3["delegate"])
         self.assertIn("PostToolUse", data3["delegate"])
 
-        # Fresh file: --stop-only writes only Stop, and --uninstall removes the whole "delegate" key.
+        # Fresh file: --stop-only writes only Stop, and --uninstall removes the whole "rway" key.
         fresh = self.work / "fresh-agy-hooks.json"
         self.assertEqual(self.run_script(INSTALL_AGY_HOOKS, "--hooks", fresh, "--stop-only").returncode, 0)
         fresh_data = json.loads(fresh.read_text(encoding="utf-8"))
-        self.assertIn("Stop", fresh_data["delegate"])
-        self.assertNotIn("PreToolUse", fresh_data["delegate"])
+        self.assertIn("Stop", fresh_data["rway"])
+        self.assertNotIn("PreToolUse", fresh_data["rway"])
         self.assertEqual(self.run_script(INSTALL_AGY_HOOKS, "--hooks", fresh, "--uninstall").returncode, 0)
         self.assertEqual(json.loads(fresh.read_text(encoding="utf-8")), {})
 
@@ -1530,32 +1369,37 @@ class ScriptTests(unittest.TestCase):
         # Without pre-existing ~/.gemini: skills are linked into ~/.gemini/config/skills, hooks.json is NOT created.
         home_plain = self.work / "home-no-gemini"
         env_plain = {**os.environ, "HOME": str(home_plain)}
-        res_plain = self.run_script(INSTALL, "delegate", "repo-governance", env=env_plain)
+        res_plain = self.run_script(INSTALL, "rway", env=env_plain)
         self.assertEqual(res_plain.returncode, 0, res_plain.stdout + res_plain.stderr)
-        self.assertEqual((home_plain / ".gemini/config/skills/delegate").resolve(), ROOT / "skills/delegate")
-        self.assertEqual((home_plain / ".gemini/config/skills/repo-governance").resolve(), ROOT / "skills/repo-governance")
+        self.assertEqual((home_plain / ".gemini/config/skills/rway").resolve(), ROOT / "skill")
         self.assertFalse((home_plain / ".gemini/config/hooks.json").exists())
 
-        # With pre-existing ~/.gemini: install.sh wires hooks.json and --uninstall cleanly removes them.
+        # With pre-existing ~/.gemini: install.sh wires hooks.json ("rway" group, cleaning legacy "delegate")
+        # and --uninstall cleanly removes them.
         home_agy = self.work / "home-with-gemini"
         hooks_path = home_agy / ".gemini/config/hooks.json"
         hooks_path.parent.mkdir(parents=True)
-        hooks_path.write_text(json.dumps({"user-hook": {"Stop": [{"type": "command", "command": "true"}]}}) + "\n")
+        hooks_path.write_text(json.dumps({
+            "user-hook": {"Stop": [{"type": "command", "command": "true"}]},
+            "delegate": {"Stop": [{"type": "command", "command": '"$HOME/.gemini/config/skills/delegate/bin/delegate" hook check --format agy'}]},
+        }) + "\n")
         env_agy = {**os.environ, "HOME": str(home_agy)}
-        res_agy = self.run_script(INSTALL, "delegate", env=env_agy)
+        res_agy = self.run_script(INSTALL, "rway", env=env_agy)
         self.assertEqual(res_agy.returncode, 0, res_agy.stdout + res_agy.stderr)
-        self.assertEqual((home_agy / ".gemini/config/skills/delegate").resolve(), ROOT / "skills/delegate")
+        self.assertEqual((home_agy / ".gemini/config/skills/rway").resolve(), ROOT / "skill")
         hooks_after = json.loads(hooks_path.read_text(encoding="utf-8"))
         self.assertIn("user-hook", hooks_after)
-        self.assertIn("delegate", hooks_after)
-        self.assertIn("Stop", hooks_after["delegate"])
-        self.assertIn("PreToolUse", hooks_after["delegate"])
+        self.assertNotIn("delegate", hooks_after)
+        self.assertIn("rway", hooks_after)
+        self.assertIn("Stop", hooks_after["rway"])
+        self.assertIn("PreToolUse", hooks_after["rway"])
 
-        res_un = self.run_script(INSTALL, "--uninstall", "delegate", env=env_agy)
+        res_un = self.run_script(INSTALL, "--uninstall", "rway", env=env_agy)
         self.assertEqual(res_un.returncode, 0, res_un.stdout + res_un.stderr)
-        self.assertFalse((home_agy / ".gemini/config/skills/delegate").is_symlink())
+        self.assertFalse((home_agy / ".gemini/config/skills/rway").is_symlink())
         hooks_un = json.loads(hooks_path.read_text(encoding="utf-8"))
         self.assertIn("user-hook", hooks_un)
+        self.assertNotIn("rway", hooks_un)
         self.assertNotIn("delegate", hooks_un)
 
         # exclude-agents: agy is accepted by check.sh and skipped from ~/.gemini/config/skills.

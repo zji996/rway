@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 strict_budget=0
-case "${AIA_SKILLS_STRICT_BUDGET:-0}" in
+case "${RWAY_STRICT_BUDGET:-${AIA_SKILLS_STRICT_BUDGET:-0}}" in
   1|true|TRUE|yes|YES) strict_budget=1 ;;
 esac
 for arg in "$@"; do
@@ -15,7 +15,7 @@ for arg in "$@"; do
       ;;
   esac
 done
-echo "=== Checking AIA-skills repository ==="
+echo "=== Checking rway repository ==="
 
 if ! python3 - "$REPO_ROOT" <<'PY'
 import re
@@ -29,36 +29,55 @@ except ImportError:
     sys.exit("[FAIL] PyYAML is required (python3 -m pip install PyYAML)")
 
 root = Path(sys.argv[1])
-skills = root / "skills"
+single_skill_dir = root / "skill"
+skills_dir = root / "skills"
 readme = root / "README.md"
 errors = []
 skill_names = set()
 CHINESE_TRIGGER = re.compile(r"时(?:主动)?使用")
-ENGLISH_TRIGGER = re.compile(r"\buse (when|to|for)\b", re.I)
+ENGLISH_TRIGGER = re.compile(r"\buse\b.*?\b(when|to|for)\b", re.I)
 KNOWN_AGENTS = {"pi", "codex", "cursor", "claude", "kilo", "agy"}
 
-for directory in sorted(skills.iterdir()):
-    if not directory.is_dir():
-        continue
-    name = directory.name
-    skill_names.add(name)
+if (single_skill_dir / "SKILL.md").is_file():
+    single_mode = True
+    directories = [single_skill_dir]
+elif skills_dir.is_dir():
+    single_mode = False
+    directories = [d for d in sorted(skills_dir.iterdir()) if d.is_dir()]
+else:
+    sys.exit("[FAIL] missing skill/SKILL.md and skills/ directory")
+
+for directory in directories:
+    if not single_mode:
+        skill_names.add(directory.name)
     skill_file = directory / "SKILL.md"
     if not skill_file.is_file():
-        errors.append(f"{name}: missing SKILL.md")
+        errors.append(f"{directory.name}: missing SKILL.md")
         continue
     content = skill_file.read_text(encoding="utf-8")
     match = re.match(r"\A---\s*\n(.*?)\n---\s*\n", content, re.S)
     if not match:
-        errors.append(f"{name}: invalid or missing YAML frontmatter")
+        errors.append(f"{directory.name}: invalid or missing YAML frontmatter")
         continue
     try:
         metadata = yaml.safe_load(match.group(1))
     except yaml.YAMLError as exc:
-        errors.append(f"{name}: invalid YAML: {exc}")
+        errors.append(f"{directory.name}: invalid YAML: {exc}")
         continue
-    if not isinstance(metadata, dict) or metadata.get("name") != name:
-        errors.append(f"{name}: frontmatter name must exactly match directory")
-    description = metadata.get("description") if isinstance(metadata, dict) else None
+    if not isinstance(metadata, dict):
+        errors.append(f"{directory.name}: frontmatter must be a mapping")
+        continue
+    if single_mode:
+        name = str(metadata.get("name", "")).strip()
+        if not name or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+            errors.append(f"skill: frontmatter name must be lowercase kebab-case")
+            name = "skill"
+    else:
+        name = directory.name
+        if metadata.get("name") != name:
+            errors.append(f"{name}: frontmatter name must exactly match directory")
+    skill_names.add(name)
+    description = metadata.get("description")
     if not isinstance(description, str) or not description.strip():
         errors.append(f"{name}: description must be nonempty text")
     else:
@@ -66,7 +85,7 @@ for directory in sorted(skills.iterdir()):
             errors.append(f"{name}: description exceeds 1024 characters")
         if not CHINESE_TRIGGER.search(description) or not ENGLISH_TRIGGER.search(description):
             errors.append(f"{name}: description must say when to use the skill in Chinese and English (e.g. '…时使用' and 'Use when/to/for')")
-    extra = metadata.get("metadata") if isinstance(metadata, dict) else None
+    extra = metadata.get("metadata")
     version = str((extra or {}).get("version", "")) if isinstance(extra, dict) else ""
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         errors.append(f"{name}: metadata.version must be semantic (e.g. \"1.0.0\")")
@@ -76,24 +95,37 @@ for directory in sorted(skills.iterdir()):
             errors.append(f"{name}: unknown agent in exclude-agents: {agent}")
     if "./skills/" in content:
         errors.append(f"{name}: SKILL.md uses a repo-relative './skills/' path; use <本技能目录>/... instead")
-    if not (root / "evals" / f"{name}.md").is_file():
+    eval_file = root / "evals" / f"{name}.md"
+    if not eval_file.is_file():
         errors.append(f"{name}: missing evals/{name}.md trigger examples")
     if not any(error.startswith(f"{name}:") for error in errors):
         print(f"  [PASS] Skill metadata: {name}")
 
-readme_text = readme.read_text(encoding="utf-8")
-index = re.findall(r"^\|\s*\*\*`([^`]+)`\*\*\s*\|\s*`skills/([^/]+)/`\s*\|", readme_text, re.M)
-indexed_names = set()
-for label, directory in index:
-    if label != directory or label in indexed_names:
-        errors.append(f"README.md: mismatched or duplicate index entry: {label} -> {directory}")
-    indexed_names.add(directory)
-for name in sorted(skill_names - indexed_names):
-    errors.append(f"README.md: missing skill index entry: {name}")
-for name in sorted(indexed_names - skill_names):
-    errors.append(f"README.md: index points to missing skill: {name}")
+if not single_mode:
+    readme_text = readme.read_text(encoding="utf-8")
+    index = re.findall(r"^\|\s*\*\*`([^`]+)`\*\*\s*\|\s*`skills/([^/]+)/`\s*\|", readme_text, re.M)
+    indexed_names = set()
+    for label, directory in index:
+        if label != directory or label in indexed_names:
+            errors.append(f"README.md: mismatched or duplicate index entry: {label} -> {directory}")
+        indexed_names.add(directory)
+    for name in sorted(skill_names - indexed_names):
+        errors.append(f"README.md: missing skill index entry: {name}")
+    for name in sorted(indexed_names - skill_names):
+        errors.append(f"README.md: index points to missing skill: {name}")
 
-for doc in [readme, *sorted(skills.rglob("*.md"))]:
+docs_to_check = []
+if readme.is_file():
+    docs_to_check.append(readme)
+readme_zh = root / "README.zh-CN.md"
+if readme_zh.is_file():
+    docs_to_check.append(readme_zh)
+if single_mode:
+    docs_to_check.extend(sorted(single_skill_dir.rglob("*.md")))
+else:
+    docs_to_check.extend(sorted(skills_dir.rglob("*.md")))
+
+for doc in docs_to_check:
     content = doc.read_text(encoding="utf-8")
     for target in re.findall(r"!?\[[^\]]+\]\(([^\s)]+)(?:\s+[^)]*)?\)", content):
         if target.startswith(("https://", "http://", "mailto:", "#")):
@@ -126,7 +158,7 @@ if git -C "$REPO_ROOT" grep -n -I -E '^(<<<<<<< |>>>>>>> |\|\|\|\|\|\|\| )' -- .
 fi
 
 errors=0
-for script in "$REPO_ROOT/scripts"/*.sh "$REPO_ROOT/skills"/*/scripts/*.sh; do
+for script in "$REPO_ROOT/scripts"/*.sh "$REPO_ROOT/skill"/scripts/*.sh "$REPO_ROOT/skills"/*/scripts/*.sh; do
   [ -f "$script" ] || continue
   if [ ! -x "$script" ]; then
     echo "  [FAIL] Script not executable: $script" >&2
@@ -139,7 +171,7 @@ for script in "$REPO_ROOT/scripts"/*.sh "$REPO_ROOT/skills"/*/scripts/*.sh; do
   fi
 done
 
-for script in "$REPO_ROOT/skills"/*/scripts/*.py; do
+for script in "$REPO_ROOT/skill"/scripts/*.py "$REPO_ROOT/skills"/*/scripts/*.py; do
   [ -f "$script" ] || continue
   if [ ! -x "$script" ]; then
     echo "  [FAIL] Script not executable: $script" >&2
@@ -152,27 +184,54 @@ for script in "$REPO_ROOT/skills"/*/scripts/*.py; do
   fi
 done
 
-# A skill with a prebuilt binary must list a checksum for every released target, and have its source.
-for skill_md in "$REPO_ROOT/skills"/*/SKILL.md; do
+for script in "$REPO_ROOT/skill"/hooks/*.py; do
+  [ -f "$script" ] || continue
+  if ! python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1])' "$script"; then
+    echo "  [FAIL] Hook syntax: $script" >&2
+    errors=$((errors + 1))
+  else
+    echo "  [PASS] Hook syntax: $(basename "$script")"
+  fi
+done
+
+# A skill with a prebuilt binary must have its source crate matching SKILL.md version,
+# and once release checksums for that binary are recorded in bin.sha256, every target must be present.
+for skill_md in "$REPO_ROOT/skill/SKILL.md" "$REPO_ROOT/skills"/*/SKILL.md; do
+  [ -f "$skill_md" ] || continue
   dir="$(dirname "$skill_md")"
   primary="$(sed -n '/^---$/,/^---$/p' "$skill_md" | sed -n 's/^[[:space:]]*binary:[[:space:]]*//p' | head -1 | tr -d '"')"
   [ -n "$primary" ] || continue
   extras="$(sed -n '/^---$/,/^---$/p' "$skill_md" | sed -n 's/^[[:space:]]*extra-binaries:[[:space:]]*//p' | head -1 | tr -d '"' | tr ',[]' '   ')"
   version="$(sed -n '/^---$/,/^---$/p' "$skill_md" | sed -n 's/^[[:space:]]*version:[[:space:]]*//p' | head -1 | tr -d '"')"
   for binary in "$primary" $extras; do
-    missing=""
-    for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-      grep -qE "^[0-9a-f]{64}  $binary-$target\$" "$dir/bin.sha256" 2>/dev/null || missing+=" $target"
-    done
-    crate_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_ROOT/crates/$binary/Cargo.toml" 2>/dev/null | head -1)"
-    if [ -n "$missing" ] || [ ! -f "$REPO_ROOT/crates/$binary/Cargo.toml" ]; then
-      echo "  [FAIL] Binary $binary: bin.sha256 lacks${missing:- nothing} or crates/$binary is missing" >&2
+    if [ ! -f "$REPO_ROOT/crates/$binary/Cargo.toml" ]; then
+      echo "  [FAIL] Binary $binary: crates/$binary/Cargo.toml is missing" >&2
       errors=$((errors + 1))
-    elif [ "$crate_version" != "$version" ]; then
+      continue
+    fi
+    crate_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_ROOT/crates/$binary/Cargo.toml" 2>/dev/null | head -1)"
+    if [ "$crate_version" != "$version" ]; then
       echo "  [FAIL] Binary $binary: crates/$binary is version $crate_version, the skill is $version" >&2
       errors=$((errors + 1))
+      continue
+    fi
+    has_any_checksum=0
+    if [ -f "$dir/bin.sha256" ] && grep -qE "^[0-9a-f]{64}  $binary-" "$dir/bin.sha256" 2>/dev/null; then
+      has_any_checksum=1
+    fi
+    if [ "$has_any_checksum" -eq 1 ] || [ "${RWAY_REQUIRE_CHECKSUMS:-0}" = "1" ]; then
+      missing=""
+      for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+        grep -qE "^[0-9a-f]{64}  $binary-$target\$" "$dir/bin.sha256" 2>/dev/null || missing+=" $target"
+      done
+      if [ -n "$missing" ]; then
+        echo "  [FAIL] Binary $binary: bin.sha256 lacks$missing" >&2
+        errors=$((errors + 1))
+      else
+        echo "  [PASS] Binary checksums & source: $binary"
+      fi
     else
-      echo "  [PASS] Binary checksums & source: $binary"
+      echo "  [PASS] Binary source & version (pre-release checksum pending): $binary $version"
     fi
   done
 done

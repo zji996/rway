@@ -47,14 +47,20 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-find_delegate_bin() {
+find_rway_bin() {
   local cand
   for cand in \
+    "${RWAY_BIN:-}" \
     "${DELEGATE_BIN:-}" \
-    "$REPO_ROOT/skills/delegate/bin/delegate" \
-    "${CARGO_TARGET_DIR:-$REPO_ROOT/crates/delegate/target}/debug/delegate" \
+    "$REPO_ROOT/skill/bin/rway" \
+    "$REPO_ROOT/skill/bin/delegate" \
+    "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/rway" \
+    "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/rway" \
+    "$HOME/.claude/skills/rway/bin/rway" \
+    "$HOME/.agents/skills/rway/bin/rway" \
     "$HOME/.claude/skills/delegate/bin/delegate" \
     "$HOME/.agents/skills/delegate/bin/delegate" \
+    "$(command -v rway 2>/dev/null || true)" \
     "$(command -v delegate 2>/dev/null || true)"; do
     if [ -n "$cand" ] && [ -x "$cand" ]; then
       printf '%s\n' "$cand"
@@ -64,9 +70,9 @@ find_delegate_bin() {
   return 1
 }
 
-BIN="$(find_delegate_bin || true)"
+BIN="$(find_rway_bin || true)"
 if [ -z "$BIN" ]; then
-  echo "[FAIL] delegate binary not found; run scripts/install.sh or set DELEGATE_BIN" >&2
+  echo "[FAIL] rway/delegate binary not found; run scripts/install.sh or set RWAY_BIN / DELEGATE_BIN" >&2
   exit 1
 fi
 

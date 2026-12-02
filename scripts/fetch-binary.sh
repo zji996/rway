@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# Put a skill's prebuilt binary at skills/<skill>/bin/<name>.
+# Put a skill's prebuilt binary at skill/bin/<name> (or skills/<skill>/bin/<name> in multi-skill repos).
 #
 # A skill that needs one declares `binary: <name>` in its SKILL.md metadata. The release for its version
 # (tag <name>-v<version>) carries one static musl build per architecture; the checksums committed in
-# skills/<skill>/bin.sha256 decide what is accepted, so trust stays rooted in this repository.
+# bin.sha256 decide what is accepted, so trust stays rooted in this repository.
 # Without a download, a checkout that has cargo and crates/<name> builds it instead (--build forces that).
 set -euo pipefail
 
 # Test fixtures may override the checkout; normal installs use this script's repository.
-REPO_ROOT="${AIA_SKILLS_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+REPO_ROOT="${RWAY_REPO_ROOT:-${AIA_SKILLS_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}}"
 # GitHub releases are the primary source; the Forgejo instance is tried second when it has them too.
-PRIMARY_RELEASES="${AIA_SKILLS_RELEASES:-https://github.com/zji996/AIA-skills/releases/download}"
-MIRROR_RELEASES="${AIA_SKILLS_MIRROR_RELEASES:-https://git.aiatechco.com:31443/zji996/AIA-skills/releases/download}"
+PRIMARY_RELEASES="${RWAY_RELEASES:-${AIA_SKILLS_RELEASES:-https://github.com/zji996/rway/releases/download}}"
+MIRROR_RELEASES="${RWAY_MIRROR_RELEASES:-${AIA_SKILLS_MIRROR_RELEASES:-https://git.aiatechco.com:31443/zji996/rway/releases/download}}"
 
 usage() {
-  echo "usage: fetch-binary.sh [--build] <skill>...   download (or build) the binaries these skills declare" >&2
+  echo "usage: fetch-binary.sh [--build] [<skill>...]   download (or build) the binaries these skills declare" >&2
   exit 2
 }
 
@@ -28,10 +28,34 @@ for arg in "$@"; do
     *) SKILLS+=("$arg") ;;
   esac
 done
-(( ${#SKILLS[@]} )) || usage
 
 frontmatter_value() {
   sed -n '/^---$/,/^---$/p' "$1" | sed -n "s/^[[:space:]]*$2:[[:space:]]*//p" | head -1 | tr -d '"'
+}
+
+if (( ! ${#SKILLS[@]} )); then
+  if [ -f "$REPO_ROOT/skill/SKILL.md" ]; then
+    SKILLS+=("$(frontmatter_value "$REPO_ROOT/skill/SKILL.md" name)")
+  else
+    usage
+  fi
+fi
+
+resolve_skill_dir() {
+  local skill=$1
+  if [ -f "$REPO_ROOT/skill/SKILL.md" ]; then
+    local single_name
+    single_name="$(frontmatter_value "$REPO_ROOT/skill/SKILL.md" name)"
+    if [ "$skill" = "$single_name" ] || [ "$skill" = "rway" ] || [ "$skill" = "delegate" ]; then
+      printf '%s\n' "$REPO_ROOT/skill"
+      return 0
+    fi
+  fi
+  if [ -f "$REPO_ROOT/skills/$skill/SKILL.md" ]; then
+    printf '%s\n' "$REPO_ROOT/skills/$skill"
+    return 0
+  fi
+  return 1
 }
 
 target_triple() {
@@ -54,16 +78,24 @@ download() {
 }
 
 build_from_source() {
-  local name=$1 dest=$2 crate="$REPO_ROOT/crates/$1"
+  local name=$1 dest=$2 crate="$REPO_ROOT/crates/$1" built_bin
   [ -f "$crate/Cargo.toml" ] && command -v cargo >/dev/null || return 1
-  echo "  [Build] $name from $crate" >&2
-  (cd "$crate" && cargo build --release --locked -q) || return 1
-  install -m 755 "$crate/target/release/$name" "$dest"
+  if [ -f "$REPO_ROOT/Cargo.toml" ] && grep -q '^\[workspace\]' "$REPO_ROOT/Cargo.toml"; then
+    echo "  [Build] $name from workspace ($crate)" >&2
+    (cd "$REPO_ROOT" && cargo build --release --locked -q -p "$name") || return 1
+    built_bin="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/$name"
+  else
+    echo "  [Build] $name from $crate" >&2
+    (cd "$crate" && cargo build --release --locked -q) || return 1
+    built_bin="${CARGO_TARGET_DIR:-$crate/target}/release/$name"
+  fi
+  install -m 755 "$built_bin" "$dest"
 }
 
 fetch_one_binary() {
   local skill=$1 dir=$2 primary=$3 name=$4 version=$5 target=$6
-  local asset expected tmp bin marker url
+  local asset expected tmp bin marker url rel_dir
+  rel_dir="${dir#"$REPO_ROOT"/}"
   bin="$dir/bin/$name"
   marker="$dir/bin/.$name.installed"
   mkdir -p "$dir/bin"
@@ -94,12 +126,12 @@ fetch_one_binary() {
           echo "  [Downloaded] $bin ($name $version, $target)"
           return 0
         fi
-        echo "  [Rejected] $url: checksum does not match skills/$skill/bin.sha256" >&2
+        echo "  [Rejected] $url: checksum does not match $rel_dir/bin.sha256" >&2
       fi
     done
     rm -f "$tmp"
   else
-    echo "  [No release] skills/$skill/bin.sha256 lists no $asset" >&2
+    echo "  [No release] $rel_dir/bin.sha256 lists no $asset" >&2
   fi
   if install_source "$name" "$bin" "$marker" "$expected" "$version"; then
     return 0
@@ -110,7 +142,7 @@ fetch_one_binary() {
 }
 
 fetch_skill() {
-  local skill=$1 dir="$REPO_ROOT/skills/$1" primary extra extras version target name rc=0
+  local skill=$1 dir=$2 primary extra extras version target name rc=0
   primary="$(frontmatter_value "$dir/SKILL.md" binary)"
   [ -n "$primary" ] || return 0
   version="$(frontmatter_value "$dir/SKILL.md" version)"
@@ -136,7 +168,7 @@ install_source() {
   actual="$(sha256_of "$tmp")"
   if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
     echo "  [Warning] 本机构建，未经发布校验: $name ($actual)" >&2
-    if [ "${AIA_SKILLS_REQUIRE_VERIFIED:-}" = 1 ]; then
+    if [ "${RWAY_REQUIRE_VERIFIED:-${AIA_SKILLS_REQUIRE_VERIFIED:-}}" = 1 ]; then
       rm -f -- "$tmp"
       return 1
     fi
@@ -151,7 +183,8 @@ install_source() {
 
 status=0
 for skill in "${SKILLS[@]}"; do
-  [ -f "$REPO_ROOT/skills/$skill/SKILL.md" ] || { echo "Invalid or missing skill: $skill" >&2; exit 2; }
-  fetch_skill "$skill" || status=1
+  dir="$(resolve_skill_dir "$skill" || true)"
+  [ -n "$dir" ] && [ -f "$dir/SKILL.md" ] || { echo "Invalid or missing skill: $skill" >&2; exit 2; }
+  fetch_skill "$skill" "$dir" || status=1
 done
 exit $status

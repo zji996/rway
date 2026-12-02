@@ -2,8 +2,16 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SKILLS_SRC="$REPO_ROOT/skills"
-MARKER=".aia-skills-install"
+SINGLE_SKILL=0
+SINGLE_SKILL_NAME=""
+if [ -f "$REPO_ROOT/skill/SKILL.md" ]; then
+  SINGLE_SKILL=1
+  SKILLS_SRC="$REPO_ROOT/skill"
+else
+  SKILLS_SRC="$REPO_ROOT/skills"
+fi
+MARKER=".rway-install"
+LEGACY_MARKER=".aia-skills-install"
 
 # Record which host config directories already existed before install.sh creates skill dirs.
 HAD_CLAUDE=0
@@ -34,15 +42,44 @@ declare -A OWN_DIR=(
 )
 MANAGED_DIRS=("${PRIMARY_DIRS[@]}" "$HOME/.codex/skills" "$HOME/.cursor/skills" "$HOME/.kilo/skills")
 
-find_delegate_bin() {
+find_rway_bin() {
   local cand
   for cand in \
+    "${RWAY_BIN:-}" \
     "${DELEGATE_BIN:-}" \
-    "$SKILLS_SRC/delegate/bin/delegate" \
-    "${CARGO_TARGET_DIR:-$REPO_ROOT/crates/delegate/target}/debug/delegate" \
-    "$HOME/.agents/skills/delegate/bin/delegate" \
-    "$HOME/.claude/skills/delegate/bin/delegate" \
+    "$REPO_ROOT/skill/bin/rway" \
+    "$REPO_ROOT/skill/bin/delegate" \
+    "$REPO_ROOT/skills/delegate/bin/delegate" \
+    "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/rway" \
+    "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/rway" \
+    "$HOME/.local/bin/rway" \
+    "$HOME/.agents/skills/rway/bin/rway" \
+    "$HOME/.claude/skills/rway/bin/rway" \
+    "$HOME/.gemini/config/skills/rway/bin/rway" \
+    "$(command -v rway 2>/dev/null || true)" \
     "$(command -v delegate 2>/dev/null || true)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_rway_tui_bin() {
+  local cand
+  for cand in \
+    "${RWAY_TUI_BIN:-}" \
+    "${DELEGATE_TUI_BIN:-}" \
+    "$REPO_ROOT/skill/bin/rway-tui" \
+    "$REPO_ROOT/skill/bin/delegate-tui" \
+    "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/rway-tui" \
+    "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/rway-tui" \
+    "$HOME/.local/bin/rway-tui" \
+    "$HOME/.agents/skills/rway/bin/rway-tui" \
+    "$HOME/.claude/skills/rway/bin/rway-tui" \
+    "$HOME/.gemini/config/skills/rway/bin/rway-tui" \
+    "$(command -v rway-tui 2>/dev/null || true)"; do
     if [ -n "$cand" ] && [ -x "$cand" ]; then
       printf '%s\n' "$cand"
       return 0
@@ -53,12 +90,14 @@ find_delegate_bin() {
 
 usage() {
   cat >&2 <<'EOF'
-usage: install.sh [--copy] [--force] [<skill>...]   install (default: all skills, as symlinks)
+usage: install.sh [--copy] [--force] [--compat-delegate | --no-compat-delegate] [<skill>...]
        install.sh --uninstall [<skill>...]         remove entries installed from this repository
        install.sh --status                         list installed entries and outdated copies
 
-  --copy   copy skill directories instead of linking them (for machines without this checkout)
-  --force  replace same-named symlinks that point to another source
+  --copy                copy skill directories instead of linking them (for machines without this checkout)
+  --force               replace same-named symlinks that point to another source
+  --compat-delegate     keep backward-compatible delegate / delegate-tui symlinks (default: on)
+  --no-compat-delegate  do not create delegate / delegate-tui compatibility symlinks
 EOF
   exit 2
 }
@@ -66,11 +105,14 @@ EOF
 ACTION=install
 MODE=link
 FORCE=0
+COMPAT_DELEGATE=1
 SELECTED_SKILLS=()
 for arg in "$@"; do
   case "$arg" in
     --force) FORCE=1 ;;
     --copy) MODE=copy ;;
+    --compat-delegate) COMPAT_DELEGATE=1 ;;
+    --no-compat-delegate) COMPAT_DELEGATE=0 ;;
     --uninstall) ACTION=uninstall ;;
     --status) ACTION=status ;;
     -h|--help) usage ;;
@@ -85,22 +127,57 @@ frontmatter_value() {
          sub(/^[^:]*:[[:space:]]*/, ""); gsub(/[][,"]/, " "); gsub(/\047/, " "); print; exit }' "$1"
 }
 
+if [ "$SINGLE_SKILL" -eq 1 ]; then
+  SINGLE_SKILL_NAME="$(frontmatter_value "$REPO_ROOT/skill/SKILL.md" name | xargs)"
+  [ -n "$SINGLE_SKILL_NAME" ] || SINGLE_SKILL_NAME="rway"
+fi
+
+skill_src_dir() {
+  local skill=$1
+  if [ "$SINGLE_SKILL" -eq 1 ] && [ "$skill" = "$SINGLE_SKILL_NAME" ]; then
+    printf '%s\n' "$REPO_ROOT/skill"
+  else
+    printf '%s\n' "$SKILLS_SRC/$skill"
+  fi
+}
+
 source_commit() {
-  local commit
+  local commit rel_path
   commit="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null)" || { echo unknown; return; }
-  if [ -n "$(git -C "$REPO_ROOT" status --porcelain -- "skills/$1" 2>/dev/null)" ]; then
+  if [ "$SINGLE_SKILL" -eq 1 ] && [ "$1" = "$SINGLE_SKILL_NAME" ]; then
+    rel_path="skill"
+  else
+    rel_path="skills/$1"
+  fi
+  if [ -n "$(git -C "$REPO_ROOT" status --porcelain -- "$rel_path" 2>/dev/null)" ]; then
     commit="$commit-dirty"
   fi
   echo "$commit"
 }
 
+marker_file() {
+  if [ -f "$1/$MARKER" ]; then
+    printf '%s\n' "$1/$MARKER"
+  elif [ -f "$1/$LEGACY_MARKER" ]; then
+    printf '%s\n' "$1/$LEGACY_MARKER"
+  else
+    return 1
+  fi
+}
+
 # An entry is ours if it links into this repository or is a copy carrying our marker.
 owned() {
-  local entry=$1
+  local entry=$1 target mf
   if [ -L "$entry" ]; then
-    [[ "$(readlink "$entry")" == "$SKILLS_SRC/"* ]]
+    target="$(readlink "$entry")"
+    if [ "$SINGLE_SKILL" -eq 1 ]; then
+      [[ "$target" == "$REPO_ROOT/skill" || "$target" == "$REPO_ROOT/skills/"* ]]
+    else
+      [[ "$target" == "$SKILLS_SRC/"* ]]
+    fi
   else
-    [ -f "$entry/$MARKER" ] && grep -qxF "source=$SKILLS_SRC" "$entry/$MARKER"
+    mf="$(marker_file "$entry" 2>/dev/null)" || return 1
+    grep -qxF "source=$SKILLS_SRC" "$mf" || grep -qxF "source=$REPO_ROOT/skills" "$mf"
   fi
 }
 
@@ -109,7 +186,9 @@ remove_entry() {
 }
 
 marker_field() {
-  sed -n "s/^$2=//p" "$1/$MARKER" | head -n 1
+  local mf
+  mf="$(marker_file "$1")" || return 1
+  sed -n "s/^$2=//p" "$mf" | head -n 1
 }
 
 owned_entries() {
@@ -123,19 +202,136 @@ owned_entries() {
   return 0
 }
 
+sync_bin_compat_links() {
+  local bin_dir=$1
+  [ -d "$bin_dir" ] || return 0
+  if [ "$COMPAT_DELEGATE" -eq 1 ]; then
+    if [ -x "$bin_dir/rway" ] || [ -L "$bin_dir/rway" ]; then
+      ln -sfn rway "$bin_dir/delegate"
+    fi
+    if [ -x "$bin_dir/rway-tui" ] || [ -L "$bin_dir/rway-tui" ]; then
+      ln -sfn rway-tui "$bin_dir/delegate-tui"
+    fi
+  else
+    if [ -L "$bin_dir/delegate" ] && [ "$(readlink "$bin_dir/delegate")" = "rway" ]; then
+      rm -f -- "$bin_dir/delegate"
+    fi
+    if [ -L "$bin_dir/delegate-tui" ] && [ "$(readlink "$bin_dir/delegate-tui")" = "rway-tui" ]; then
+      rm -f -- "$bin_dir/delegate-tui"
+    fi
+  fi
+}
+
+owned_local_bin_target() {
+  local cur=$1 td
+  if [[ "$cur" == "$REPO_ROOT/"* ]]; then
+    return 0
+  fi
+  if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    td="${CARGO_TARGET_DIR%/}"
+    case "$cur" in
+      "$td/debug/rway"|"$td/release/rway"|"$td/debug/rway-tui"|"$td/release/rway-tui")
+        return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+install_local_bin_link() {
+  local name=$1 src=$2 dest="$HOME/.local/bin/$1"
+  [ -n "$src" ] && [ -x "$src" ] || return 0
+  mkdir -p "$HOME/.local/bin"
+  if [ -L "$dest" ]; then
+    local cur
+    cur="$(readlink "$dest")"
+    if [ "$cur" = "$src" ]; then
+      return 0
+    fi
+    if owned_local_bin_target "$cur" || [ "$FORCE" -eq 1 ]; then
+      ln -sfn -- "$src" "$dest"
+      echo "  [Linked] $dest -> $src"
+    fi
+  elif [ ! -e "$dest" ]; then
+    ln -s -- "$src" "$dest"
+    echo "  [Linked] $dest -> $src"
+  fi
+}
+
+install_local_bin_compat_link() {
+  local alias_name=$1 target_name=$2 dest="$HOME/.local/bin/$1"
+  if [ "$COMPAT_DELEGATE" -eq 1 ]; then
+    [ -e "$HOME/.local/bin/$target_name" ] || [ -L "$HOME/.local/bin/$target_name" ] || return 0
+    if [ -L "$dest" ]; then
+      local cur
+      cur="$(readlink "$dest")"
+      if [ "$cur" = "$target_name" ]; then
+        return 0
+      fi
+      if owned_local_bin_target "$cur" || [ "$FORCE" -eq 1 ]; then
+        ln -sfn -- "$target_name" "$dest"
+        echo "  [Linked] $dest -> $target_name"
+      fi
+    elif [ ! -e "$dest" ]; then
+      ln -s -- "$target_name" "$dest"
+      echo "  [Linked] $dest -> $target_name"
+    fi
+  else
+    if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$target_name" ]; then
+      rm -f -- "$dest"
+      echo "  [Removed] $dest (compat symlink disabled)"
+    fi
+  fi
+}
+
+uninstall_local_bin_links() {
+  local dest cur
+  for dest in "$HOME/.local/bin/delegate" "$HOME/.local/bin/delegate-tui"; do
+    if [ -L "$dest" ]; then
+      cur="$(readlink "$dest")"
+      if [ "$cur" = "rway" ] || [ "$cur" = "rway-tui" ] || owned_local_bin_target "$cur"; then
+        rm -f -- "$dest"
+        echo "  [Removed] $dest"
+      fi
+    fi
+  done
+  for dest in "$HOME/.local/bin/rway" "$HOME/.local/bin/rway-tui"; do
+    if [ -L "$dest" ]; then
+      cur="$(readlink "$dest")"
+      if owned_local_bin_target "$cur"; then
+        rm -f -- "$dest"
+        echo "  [Removed] $dest"
+      fi
+    fi
+  done
+}
+
+# Normalize `delegate` alias to `rway` in single-skill rway repos.
+if [ "$SINGLE_SKILL" -eq 1 ] && [ ${#SELECTED_SKILLS[@]} -gt 0 ]; then
+  normalized=()
+  for skill in "${SELECTED_SKILLS[@]}"; do
+    if [ "$skill" = "delegate" ] && [ "$SINGLE_SKILL_NAME" = "rway" ]; then
+      normalized+=("rway")
+    else
+      normalized+=("$skill")
+    fi
+  done
+  SELECTED_SKILLS=("${normalized[@]}")
+fi
+
 if [ "$ACTION" = status ]; then
   found=0
   while IFS= read -r entry; do
     found=1
     name="$(basename "$entry")"
+    src="$(skill_src_dir "$name")"
     if [ -L "$entry" ]; then
       state="link"
       [ -e "$entry" ] || state="link (broken)"
-    elif [ ! -f "$SKILLS_SRC/$name/SKILL.md" ]; then
+    elif [ ! -f "$src/SKILL.md" ]; then
       state="copy (source removed)"
     else
       installed="$(marker_field "$entry" version) @ $(marker_field "$entry" commit)"
-      current="$(frontmatter_value "$SKILLS_SRC/$name/SKILL.md" version | xargs) @ $(source_commit "$name")"
+      current="$(frontmatter_value "$src/SKILL.md" version | xargs) @ $(source_commit "$name")"
       state="copy $installed"
       [ "$installed" = "$current" ] || state="$state (outdated; source is $current)"
     fi
@@ -156,12 +352,13 @@ if [ "$ACTION" = uninstall ]; then
     removed=$((removed + 1))
     echo "  [Removed] $entry"
   done < <(owned_entries)
-  if [ ${#SELECTED_SKILLS[@]} -eq 0 ] || [[ " ${SELECTED_SKILLS[*]} " == *" delegate "* ]]; then
-    delegate_bin="$(find_delegate_bin || true)"
-    if [ -n "$delegate_bin" ]; then
-      [ -f "$HOME/.claude/settings.json" ] && "$delegate_bin" install-hooks --host claude --uninstall
-      [ -f "$HOME/.gemini/config/hooks.json" ] && "$delegate_bin" install-hooks --host agy --uninstall
-      [ -f "$HOME/.codex/hooks.json" ] && "$delegate_bin" install-hooks --host codex --uninstall
+  if [ ${#SELECTED_SKILLS[@]} -eq 0 ] || [[ " ${SELECTED_SKILLS[*]} " == *" rway "* ]] || [[ " ${SELECTED_SKILLS[*]} " == *" delegate "* ]]; then
+    uninstall_local_bin_links
+    rway_bin="$(find_rway_bin || true)"
+    if [ -n "$rway_bin" ]; then
+      [ -f "$HOME/.claude/settings.json" ] && "$rway_bin" install-hooks --host claude --uninstall
+      [ -f "$HOME/.gemini/config/hooks.json" ] && "$rway_bin" install-hooks --host agy --uninstall
+      [ -f "$HOME/.codex/hooks.json" ] && "$rway_bin" install-hooks --host codex --uninstall
     fi
   fi
   echo "Done! Removed $removed entries."
@@ -169,16 +366,21 @@ if [ "$ACTION" = uninstall ]; then
 fi
 
 if [ ${#SELECTED_SKILLS[@]} -eq 0 ]; then
-  for skill_path in "$SKILLS_SRC"/*; do
-    [ -f "$skill_path/SKILL.md" ] && SELECTED_SKILLS+=("$(basename "$skill_path")")
-  done
+  if [ "$SINGLE_SKILL" -eq 1 ]; then
+    SELECTED_SKILLS+=("$SINGLE_SKILL_NAME")
+  else
+    for skill_path in "$SKILLS_SRC"/*; do
+      [ -f "$skill_path/SKILL.md" ] && SELECTED_SKILLS+=("$(basename "$skill_path")")
+    done
+  fi
 fi
 if [ ${#SELECTED_SKILLS[@]} -eq 0 ]; then
   echo "No skills found in $SKILLS_SRC" >&2
   exit 1
 fi
 for skill in "${SELECTED_SKILLS[@]}"; do
-  if [[ ! "$skill" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || [ ! -f "$SKILLS_SRC/$skill/SKILL.md" ]; then
+  src="$(skill_src_dir "$skill")"
+  if [[ ! "$skill" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || [ ! -f "$src/SKILL.md" ]; then
     echo "Invalid or missing skill: $skill" >&2
     exit 2
   fi
@@ -186,9 +388,10 @@ done
 
 # Fills PLAN_INSTALL with the directories that should contain the skill.
 plan_skill() {
-  local skill=$1 dir agent excluded blocked
+  local skill=$1 src dir agent excluded blocked
+  src="$(skill_src_dir "$skill")"
   PLAN_INSTALL=()
-  excluded=" $(frontmatter_value "$SKILLS_SRC/$skill/SKILL.md" exclude-agents) "
+  excluded=" $(frontmatter_value "$src/SKILL.md" exclude-agents) "
   for dir in "${PRIMARY_DIRS[@]}"; do
     blocked=0
     for agent in ${READERS[$dir]}; do
@@ -236,6 +439,9 @@ replace_entry() {
       rm -rf -- "$staging"
       return 1
     fi
+    if [ "$skill" = "rway" ] && [ -d "$staging/new/bin" ]; then
+      sync_bin_compat_links "$staging/new/bin"
+    fi
   elif ! ln -s -- "$src" "$staging/new"; then
     rm -rf -- "$staging"
     return 1
@@ -258,17 +464,21 @@ replace_entry() {
   return 1
 }
 
-echo "=== Installing AIA-skills ($MODE) ==="
+echo "=== Installing rway ($MODE) ==="
 # A skill that declares `binary:` gets its prebuilt binary first, so a copy carries it too.
-# AIA_SKILLS_SKIP_BINARIES=1 leaves binaries alone (offline checks, tests of the installer itself).
+# RWAY_SKIP_BINARIES=1 / AIA_SKILLS_SKIP_BINARIES=1 leaves binaries alone (offline checks, installer tests).
 for skill in "${SELECTED_SKILLS[@]}"; do
-  if [ -z "${AIA_SKILLS_SKIP_BINARIES:-}" ] && [ -n "$(frontmatter_value "$SKILLS_SRC/$skill/SKILL.md" binary)" ]; then
+  src="$(skill_src_dir "$skill")"
+  if [ -z "${RWAY_SKIP_BINARIES:-${AIA_SKILLS_SKIP_BINARIES:-}}" ] && [ -n "$(frontmatter_value "$src/SKILL.md" binary)" ]; then
     "$REPO_ROOT/scripts/fetch-binary.sh" "$skill" || { echo "Skipping $skill: its binary is missing" >&2; exit 1; }
+  fi
+  if [ "$MODE" = link ] && [ "$skill" = "rway" ] && [ -d "$src/bin" ]; then
+    sync_bin_compat_links "$src/bin"
   fi
 done
 for skill in "${SELECTED_SKILLS[@]}"; do
   plan_skill "$skill"
-  src="$SKILLS_SRC/$skill"
+  src="$(skill_src_dir "$skill")"
   for dir in "${MANAGED_DIRS[@]}"; do
     dest="$dir/$skill"
     if [[ " ${PLAN_INSTALL[*]} " != *" $dir "* ]]; then
@@ -294,37 +504,61 @@ for skill in "${SELECTED_SKILLS[@]}"; do
 done
 
 while IFS= read -r entry; do
+  name="$(basename "$entry")"
+  src="$(skill_src_dir "$name")"
   if [ -L "$entry" ]; then
     [ -f "$entry/SKILL.md" ] && continue  # a renamed skill may leave a directory of caches behind
-  elif [ -f "$SKILLS_SRC/$(basename "$entry")/SKILL.md" ]; then
+  elif [ -f "$src/SKILL.md" ]; then
     continue
   fi
   remove_entry "$entry"
   echo "  [Pruned] $entry (source skill no longer exists)"
 done < <(owned_entries)
 
-# When a supported controller config dir already existed and delegate is installed,
-# wire its Stop/PreToolUse hooks via the single `delegate install-hooks` entrypoint.
+# Install ~/.local/bin links and backward-compatible delegate symlinks for rway.
 for skill in "${SELECTED_SKILLS[@]}"; do
-  if [ "$skill" = delegate ]; then
-    delegate_bin="$(find_delegate_bin || true)"
-    if [ -n "$delegate_bin" ]; then
-      [ "$HAD_CLAUDE" -eq 1 ] && "$delegate_bin" install-hooks --host claude
-      [ "$HAD_GEMINI" -eq 1 ] && "$delegate_bin" install-hooks --host agy
-      [ "$HAD_CODEX" -eq 1 ] && "$delegate_bin" install-hooks --host codex
+  if [ "$skill" = "rway" ] || [ "$skill" = "delegate" ]; then
+    rway_local_src=""
+    tui_local_src=""
+    if [ -x "$REPO_ROOT/skill/bin/rway" ]; then
+      rway_local_src="$REPO_ROOT/skill/bin/rway"
+    elif [ -x "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/rway" ]; then
+      rway_local_src="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/rway"
+    elif [ -x "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/rway" ]; then
+      rway_local_src="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/rway"
+    fi
+    if [ -x "$REPO_ROOT/skill/bin/rway-tui" ]; then
+      tui_local_src="$REPO_ROOT/skill/bin/rway-tui"
+    elif [ -x "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/rway-tui" ]; then
+      tui_local_src="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/rway-tui"
+    elif [ -x "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/rway-tui" ]; then
+      tui_local_src="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/rway-tui"
+    fi
+    install_local_bin_link "rway" "$rway_local_src"
+    install_local_bin_link "rway-tui" "$tui_local_src"
+    install_local_bin_compat_link "delegate" "rway"
+    install_local_bin_compat_link "delegate-tui" "rway-tui"
+
+    # When a supported controller config dir already existed, wire its Stop/PreToolUse hooks
+    # via the single `rway install-hooks` entrypoint (which also cleans legacy "delegate" hooks).
+    rway_bin="$(find_rway_bin || true)"
+    if [ -n "$rway_bin" ]; then
+      [ "$HAD_CLAUDE" -eq 1 ] && "$rway_bin" install-hooks --host claude
+      [ "$HAD_GEMINI" -eq 1 ] && "$rway_bin" install-hooks --host agy
+      [ "$HAD_CODEX" -eq 1 ] && "$rway_bin" install-hooks --host codex
     fi
     break
   fi
 done
 
-# Warm up delegate's state index and archive usage cache asynchronously on install/upgrade.
-if [ -z "${AIA_SKILLS_SKIP_BINARIES:-}" ]; then
+# Warm up state index and archive usage cache asynchronously on install/upgrade.
+if [ -z "${RWAY_SKIP_BINARIES:-${AIA_SKILLS_SKIP_BINARIES:-}}" ]; then
   for skill in "${SELECTED_SKILLS[@]}"; do
-    if [ "$skill" = delegate ]; then
+    if [ "$skill" = "rway" ] || [ "$skill" = "delegate" ]; then
       delegate_state="${XDG_STATE_HOME:-$HOME/.local/state}/delegate"
-      delegate_bin="$SKILLS_SRC/delegate/bin/delegate"
-      if [ -d "$delegate_state" ] && [ -x "$delegate_bin" ]; then
-        "$delegate_bin" _gc-worker </dev/null >/dev/null 2>&1 &
+      rway_bin="$(find_rway_bin || true)"
+      if [ -d "$delegate_state" ] && [ -n "$rway_bin" ] && [ -x "$rway_bin" ]; then
+        "$rway_bin" _gc-worker </dev/null >/dev/null 2>&1 &
       fi
       break
     fi

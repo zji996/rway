@@ -17,31 +17,38 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # Black-box conformance suite (docs/delegate-spec.md): every test drives the CLI as a subprocess, so any
 # implementation can be checked by pointing DELEGATE_BIN at its executable.
-# By default the suite builds crates/delegate and tests that, so a passing run always covers the current
-# source; the installed skills/delegate/bin/delegate is only used when there is no source or no cargo.
+# By default the suite builds crates/rway and tests that, so a passing run always covers the current
+# source; the installed skill/bin/rway is only used when there is no source or no cargo.
 
 
 def source_binary():
-    crate = ROOT / "crates/delegate"
+    crate = ROOT / "crates/rway"
     if not (crate / "Cargo.toml").is_file() or not shutil.which("cargo"):
         return None
-    built = subprocess.run(["cargo", "build", "--locked", "--quiet", "--message-format=json-render-diagnostics"],
-                           cwd=crate, stdout=subprocess.PIPE, text=True)
+    built = subprocess.run(
+        ["cargo", "build", "--locked", "--quiet", "-p", "rway", "--message-format=json-render-diagnostics"],
+        cwd=ROOT, stdout=subprocess.PIPE, text=True,
+    )
     if built.returncode:
-        raise RuntimeError("cargo build of crates/delegate failed")
+        raise RuntimeError("cargo build of crates/rway failed")
     for line in built.stdout.splitlines():
         event = json.loads(line)
         if event.get("reason") == "compiler-artifact" and event.get("executable") \
-                and event["target"]["name"] == "delegate":
+                and event["target"]["name"] == "rway":
             return Path(event["executable"])
-    raise RuntimeError("cargo build of crates/delegate produced no delegate executable")
+    raise RuntimeError("cargo build of crates/rway produced no rway executable")
 
 
-DELEGATE = Path(os.environ.get("DELEGATE_BIN") or source_binary() or ROOT / "skills/delegate/bin/delegate").resolve()
-if not os.environ.get("DELEGATE_BIN") and DELEGATE == (ROOT / "skills/delegate/bin/delegate").resolve():
-    print(f"note: no cargo or crates/delegate; testing the installed {DELEGATE}", file=sys.stderr)
+DELEGATE = Path(
+    os.environ.get("RWAY_BIN")
+    or os.environ.get("DELEGATE_BIN")
+    or source_binary()
+    or (ROOT / "skill/bin/rway" if (ROOT / "skill/bin/rway").exists() else ROOT / "skill/bin/delegate")
+).resolve()
+if not os.environ.get("RWAY_BIN") and not os.environ.get("DELEGATE_BIN") and DELEGATE == (ROOT / "skill/bin/rway").resolve():
+    print(f"note: no cargo or crates/rway; testing the installed {DELEGATE}", file=sys.stderr)
 if not os.access(DELEGATE, os.X_OK):
-    raise RuntimeError(f"{DELEGATE} is missing: install cargo, set DELEGATE_BIN, or run scripts/fetch-binary.sh delegate")
+    raise RuntimeError(f"{DELEGATE} is missing: install cargo, set RWAY_BIN/DELEGATE_BIN, or run scripts/fetch-binary.sh rway")
 
 
 def _live_state_workers(state_home: Path) -> list[int]:
@@ -66,7 +73,7 @@ def _live_state_workers(state_home: Path) -> list[int]:
             continue
         try:
             comm = (proc / name / "comm").read_bytes().strip()
-            if not comm.startswith(b"delegate"):
+            if not comm.startswith((b"rway", b"delegate")):
                 continue
             env = (proc / name / "environ").read_bytes()
             if needle in env:
@@ -920,7 +927,7 @@ print(str(json.loads(os.environ["TEST_DU_SIZES"]).get(path.name, 20) * 1024**3) 
         wait_help = self.cli("wait", "--help").stdout
         self.assertIn("regardless of caller", " ".join(wait_help.split()))
         self.assertNotIn("(the default)", wait_help)
-        skill = (ROOT / "skills/delegate/SKILL.md").read_text()
+        skill = (ROOT / "skill/SKILL.md").read_text()
         version = re.search(r'^\s*version:\s*"?([\d.]+)', skill, re.M).group(1)
         result = self.cli("--version")
         self.assertEqual((result.returncode, result.stdout.strip()), (0, f"delegate {version}"))
@@ -4281,7 +4288,7 @@ def delegate_pid_alive(pid):
 
 
 def load_tests(loader, suite, pattern):
-    regression_file = ROOT / "crates/delegate/tests/test_v515.py"
+    regression_file = ROOT / "crates/rway/tests/test_v515.py"
     if regression_file.is_file():
         spec = importlib.util.spec_from_file_location("delegate_v515_tests", regression_file)
         module = importlib.util.module_from_spec(spec)

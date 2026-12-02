@@ -18,8 +18,8 @@ if _TESTS_DIR not in sys.path:
 import test_delegate as fixtures
 
 ROOT = Path(__file__).resolve().parent.parent
-STOP_HOOK = ROOT / "skills/delegate/hooks/claude-code-stop.py"
-BACKGROUND_HOOK = ROOT / "skills/delegate/hooks/claude-code-background.py"
+STOP_HOOK = ROOT / "skill/hooks/claude-code-stop.py"
+BACKGROUND_HOOK = ROOT / "skill/hooks/claude-code-background.py"
 
 
 def iso_ago_mins(mins: int) -> str:
@@ -153,6 +153,25 @@ class DelegateHostsTests(unittest.TestCase):
         self.assertNotIn("CURSOR_VERSION", cl_doc["hooks"]["Stop"][0]["hooks"][0]["command"])
         self.assertEqual(len(cl_doc["hooks"]["PreToolUse"]), 1)
         self.assertNotIn("CURSOR_VERSION", cl_doc["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
+
+        # Agy install writes "rway" group and idempotently cleans legacy "delegate" Stop/PreToolUse entries.
+        agy_cfg = self.work / "agy-hooks.json"
+        agy_cfg.write_text(json.dumps({
+            "delegate": {
+                "Stop": [{"type": "command", "command": '"$HOME/.gemini/config/skills/delegate/bin/delegate" hook check --format agy'}],
+                "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": 'python3 "$HOME/.gemini/config/skills/delegate/hooks/claude-code-background.py" --format agy'}]}],
+            },
+            "custom": {"Stop": [{"type": "command", "command": "echo keep"}]},
+        }), encoding="utf-8")
+        r_agy = self.run_delegate(["install-hooks", "--host", "agy", "--path", str(agy_cfg)], self.work, self.clean_env())
+        self.assertEqual(r_agy.returncode, 0, r_agy.stderr)
+        agy_doc = json.loads(agy_cfg.read_text(encoding="utf-8"))
+        self.assertNotIn("delegate", agy_doc)
+        self.assertEqual(len(agy_doc["rway"]["Stop"]), 1)
+        self.assertIn("skills/rway/bin/rway", agy_doc["rway"]["Stop"][0]["command"])
+        self.assertEqual(len(agy_doc["rway"]["PreToolUse"]), 1)
+        self.assertIn("skills/rway/hooks/claude-code-background.py", agy_doc["rway"]["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertEqual(agy_doc["custom"]["Stop"][0]["command"], "echo keep")
 
         # Pi is a clean no-op
         r_pi = self.run_delegate(["install-hooks", "--host", "pi"], self.work, self.clean_env())

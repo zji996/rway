@@ -22,8 +22,8 @@ from pathlib import Path
 import test_delegate as fixtures
 
 ROOT = Path(__file__).resolve().parent.parent
-BACKGROUND_HOOK = ROOT / "skills/delegate/hooks/claude-code-background.py"
-STOP_HOOK = ROOT / "skills/delegate/hooks/claude-code-stop.py"
+BACKGROUND_HOOK = ROOT / "skill/hooks/claude-code-background.py"
+STOP_HOOK = ROOT / "skill/hooks/claude-code-stop.py"
 
 CONTROLLER_STRIPPED_VARS = (
     "ANTIGRAVITY_LS_ADDRESS",

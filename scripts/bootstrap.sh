@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# One-line installer: clone (or update) AIA-skills, then run scripts/install.sh.
-#   curl -fsSL https://git.aiatechco.com:31443/zji996/AIA-skills/raw/branch/main/scripts/bootstrap.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/zji996/AIA-skills/main/scripts/bootstrap.sh | bash
+# One-line installer: clone (or update) rway, then run scripts/install.sh.
+#   curl -fsSL https://git.aiatechco.com:31443/zji996/rway/raw/branch/main/scripts/bootstrap.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/zji996/rway/main/scripts/bootstrap.sh | bash
 set -euo pipefail
 
-PRIMARY_URL="${AIA_SKILLS_PRIMARY:-https://git.aiatechco.com:31443/zji996/AIA-skills.git}"
-MIRROR_URL="${AIA_SKILLS_MIRROR:-https://github.com/zji996/AIA-skills.git}"
+PRIMARY_URL="${RWAY_PRIMARY:-${AIA_SKILLS_PRIMARY:-https://git.aiatechco.com:31443/zji996/rway.git}}"
+MIRROR_URL="${RWAY_MIRROR:-${AIA_SKILLS_MIRROR:-https://github.com/zji996/rway.git}}"
 
 usage() {
   cat >&2 <<'EOF'
 usage: bootstrap.sh [--dir <path>] [--ref <branch|tag>] [--github | --source <git-url>]
                     [--with-pi | --with-pi-sync] [install options...]
 
-  --dir           checkout location (default: $AIA_SKILLS_DIR or ~/.local/share/aia-skills)
+  --dir           checkout location (default: $RWAY_DIR or ~/.local/share/rway)
   --ref           branch or tag to install (default: main)
   --github        clone from GitHub instead of the primary repository
   --source        clone from a specific git URL
   --with-pi       also install or update Pi via the bundled pi-kit, keeping existing
-                  Pi settings and packages (pi-kit --additive); needed by delegate
+                  Pi settings and packages (pi-kit --additive); needed by rway
   --with-pi-sync  same, but apply pi-kit's full declarative setup (pi-kit --sync)
-Remaining arguments go to scripts/install.sh, e.g. --copy, --force or skill names.
+Remaining arguments go to scripts/install.sh, e.g. --copy, --force, --no-compat-delegate.
 Set PI_KIT_MIRROR=cn to force npm mirrors (npmmirror).
 Re-running the same command updates an existing checkout.
 EOF
@@ -30,18 +30,18 @@ log() { printf '==> %s\n' "$*" >&2; }
 die() { printf 'bootstrap: %s\n' "$*" >&2; exit 1; }
 
 # pi-kit is a submodule with a URL relative to the checkout's origin, so it
-# comes from the same host the skills were cloned from.
+# comes from the same host rway was cloned from.
 install_pi() {
   local dir=$1 mode=$2
   log "Installing Pi via pi-kit ($mode)"
   git -C "$dir" submodule sync --quiet -- third_party/pi-kit
   GIT_TERMINAL_PROMPT=0 git -C "$dir" submodule update --init --quiet -- third_party/pi-kit ||
-    die "could not fetch third_party/pi-kit; skills are installed, re-run to retry Pi"
-  sh "$dir/third_party/pi-kit/install.sh" "--$mode" </dev/null || die "pi-kit failed; skills are installed, re-run to retry Pi"
+    die "could not fetch third_party/pi-kit; rway is installed, re-run to retry Pi"
+  sh "$dir/third_party/pi-kit/install.sh" "--$mode" </dev/null || die "pi-kit failed; rway is installed, re-run to retry Pi"
 }
 
 main() {
-  local dir="${AIA_SKILLS_DIR:-$HOME/.local/share/aia-skills}" ref=main source="" pi_mode=""
+  local dir="${RWAY_DIR:-${AIA_SKILLS_DIR:-$HOME/.local/share/rway}}" ref=main source="" pi_mode=""
   local install_args=()
   while (( $# )); do
     case "$1" in
@@ -82,7 +82,7 @@ main() {
       rm -rf -- "$dir"
       log "Clone failed: $url"
     done
-    (( cloned )) || die "could not clone AIA-skills"
+    (( cloned )) || die "could not clone rway"
   fi
 
   "$dir/scripts/install.sh" ${install_args[@]+"${install_args[@]}"}

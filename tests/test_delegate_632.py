@@ -25,7 +25,7 @@ from pathlib import Path
 
 import test_delegate as fixtures
 
-STOP_HOOK = fixtures.ROOT / "skills/delegate/hooks/claude-code-stop.py"
+STOP_HOOK = fixtures.ROOT / "skill/hooks/claude-code-stop.py"
 
 
 class Delegate632Tests(unittest.TestCase):

@@ -18,7 +18,7 @@ from pathlib import Path
 import test_delegate as fixtures
 
 ROOT = Path(__file__).resolve().parent.parent
-STOP_HOOK = ROOT / "skills/delegate/hooks/claude-code-stop.py"
+STOP_HOOK = ROOT / "skill/hooks/claude-code-stop.py"
 
 
 class Delegate625Tests(unittest.TestCase):
