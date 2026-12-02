@@ -65,6 +65,7 @@ pub fn command(args: &[String]) -> Res<i32> {
         "reopen" => reopen_cmd(rest),
         "drop" => drop_cmd(rest),
         "defer" => defer_cmd(rest),
+        "wake" => wake_cmd(rest),
         "claim" => claim_cmd(rest),
         "unclaim" => unclaim_cmd(rest),
         "ack-drop" => ack_drop_cmd(rest),
@@ -72,7 +73,7 @@ pub fn command(args: &[String]) -> Res<i32> {
         "import-dag" => import_dag_cmd(rest),
         other => {
             let mut msg = format!(
-                "unknown work subcommand: '{other}' (expected: list, show, add, ask, wait, close, reopen, drop, defer, claim, unclaim, ack-drop, import-md, import-dag)"
+                "unknown work subcommand: '{other}' (expected: list, show, add, ask, wait, close, reopen, drop, defer, wake, claim, unclaim, ack-drop, import-md, import-dag)"
             );
             if matches!(other, "answer" | "decide" | "approve" | "reject") {
                 msg.push_str(
@@ -194,7 +195,11 @@ fn list_cmd(args: &[String]) -> Res<i32> {
                 return r.state != "done";
             }
             r.is_claimed
-                || matches!(r.state.as_str(), "attention" | "ready" | "verify" | "active")
+                || r.is_stale_defer
+                || matches!(
+                    r.state.as_str(),
+                    "attention" | "ready" | "verify" | "active"
+                )
         })
         .collect();
     visible.sort_by(|a, b| {
@@ -239,6 +244,24 @@ fn list_cmd(args: &[String]) -> Res<i32> {
                     obj["claimed"] = json!(true);
                     obj["claimLabel"] = json!(active_claim_label(note, at, now_epoch));
                 }
+                if w.state == "deferred" && !w.defer_wake_on.is_empty() {
+                    obj["deferWakeOnStatus"] = json!(w
+                        .defer_wake_on
+                        .iter()
+                        .map(|c| {
+                            let ev = evaluate_condition_readonly(c, w, &items, &state, now_epoch);
+                            json!({
+                                "condition": ev.raw,
+                                "satisfied": ev.satisfied,
+                                "detail": ev.detail,
+                                "pointer": ev.pointer,
+                            })
+                        })
+                        .collect::<Vec<_>>());
+                }
+                if let Some(sd) = detect_stale_defer(w, &items, now_epoch) {
+                    obj["staleDefer"] = sd.to_json();
+                }
                 if let Some(ie) = item_eta_by_id.get(w.id.as_str()) {
                     obj["eta"] = ie.to_json();
                 }
@@ -252,6 +275,7 @@ fn list_cmd(args: &[String]) -> Res<i32> {
             "active": counts.get("active").copied().unwrap_or(0),
             "blocked": counts.get("blocked").copied().unwrap_or(0),
             "deferred": counts.get("deferred").copied().unwrap_or(0),
+            "staleDeferCount": counts.get("stale_defer").copied().unwrap_or(0),
             "claimed": counts.get("claimed").copied().unwrap_or(0),
             "done": counts.get("done").copied().unwrap_or(0),
             "ownerPending": counts.get("owner_pending").copied().unwrap_or(0),
@@ -383,7 +407,7 @@ fn show_cmd(args: &[String]) -> Res<i32> {
         if json_mode {
             let mut obj = item.to_json();
             obj["focus"] = json!(focus_for_item(item, &items, &state, now_epoch));
-            obj["next"] = json!(next_action_for(item, &items, &state));
+            obj["next"] = json!(next_action_for_at(item, &items, &state, now_epoch));
             if let Some(ref dag) = dag_eta {
                 if let Some(ie) = dag.items.iter().find(|x| x.id == item.id) {
                     let mut eta_val = ie.to_json();
@@ -417,7 +441,7 @@ fn show_cmd(args: &[String]) -> Res<i32> {
                 .wait_on
                 .iter()
                 .map(|c| {
-                    let ev = evaluate_condition(c, item, &items, &state, now_epoch);
+                    let ev = evaluate_condition_readonly(c, item, &items, &state, now_epoch);
                     json!({
                         "condition": ev.raw,
                         "satisfied": ev.satisfied,
@@ -431,7 +455,7 @@ fn show_cmd(args: &[String]) -> Res<i32> {
                     .verify_on
                     .iter()
                     .map(|c| {
-                        let ev = evaluate_condition(c, item, &items, &state, now_epoch);
+                        let ev = evaluate_condition_readonly(c, item, &items, &state, now_epoch);
                         json!({
                             "condition": ev.raw,
                             "satisfied": ev.satisfied,
@@ -440,6 +464,24 @@ fn show_cmd(args: &[String]) -> Res<i32> {
                         })
                     })
                     .collect::<Vec<_>>());
+            }
+            if item.state == "deferred" && !item.defer_wake_on.is_empty() {
+                obj["deferWakeOnStatus"] = json!(item
+                    .defer_wake_on
+                    .iter()
+                    .map(|c| {
+                        let ev = evaluate_condition_readonly(c, item, &items, &state, now_epoch);
+                        json!({
+                            "condition": ev.raw,
+                            "satisfied": ev.satisfied,
+                            "detail": ev.detail,
+                            "pointer": ev.pointer,
+                        })
+                    })
+                    .collect::<Vec<_>>());
+            }
+            if let Some(sd) = detect_stale_defer(item, &items, now_epoch) {
+                obj["staleDefer"] = sd.to_json();
             }
             println!("{obj}");
         } else {

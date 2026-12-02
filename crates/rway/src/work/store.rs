@@ -758,7 +758,7 @@ pub fn load_readonly_json(state: &Path) -> Vec<Value> {
                     .wait_on
                     .iter()
                     .map(|c| {
-                        let ev = evaluate_condition(c, w, &items, state, now_epoch);
+                        let ev = evaluate_condition_readonly(c, w, &items, state, now_epoch);
                         json!({
                             "condition": ev.raw,
                             "satisfied": ev.satisfied,
@@ -773,7 +773,7 @@ pub fn load_readonly_json(state: &Path) -> Vec<Value> {
                     .verify_on
                     .iter()
                     .map(|c| {
-                        let ev = evaluate_condition(c, w, &items, state, now_epoch);
+                        let ev = evaluate_condition_readonly(c, w, &items, state, now_epoch);
                         json!({
                             "condition": ev.raw,
                             "satisfied": ev.satisfied,
@@ -801,7 +801,8 @@ pub fn load_readonly_in_at(state: &Path, now_epoch: i64) -> Vec<WorkItem> {
     if needs_legacy_migration(state) {
         let _ = migrate_legacy_impl(state, &mut items, false);
     }
-    let _ = reconcile_all_locked_full_at(state, &mut items, None, None, false, now_epoch);
+    let _ =
+        reconcile_all_locked_full_at_opts(state, &mut items, None, None, false, now_epoch, false);
     let _ = crate::owner_drop::apply_readonly_overlay(state, &mut items, None);
     items
 }

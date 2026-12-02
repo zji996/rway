@@ -4,7 +4,6 @@ mod agents;
 mod agy;
 mod agy_accounts;
 mod archive;
-mod usage;
 mod board;
 mod brief_check;
 mod card;
@@ -44,23 +43,23 @@ mod models;
 mod notes;
 mod output;
 mod owner_drop;
+mod pending_reply;
 mod pool;
 mod premerge;
 mod probe;
 mod process_match;
 mod pulse;
-mod pending_reply;
-mod quota_rate;
-mod source_guard;
 mod queue;
+mod quota_rate;
 mod radar;
 mod refs;
-mod resources;
 mod remote;
+mod resources;
 mod review;
 mod runs;
 mod scout_first;
 mod source_build;
+mod source_guard;
 mod source_watch;
 mod speed;
 mod step_gate;
@@ -68,6 +67,7 @@ mod supervise;
 mod tables;
 mod transient;
 mod tui;
+mod usage;
 mod waiting;
 mod work;
 mod worktree;
@@ -1291,9 +1291,11 @@ fn wait_each(
             }
         }
         // Controller cancellation is not a delivery; dependency skips must be reported.
-        reported.extend(list.iter().filter(|r| {
-            r.join(".stopped").exists() || runs::state(r) == "stopped"
-        }).cloned());
+        reported.extend(
+            list.iter()
+                .filter(|r| r.join(".stopped").exists() || runs::state(r) == "stopped")
+                .cloned(),
+        );
         let rescan_into =
             |list: &mut Vec<PathBuf>,
              covered: &mut std::collections::HashSet<PathBuf>,
@@ -4256,6 +4258,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                     .then_with(|| a.0.id.cmp(&b.0.id))
             });
             let owner_pending = owner_pending_items.len();
+            let stale_defer_count = work::count_stale_defers(&work_items_all, now_ts);
             let open_work_json: Vec<Value> = work_items_all
                 .iter()
                 .filter(|w| w.state != "done")
@@ -4508,6 +4511,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                     "otherActionable": other_actionable,
                     "claimed": claimed_count,
                     "deferred": deferred_count,
+                    "staleDeferCount": stale_defer_count,
                     "ownerPending": owner_pending,
                     "controllerPending": pending_split.active_pending.len(),
                     "stalePending": pending_split.stale_pending.len(),
@@ -4573,8 +4577,14 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 if claimed_count > 0 {
                     counts.push_str(&format!(" · 处理中 {claimed_count}"));
                 }
-                if deferred_count > 0 {
-                    counts.push_str(&format!(" · 暂缓 {deferred_count}"));
+                if deferred_count > 0 || stale_defer_count > 0 {
+                    if stale_defer_count > 0 {
+                        counts.push_str(&format!(
+                            " · 暂缓 {deferred_count}（⚡ {stale_defer_count} 项所等已完）"
+                        ));
+                    } else {
+                        counts.push_str(&format!(" · 暂缓 {deferred_count}"));
+                    }
                 }
                 if owner_pending > 0 {
                     counts.push_str(&format!(" · 待拍板 {owner_pending}"));

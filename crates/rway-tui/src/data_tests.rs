@@ -682,3 +682,39 @@ fn blocked_mainline_applied_and_cleaned_runs_leave_queued_and_active_table() {
     assert_eq!(pulse.queued_runs, 1);
     assert_eq!(pulse.controller_pending, 0);
 }
+
+#[test]
+fn parse_work_stale_defer_wake_on_status_and_event_badges() {
+    let raw = r#"{
+        "schemaVersion": 1,
+        "seq": 10,
+        "repos": [],
+        "events": [
+            { "seq": 9, "ts": "2026-12-03T10:00:00Z", "kind": "work_woken", "payload": {"workId": "W420"} },
+            { "seq": 10, "ts": "2026-12-03T10:01:00Z", "kind": "work_defer_expired", "payload": {"workId": "W421"} }
+        ],
+        "work": [
+            {
+                "id": "W420",
+                "title": "智能暂缓项",
+                "state": "deferred",
+                "deferReason": "等 W470 合入",
+                "deferUntil": "2099-01-01T00:00:00Z",
+                "deferWakeOnStatus": [
+                    { "condition": "work_applied:W470", "satisfied": false, "detail": "等 W470 合入", "pointer": "delegate work show W470" }
+                ],
+                "staleDefer": { "waitingOn": ["W470"], "label": "所等 W470 已完" }
+            }
+        ]
+    }"#;
+    let snap = parse_snapshot_json(raw, None, None).expect("snapshot parses");
+    assert_eq!(snap.work.len(), 1);
+    assert_eq!(snap.work[0].stale_defer.as_deref(), Some("所等 W470 已完"));
+    assert_eq!(snap.work[0].defer_wake_on_status.len(), 1);
+    assert_eq!(
+        snap.work[0].defer_wake_on_status[0].condition,
+        "work_applied:W470"
+    );
+    assert_eq!(snap.events[0].kind_badge(), "唤醒");
+    assert_eq!(snap.events[1].kind_badge(), "到期");
+}

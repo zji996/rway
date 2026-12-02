@@ -1041,11 +1041,21 @@ pub fn on_runs_applied_with_options(
         ));
     }
 
-    // 1. Unlocked (ready) downstream items
+    // 1. Unlocked (ready) downstream items & early-woken deferred items
     for w in outcome.unlocked_ready.iter().take(3) {
         let cmd = ready_command_for(w);
         hints.push(format!(
             "已解锁 [{}] {} → {}（卡片：delegate work show {}）",
+            w.id,
+            clip_chars(&w.title, 30),
+            cmd,
+            w.id
+        ));
+    }
+    for (w, trigger) in outcome.defer_woken.iter().take(3) {
+        let cmd = ready_command_for(w);
+        hints.push(format!(
+            "已提前唤醒 [{}] {}（因 {trigger}）→ {}（卡片：delegate work show {}）",
             w.id,
             clip_chars(&w.title, 30),
             cmd,
@@ -1308,8 +1318,8 @@ pub fn on_run_replied(parent: &Path, child: &Path) {
                 } else {
                     format!("replied {parent_id}")
                 };
+                w.clear_defer();
                 w.defer_streak = 0;
-                w.defer_until.clear();
                 w.clear_all_claims();
                 w.set_state("done", &now_iso);
                 item_changed = true;
@@ -1321,7 +1331,7 @@ pub fn on_run_replied(parent: &Path, child: &Path) {
                     item_changed = true;
                 }
                 if w.state == "deferred" {
-                    w.defer_until.clear();
+                    w.clear_defer();
                     item_changed = true;
                 }
             }
@@ -1418,8 +1428,8 @@ pub fn on_scout_adopted(scout_dir: &Path, writer_id: Option<&str>) {
             Some(wid) => format!("地图已采用（{wid}）"),
             None => "地图已采用".into(),
         };
+        w.clear_defer();
         w.defer_streak = 0;
-        w.defer_until.clear();
         w.clear_all_claims();
         w.set_state("done", &now_iso);
         changed = true;

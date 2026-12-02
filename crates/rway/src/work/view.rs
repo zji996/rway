@@ -65,11 +65,13 @@ pub(crate) fn build_unified_work_view(
         .map(|w| {
             let active_claim_opt = w.active_claim_for_latest_or_item(now_epoch);
             let is_claimed = active_claim_opt.is_some();
+            let stale_defer = detect_stale_defer(w, &items, now_epoch);
+            let is_stale_defer = stale_defer.is_some();
             let base_focus = focus_for_item(w, &items, state, now_epoch);
             let next_act = if is_claimed {
                 format!("work unclaim {}", w.id)
             } else {
-                next_action_for(w, &items, state)
+                next_action_for_at(w, &items, state, now_epoch)
             };
             let repo_lbl = w.repo_label();
             let focus = if is_claimed {
@@ -110,7 +112,7 @@ pub(crate) fn build_unified_work_view(
                             let ev = cond_cache
                                 .entry((w.repo.clone(), c.clone()))
                                 .or_insert_with(|| {
-                                    evaluate_condition(c, w, &items, state, now_epoch)
+                                    evaluate_condition_readonly(c, w, &items, state, now_epoch)
                                 });
                             json!({
                                 "condition": ev.raw,
@@ -129,7 +131,7 @@ pub(crate) fn build_unified_work_view(
                             let ev = cond_cache
                                 .entry((w.repo.clone(), c.clone()))
                                 .or_insert_with(|| {
-                                    evaluate_condition(c, w, &items, state, now_epoch)
+                                    evaluate_condition_readonly(c, w, &items, state, now_epoch)
                                 });
                             json!({
                                 "condition": ev.raw,
@@ -139,6 +141,28 @@ pub(crate) fn build_unified_work_view(
                             })
                         })
                         .collect::<Vec<_>>());
+                }
+                if w.state == "deferred" && !w.defer_wake_on.is_empty() {
+                    obj["deferWakeOnStatus"] = json!(w
+                        .defer_wake_on
+                        .iter()
+                        .map(|c| {
+                            let ev = cond_cache
+                                .entry((w.repo.clone(), c.clone()))
+                                .or_insert_with(|| {
+                                    evaluate_condition_readonly(c, w, &items, state, now_epoch)
+                                });
+                            json!({
+                                "condition": ev.raw,
+                                "satisfied": ev.satisfied,
+                                "detail": ev.detail,
+                                "pointer": ev.pointer,
+                            })
+                        })
+                        .collect::<Vec<_>>());
+                }
+                if let Some(ref sd) = stale_defer {
+                    obj["staleDefer"] = sd.to_json();
                 }
                 if let Some(ie) = item_eta_by_id.get(w.id.as_str()) {
                     obj["eta"] = ie.to_json();
@@ -157,6 +181,7 @@ pub(crate) fn build_unified_work_view(
                 missing_class: w.is_missing_class(),
                 is_claimed,
                 is_owner_pending: is_owner_pending_item(w),
+                is_stale_defer,
             }
         })
         .collect();
@@ -199,6 +224,9 @@ pub(crate) fn build_unified_work_view(
 
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
     for r in &all_rows {
+        if r.is_stale_defer {
+            *counts.entry("stale_defer").or_insert(0) += 1;
+        }
         if r.is_owner_pending {
             *counts.entry("owner_pending").or_insert(0) += 1;
             continue;
@@ -225,7 +253,13 @@ pub(crate) fn build_unified_work_view(
                 if r.is_ephemeral {
                     Some(json!({ "id": r.id, "ephemeral": true, "state": r.state }))
                 } else {
-                    item_by_id.get(r.id.as_str()).map(|w| w.to_json())
+                    item_by_id.get(r.id.as_str()).map(|w| {
+                        let mut obj = w.to_json();
+                        if let Some(sd) = detect_stale_defer(w, &items, now_epoch) {
+                            obj["staleDefer"] = sd.to_json();
+                        }
+                        obj
+                    })
                 }
             })
             .collect();

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rway`：新增智能暂缓与提前唤醒机制（W512）——新增 `work wake <Wxx|Qxx|Dxxx|run> [--reason] [--json]` 对称清空工作项与单 run 暂缓字段（保留 `defer_streak`、`manual` `work_woken` 防自拦、未暂缓幂等返回 0）；`work defer` 扩展 `--wake-on <cond>[,<cond>]`、`--kind external|yield`（默认 `--until 24h`，三道防风暴闸门与每仓 Top-1 滴灌）与 `--time-only`，未传 `--wake-on`/`--time-only` 时自动从 `--reason` 等待子句挂载开放 `Wxx` 的 `work_applied:`/`work_closed:` 并在 `apply`/`work close` 尾部提示 `已提前唤醒`；新增四门确定性失效暂缓检测（`staleDefer` / `staleDeferCount`）在 `work` 默认视图破折透出并在 `status`、TUI（含 `work_woken`/`work_defer_expired` 事件徽章）与 Stop Hook（`WorkStaleDefer` + 内存态 `transient_woken` 即时浮出 + `yield` 停轮兜底）同步呈现；同时收紧读路径 `commit_exists:` 零 `git` 子进程与锁外 `defer_wake_on`/`run_defers` 预取，并修补 `work wait` 挂前置清旧暂缓字段。
+
 ## [7.0.0] - 2026-12-03
 
 - `rway` 7.0.0：**独立建仓与根级 Cargo Workspace 重构（W508）**——将原 `delegate` / `delegate-tui` 从 `AIA-skills` 完整保留历史抽离为独立编排器仓库 `rway`，建立根级 Cargo Workspace（`crates/rway` + `crates/rway-tui`，统一根 `Cargo.lock`）并将技能目录收口为 `skill/`（`SKILL.md` v7.0.0、`evals/rway.md`）；全链路保持零断裂向后兼容：继续原地读写 `~/.local/state/delegate/`、`~/.config/delegate/`、`~/.cache/delegate/` 账本与凭据、仓库配置优先读 `.rway.json` 并回退 `.delegate.json`、`lines`/`escapes` 同时识别 `Rway-Run:` 与 `Delegate-Run:` trailer、`rway`↔`rway-tui` 双二进制互找自动回退 `delegate`/`delegate-tui`、`claude-code-background.py` 与 `claude-code-stop.py` 同时守护 `rway` 与 `delegate`、`install-hooks` 幂等清理旧 `"delegate"` 宿主钩子组防双触发、`agy` 登录包装模板优先调用 `rway` 回退 `delegate`，`scripts/{bootstrap,install,fetch-binary,release-binary,check,verify,sync-hosts,tui-screenshot,eval-novice,install-*-hooks}.sh` 全面切换至 `rway` 仓库（Forgejo 主仓 + GitHub 镜像）并在 `install.sh` 默认保留 `--compat-delegate` 兼容软链。

@@ -274,6 +274,7 @@ pub fn complete_words_with_colab(
                 "reopen",
                 "drop",
                 "defer",
+                "wake",
                 "claim",
                 "unclaim",
                 "ack-drop",
@@ -403,9 +404,25 @@ pub fn complete_words_with_colab(
                 "defer" => {
                     if cur.starts_with('-') {
                         return filter_prefix(
-                            ["--reason", "--until", "--json"]
-                                .iter()
-                                .map(|s| (*s).to_string()),
+                            [
+                                "--reason",
+                                "--until",
+                                "--wake-on",
+                                "--kind",
+                                "--time-only",
+                                "--json",
+                            ]
+                            .iter()
+                            .map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    Vec::new()
+                }
+                "wake" => {
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            ["--reason", "--json"].iter().map(|s| (*s).to_string()),
                             cur,
                         );
                     }
@@ -471,12 +488,9 @@ pub fn complete_words_with_colab(
                     }
                     Vec::new()
                 }
-                "login" | "import" => complete_colab_account_target(
-                    &prev[2..],
-                    cur,
-                    colab_accounts_root,
-                    &["--json"],
-                ),
+                "login" | "import" => {
+                    complete_colab_account_target(&prev[2..], cur, colab_accounts_root, &["--json"])
+                }
                 "pick" => {
                     if prev.last().map(String::as_str) == Some("--exclude") {
                         return filter_prefix(

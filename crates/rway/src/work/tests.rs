@@ -80,6 +80,7 @@ fn table_row_respects_100_char_budget_and_contains_6_columns() {
         missing_class: false,
         is_claimed: false,
         is_owner_pending: false,
+        is_stale_defer: false,
     };
     let rendered = format_table_row(&row);
     assert!(rendered.chars().count() <= 100, "row too long: {rendered}");
@@ -1310,6 +1311,7 @@ fn fill_selection_class_order_out_degree_quota_hotspots_and_target_cap() {
         missing_class: items[0].is_missing_class(),
         is_claimed: false,
         is_owner_pending: false,
+        is_stale_defer: false,
     };
     let rendered = format_table_row(&row);
     assert!(rendered.ends_with(" · 缺类别"), "{rendered}");
@@ -1452,6 +1454,7 @@ fn embed_focus_eta_keeps_six_columns_and_100_char_limit() {
         missing_class: true,
         is_claimed: false,
         is_owner_pending: false,
+        is_stale_defer: false,
     };
     let rendered = format_table_row(&row);
     assert!(rendered.chars().count() <= 100, "len={} {rendered}", rendered.chars().count());
@@ -2449,6 +2452,7 @@ fn pasteable_run_refs_prefix_resolution_and_untruncated_next_command() {
         missing_class: false,
         is_claimed: false,
         is_owner_pending: false,
+        is_stale_defer: false,
     };
     let rendered = format_table_row_with_width(&row, 200);
     assert!(
@@ -3621,5 +3625,778 @@ fn create_and_rollback_auto_card_supports_auto_close_on_apply() {
     // Empty title is rejected.
     assert!(create_auto_card_in(&state, "   ", &repo, "manual").is_err());
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn register_test_repo(state: &Path, repo: &Path, runs_dir: &Path) {
+    fs::create_dir_all(state).unwrap();
+    fs::create_dir_all(runs_dir).unwrap();
+    let rkey = repo.to_string_lossy().into_owned();
+    let doc = json!({
+        "repos": {
+            rkey.clone(): {
+                "repo": rkey,
+                "runs": runs_dir.to_string_lossy(),
+            }
+        }
+    });
+    write_json(state.join("repos.json"), &doc).unwrap();
+}
+
+fn create_test_run_dir(
+    repo: &Path,
+    runs_dir: &Path,
+    rid: &str,
+    mode: &str,
+    state_name: &str,
+    work_id: &str,
+) -> PathBuf {
+    let rdir = runs_dir.join(rid);
+    fs::create_dir_all(&rdir).unwrap();
+    write_json(
+        rdir.join("meta.json"),
+        &json!({
+            "run": rid,
+            "name": rid,
+            "mode": mode,
+            "workId": work_id,
+            "top": repo.to_string_lossy(),
+            "workdir": repo.to_string_lossy(),
+            "startedAt": "2026-12-01T00:00:00Z",
+        }),
+    )
+    .unwrap();
+    if state_name == "delivered" {
+        fs::write(rdir.join("exit_code"), "0\n").unwrap();
+        fs::write(rdir.join(".delivered"), "1").unwrap();
+        write_json(
+            rdir.join("summary.json"),
+            &json!({"state": "delivered", "changes": {"files": 1}}),
+        )
+        .unwrap();
+    } else if state_name == "running" {
+        if mode == "read-only" {
+            fs::write(rdir.join(".scouting"), "1").unwrap();
+        }
+        fs::write(rdir.join("launch.pid"), format!("{}\n", std::process::id())).unwrap();
+    }
+    rdir
+}
+
+fn mk_w512_item(id: &str, title: &str, repo: &Path, state: &str, ts: &str) -> WorkItem {
+    WorkItem {
+        id: id.into(),
+        title: title.into(),
+        repo: repo.to_string_lossy().into(),
+        state: state.into(),
+        created_at: ts.into(),
+        updated_at: ts.into(),
+        state_since: ts.into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn wake_cmd_restores_ready_blocked_verify_attention_and_clears_defer_fields() {
+    let dir = temp_dir("w512-wake");
+    let state = dir.join("state");
+    let repo = dir.join("repo");
+    let runs_dir = repo.join(".local/run/delegate");
+    register_test_repo(&state, &repo, &runs_dir);
+    let _g = override_test_state_dir(state.clone());
+    let now_iso = iso();
+    let future = "2099-01-01T00:00:00Z".to_string();
+    let att_rid = "20261201-010000-att-run";
+    let att_dir = create_test_run_dir(&repo, &runs_dir, att_rid, "write", "delivered", "W404");
+    let ro_rid = "20261201-010100-ro-run";
+    let ro_dir = create_test_run_dir(&repo, &runs_dir, ro_rid, "write", "delivered", "W405");
+
+    let mut w401 = mk_w512_item("W401", "恢复就绪", &repo, "deferred", &now_iso);
+    w401.defer_reason = "等窗口".into();
+    w401.defer_until = future.clone();
+    w401.defer_at = now_iso.clone();
+    w401.defer_kind = "yield".into();
+    w401.defer_wake_on = vec!["idle".into()];
+    w401.defer_streak = 2;
+
+    let mut w402 = mk_w512_item("W402", "恢复阻塞", &repo, "deferred", &now_iso);
+    w402.wait_on = vec!["work_applied:W400".into()];
+    w402.defer_reason = "先缓一下".into();
+    w402.defer_until = future.clone();
+    w402.defer_at = now_iso.clone();
+
+    let mut w403 = mk_w512_item("W403", "恢复待验", &repo, "deferred", &now_iso);
+    w403.applied = true;
+    w403.defer_reason = "晚点验收".into();
+    w403.defer_until = future.clone();
+    w403.defer_at = now_iso.clone();
+
+    let mut w404 = mk_w512_item("W404", "恢复需关注", &repo, "deferred", &now_iso);
+    w404.runs = vec![att_rid.into()];
+    w404.run_dirs
+        .insert(att_rid.into(), att_dir.to_string_lossy().into());
+    w404.defer_reason = "暂缓合入".into();
+    w404.defer_until = future.clone();
+    w404.defer_at = now_iso.clone();
+
+    let mut w405 = mk_w512_item("W405", "单run暂缓项", &repo, "attention", &now_iso);
+    w405.runs = vec![ro_rid.into(), "20261201-010200-other".into()];
+    w405.run_dirs
+        .insert(ro_rid.into(), ro_dir.to_string_lossy().into());
+    w405.run_defers.insert(
+        ro_rid.into(),
+        RunDeferral {
+            reason: "单 run 暂缓".into(),
+            until: future,
+            at: now_iso.clone(),
+            wake_on: vec![],
+            time_only: false,
+        },
+    );
+
+    let items = vec![
+        mk_w512_item("W400", "未完前置", &repo, "ready", &now_iso),
+        w401,
+        w402,
+        w403,
+        w404,
+        w405,
+    ];
+    save_raw(&state, &items).unwrap();
+
+    assert_eq!(
+        wake_cmd(&["W401".into(), "--reason".into(), "提前开工".into()]).unwrap(),
+        0
+    );
+    for arg in ["W402", "W403", "W404", ro_rid, "W401"] {
+        assert_eq!(wake_cmd(&[arg.into()]).unwrap(), 0);
+    }
+
+    let after = load_raw(&state);
+    let by_id = |id: &str| after.iter().find(|w| w.id == id).unwrap();
+    assert_eq!(by_id("W401").state, "ready");
+    assert_eq!(by_id("W401").defer_streak, 2);
+    assert!(by_id("W401").defer_reason.is_empty() && by_id("W401").defer_until.is_empty());
+    assert!(by_id("W401").defer_wake_on.is_empty() && by_id("W401").defer_kind.is_empty());
+    assert_eq!(by_id("W402").state, "blocked");
+    assert_eq!(by_id("W403").state, "verify");
+    assert_eq!(by_id("W404").state, "attention");
+    assert!(by_id("W405").run_defers.is_empty());
+
+    let card = render_card(by_id("W404"), &after, &state, epoch() as i64);
+    assert!(!card.contains("已到期"), "{card}");
+    let (_fresh, expired) =
+        crate::hook_check::tests::work_deferred_runs_for_test(&after, epoch() as i64);
+    assert!(!expired.contains(att_rid));
+
+    let woken_evs: Vec<Value> = read(state.join("events.jsonl"))
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| s(v, "kind") == "work_woken")
+        .collect();
+    assert_eq!(woken_evs.len(), 5, "idempotent 2nd wake must not emit event");
+    assert!(woken_evs.iter().all(|e| !events::is_alert_event(e)));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn defer_entry_auto_attaches_wake_on_for_open_wxx_and_honors_time_only() {
+    let dir = temp_dir("w512-defer-entry");
+    let state = dir.join("state");
+    let repo = dir.join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let _g = override_test_state_dir(state.clone());
+    let now_iso = iso();
+    let mut w478 = mk_w512_item("W478", "已合入待验", &repo, "verify", &now_iso);
+    w478.applied = true;
+    let mut w499 = mk_w512_item("W499", "已完成", &repo, "done", &now_iso);
+    w499.applied = true;
+    let items = vec![
+        mk_w512_item("W470", "上游A", &repo, "active", &now_iso),
+        mk_w512_item("W492", "上游B", &repo, "ready", &now_iso),
+        w478,
+        w499,
+        mk_w512_item("W420", "下游1", &repo, "ready", &now_iso),
+        mk_w512_item("W421", "下游2", &repo, "ready", &now_iso),
+        mk_w512_item("W422", "下游3", &repo, "ready", &now_iso),
+        mk_w512_item("W423", "下游4", &repo, "ready", &now_iso),
+    ];
+    save_raw(&state, &items).unwrap();
+
+    let run_defer = |args: &[&str]| defer_cmd(&args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+    assert_eq!(
+        run_defer(&["W420", "--reason", "等 W492 / W470 上线", "--until", "4h"]).unwrap(),
+        0
+    );
+    assert_eq!(
+        run_defer(&["W421", "--reason", "等所有者验证 W478 后再看", "--until", "4h"]).unwrap(),
+        0
+    );
+    assert_eq!(
+        run_defer(&["W422", "--reason", "等 W499 确认后复盘", "--until", "4h"]).unwrap(),
+        0
+    );
+    assert_eq!(
+        run_defer(&["W423", "--reason", "等 W470 上线", "--until", "4h", "--time-only"]).unwrap(),
+        0
+    );
+
+    let after = load_raw(&state);
+    let by_id = |id: &str| after.iter().find(|w| w.id == id).unwrap();
+    assert_eq!(
+        by_id("W420").defer_wake_on,
+        vec!["work_applied:W492", "work_applied:W470"]
+    );
+    assert!(!by_id("W420").defer_at.is_empty());
+    assert_eq!(by_id("W421").defer_wake_on, vec!["work_closed:W478"]);
+    assert!(by_id("W422").defer_wake_on.is_empty());
+    assert!(by_id("W423").defer_wake_on.is_empty() && by_id("W423").defer_time_only);
+
+    let bare_err = run_defer(&["W420", "--reason", "x", "--wake-on", "W470"]).unwrap_err();
+    assert!(
+        bare_err.contains("work_applied:W470") && bare_err.contains("work_closed:W470"),
+        "{bare_err}"
+    );
+    assert!(run_defer(&["W420", "--reason", "x", "--wake-on", "probe:true"]).is_err());
+    assert!(
+        run_defer(&["W420", "--reason", "x", "--until", "4h", "--time-only", "--kind", "yield"])
+            .is_err()
+    );
+    let sat_err =
+        run_defer(&["W420", "--reason", "x", "--wake-on", "work_applied:W499"]).unwrap_err();
+    assert!(sat_err.contains("无需暂缓"), "{sat_err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn defer_wake_on_all_semantics_and_early_wake_on_apply_and_close() {
+    let dir = temp_dir("w512-wake-all");
+    let state = dir.join("state");
+    let repo = dir.join("repo");
+    let runs_dir = repo.join(".local/run/delegate");
+    register_test_repo(&state, &repo, &runs_dir);
+    let _g = override_test_state_dir(state.clone());
+    let now_iso = iso();
+    let future = "2099-01-01T00:00:00Z".to_string();
+    let r1 = "20261201-020000-r492";
+    let r2 = "20261201-020100-r470";
+    let d1 = create_test_run_dir(&repo, &runs_dir, r1, "write", "delivered", "W492");
+    let d2 = create_test_run_dir(&repo, &runs_dir, r2, "write", "delivered", "W470");
+    let items = vec![
+        WorkItem {
+            id: "W492".into(),
+            title: "前置1".into(),
+            repo: repo.to_string_lossy().into(),
+            state: "attention".into(),
+            runs: vec![r1.into()],
+            run_dirs: BTreeMap::from([(r1.into(), d1.to_string_lossy().into())]),
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+            state_since: now_iso.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W470".into(),
+            title: "前置2".into(),
+            repo: repo.to_string_lossy().into(),
+            state: "attention".into(),
+            runs: vec![r2.into()],
+            run_dirs: BTreeMap::from([(r2.into(), d2.to_string_lossy().into())]),
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+            state_since: now_iso.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W478".into(),
+            title: "待关闭项".into(),
+            repo: repo.to_string_lossy().into(),
+            state: "verify".into(),
+            applied: true,
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+            state_since: now_iso.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W420".into(),
+            title: "双条件下游".into(),
+            repo: repo.to_string_lossy().into(),
+            state: "deferred".into(),
+            defer_reason: "等双上游".into(),
+            defer_until: future.clone(),
+            defer_at: now_iso.clone(),
+            defer_wake_on: vec!["work_applied:W492".into(), "work_applied:W470".into()],
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+            state_since: now_iso.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W421".into(),
+            title: "等关闭下游".into(),
+            repo: repo.to_string_lossy().into(),
+            state: "deferred".into(),
+            defer_reason: "等W478闭环".into(),
+            defer_until: future,
+            defer_at: now_iso.clone(),
+            defer_wake_on: vec!["work_closed:W478".into()],
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+            state_since: now_iso.clone(),
+            ..Default::default()
+        },
+    ];
+    save_raw(&state, &items).unwrap();
+
+    // Apply ONLY W492 -> W420 must stay deferred (AND semantics)
+    fs::write(d1.join(".applied"), "1").unwrap();
+    let h1 = on_runs_applied_with_options(
+        &[(d1.clone(), json(d1.join("meta.json")), json(d1.join("summary.json")))],
+        &ApplyWorkOptions::default(),
+    );
+    assert!(
+        !h1.iter().any(|l| l.contains("已提前唤醒 [W420]")),
+        "{h1:?}"
+    );
+    let mid = load_raw(&state);
+    assert_eq!(
+        mid.iter().find(|w| w.id == "W420").unwrap().state,
+        "deferred"
+    );
+
+    // Apply W470 -> both conditions met -> W420 wakes early & hint emitted
+    fs::write(d2.join(".applied"), "1").unwrap();
+    let h2 = on_runs_applied_with_options(
+        &[(d2.clone(), json(d2.join("meta.json")), json(d2.join("summary.json")))],
+        &ApplyWorkOptions::default(),
+    );
+    assert!(
+        h2.iter().any(|l| l.contains("已提前唤醒 [W420]")),
+        "expected early-wake hint, got: {h2:?}"
+    );
+    let after = load_raw(&state);
+    let w420 = after.iter().find(|w| w.id == "W420").unwrap();
+    assert_eq!(w420.state, "ready");
+    assert!(
+        w420.defer_reason.is_empty()
+            && w420.defer_until.is_empty()
+            && w420.defer_wake_on.is_empty()
+    );
+
+    // Close W478 -> W421 wakes early
+    assert_eq!(
+        close_cmd(&["W478".into(), "--evidence".into(), "已验".into()]).unwrap(),
+        0
+    );
+    let after2 = load_raw(&state);
+    assert_eq!(
+        after2.iter().find(|w| w.id == "W421").unwrap().state,
+        "ready"
+    );
+
+    // Automatic work_woken event IS an alert event
+    let evs: Vec<Value> = read(state.join("events.jsonl"))
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| s(v, "kind") == "work_woken")
+        .collect();
+    assert!(evs
+        .iter()
+        .any(|e| s(&e["payload"], "workId") == "W420" && events::is_alert_event(e)));
+    assert!(evs
+        .iter()
+        .any(|e| s(&e["payload"], "workId") == "W421" && events::is_alert_event(e)));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn yield_idle_respects_quiet_window_attention_scout_and_wakes_at_most_one() {
+    let dir = temp_dir("w512-yield-idle");
+    let state = dir.join("state");
+    let repo = dir.join("repo");
+    let runs_dir = repo.join(".local/run/delegate");
+    register_test_repo(&state, &repo, &runs_dir);
+    let base_ts = iso_epoch("2026-12-03T10:00:00Z").unwrap();
+    let old_iso = format_epoch(base_ts - 600, false, "%Y-%m-%dT%H:%M:%SZ");
+    let recent_iso = format_epoch(base_ts - 30, false, "%Y-%m-%dT%H:%M:%SZ");
+    let future = "2099-01-01T00:00:00Z".to_string();
+    let mk_yield = |id: &str, cls: &str, def_at: &str| WorkItem {
+        id: id.into(),
+        title: format!("让路-{id}"),
+        repo: repo.to_string_lossy().into(),
+        state: "deferred".into(),
+        class: cls.into(),
+        defer_reason: "让路主线".into(),
+        defer_until: future.clone(),
+        defer_at: def_at.into(),
+        defer_kind: "yield".into(),
+        defer_wake_on: vec!["idle".into()],
+        created_at: def_at.into(),
+        updated_at: def_at.into(),
+        state_since: def_at.into(),
+        ..Default::default()
+    };
+
+    // 1. Recent repo activity (<120s) blocks yield wake
+    let mut items1 = vec![
+        mk_yield("W501", "feat", &old_iso),
+        WorkItem {
+            id: "W500".into(),
+            title: "刚合入".into(),
+            repo: repo.to_string_lossy().into(),
+            state: "done".into(),
+            applied: true,
+            updated_at: recent_iso.clone(),
+            state_since: recent_iso,
+            ..Default::default()
+        },
+    ];
+    let _ = reconcile_all_locked_full_at(&state, &mut items1, None, None, false, base_ts);
+    assert_eq!(
+        items1[0].state, "deferred",
+        "quiet window <120s must block idle wake"
+    );
+
+    // 2. Later blocked->ready unlock in same pass beats earlier yield item
+    let mut items2 = vec![
+        mk_yield("W501", "feat", &old_iso),
+        WorkItem {
+            id: "W500".into(),
+            title: "已完".into(),
+            repo: repo.to_string_lossy().into(),
+            state: "done".into(),
+            applied: true,
+            updated_at: old_iso.clone(),
+            state_since: old_iso.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W590".into(),
+            title: "后排解锁".into(),
+            repo: repo.to_string_lossy().into(),
+            state: "blocked".into(),
+            wait_on: vec!["work_applied:W500".into()],
+            updated_at: old_iso.clone(),
+            state_since: old_iso.clone(),
+            ..Default::default()
+        },
+    ];
+    let _ = reconcile_all_locked_full_at(&state, &mut items2, None, None, false, base_ts);
+    assert_eq!(items2[2].state, "ready", "blocked downstream should unlock");
+    assert_eq!(
+        items2[0].state, "deferred",
+        "yield must not wake when blocked->ready unlocks"
+    );
+
+    // 3. Active read-only scout run blocks yield wake
+    let scout_dir = create_test_run_dir(
+        &repo,
+        &runs_dir,
+        "20261203-095500-scout",
+        "read-only",
+        "running",
+        "",
+    );
+    let mut items3 = vec![mk_yield("W501", "feat", &old_iso)];
+    let _ = reconcile_all_locked_full_at(&state, &mut items3, None, None, false, base_ts);
+    assert_eq!(
+        items3[0].state, "deferred",
+        "active read-only scout must block idle wake"
+    );
+    let _ = fs::remove_dir_all(&scout_dir);
+
+    // 4. Attention unmerged write run blocks yield wake
+    let att_dir = create_test_run_dir(
+        &repo,
+        &runs_dir,
+        "20261203-095600-unmerged",
+        "write",
+        "delivered",
+        "",
+    );
+    let mut items4 = vec![mk_yield("W501", "feat", &old_iso)];
+    let _ = reconcile_all_locked_full_at(&state, &mut items4, None, None, false, base_ts);
+    assert_eq!(
+        items4[0].state, "deferred",
+        "unmerged write run must block idle wake"
+    );
+    let _ = fs::remove_dir_all(&att_dir);
+
+    // 5. Five eligible yield items in truly idle repo -> wakes AT MOST Top-1 (highest class priority)
+    let mut items5 = vec![
+        mk_yield("W511", "docs", &old_iso),
+        mk_yield("W512", "infra", &old_iso),
+        mk_yield("W513", "feat", &old_iso),
+        mk_yield("W514", "unblock", &old_iso),
+        mk_yield("W515", "docs", &old_iso),
+    ];
+    let out5 = reconcile_all_locked_full_at(&state, &mut items5, None, None, false, base_ts);
+    let ready_ids: Vec<&str> = items5
+        .iter()
+        .filter(|w| w.state == "ready")
+        .map(|w| w.id.as_str())
+        .collect();
+    assert_eq!(
+        ready_ids,
+        vec!["W513"],
+        "must wake only top-priority feat item"
+    );
+    assert_eq!(items5.iter().filter(|w| w.state == "deferred").count(), 4);
+    assert_eq!(out5.defer_woken.len(), 1);
+    assert_eq!(out5.defer_woken[0].1, "idle");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_defer_detector_catches_completed_deps_and_ignores_past_context() {
+    let dir = temp_dir("w512-stale-defer");
+    let state = dir.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let t0 = iso_epoch("2026-12-01T10:00:00Z").unwrap();
+    let defer_ts = format_epoch(t0, false, "%Y-%m-%dT%H:%M:%SZ");
+    let before_ts = format_epoch(t0 - 3600, false, "%Y-%m-%dT%H:%M:%SZ");
+    let after_ts = format_epoch(t0 + 3600, false, "%Y-%m-%dT%H:%M:%SZ");
+    let now_ts = t0 + 7200;
+    let future = format_epoch(now_ts + 7200, false, "%Y-%m-%dT%H:%M:%SZ");
+    let items = vec![
+        WorkItem {
+            id: "W492".into(),
+            title: "依赖1".into(),
+            state: "done".into(),
+            closed_kind: "closed".into(),
+            state_since: after_ts.clone(),
+            updated_at: after_ts.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W470".into(),
+            title: "依赖2".into(),
+            state: "done".into(),
+            closed_kind: "closed".into(),
+            state_since: after_ts.clone(),
+            updated_at: after_ts.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W471".into(),
+            title: "已放弃".into(),
+            state: "done".into(),
+            closed_kind: "dropped".into(),
+            state_since: after_ts.clone(),
+            updated_at: after_ts.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W472".into(),
+            title: "早完".into(),
+            state: "done".into(),
+            closed_kind: "closed".into(),
+            state_since: before_ts.clone(),
+            updated_at: before_ts.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W420".into(),
+            title: "真失效暂缓".into(),
+            state: "deferred".into(),
+            defer_reason: "等 W492 / W470 上线".into(),
+            defer_until: future.clone(),
+            defer_at: defer_ts.clone(),
+            state_since: defer_ts.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W421".into(),
+            title: "背景已完".into(),
+            state: "deferred".into(),
+            defer_reason: "W470 已合入，等 12-08 真机复测".into(),
+            defer_until: future.clone(),
+            defer_at: defer_ts.clone(),
+            state_since: defer_ts.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W422".into(),
+            title: "残余外部".into(),
+            state: "deferred".into(),
+            defer_reason: "等 W470 上线，再观察 12-08 真机".into(),
+            defer_until: future.clone(),
+            defer_at: defer_ts.clone(),
+            state_since: defer_ts.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W423".into(),
+            title: "依赖被否".into(),
+            state: "deferred".into(),
+            defer_reason: "等 W471 上线".into(),
+            defer_until: future.clone(),
+            defer_at: defer_ts.clone(),
+            state_since: defer_ts.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W424".into(),
+            title: "纯时间豁免".into(),
+            state: "deferred".into(),
+            defer_reason: "等 W470 上线".into(),
+            defer_until: future.clone(),
+            defer_at: defer_ts.clone(),
+            defer_time_only: true,
+            state_since: defer_ts.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W425".into(),
+            title: "先完后缓".into(),
+            state: "deferred".into(),
+            defer_reason: "等 W472 上线".into(),
+            defer_until: future,
+            defer_at: defer_ts.clone(),
+            state_since: defer_ts,
+            ..Default::default()
+        },
+    ];
+
+    let hit = detect_stale_defer(&items[4], &items, now_ts)
+        .expect("W420 must be detected as stale defer");
+    assert_eq!(hit.waiting_on, vec!["W492", "W470"]);
+    assert_eq!(hit.label, "所等 W492/W470 已完");
+    for neg_idx in 5..=9 {
+        assert!(
+            detect_stale_defer(&items[neg_idx], &items, now_ts).is_none(),
+            "false positive on {}",
+            items[neg_idx].id
+        );
+    }
+
+    // Unified view exposes W420 as unfolded `is_stale_defer` with `work wake W420` & staleDeferCount == 1
+    let model = crate::speed::load_or_refresh_eta_model_in(&state, now_ts, true);
+    let ctx = crate::eta::LiveContext::capture(&state, now_ts, &[]);
+    let view = build_unified_work_view(items, &state, now_ts, None, &model, &ctx, true);
+    let r420 = view.all_rows.iter().find(|r| r.id == "W420").unwrap();
+    assert!(r420.is_stale_defer);
+    assert!(
+        r420.focus.contains("⚡ 所等 W492/W470 已完"),
+        "focus={}",
+        r420.focus
+    );
+    assert_eq!(r420.next, "work wake W420");
+    assert_eq!(view.work_pulse.stale_defer, 1);
+    let j420 = view
+        .snapshot_items_json
+        .iter()
+        .find(|v| s(v, "id") == "W420")
+        .unwrap();
+    assert_eq!(s(&j420["staleDefer"], "label"), "所等 W492/W470 已完");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn readonly_reconcile_never_spawns_git_and_surfaces_in_memory_woken_in_hook() {
+    let dir = temp_dir("w512-readonly-hook");
+    let state = dir.join("state");
+    let cache = dir.join("cache");
+    let repo = dir.join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    // Create a git-like directory with a non-v2 pack idx so sha_prefix_exists_fs returns None
+    let pack_dir = repo.join(".git/objects/pack");
+    fs::create_dir_all(&pack_dir).unwrap();
+    fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(pack_dir.join("pack-0000.idx"), b"not-a-v2-idx-header").unwrap();
+
+    // 1. commit_exists_in_repo_opts(..., false) returns false without spawning git
+    assert!(!commit_exists_in_repo_opts(&repo, "deadbeef", false));
+
+    let t0 = iso_epoch("2026-12-03T10:00:00Z").unwrap();
+    let past_iso = format_epoch(t0 - 120, false, "%Y-%m-%dT%H:%M:%SZ");
+    let future_iso = format_epoch(t0 + 7200, false, "%Y-%m-%dT%H:%M:%SZ");
+    let items = vec![
+        WorkItem {
+            id: "W600".into(),
+            title: "依赖".into(),
+            repo: repo.to_string_lossy().into(),
+            state: "done".into(),
+            applied: true,
+            state_since: past_iso.clone(),
+            updated_at: past_iso.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W601".into(),
+            title: "提交检查项".into(),
+            repo: repo.to_string_lossy().into(),
+            state: "deferred".into(),
+            defer_reason: "等提交".into(),
+            defer_until: future_iso.clone(),
+            defer_at: past_iso.clone(),
+            defer_wake_on: vec!["commit_exists:deadbeef".into()],
+            state_since: past_iso.clone(),
+            updated_at: past_iso.clone(),
+            ..Default::default()
+        },
+        WorkItem {
+            id: "W602".into(),
+            title: "内存早醒项".into(),
+            repo: repo.to_string_lossy().into(),
+            state: "deferred".into(),
+            brief: "brief.md".into(),
+            caller: "sess-1".into(),
+            defer_reason: "等 W600 合入".into(),
+            defer_until: future_iso,
+            defer_at: past_iso.clone(),
+            defer_wake_on: vec!["work_applied:W600".into()],
+            created_at: past_iso.clone(),
+            state_since: past_iso.clone(),
+            updated_at: past_iso,
+            ..Default::default()
+        },
+    ];
+    save_raw(&state, &items).unwrap();
+
+    let ro = load_readonly_in_at(&state, t0);
+    assert_eq!(
+        ro.iter().find(|w| w.id == "W601").unwrap().state,
+        "deferred"
+    );
+    let ro602 = ro.iter().find(|w| w.id == "W602").unwrap();
+    assert_eq!(ro602.state, "ready");
+    assert_eq!(ro602.transient_woken.as_deref(), Some("work_applied:W600"));
+
+    // 2. Hook check surfaces W602 immediately (age=0 < 8h) because transient_woken is set
+    let payload = json!({"session_id": "sess-1", "cwd": repo.to_string_lossy()});
+    let hit1 = crate::hook_check::tests::evaluate_check_categories_for_test(
+        &state,
+        &cache,
+        &payload,
+        &repo.to_string_lossy(),
+        t0,
+    );
+    assert!(
+        hit1.iter()
+            .any(|(cat, tid, _)| cat == "work_ready" && tid == "W602"),
+        "expected W602 surfaced immediately: {hit1:?}"
+    );
+
+    // 3. Respects work-remind.json 6h cooldown once reminded
+    write_json(
+        state.join("work-remind.json"),
+        &json!({"W602": {"sess-1": t0 - 60}}),
+    )
+    .unwrap();
+    let hit2 = crate::hook_check::tests::evaluate_check_categories_for_test(
+        &state,
+        &cache,
+        &payload,
+        &repo.to_string_lossy(),
+        t0,
+    );
+    assert!(
+        !hit2.iter().any(|(_, tid, _)| tid == "W602"),
+        "cooldown must suppress repeat reminder: {hit2:?}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

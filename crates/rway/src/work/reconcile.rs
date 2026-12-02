@@ -12,6 +12,8 @@ pub(super) struct ReconcileOutcome {
     pub(super) to_auto_dispatch: Vec<WorkItem>,
     pub(super) to_fill_dispatch: Vec<FillCandidate>,
     pub(super) defer_expired: Vec<WorkItem>,
+    pub(super) defer_woken: Vec<(WorkItem, String)>,
+    pub(super) defer_woken_prev_reasons: HashMap<String, String>,
     pub(super) stale_items: Vec<(WorkItem, String)>,
 }
 
@@ -37,7 +39,7 @@ fn load_repo_fill_and_hotspots(repo: &str) -> Option<(crate::config::FillConfig,
     Some((fill, hotspots))
 }
 
-fn waiting_out_degree(id: &str, items: &[WorkItem]) -> usize {
+pub(super) fn waiting_out_degree(id: &str, items: &[WorkItem]) -> usize {
     items
         .iter()
         .filter(|w| {
@@ -422,6 +424,26 @@ pub(super) fn reconcile_all_locked_full_at(
     compute_fill: bool,
     now_epoch: i64,
 ) -> ReconcileOutcome {
+    reconcile_all_locked_full_at_opts(
+        state,
+        items,
+        exclude_run,
+        prefetch,
+        compute_fill,
+        now_epoch,
+        true,
+    )
+}
+
+pub(super) fn reconcile_all_locked_full_at_opts(
+    state: &Path,
+    items: &mut [WorkItem],
+    exclude_run: Option<&str>,
+    prefetch: Option<&ReconcilePrefetch>,
+    compute_fill: bool,
+    now_epoch: i64,
+    allow_subprocess: bool,
+) -> ReconcileOutcome {
     let now_iso = format_epoch(now_epoch, false, "%Y-%m-%dT%H:%M:%SZ");
     let verify_stale_secs = std::env::var("DELEGATE_WORK_STALE_VERIFY_HOURS")
         .ok()
@@ -448,19 +470,23 @@ pub(super) fn reconcile_all_locked_full_at(
         to_auto_dispatch: Vec::new(),
         to_fill_dispatch: Vec::new(),
         defer_expired: Vec::new(),
+        defer_woken: Vec::new(),
+        defer_woken_prev_reasons: HashMap::new(),
         stale_items: Vec::new(),
     };
+    let mut woken_indices: Vec<(usize, String, String)> = Vec::new();
 
     for _pass in 0..4 {
         let mut any_auto_closed = false;
         let snapshot: Vec<WorkItem> = items.to_vec();
 
-        for item in items.iter_mut() {
+        for (idx, item) in items.iter_mut().enumerate() {
             if item.state == "done" {
                 continue;
             }
 
-            // 0. Check expired claims (re-surface as reminder; never a hard cap).
+            // 0. Check expired claims (re-surface as reminder; never a hard cap)
+            //    and expired / wake_on-satisfied single-run deferrals.
             if !item.claim_note.is_empty() && !item.claim_until.is_empty() {
                 if let Some(until_ts) = parse_iso_or_date_epoch(&item.claim_until) {
                     if now_epoch >= until_ts {
@@ -478,18 +504,86 @@ pub(super) fn reconcile_all_locked_full_at(
                     out.changed = true;
                 }
             }
-
-            // 1. Check deferred expiry first
-            if item.state == "deferred" {
-                if let Some(until_ts) = parse_iso_or_date_epoch(&item.defer_until) {
-                    if now_epoch < until_ts {
-                        continue;
+            if !item.run_defers.is_empty() {
+                let item_snap = &snapshot[idx];
+                let before = item.run_defers.len();
+                item.run_defers.retain(|_, rd| {
+                    let expired =
+                        parse_iso_or_date_epoch(rd.until.trim()).is_some_and(|ts| now_epoch >= ts);
+                    if expired {
+                        return false;
                     }
-                    // Expired!
-                    item.defer_until.clear();
-                    out.defer_expired.push(item.clone());
+                    if !rd.wake_on.is_empty() && !rd.wake_on.iter().any(|c| c == "idle") {
+                        let all_met = rd.wake_on.iter().all(|c| {
+                            evaluate_condition_with_prefetch_opts(
+                                c,
+                                item_snap,
+                                &snapshot,
+                                state,
+                                now_epoch,
+                                prefetch,
+                                allow_subprocess,
+                            )
+                            .satisfied
+                        });
+                        if all_met {
+                            return false;
+                        }
+                    }
+                    true
+                });
+                if item.run_defers.len() != before {
+                    item.updated_at = now_iso.clone();
                     out.changed = true;
-                } else if !item.defer_until.is_empty() {
+                }
+            }
+
+            // 1. Check deferred expiry & non-idle `defer_wake_on` first
+            if item.state == "deferred" {
+                let mut woke = false;
+                if let Some(until_ts) = parse_iso_or_date_epoch(&item.defer_until) {
+                    if now_epoch >= until_ts {
+                        // Expired!
+                        item.defer_until.clear();
+                        item.defer_at.clear();
+                        item.defer_kind.clear();
+                        item.defer_wake_on.clear();
+                        item.defer_time_only = false;
+                        item.transient_woken = Some("expired".to_string());
+                        out.defer_expired.push(item.clone());
+                        out.changed = true;
+                        woke = true;
+                    }
+                } else if item.defer_until.is_empty() {
+                    woke = true;
+                }
+                if !woke
+                    && !item.defer_wake_on.is_empty()
+                    && !item.defer_wake_on.iter().any(|c| c == "idle")
+                {
+                    let all_met = item.defer_wake_on.iter().all(|c| {
+                        evaluate_condition_with_prefetch_opts(
+                            c,
+                            item,
+                            &snapshot,
+                            state,
+                            now_epoch,
+                            prefetch,
+                            allow_subprocess,
+                        )
+                        .satisfied
+                    });
+                    if all_met {
+                        let trigger = item.defer_wake_on.join(",");
+                        let prev_reason = item.defer_reason.clone();
+                        item.clear_defer();
+                        item.transient_woken = Some(trigger.clone());
+                        woken_indices.push((idx, trigger, prev_reason));
+                        out.changed = true;
+                        woke = true;
+                    }
+                }
+                if !woke {
                     continue;
                 }
             }
@@ -672,7 +766,15 @@ pub(super) fn reconcile_all_locked_full_at(
                     .wait_on
                     .iter()
                     .map(|c| {
-                        evaluate_condition_with_prefetch(c, item, &snapshot, state, now_epoch, prefetch)
+                        evaluate_condition_with_prefetch_opts(
+                            c,
+                            item,
+                            &snapshot,
+                            state,
+                            now_epoch,
+                            prefetch,
+                            allow_subprocess,
+                        )
                     })
                     .collect();
                 let all_ok = evals.iter().all(|e| e.satisfied);
@@ -791,7 +893,15 @@ pub(super) fn reconcile_all_locked_full_at(
                     .verify_on
                     .iter()
                     .map(|c| {
-                        evaluate_condition_with_prefetch(c, item, &snapshot, state, now_epoch, prefetch)
+                        evaluate_condition_with_prefetch_opts(
+                            c,
+                            item,
+                            &snapshot,
+                            state,
+                            now_epoch,
+                            prefetch,
+                            allow_subprocess,
+                        )
                     })
                     .collect();
                 if evals.iter().all(|e| e.satisfied) {
@@ -844,6 +954,24 @@ pub(super) fn reconcile_all_locked_full_at(
             break;
         }
     }
+
+    for (idx, trigger, prev_reason) in woken_indices {
+        out.defer_woken_prev_reasons
+            .insert(items[idx].id.clone(), prev_reason);
+        out.defer_woken.push((items[idx].clone(), trigger));
+    }
+
+    // Post-convergence phase: wake at most Top-1 `yield`/`idle` item per truly-idle repo.
+    reconcile_idle_wakes(
+        state,
+        items,
+        exclude_run,
+        prefetch,
+        now_epoch,
+        &now_iso,
+        allow_subprocess,
+        &mut out,
+    );
 
     if compute_fill {
         let already: HashSet<String> = out

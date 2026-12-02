@@ -351,6 +351,8 @@ impl EventItem {
             "agy_account_auto" => "选号",
             "agy_account_handoff" => "接力",
             "quota_rate_shift" => "费率",
+            "work_woken" => "唤醒",
+            "work_defer_expired" => "到期",
             _ => "事件",
         }
     }
@@ -1755,6 +1757,8 @@ pub struct WorkItem {
     pub defer_reason: String,
     pub defer_until: String,
     pub defer_streak: u32,
+    pub defer_wake_on_status: Vec<WorkWaitStatus>,
+    pub stale_defer: Option<String>,
     pub claimed: bool,
     pub claim_note: String,
     pub claim_at: String,

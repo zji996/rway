@@ -718,7 +718,7 @@ pub fn apply_readonly_overlay(
                 } else {
                     "attention"
                 };
-                w.defer_until.clear();
+                w.clear_defer();
                 w.set_state(target, &now_iso);
             }
             if let Some(ow) = w.owner.as_mut() {
@@ -881,7 +881,7 @@ pub fn sync_locked(
                         } else {
                             "attention"
                         };
-                        w.defer_until.clear();
+                        w.clear_defer();
                         w.set_state(target, &now_iso);
                         out.woken_ids.push(w.id.clone());
                         out.work_changed = true;

@@ -180,6 +180,7 @@ pub(super) fn close_cmd(args: &[String]) -> Res<i32> {
         items[pos].closed_kind = "closed".into();
         items[pos].close_evidence = ev;
         items[pos].apply_conflicts.clear();
+        items[pos].clear_defer();
         items[pos].defer_streak = 0;
         items[pos].clear_all_claims();
         items[pos].set_state("done", &now_iso);
@@ -208,6 +209,15 @@ pub(super) fn close_cmd(args: &[String]) -> Res<i32> {
         for w in outcome.unlocked_ready.iter().take(3) {
             println!(
                 "已解锁 [{}] {} → {}（卡片：delegate work show {}）",
+                w.id,
+                clip_chars(&w.title, 28),
+                ready_command_for(w),
+                w.id
+            );
+        }
+        for (w, trigger) in outcome.defer_woken.iter().take(3) {
+            println!(
+                "已提前唤醒 [{}] {}（因 {trigger}）→ {}（卡片：delegate work show {}）",
                 w.id,
                 clip_chars(&w.title, 28),
                 ready_command_for(w),
@@ -355,8 +365,7 @@ pub(super) fn reopen_cmd(args: &[String]) -> Res<i32> {
         items[pos].apply_conflicts.clear();
         items[pos].reopen_reason = r;
         items[pos].reopened_at = now_iso.clone();
-        items[pos].defer_reason.clear();
-        items[pos].defer_until.clear();
+        items[pos].clear_defer();
         items[pos].defer_streak = 0;
         items[pos].clear_all_claims();
         if !items[pos].verify_on.is_empty() {
@@ -466,6 +475,7 @@ pub(super) fn drop_cmd(args: &[String]) -> Res<i32> {
         items[pos].closed_kind = "dropped".into();
         items[pos].close_reason = r;
         items[pos].apply_conflicts.clear();
+        items[pos].clear_defer();
         items[pos].defer_streak = 0;
         items[pos].clear_all_claims();
         items[pos].set_state("done", &now_iso);
@@ -509,276 +519,6 @@ pub(super) fn drop_cmd(args: &[String]) -> Res<i32> {
                 dependents.join("、")
             );
         }
-    }
-    Ok(0)
-}
-
-pub(super) fn defer_cmd(args: &[String]) -> Res<i32> {
-    let mut target_raw: Option<String> = None;
-    let mut reason: Option<String> = None;
-    let mut until_raw: Option<String> = None;
-    let mut json_mode = crate::output::json_enabled();
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        let (key, inline) = a
-            .split_once('=')
-            .map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
-        match key {
-            "--reason" => {
-                reason = Some(match inline {
-                    Some(v) => v.to_string(),
-                    None => {
-                        i += 1;
-                        args.get(i)
-                            .cloned()
-                            .ok_or("argument --reason: expected one argument")?
-                    }
-                });
-            }
-            "--until" => {
-                until_raw = Some(match inline {
-                    Some(v) => v.to_string(),
-                    None => {
-                        i += 1;
-                        args.get(i)
-                            .cloned()
-                            .ok_or("argument --until: expected one argument")?
-                    }
-                });
-            }
-            "--json" => json_mode = true,
-            other if other.starts_with('-') => {
-                return Err(unrecognized_arg(
-                    a,
-                    &["--reason", "--until", "--json"],
-                    "delegate work defer <Wxx|Qxx|Dxxx|run> --reason \"<text>\" --until <4h|24h|YYYY-MM-DD|ISO> [--json]",
-                ));
-            }
-            other => {
-                if target_raw.is_none() {
-                    target_raw = Some(other.to_string());
-                } else {
-                    return Err(format!("unexpected positional argument: {other}"));
-                }
-            }
-        }
-        i += 1;
-    }
-
-    let raw = target_raw
-        .ok_or("usage: delegate work defer <Wxx|run> --reason \"<暂缓原因>\" --until <4h|24h|YYYY-MM-DD|ISO>")?;
-    let r = reason
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            format!("work defer requires --reason \"<原因>\" (e.g. delegate work defer {raw} --reason \"等上游窗口\" --until 4h)")
-        })?;
-    let u = until_raw
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            format!("work defer requires --until <4h|24h|YYYY-MM-DD|ISO> (e.g. delegate work defer {raw} --reason \"等上游窗口\" --until 4h)")
-        })?;
-    let now_epoch = epoch() as i64;
-    let until_iso = parse_time_spec(&u, now_epoch)?;
-
-    let state = state_dir();
-    fs::create_dir_all(&state).map_err(|e| e.to_string())?;
-    let now_iso = iso();
-
-    let raw_reason = r.clone();
-    let (deferred_item, deferred_run_only, has_open_owner_wait, open_repo_owners): (
-        WorkItem,
-        Option<String>,
-        bool,
-        Vec<(String, String)>,
-    ) = {
-        let _guard = crate::locks::acquire_state(&state).map_err(|e| e.to_string())?;
-        let mut items = load_raw(&state);
-        let _ = migrate_legacy_locked(&state, &mut items);
-        let _ = crate::owner_drop::sync_locked(&state, &mut items, None);
-
-        let (snap, run_only_rid) = if let Some(norm) = normalize_work_id(&raw) {
-            let pos = items.iter().position(|w| w.id == norm).ok_or_else(|| {
-                format!("work item '{norm}' not found (list with: delegate work --all)")
-            })?;
-            items[pos].defer_reason = r;
-            items[pos].defer_until = until_iso;
-            items[pos].defer_streak = items[pos].defer_streak.saturating_add(1);
-            items[pos].clear_all_claims();
-            if let Some(ow) = items[pos].owner.as_mut() {
-                ow.last_drop_hint.clear();
-            }
-            items[pos].set_state("deferred", &now_iso);
-            let snap = items[pos].clone();
-            save_raw(&state, &items)?;
-            (snap, None)
-        } else {
-            // Target is a run id/name/unique prefix (optionally `R:` prefixed).
-            let rdir = resolve_run_ref_checked(&raw, &state)?;
-            let meta = json(rdir.join("meta.json"));
-            let rid = events::run_id_for(&rdir, &meta);
-            let repo = events::repo_for_meta(&meta);
-            if let Some(pos) = items
-                .iter()
-                .position(|w| w.state != "done" && w.matches_run(&rid))
-                .or_else(|| items.iter().position(|w| w.matches_run(&rid)))
-            {
-                let run_only = items[pos].runs.len() > 1 || items[pos].origin != "materialize";
-                if run_only {
-                    // Defer ONLY this run's unmerged reminder; leave the work item's state untouched.
-                    items[pos].clear_claims_for_run(&rid);
-                    items[pos].run_defers.insert(
-                        rid.clone(),
-                        RunDeferral {
-                            reason: r,
-                            until: until_iso,
-                            at: now_iso.clone(),
-                        },
-                    );
-                    items[pos].updated_at = now_iso;
-                    let snap = items[pos].clone();
-                    save_raw(&state, &items)?;
-                    (snap, Some(rid))
-                } else {
-                    items[pos].defer_reason = r;
-                    items[pos].defer_until = until_iso;
-                    items[pos].defer_streak = items[pos].defer_streak.saturating_add(1);
-                    items[pos].clear_all_claims();
-                    items[pos].set_state("deferred", &now_iso);
-                    let snap = items[pos].clone();
-                    save_raw(&state, &items)?;
-                    (snap, None)
-                }
-            } else {
-                let id = next_id_locked(&state, &items);
-                let (chain_name, _) = notes::chain_display_info(&rdir);
-                let mut w = WorkItem {
-                    id,
-                    title: chain_name,
-                    repo: repo.clone(),
-                    state: "deferred".into(),
-                    created_at: now_iso.clone(),
-                    updated_at: now_iso.clone(),
-                    state_since: now_iso.clone(),
-                    origin: "materialize".into(),
-                    defer_reason: r,
-                    defer_until: until_iso,
-                    defer_streak: 1,
-                    ..Default::default()
-                };
-                w.add_run(&rid, Some(&rdir), Some(&repo));
-                let snap = w.clone();
-                items.push(w);
-                save_raw(&state, &items)?;
-                (snap, None)
-            }
-        };
-
-        let open_owners = open_owner_ids(&items);
-        let has_owner_wait = item_has_open_owner_wait(&snap, &open_owners);
-        let target_repo_key = canonical_repo_key(&snap.repo);
-        let mut same_repo_owners: Vec<(&WorkItem, bool, i64)> = items
-            .iter()
-            .filter(|w| is_owner_pending_item(w))
-            .filter(|w| {
-                target_repo_key.is_empty() || canonical_repo_key(&w.repo) == target_repo_key
-            })
-            .map(|w| {
-                let has_bl = !owner_blocking_ids(&w.id, &items).is_empty();
-                let ws = owner_waiting_secs(w, now_epoch);
-                (w, has_bl, ws)
-            })
-            .collect();
-        same_repo_owners.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.0.id.cmp(&b.0.id))
-        });
-        let top_owners: Vec<(String, String)> = same_repo_owners
-            .into_iter()
-            .take(2)
-            .map(|(w, _, _)| {
-                let label = w
-                    .owner
-                    .as_ref()
-                    .map(|o| o.ask.trim())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(w.title.as_str());
-                (w.id.clone(), label.to_string())
-            })
-            .collect();
-        (snap, run_only_rid, has_owner_wait, top_owners)
-    };
-
-    if deferred_item.owner.is_none()
-        && !has_open_owner_wait
-        && matches_owner_defer_keyword(&raw_reason)
-    {
-        if !open_repo_owners.is_empty() {
-            let existing_hints: Vec<String> = open_repo_owners
-                .iter()
-                .map(|(qid, label)| {
-                    format!(
-                        "[{qid}] {} → delegate work wait {} --wait-owner {qid}",
-                        clip_chars(label, 24),
-                        deferred_item.id
-                    )
-                })
-                .collect();
-            eprintln!(
-                "提示：暂缓原因含所有者拍板语义；若在等所有者决定，优先关联既有项（{}），或新建：delegate work ask nod \"<问题>\" --rec \"…\" --if-undecided \"…\" --cost \"…\" --blocks {}",
-                existing_hints.join("；"),
-                deferred_item.id
-            );
-        } else {
-            eprintln!(
-                "提示：暂缓原因含所有者拍板语义；若在等所有者决定，建议登记所有者案头以免遗忘：delegate work ask nod \"<问题>\" --rec \"…\" --if-undecided \"…\" --cost \"…\" --blocks {}",
-                deferred_item.id
-            );
-        }
-    }
-
-    if let Some(ref rid) = deferred_run_only {
-        events::mark_runs_read(std::slice::from_ref(rid));
-        crate::hook::record_action("defer", std::slice::from_ref(rid), Some(&deferred_item.id), false);
-    } else {
-        if !deferred_item.runs.is_empty() {
-            events::mark_runs_read(&deferred_item.runs);
-        }
-        crate::hook::record_action("defer", &deferred_item.runs, Some(&deferred_item.id), false);
-    }
-    if json_mode {
-        let mut out = deferred_item.to_json();
-        if let Some(ref rid) = deferred_run_only {
-            out["deferredRun"] = json!(rid);
-            out["runOnly"] = json!(true);
-        }
-        println!("{out}");
-    } else if let Some(ref rid) = deferred_run_only {
-        let rdef = deferred_item.run_defers.get(rid);
-        let until_str = rdef.map(|d| d.until.as_str()).unwrap_or("");
-        let reason_str = rdef.map(|d| d.reason.as_str()).unwrap_or("");
-        println!(
-            "已暂缓 run {} 的待合入提醒至 {}（原因：{}；工作项 [{}] 状态保持 {} 不变，整项暂缓请用 delegate work defer {}）",
-            rid,
-            until_str,
-            reason_str,
-            deferred_item.id,
-            deferred_item.state,
-            deferred_item.id
-        );
-    } else {
-        println!(
-            "已暂缓 [{}] {} · deferred 至 {}（原因：{} · 卡片：delegate work show {}）",
-            deferred_item.id,
-            deferred_item.title,
-            deferred_item.defer_until,
-            deferred_item.defer_reason,
-            deferred_item.id
-        );
     }
     Ok(0)
 }
@@ -873,7 +613,7 @@ pub(super) fn claim_cmd(args: &[String]) -> Res<i32> {
             items[pos].claim_at = now_iso.clone();
             items[pos].claim_until = until_iso;
             if items[pos].state == "deferred" {
-                items[pos].defer_until.clear();
+                items[pos].clear_defer();
             }
             items[pos].updated_at = now_iso;
             let snap = items[pos].clone();
@@ -908,7 +648,7 @@ pub(super) fn claim_cmd(args: &[String]) -> Res<i32> {
                     items[pos].claim_at = now_iso.clone();
                     items[pos].claim_until = until_iso;
                     if items[pos].state == "deferred" {
-                        items[pos].defer_until.clear();
+                        items[pos].clear_defer();
                     }
                     items[pos].updated_at = now_iso;
                     let snap = items[pos].clone();

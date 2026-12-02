@@ -461,6 +461,8 @@ pub struct RunDeferral {
     pub reason: String,
     pub until: String,
     pub at: String,
+    pub wake_on: Vec<String>,
+    pub time_only: bool,
 }
 
 impl RunDeferral {
@@ -474,15 +476,28 @@ impl RunDeferral {
         if reason.is_empty() && until.is_empty() {
             return None;
         }
-        Some(Self { reason, until, at })
+        Some(Self {
+            reason,
+            until,
+            at,
+            wake_on: strings(&v["wakeOn"]),
+            time_only: b(v, "timeOnly"),
+        })
     }
 
     fn to_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "reason": self.reason,
             "until": self.until,
             "at": self.at,
-        })
+        });
+        if !self.wake_on.is_empty() {
+            obj["wakeOn"] = json!(self.wake_on);
+        }
+        if self.time_only {
+            obj["timeOnly"] = json!(true);
+        }
+        obj
     }
 }
 
@@ -709,8 +724,13 @@ pub struct WorkItem {
     pub owner_ref: String,
     pub defer_reason: String,
     pub defer_until: String,
+    pub defer_at: String,
+    pub defer_kind: String,
+    pub defer_wake_on: Vec<String>,
+    pub defer_time_only: bool,
     pub defer_streak: u32,
     pub run_defers: BTreeMap<String, RunDeferral>,
+    pub(crate) transient_woken: Option<String>,
     pub claim_note: String,
     pub claim_at: String,
     pub claim_until: String,
@@ -874,6 +894,24 @@ impl WorkItem {
         None
     }
 
+    pub fn clear_defer(&mut self) -> bool {
+        let had = !self.defer_reason.is_empty()
+            || !self.defer_until.is_empty()
+            || !self.defer_at.is_empty()
+            || !self.defer_kind.is_empty()
+            || !self.defer_wake_on.is_empty()
+            || self.defer_time_only
+            || !self.run_defers.is_empty();
+        self.defer_reason.clear();
+        self.defer_until.clear();
+        self.defer_at.clear();
+        self.defer_kind.clear();
+        self.defer_wake_on.clear();
+        self.defer_time_only = false;
+        self.run_defers.clear();
+        had
+    }
+
     pub fn clear_claim(&mut self) -> bool {
         let had = !self.claim_note.is_empty()
             || !self.claim_at.is_empty()
@@ -966,6 +1004,10 @@ impl WorkItem {
             owner_ref: s(v, "ownerRef").to_string(),
             defer_reason: s(v, "deferReason").to_string(),
             defer_until: s(v, "deferUntil").to_string(),
+            defer_at: s(v, "deferAt").to_string(),
+            defer_kind: s(v, "deferKind").trim().to_string(),
+            defer_wake_on: strings(&v["deferWakeOn"]),
+            defer_time_only: b(v, "deferTimeOnly"),
             defer_streak: v["deferStreak"].as_u64().unwrap_or(0) as u32,
             run_defers: v["runDefers"]
                 .as_object()
@@ -979,6 +1021,7 @@ impl WorkItem {
                         .collect()
                 })
                 .unwrap_or_default(),
+            transient_woken: None,
             claim_note: s(v, "claimNote").to_string(),
             claim_at: s(v, "claimAt").to_string(),
             claim_until: s(v, "claimUntil").to_string(),
@@ -1070,6 +1113,18 @@ impl WorkItem {
         if !self.defer_until.is_empty() {
             obj["deferUntil"] = json!(self.defer_until);
         }
+        if !self.defer_at.is_empty() {
+            obj["deferAt"] = json!(self.defer_at);
+        }
+        if self.defer_kind == "yield" {
+            obj["deferKind"] = json!("yield");
+        }
+        if !self.defer_wake_on.is_empty() {
+            obj["deferWakeOn"] = json!(self.defer_wake_on);
+        }
+        if self.defer_time_only {
+            obj["deferTimeOnly"] = json!(true);
+        }
         if self.defer_streak > 0 {
             obj["deferStreak"] = json!(self.defer_streak);
         }
@@ -1133,77 +1188,128 @@ impl WorkItem {
     }
 }
 
-
-mod store;
-mod run_lookup;
-mod eval;
-mod reconcile;
-mod dispatch;
-mod lifecycle;
-mod hints;
-mod notes_backend;
-mod render;
-mod view;
 mod cli;
 mod cli_create;
 mod cli_state;
+mod defer;
+mod dispatch;
+mod eval;
+mod hints;
 mod import;
+mod lifecycle;
+mod notes_backend;
+mod reconcile;
+mod render;
+mod run_lookup;
+mod store;
 #[cfg(test)]
 mod tests;
+mod view;
 
+pub use cli::command;
+#[cfg(test)]
+use cli::normalize_verify_condition;
+use cli::{
+    build_auto_dispatch, has_work_cycle, matches_owner_wait_keyword, parse_wait_conditions,
+    suggest_owner_kind, validate_owner_fields, ParsedWaitArgs,
+};
+use cli_create::{add_cmd, ask_cmd, wait_cmd};
+use cli_state::{ack_drop_cmd, claim_cmd, close_cmd, drop_cmd, reopen_cmd, unclaim_cmd};
+#[allow(unused_imports)]
+pub use defer::{
+    count_stale_defers, deferred_hook_reminder, detect_stale_defer,
+    stop_hook_yield_ids, StaleDeferInfo,
+};
+use defer::{defer_cmd, reconcile_idle_wakes, wake_cmd};
+#[cfg(test)]
+use dispatch::resolve_auto_dispatch_caller_env_with;
+pub use dispatch::resolve_auto_dispatch_repo;
+use dispatch::{
+    detect_cross_repo_add_warning, emit_reconcile_events_and_dispatch, normalize_repo_arg,
+    path_is_inside,
+};
+#[allow(unused_imports)]
+pub(crate) use eval::resolve_run_display_name;
+#[allow(unused_imports)]
+pub use eval::{
+    check_owner_readme, commit_exists_in_repo, commit_exists_in_repo_opts, evaluate_condition,
+    CondEval, OwnerStatus,
+};
+use eval::{
+    evaluate_condition_readonly, evaluate_condition_with_prefetch,
+    evaluate_condition_with_prefetch_opts, latest_live_run, latest_live_run_excluding,
+    prefetch_reconcile_conditions, prefetch_reconcile_for_state, ReconcilePrefetch,
+};
+pub use hints::{eta_hint_for_wait, hints_for_events, hints_for_merge, hints_for_wait};
+use import::{import_dag_cmd, import_md_cmd, tokenize_for_match};
+#[cfg(test)]
+use import::{parse_dag_import_json, parse_markdown_backlog};
+#[cfg(test)]
+use lifecycle::other_active_or_question_run_reasons;
+#[allow(unused_imports)]
+pub use lifecycle::{
+    blocked_downstream_for_run, blocked_downstream_for_run_with_items, blocked_downstream_in,
+    create_auto_card, create_auto_card_in, on_run_cleaned, on_run_finished, on_run_replied,
+    on_run_result_read, on_run_started, on_run_stopped, on_runs_adopted, on_runs_applied,
+    on_runs_applied_with_options, on_scout_adopted, ready_command_for, rollback_auto_card,
+    rollback_auto_card_in, run_chain_ids_for_ref, run_chain_ids_from_dir, validate_work_id,
+    ApplyWorkOptions,
+};
+pub use notes_backend::{
+    note_add_for_run, note_chain_for_run, note_chain_for_run_with_items,
+    note_chains_for_current_root, note_chains_for_root, note_chains_for_root_with_items,
+    note_done_for_run,
+};
+use reconcile::{
+    canonical_repo_key, fill_claims_path, is_adopted_scout_run, reconcile_all_locked_full_at_opts,
+    reconcile_all_locked_with_prefetch, release_fill_claim, try_claim_fill_item,
+    waiting_out_degree, ReconcileOutcome,
+};
+#[cfg(test)]
+use reconcile::{
+    reconcile_all_locked, reconcile_all_locked_full, reconcile_all_locked_full_at,
+    select_fill_candidates,
+};
+#[allow(unused_imports)]
+pub(crate) use render::EphemeralRunInfo;
+pub(crate) use render::{detect_terminal_width, format_compact_table_row, TableRow};
+use render::{
+    embed_focus_eta, ephemeral_run_rows_with_info, focus_for_item, format_table_row_with_width,
+    next_action_for, next_action_for_at, owner_drop_location_for, render_card_with_eta,
+    render_layer0_summary_with_pulse, short_run_id, state_priority, waiting_work_for_owner,
+};
+#[cfg(test)]
+use render::{
+    ephemeral_run_rows, format_table_row, render_card, render_layer0_summary_with_eta,
+    run_ref_for_command,
+};
+use run_lookup::{
+    delivered_pending_files, find_archived_record, find_live_run_dir, find_run_dir,
+    folded_history_for_run, history_entry_for_run, history_files_for_state,
+    is_applied_marker_superseded, is_archived_run_dir, is_meta_replied, is_single_run_dir_applied,
+    is_zero_change_delivered, resolve_reply_chain_tail, resolve_run_ref_checked,
+    run_conflict_markers, run_conflict_markers_from_summary, run_has_conflict_markers,
+    run_id_matches, run_slug_part, ChainTailResolution,
+};
+pub(crate) use run_lookup::{
+    is_replied_auto_closed, replied_auto_close_target, run_descendants_chronological,
+};
+pub use run_lookup::{is_run_applied, is_run_delivered};
+#[allow(unused_imports)]
+pub use store::load_readonly;
+#[cfg(test)]
+pub use store::load_readonly_json;
+pub(crate) use store::registered_repo_runs;
 pub use store::{
     any_notes_exist, check_stale_and_expired, current_repo_str, load_raw_readonly,
     load_readonly_in, load_readonly_in_at, normalize_work_id, parse_time_spec, short_repo_name,
     work_path,
 };
-#[allow(unused_imports)]
-pub use store::load_readonly;
-pub use run_lookup::{is_run_applied, is_run_delivered};
-#[allow(unused_imports)]
-pub use eval::{OwnerStatus, check_owner_readme, CondEval, commit_exists_in_repo, evaluate_condition};
-pub use dispatch::resolve_auto_dispatch_repo;
-#[allow(unused_imports)]
-pub use lifecycle::{
-    ApplyWorkOptions, blocked_downstream_for_run, blocked_downstream_for_run_with_items,
-    blocked_downstream_in, create_auto_card, create_auto_card_in, on_run_cleaned, on_run_finished,
-    on_run_replied, on_run_result_read, on_run_started, on_run_stopped, on_runs_adopted,
-    on_runs_applied, on_runs_applied_with_options, on_scout_adopted, ready_command_for,
-    rollback_auto_card, rollback_auto_card_in, run_chain_ids_for_ref, run_chain_ids_from_dir,
-    validate_work_id,
+use store::{
+    clip_chars, format_age, is_owner_id, load_raw, load_synced_in, migrate_legacy_impl,
+    migrate_legacy_locked, needs_legacy_migration, next_id_locked, next_owner_id,
+    parse_iso_or_date_epoch, parse_prefixed_num, save_raw, validate_owner_ref, validate_run_ref,
+    work_migrations_path,
 };
-pub use hints::{eta_hint_for_wait, hints_for_wait, hints_for_events, hints_for_merge};
-pub use notes_backend::{note_chains_for_current_root, note_chains_for_root_with_items, note_chains_for_root, note_chain_for_run_with_items, note_chain_for_run, note_add_for_run, note_done_for_run};
-pub use cli::command;
-pub(crate) use store::registered_repo_runs;
-pub(crate) use run_lookup::{replied_auto_close_target, is_replied_auto_closed, run_descendants_chronological};
-#[allow(unused_imports)]
-pub(crate) use eval::resolve_run_display_name;
-pub(crate) use render::{TableRow, detect_terminal_width, format_compact_table_row};
-#[allow(unused_imports)]
-pub(crate) use render::EphemeralRunInfo;
-pub(crate) use view::{UnifiedWorkView, build_unified_work_view, visible_runs_for_work};
-use store::{work_migrations_path, parse_prefixed_num, validate_run_ref, validate_owner_ref, is_owner_id, next_owner_id, next_id_locked, load_raw, save_raw, parse_iso_or_date_epoch, format_age, clip_chars, migrate_legacy_locked, migrate_legacy_impl, needs_legacy_migration, load_synced_in};
-use run_lookup::{is_archived_run_dir, find_live_run_dir, delivered_pending_files, is_zero_change_delivered, run_slug_part, find_run_dir, resolve_run_ref_checked, run_id_matches, history_files_for_state, folded_history_for_run, history_entry_for_run, find_archived_record, is_meta_replied, is_applied_marker_superseded, run_conflict_markers_from_summary, run_conflict_markers, run_has_conflict_markers, is_single_run_dir_applied, ChainTailResolution, resolve_reply_chain_tail};
-use eval::{ReconcilePrefetch, prefetch_reconcile_conditions, prefetch_reconcile_for_state, evaluate_condition_with_prefetch, latest_live_run_excluding, latest_live_run};
-use reconcile::{ReconcileOutcome, canonical_repo_key, is_adopted_scout_run, reconcile_all_locked_with_prefetch, reconcile_all_locked_full_at, fill_claims_path, try_claim_fill_item, release_fill_claim};
-use dispatch::{path_is_inside, normalize_repo_arg, detect_cross_repo_add_warning, emit_reconcile_events_and_dispatch};
-use render::{state_priority, focus_for_item, next_action_for, short_run_id, ephemeral_run_rows_with_info, embed_focus_eta, format_table_row_with_width, render_layer0_summary_with_pulse, waiting_work_for_owner, owner_drop_location_for, render_card_with_eta};
-use view::{render_owner_list};
-use cli::{has_work_cycle, matches_owner_wait_keyword, ParsedWaitArgs, parse_wait_conditions, build_auto_dispatch, validate_owner_fields, suggest_owner_kind};
-use cli_create::{add_cmd, ask_cmd, wait_cmd};
-use cli_state::{close_cmd, reopen_cmd, drop_cmd, defer_cmd, claim_cmd, unclaim_cmd, ack_drop_cmd};
-use import::{tokenize_for_match, import_md_cmd, import_dag_cmd};
-#[cfg(test)]
-pub use store::load_readonly_json;
-#[cfg(test)]
-use reconcile::{select_fill_candidates, reconcile_all_locked, reconcile_all_locked_full};
-#[cfg(test)]
-use dispatch::{resolve_auto_dispatch_caller_env_with};
-#[cfg(test)]
-use lifecycle::{other_active_or_question_run_reasons};
-#[cfg(test)]
-use render::{run_ref_for_command, ephemeral_run_rows, format_table_row, render_layer0_summary_with_eta, render_card};
-#[cfg(test)]
-use cli::{normalize_verify_condition};
-#[cfg(test)]
-use import::{parse_markdown_backlog, parse_dag_import_json};
+use view::render_owner_list;
+pub(crate) use view::{build_unified_work_view, visible_runs_for_work, UnifiedWorkView};

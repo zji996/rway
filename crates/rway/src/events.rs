@@ -34,6 +34,7 @@ pub fn is_alert_event(ev: &Value) -> bool {
     let kind = s(ev, "kind");
     ALERT_KINDS.contains(&kind)
         || (kind == "review_verdict" && s(&ev["payload"], "verdict") == "NEEDS_CONTROLLER")
+        || (kind == "work_woken" && s(&ev["payload"], "trigger") != "manual")
 }
 
 pub fn events_path() -> PathBuf {
@@ -1381,11 +1382,9 @@ pub fn format_human(ev: &Value) -> String {
                 "影子门控{src_part} {pool} 预计余 {rem}m < 需 {req}m（在跑写 {aw}，缓存 {age_m}m）"
             )
         }
-        "quota_rate_shift" => {
-            crate::quota_rate::format_shift_one_line(p, true)
-                .trim_start_matches("⚠ ")
-                .to_string()
-        }
+        "quota_rate_shift" => crate::quota_rate::format_shift_one_line(p, true)
+            .trim_start_matches("⚠ ")
+            .to_string(),
         "queue_dispatched" => {
             format!("自动续派 {} -> {}", s(p, "queueName"), s(p, "nextRun"))
         }
@@ -1621,6 +1620,12 @@ pub fn format_human(ev: &Value) -> String {
             let wid = s(p, "workId");
             let reason = s(p, "reason");
             format!("暂缓到期 [{wid}]（{} · 卡片：delegate work show {wid}）", clip(reason, 60))
+        }
+        "work_woken" => {
+            let wid = s(p, "workId");
+            let trigger = s(p, "trigger");
+            let new_state = s(p, "newState");
+            format!("提前唤醒 [{wid}] → {new_state}（触发：{trigger} · 卡片：delegate work show {wid}）")
         }
         "work_stale" => {
             let wid = s(p, "workId");

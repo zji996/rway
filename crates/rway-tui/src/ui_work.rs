@@ -2271,9 +2271,7 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
         .work_rows
         .iter()
         .filter_map(|r| match r {
-            WorkRow::Item { work_idx, .. } => {
-                Some(display_width(&app.snapshot.work[*work_idx].id))
-            }
+            WorkRow::Item { work_idx, .. } => Some(display_width(&app.snapshot.work[*work_idx].id)),
             _ => None,
         })
         .max()
@@ -2319,7 +2317,16 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
                 *count,
                 *expanded,
                 selected,
-                app.snapshot.eta.work.earliest_deferred_clock.as_deref(),
+                (
+                    app.snapshot.eta.work.earliest_deferred_clock.as_deref(),
+                    app.snapshot
+                        .work
+                        .iter()
+                        .filter(|w| {
+                            !w.ephemeral && w.state == "deferred" && w.stale_defer.is_some()
+                        })
+                        .count(),
+                ),
                 c.done_today,
                 inner_w,
             )],
@@ -2625,12 +2632,20 @@ fn render_work_fold_row(
     count: usize,
     expanded: bool,
     selected: bool,
-    earliest_deferred: Option<&str>,
+    deferred_meta: (Option<&str>, usize),
     done_today: usize,
     width: usize,
 ) -> Line<'static> {
+    let (earliest_deferred, stale_deferred) = deferred_meta;
     let arrow = if expanded { "▾" } else { "▸" };
     let label = match kind {
+        WorkFoldKind::Deferred if stale_deferred > 0 => {
+            if expanded {
+                format!("{arrow} 暂缓 ({count} · ⚡ 可唤醒 {stale_deferred})")
+            } else {
+                format!("{arrow} 暂缓 ({count} · ⚡ 可唤醒 {stale_deferred} · Space 展开)")
+            }
+        }
         WorkFoldKind::Deferred => match (expanded, earliest_deferred) {
             (true, Some(cl)) => format!("{arrow} 暂缓 {count} 条（最早 {cl}）"),
             (true, None) => format!("{arrow} 暂缓 {count} 条"),
@@ -3166,7 +3181,9 @@ fn render_work_item_wide(
     // State column already displays `暂缓` / `待闭环`; shorten redundant prefixes so narrow
     // dual-pane status columns keep readable labels without truncating to `已…`.
     let display_live = if item.state == "deferred" {
-        if let Some(after) = live_status.strip_prefix("暂缓至 ") {
+        if let Some(ref sd) = item.stale_defer {
+            format!("⚡ {sd}")
+        } else if let Some(after) = live_status.strip_prefix("暂缓至 ") {
             let with_zhi = format!("至 {after}");
             if display_width(&with_zhi) <= status_avail {
                 with_zhi
@@ -3255,6 +3272,7 @@ fn render_work_item_wide(
     };
     let status_style = if (item.owner.is_some() && item.state != "done")
         || (item.is_missing_brief() && status_core.contains("缺说明"))
+        || item.stale_defer.is_some()
     {
         Style::default().fg(STATUS_PENDING)
     } else if matches!(item.state.as_str(), "active" | "attention" | "verify") {
@@ -4310,6 +4328,32 @@ fn build_work_card_lines(app: &App, item: &WorkItem, width: usize) -> Vec<Line<'
             width,
             muted(),
         );
+        if let Some(ref sd) = item.stale_defer {
+            push_indented_wrapped(
+                &mut out,
+                "  ",
+                &format!("⚡ {sd}"),
+                width,
+                Style::default().fg(STATUS_PENDING),
+            );
+        }
+        for ws in &item.defer_wake_on_status {
+            let (mark, st) = if ws.satisfied {
+                ("✓", Style::default().fg(STATUS_RUNNING))
+            } else {
+                ("⏳", muted())
+            };
+            push_indented_wrapped(&mut out, "  ", &format!("{mark} {}", ws.detail), width, st);
+        }
+        if item.state == "deferred" {
+            push_indented_wrapped(
+                &mut out,
+                "  ",
+                &format!("唤醒：delegate work wake {}", item.id),
+                width,
+                Style::default().fg(STATUS_QUEUED),
+            );
+        }
     }
     if item.state == "done" {
         out.push(Line::raw(""));

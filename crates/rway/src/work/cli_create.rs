@@ -228,44 +228,43 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
 
         let mut wait_on = wf.wait_on;
         let mut owner_ref = wf.owner_ref.unwrap_or_default();
-        let created_q = if let (Some(ref kind), Some(ref nf)) =
-            (&needs_owner_kind, &needs_owner_fields)
-        {
-            let qid = next_owner_id(&items, kind);
-            let q_item = WorkItem {
-                id: qid.clone(),
-                title: title.clone(),
-                repo: repo.clone(),
-                repo_explicit,
-                state: "attention".to_string(),
-                owner: Some(OwnerInfo {
-                    kind: kind.clone(),
-                    ask: nf.ask.clone(),
-                    recommendation: nf.recommendation.clone(),
-                    if_undecided: nf.if_undecided.clone(),
-                    cost: nf.cost.clone(),
-                    drop_path: drop_path.clone(),
-                    last_drop_hint: String::new(),
-                }),
-                created_at: now_iso.clone(),
-                updated_at: now_iso.clone(),
-                state_since: now_iso.clone(),
-                origin: "manual".into(),
-                caller: cur_caller.clone(),
-                ..Default::default()
+        let created_q =
+            if let (Some(ref kind), Some(ref nf)) = (&needs_owner_kind, &needs_owner_fields) {
+                let qid = next_owner_id(&items, kind);
+                let q_item = WorkItem {
+                    id: qid.clone(),
+                    title: title.clone(),
+                    repo: repo.clone(),
+                    repo_explicit,
+                    state: "attention".to_string(),
+                    owner: Some(OwnerInfo {
+                        kind: kind.clone(),
+                        ask: nf.ask.clone(),
+                        recommendation: nf.recommendation.clone(),
+                        if_undecided: nf.if_undecided.clone(),
+                        cost: nf.cost.clone(),
+                        drop_path: drop_path.clone(),
+                        last_drop_hint: String::new(),
+                    }),
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso.clone(),
+                    state_since: now_iso.clone(),
+                    origin: "manual".into(),
+                    caller: cur_caller.clone(),
+                    ..Default::default()
+                };
+                items.push(q_item);
+                let cond = format!("owner:{qid}");
+                if !wait_on.contains(&cond) {
+                    wait_on.push(cond);
+                }
+                if owner_ref.is_empty() {
+                    owner_ref = qid.clone();
+                }
+                Some(qid)
+            } else {
+                None
             };
-            items.push(q_item);
-            let cond = format!("owner:{qid}");
-            if !wait_on.contains(&cond) {
-                wait_on.push(cond);
-            }
-            if owner_ref.is_empty() {
-                owner_ref = qid.clone();
-            }
-            Some(qid)
-        } else {
-            None
-        };
 
         let id = if let Some(ref eid) = explicit_id {
             if items.iter().any(|w| w.id == *eid) {
@@ -772,10 +771,8 @@ pub(super) fn ask_cmd(args: &[String]) -> Res<i32> {
             if target.owner_ref.is_empty() {
                 target.owner_ref = qid.clone();
             }
-            target.defer_reason.clear();
-            target.defer_until.clear();
+            target.clear_defer();
             target.defer_streak = 0;
-            target.run_defers.clear();
             target.updated_at = now_iso.clone();
             hooked.push((target.id.clone(), target.runs.clone()));
         }
@@ -1159,6 +1156,7 @@ pub(super) fn wait_cmd(args: &[String]) -> Res<i32> {
             }
         }
         if !item.wait_on.is_empty() {
+            item.clear_defer();
             item.defer_streak = 0;
             item.set_state("blocked", &now_iso);
         } else if wf.clear_wait && item.state == "blocked" {

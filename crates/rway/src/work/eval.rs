@@ -275,7 +275,7 @@ fn sha_prefix_exists_fs(obj_dirs: &[PathBuf], sha_lower: &str) -> Option<bool> {
     if unknown { None } else { Some(false) }
 }
 
-pub fn commit_exists_in_repo(repo: &Path, sha: &str) -> bool {
+pub fn commit_exists_in_repo_opts(repo: &Path, sha: &str, allow_subprocess: bool) -> bool {
     let sha_lower = sha.trim().to_ascii_lowercase();
     if sha_lower.len() < 4
         || sha_lower.len() > 40
@@ -289,7 +289,7 @@ pub fn commit_exists_in_repo(repo: &Path, sha: &str) -> bool {
     let obj_dirs = git_object_dirs_fs(&git_dir);
     match sha_prefix_exists_fs(&obj_dirs, &sha_lower) {
         Some(found) => found,
-        None if crate::locks::holding_state_lock() => false,
+        None if !allow_subprocess || crate::locks::holding_state_lock() => false,
         None => Command::new("git")
             .arg("--git-dir")
             .arg(&git_dir)
@@ -300,6 +300,10 @@ pub fn commit_exists_in_repo(repo: &Path, sha: &str) -> bool {
             .status()
             .is_ok_and(|st| st.success()),
     }
+}
+
+pub fn commit_exists_in_repo(repo: &Path, sha: &str) -> bool {
+    commit_exists_in_repo_opts(repo, sha, true)
 }
 
 #[derive(Default)]
@@ -373,6 +377,16 @@ pub(super) fn prefetch_reconcile_conditions(
         for c in &item.verify_on {
             record(&item.repo, c);
         }
+        if item.state == "deferred" {
+            for c in &item.defer_wake_on {
+                record(&item.repo, c);
+            }
+        }
+        for rd in item.run_defers.values() {
+            for c in &rd.wake_on {
+                record(&item.repo, c);
+            }
+        }
     }
     for (repo, cond) in extra {
         record(repo, cond);
@@ -392,7 +406,17 @@ pub fn evaluate_condition(
     state: &Path,
     now_epoch: i64,
 ) -> CondEval {
-    evaluate_condition_with_prefetch(cond, item, all_items, state, now_epoch, None)
+    evaluate_condition_with_prefetch_opts(cond, item, all_items, state, now_epoch, None, true)
+}
+
+pub(super) fn evaluate_condition_readonly(
+    cond: &str,
+    item: &WorkItem,
+    all_items: &[WorkItem],
+    state: &Path,
+    now_epoch: i64,
+) -> CondEval {
+    evaluate_condition_with_prefetch_opts(cond, item, all_items, state, now_epoch, None, false)
 }
 
 /// Resolve a run reference (run ID or slug) to a human-readable display name
@@ -459,6 +483,26 @@ pub(super) fn evaluate_condition_with_prefetch(
     now_epoch: i64,
     prefetch: Option<&ReconcilePrefetch>,
 ) -> CondEval {
+    evaluate_condition_with_prefetch_opts(cond, item, all_items, state, now_epoch, prefetch, true)
+}
+
+pub(super) fn evaluate_condition_with_prefetch_opts(
+    cond: &str,
+    item: &WorkItem,
+    all_items: &[WorkItem],
+    state: &Path,
+    now_epoch: i64,
+    prefetch: Option<&ReconcilePrefetch>,
+    allow_subprocess: bool,
+) -> CondEval {
+    if cond == "idle" {
+        return CondEval {
+            raw: "idle".to_string(),
+            satisfied: false,
+            detail: "同仓空闲（静默 ≥2m 且无活跃/就绪/待处理项）".to_string(),
+            pointer: format!("delegate work wake {}", item.id),
+        };
+    }
     if let Some(run_ref) = cond.strip_prefix("run_applied:") {
         let ok = prefetch
             .and_then(|p| {
@@ -672,7 +716,7 @@ pub(super) fn evaluate_condition_with_prefetch(
                         .get(&(repo_str.clone(), sha.to_string()))
                         .copied()
                 })
-                .unwrap_or_else(|| commit_exists_in_repo(&repo_path, sha));
+                .unwrap_or_else(|| commit_exists_in_repo_opts(&repo_path, sha, allow_subprocess));
         return CondEval {
             raw: cond.to_string(),
             satisfied: ok,

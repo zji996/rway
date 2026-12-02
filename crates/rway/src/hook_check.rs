@@ -76,6 +76,7 @@ fn kind_label(kind: &str) -> &str {
         "work_ready" => "工作项就绪",
         "work_dispatched" => "工作项自动派发",
         "work_defer_expired" => "暂缓到期",
+        "work_woken" => "提前唤醒",
         "work_stale" => "工作项停滞",
         "owner_drop" => "交接投递",
         other => other,
@@ -2416,7 +2417,10 @@ fn is_alert_event_stale(
     let kind = s(ev, "kind");
     let pl = &ev["payload"];
 
-    if matches!(kind, "work_ready" | "work_defer_expired" | "work_stale") {
+    if matches!(
+        kind,
+        "work_ready" | "work_defer_expired" | "work_woken" | "work_stale"
+    ) {
         let wid = s(pl, "workId").trim();
         let Some(w) = (!wid.is_empty()).then(|| work_by_id.get(wid)).flatten() else {
             return false;
@@ -2433,7 +2437,7 @@ fn is_alert_event_stale(
         if w.state == "deferred" && iso_epoch(w.defer_until.trim()).is_some_and(|ts| ts > now) {
             return true;
         }
-        if kind == "work_defer_expired" {
+        if matches!(kind, "work_defer_expired" | "work_woken") {
             return w.state == "active";
         }
         if kind == "work_stale" {
@@ -2945,6 +2949,12 @@ enum TemplateKind {
         run: Option<String>,
         files: Vec<String>,
     },
+    WorkStaleDefer {
+        wid: String,
+        title: String,
+        detail: String,
+        is_yield: bool,
+    },
     UnreadEvent {
         preview: String,
         cursor_seq: u64,
@@ -3093,6 +3103,12 @@ impl PendingItem {
                     format!("解冲突后 `{close_cmd}`")
                 }
             }
+            TemplateKind::WorkStaleDefer { wid, is_yield, .. } if *is_yield => {
+                format!("`delegate work wake {wid}`")
+            }
+            TemplateKind::WorkStaleDefer { wid, .. } => format!(
+                "`delegate work wake {wid}`（确需继续等用 `delegate work defer {wid} --until 4h --reason \"…\" --time-only`）"
+            ),
             TemplateKind::UnreadEvent { cursor_seq, .. } => {
                 format!("`delegate events --since {cursor_seq}`")
             }
@@ -3232,6 +3248,14 @@ impl PendingItem {
                 };
                 format!("[{wid}] {t} 合入中（有冲突）{files_tag}。下一步：{next}{more}")
             }
+            TemplateKind::WorkStaleDefer {
+                wid, title, detail, ..
+            } => {
+                format!(
+                    "[{wid}] {} {detail}。下一步：{next}{more}",
+                    clip_title(title, TITLE_MAX_CHARS)
+                )
+            }
             TemplateKind::UnreadEvent { preview, .. } => {
                 format!("{preview}。下一步：{next}{more}")
             }
@@ -3337,7 +3361,8 @@ impl PendingItem {
             TemplateKind::WorkReady { wid, title, .. }
             | TemplateKind::WorkMissingBrief { wid, title }
             | TemplateKind::WorkVerify { wid, title, .. }
-            | TemplateKind::WorkApplyConflict { wid, title, .. } => {
+            | TemplateKind::WorkApplyConflict { wid, title, .. }
+            | TemplateKind::WorkStaleDefer { wid, title, .. } => {
                 format!("[{wid}] {}", clip_title(title, TITLE_MAX_CHARS))
             }
             _ => self.display_name.clone(),
@@ -3437,7 +3462,8 @@ impl PendingItem {
             TemplateKind::WorkReady { wid, .. }
             | TemplateKind::WorkMissingBrief { wid, .. }
             | TemplateKind::WorkVerify { wid, .. }
-            | TemplateKind::WorkApplyConflict { wid, .. } => json!({
+            | TemplateKind::WorkApplyConflict { wid, .. }
+            | TemplateKind::WorkStaleDefer { wid, .. } => json!({
                 "hook": self.hook_kind,
                 "runs": wid,
                 "workIds": [wid],
@@ -4416,6 +4442,11 @@ fn evaluate_core(
         caller_id.as_str()
     };
 
+    let yield_ids = if idle_slot {
+        work::stop_hook_yield_ids(&work_items, state, now)
+    } else {
+        HashSet::new()
+    };
     for item in &work_items {
         if item.owner.is_some() || item.id.trim().is_empty() {
             continue;
@@ -4424,7 +4455,7 @@ fn evaluate_core(
             continue;
         }
         let is_apply_conflict = item.state == "attention" && !item.apply_conflicts.is_empty();
-        if !is_apply_conflict && !matches!(item.state.as_str(), "ready" | "verify") {
+        if !is_apply_conflict && !matches!(item.state.as_str(), "ready" | "verify" | "deferred") {
             continue;
         }
         if out_items
@@ -4538,7 +4569,7 @@ fn evaluate_core(
             } else {
                 verify_stale_secs
             };
-            if age_secs < threshold_secs {
+            if age_secs < threshold_secs && item.transient_woken.is_none() {
                 continue;
             }
             let is_own_item = !caller_id.is_empty() && item_caller == caller_id;
@@ -4639,55 +4670,65 @@ fn evaluate_core(
             is_orphan = true;
         }
 
-        let brief = item.brief.trim();
-        if brief.is_empty() {
-            // Requirement D: 1h grace period for missing-brief ready items!
-            if created_age_secs < missing_brief_grace_secs {
-                continue;
-            }
-            out_items.push(PendingItem {
-                priority_tier: 8,
-                stall_score: 0,
-                blocked_downstream: Vec::new(),
-                wait_secs: created_age_secs,
-                is_orphan,
-                hook_kind: "work",
-                category: "work_missing_brief",
-                category_label: "缺说明",
-                target_id: item.id.clone(),
-                display_name: title_raw.clone(),
-                repo_root: item_repo_path,
-                is_current: item_is_current,
-                status_text: "没有任务说明".to_string(),
-                work_id_for_cooldown: Some(item.id.clone()),
-                template: TemplateKind::WorkMissingBrief {
-                    wid: item.id.clone(),
-                    title: title_raw,
+        let tier8 = if item.state == "deferred" {
+            work::deferred_hook_reminder(item, &work_items, &yield_ids, now).map(
+                |(detail, status_text, cat, lbl, is_yield)| {
+                    let tpl = TemplateKind::WorkStaleDefer {
+                        wid: item.id.clone(),
+                        title: title_raw.clone(),
+                        detail,
+                        is_yield,
+                    };
+                    (cat, lbl, age_secs, status_text, tpl)
                 },
-            });
-        } else if age_secs >= ready_stale_secs {
-            let hours = (age_secs / 3600) as u64;
-            out_items.push(PendingItem {
-                priority_tier: 8,
-                stall_score: 0,
-                blocked_downstream: Vec::new(),
-                wait_secs: age_secs,
-                is_orphan,
-                hook_kind: "work",
-                category: "work_ready",
-                category_label: "就绪未派",
-                target_id: item.id.clone(),
-                display_name: title_raw.clone(),
-                repo_root: item_repo_path,
-                is_current: item_is_current,
-                status_text: format!("就绪 {hours} 小时没派"),
-                work_id_for_cooldown: Some(item.id.clone()),
-                template: TemplateKind::WorkReady {
+            )
+        } else {
+            let brief = item.brief.trim();
+            if brief.is_empty() {
+                // Requirement D: 1h grace period for missing-brief ready items!
+                (created_age_secs >= missing_brief_grace_secs || item.transient_woken.is_some())
+                    .then(|| {
+                        let tpl = TemplateKind::WorkMissingBrief {
+                            wid: item.id.clone(),
+                            title: title_raw.clone(),
+                        };
+                        ("work_missing_brief", "缺说明", created_age_secs, "没有任务说明".into(), tpl)
+                    })
+            } else if age_secs >= ready_stale_secs || item.transient_woken.is_some() {
+                let hours = (age_secs / 3600) as u64;
+                let st = if item.transient_woken.is_some() && hours == 0 {
+                    "暂缓已唤醒待派".into()
+                } else {
+                    format!("就绪 {hours} 小时没派")
+                };
+                let tpl = TemplateKind::WorkReady {
                     wid: item.id.clone(),
-                    title: title_raw,
+                    title: title_raw.clone(),
                     hours,
                     brief: brief.to_string(),
-                },
+                };
+                Some(("work_ready", "就绪未派", age_secs, st, tpl))
+            } else {
+                None
+            }
+        };
+        if let Some((category, category_label, wait_secs, status_text, template)) = tier8 {
+            out_items.push(PendingItem {
+                priority_tier: 8,
+                stall_score: 0,
+                blocked_downstream: Vec::new(),
+                wait_secs,
+                is_orphan,
+                hook_kind: "work",
+                category,
+                category_label,
+                target_id: item.id.clone(),
+                display_name: title_raw,
+                repo_root: item_repo_path,
+                is_current: item_is_current,
+                status_text,
+                work_id_for_cooldown: Some(item.id.clone()),
+                template,
             });
         }
     }
@@ -5382,7 +5423,8 @@ fn collect_unread_events(
         }
 
         let is_alert = UNREAD_ALERT_KINDS.contains(&kind)
-            || (kind == "review_verdict" && s(pl, "verdict") == "NEEDS_CONTROLLER");
+            || (kind == "review_verdict" && s(pl, "verdict") == "NEEDS_CONTROLLER")
+            || (kind == "work_woken" && s(pl, "trigger") != "manual");
         if !is_alert {
             continue;
         }
@@ -5414,6 +5456,7 @@ fn collect_unread_events(
                 kind,
                 "work_ready"
                     | "work_defer_expired"
+                    | "work_woken"
                     | "work_stale"
                     | "queue_paused"
                     | "needs_attention"
@@ -5502,7 +5545,9 @@ fn collect_unread_events(
             } else if !allow_cross_session {
                 continue;
             }
-        } else if !rid.is_empty() && !matches!(kind, "work_ready" | "work_defer_expired") {
+        } else if !rid.is_empty()
+            && !matches!(kind, "work_ready" | "work_defer_expired" | "work_woken")
+        {
             if let Some(run_obj) = all_runs_by_id.get(&rid) {
                 let run_caller = get_run_caller_readonly(run_obj);
                 if run_caller.is_empty() && !allow_cross_session {
@@ -5641,7 +5686,7 @@ fn collect_unread_events(
 
         // Other alert events (`work_ready`, `queue_paused`, `needs_attention`, `review_verdict`, ...)
         let wid = s(pl, "workId").trim();
-        if matches!(kind, "work_stale" | "work_defer_expired") && !wid.is_empty() {
+        if matches!(kind, "work_stale" | "work_defer_expired" | "work_woken") && !wid.is_empty() {
             if let Some(w) = work_by_id.get(wid) {
                 if w.state == "verify" && w.applied && w.apply_conflicts.is_empty() {
                     let dedup_key = format!("work_verify:{wid}");
@@ -6201,8 +6246,35 @@ pub fn pending_cmd(args: &[String]) -> Res<i32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn work_deferred_runs_for_test(
+        work_items: &[WorkItem],
+        now: i64,
+    ) -> (HashSet<String>, HashSet<String>) {
+        work_deferred_runs(work_items, now)
+    }
+
+    pub(crate) fn evaluate_check_categories_for_test(
+        state: &Path,
+        cache: &Path,
+        payload: &Value,
+        cwd: &str,
+        now: i64,
+    ) -> Vec<(String, String, String)> {
+        let out = evaluate_core(state, cache, payload, cwd, now, EvalMode::Check);
+        out.items
+            .into_iter()
+            .map(|it| {
+                (
+                    it.category.to_string(),
+                    it.target_id.clone(),
+                    it.format_block_reason(0, HookFormat::Claude),
+                )
+            })
+            .collect()
+    }
 
     #[test]
     fn strip_reply_prefixes_handles_multibyte_names() {

@@ -2981,38 +2981,48 @@ fn parse_single_work_item(v: &Value) -> Option<WorkItem> {
                     .to_string()
             }
         });
-    let owner = v
-        .get("owner")
-        .filter(|o| o.is_object())
-        .and_then(|o| {
-            let kind = OwnerKind::parse(o.get("kind").and_then(Value::as_str)?)?;
-            Some(WorkOwnerInfo {
-                kind,
-                ask: single_line(o.get("ask").and_then(Value::as_str).unwrap_or("")),
-                recommendation: single_line(
-                    o.get("recommendation").and_then(Value::as_str).unwrap_or(""),
-                ),
-                if_undecided: single_line(
-                    o.get("ifUndecided").and_then(Value::as_str).unwrap_or(""),
-                ),
-                cost: single_line(o.get("cost").and_then(Value::as_str).unwrap_or("")),
-            })
-        });
-    let wait_on_status = v
-        .get("waitOnStatus")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|w| {
-            let condition = w.get("condition").and_then(Value::as_str)?.to_string();
-            Some(WorkWaitStatus {
-                condition,
-                satisfied: w.get("satisfied").and_then(Value::as_bool).unwrap_or(false),
-                detail: single_line(w.get("detail").and_then(Value::as_str).unwrap_or("")),
-                pointer: w.get("pointer").and_then(Value::as_str).unwrap_or("").to_string(),
-            })
+    let owner = v.get("owner").filter(|o| o.is_object()).and_then(|o| {
+        let kind = OwnerKind::parse(o.get("kind").and_then(Value::as_str)?)?;
+        Some(WorkOwnerInfo {
+            kind,
+            ask: single_line(o.get("ask").and_then(Value::as_str).unwrap_or("")),
+            recommendation: single_line(
+                o.get("recommendation")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            ),
+            if_undecided: single_line(o.get("ifUndecided").and_then(Value::as_str).unwrap_or("")),
+            cost: single_line(o.get("cost").and_then(Value::as_str).unwrap_or("")),
         })
-        .collect();
+    });
+    let parse_cond_status = |key: &str| -> Vec<WorkWaitStatus> {
+        v.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|w| {
+                let condition = w.get("condition").and_then(Value::as_str)?.to_string();
+                Some(WorkWaitStatus {
+                    condition,
+                    satisfied: w.get("satisfied").and_then(Value::as_bool).unwrap_or(false),
+                    detail: single_line(w.get("detail").and_then(Value::as_str).unwrap_or("")),
+                    pointer: w
+                        .get("pointer")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                })
+            })
+            .collect()
+    };
+    let wait_on_status = parse_cond_status("waitOnStatus");
+    let defer_wake_on_status = parse_cond_status("deferWakeOnStatus");
+    let stale_defer = v
+        .get("staleDefer")
+        .and_then(|x| x.get("label"))
+        .and_then(Value::as_str)
+        .map(single_line)
+        .filter(|s| !s.is_empty());
     let followups = v
         .get("followups")
         .and_then(Value::as_array)
@@ -3124,6 +3134,8 @@ fn parse_single_work_item(v: &Value) -> Option<WorkItem> {
             .unwrap_or("")
             .to_string(),
         defer_streak: v.get("deferStreak").and_then(Value::as_u64).unwrap_or(0) as u32,
+        defer_wake_on_status,
+        stale_defer,
         claimed: v.get("claimed").and_then(Value::as_bool).unwrap_or(false),
         claim_note: single_line(
             v.get("claimNote").and_then(Value::as_str).unwrap_or(""),

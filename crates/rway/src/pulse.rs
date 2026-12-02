@@ -71,6 +71,7 @@ pub struct SnapshotPulse {
     pub queued_runs: usize,
     pub work_active_pool: usize,
     pub work_deferred: usize,
+    pub stale_defer_count: usize,
     pub work_timed: usize,
     pub merged_today: usize,
     pub pending_has_urgent: bool,
@@ -88,6 +89,7 @@ impl SnapshotPulse {
             "queuedRuns": self.queued_runs,
             "workActivePool": self.work_active_pool,
             "workDeferred": self.work_deferred,
+            "staleDeferCount": self.stale_defer_count,
             "workTimed": self.work_timed,
             "mergedToday": self.merged_today,
             "pendingHasUrgent": self.pending_has_urgent,
@@ -313,6 +315,7 @@ pub struct WorkPulseCounts {
     pub waiting_dep: usize,
     pub timed: usize,
     pub deferred: usize,
+    pub stale_defer: usize,
 }
 
 /// Count worktable buckets using the exact single-source-of-truth rules:
@@ -337,6 +340,9 @@ pub fn count_work_pulse(work_items_json: &[Value]) -> WorkPulseCounts {
             c.active_pool += 1;
         } else if state == "deferred" {
             c.deferred += 1;
+            if w["staleDefer"].is_object() {
+                c.stale_defer += 1;
+            }
         } else if is_pure_timed_wait_work_json(w) {
             c.timed += 1;
         } else {
@@ -1079,6 +1085,7 @@ pub fn compute_pulse_and_alerts(
         queued_runs,
         work_active_pool,
         work_deferred,
+        stale_defer_count: work_pulse.stale_defer,
         work_timed,
         merged_today,
         pending_has_urgent,

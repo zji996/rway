@@ -527,6 +527,26 @@ pub(super) fn emit_reconcile_events_and_dispatch(
             }),
         );
     }
+    for (item, trigger) in &outcome.defer_woken {
+        let prev_reason = outcome
+            .defer_woken_prev_reasons
+            .get(&item.id)
+            .map(String::as_str)
+            .unwrap_or("");
+        let _ = events::emit_in(
+            state,
+            item.latest_run_id().unwrap_or(""),
+            &item.repo,
+            "work_woken",
+            json!({
+                "workId": item.id,
+                "name": item.title,
+                "trigger": trigger,
+                "prevReason": prev_reason,
+                "newState": item.state,
+            }),
+        );
+    }
     for (item, reason) in &outcome.stale_items {
         events::emit(
             item.latest_run_id().unwrap_or(""),

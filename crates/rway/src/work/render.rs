@@ -17,6 +17,7 @@ pub(crate) struct TableRow {
     pub(super) missing_class: bool,
     pub(super) is_claimed: bool,
     pub(super) is_owner_pending: bool,
+    pub(super) is_stale_defer: bool,
 }
 
 pub(super) fn state_priority(st: &str) -> u8 {
@@ -140,7 +141,7 @@ fn focus_for_item_core(item: &WorkItem, all_items: &[WorkItem], state: &Path, no
         }
         "blocked" => {
             for cond in &item.wait_on {
-                let ev = evaluate_condition(cond, item, all_items, state, now_epoch);
+                let ev = evaluate_condition_readonly(cond, item, all_items, state, now_epoch);
                 if !ev.satisfied {
                     return ev.detail;
                 }
@@ -151,7 +152,7 @@ fn focus_for_item_core(item: &WorkItem, all_items: &[WorkItem], state: &Path, no
             let missing_brief = item.is_unbriefed_unrun();
             if !item.wait_on.is_empty() {
                 if let Some(first) = item.wait_on.first() {
-                    let ev = evaluate_condition(first, item, all_items, state, now_epoch);
+                    let ev = evaluate_condition_readonly(first, item, all_items, state, now_epoch);
                     if ev.satisfied {
                         return if missing_brief {
                             format!("缺说明 · {}", ev.detail)
@@ -223,12 +224,46 @@ fn focus_for_item_core(item: &WorkItem, all_items: &[WorkItem], state: &Path, no
             }
         }
         "deferred" => {
-            if !item.defer_until.is_empty() {
-                let local_t = parse_iso_or_date_epoch(&item.defer_until)
+            let local_t = if !item.defer_until.is_empty() {
+                parse_iso_or_date_epoch(&item.defer_until)
                     .map(|ts| crate::eta::format_local_short(ts, now_epoch))
                     .unwrap_or_else(|| {
                         item.defer_until[..item.defer_until.len().min(16)].to_string()
-                    });
+                    })
+            } else {
+                String::new()
+            };
+            if let Some(sd) = detect_stale_defer(item, all_items, now_epoch) {
+                return if !local_t.is_empty() {
+                    format!("⚡ {}（至 {local_t}）", sd.label)
+                } else {
+                    format!("⚡ {}", sd.label)
+                };
+            }
+            if item.defer_kind == "yield" || item.defer_wake_on.iter().any(|c| c == "idle") {
+                return if !local_t.is_empty() {
+                    format!("让路暂缓（闲时或 {local_t}）")
+                } else {
+                    "让路暂缓（闲时）".into()
+                };
+            }
+            if !item.defer_wake_on.is_empty() {
+                let cond_detail = item
+                    .defer_wake_on
+                    .iter()
+                    .find_map(|c| {
+                        let ev = evaluate_condition_readonly(c, item, all_items, state, now_epoch);
+                        (!ev.satisfied).then_some(ev.detail)
+                    })
+                    .unwrap_or_else(|| item.defer_wake_on[0].clone());
+                let short_det = clip_chars(&cond_detail, 18);
+                return if !local_t.is_empty() {
+                    format!("暂缓至 {local_t} · {short_det}")
+                } else {
+                    format!("暂缓 · {short_det}")
+                };
+            }
+            if !local_t.is_empty() {
                 format!("暂缓至 {local_t}")
             } else if !item.defer_reason.is_empty() {
                 clip_chars(&item.defer_reason, 20)
@@ -249,7 +284,16 @@ fn focus_for_item_core(item: &WorkItem, all_items: &[WorkItem], state: &Path, no
     }
 }
 
-pub(super) fn next_action_for(item: &WorkItem, _all_items: &[WorkItem], state: &Path) -> String {
+pub(super) fn next_action_for(item: &WorkItem, all_items: &[WorkItem], state: &Path) -> String {
+    next_action_for_at(item, all_items, state, epoch() as i64)
+}
+
+pub(super) fn next_action_for_at(
+    item: &WorkItem,
+    all_items: &[WorkItem],
+    state: &Path,
+    now_epoch: i64,
+) -> String {
     if let Some(ow) = &item.owner {
         if item.state == "done" {
             return format!("work show {}", item.id);
@@ -331,7 +375,13 @@ pub(super) fn next_action_for(item: &WorkItem, _all_items: &[WorkItem], state: &
                 format!("work show {}", item.id)
             }
         }
-        "deferred" => format!("work show {}", item.id),
+        "deferred" => {
+            if detect_stale_defer(item, all_items, now_epoch).is_some() {
+                format!("work wake {}", item.id)
+            } else {
+                format!("work show {}", item.id)
+            }
+        }
         "done" => format!("work show {}", item.id),
         _ => format!("work show {}", item.id),
     }
@@ -652,6 +702,7 @@ pub(super) fn ephemeral_run_rows_with_info(
                 missing_class: false,
                 is_claimed: false,
                 is_owner_pending: false,
+                is_stale_defer: false,
             });
         }
     }
@@ -854,6 +905,7 @@ pub(crate) fn format_compact_table_row(
         missing_class: false,
         is_claimed: false,
         is_owner_pending: false,
+        is_stale_defer: false,
     };
     format_table_row_with_width(&row, term_w)
 }
@@ -1259,16 +1311,36 @@ pub(super) fn render_card_with_eta(
         } else {
             String::new()
         };
+        let kind_tag = if item.defer_kind == "yield" {
+            " · 让路暂缓"
+        } else if item.defer_time_only {
+            " · 纯时间"
+        } else {
+            ""
+        };
         lines.push(format!(
-            "暂缓：{}（至 {}）{}",
+            "暂缓：{}（至 {}）{kind_tag}{streak_tag}",
             item.defer_reason,
             if item.defer_until.is_empty() {
                 "已到期"
             } else {
                 item.defer_until.as_str()
-            },
-            streak_tag
+            }
         ));
+        if !item.defer_wake_on.is_empty() {
+            lines.push("提前唤醒条件：".to_string());
+            for c in &item.defer_wake_on {
+                let ev = evaluate_condition_readonly(c, item, all_items, state, now_epoch);
+                let mark = if ev.satisfied { "✓" } else { "⏳" };
+                lines.push(format!("  {mark} {}（{}）", ev.detail, ev.raw));
+            }
+        }
+        if let Some(sd) = detect_stale_defer(item, all_items, now_epoch) {
+            lines.push(format!("⚡ {}（可直接唤醒）", sd.label));
+        }
+        if item.state == "deferred" {
+            lines.push(format!("唤醒：delegate work wake {}", item.id));
+        }
     }
     if !item.run_defers.is_empty() {
         for (rid, rd) in &item.run_defers {
