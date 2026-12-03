@@ -1279,13 +1279,14 @@ pub fn detect_applied_outcome(run: &Path, meta: &Value) -> DetectAppliedOutcome 
     .is_ok();
     if ok {
         let mut updated = if run.join("meta.json").is_file() && !crate::archive::is_record(run) {
-            let mut m = json(run.join("meta.json"));
-            m["appliedAt"] = json!(at);
-            if !head.is_empty() {
-                m["appliedHead"] = json!(head);
-            }
-            let _ = write_json(run.join("meta.json"), &m);
-            m
+            let _ = update_run_meta(run, |m| {
+                m["appliedAt"] = json!(at);
+                if !head.is_empty() {
+                    m["appliedHead"] = json!(head);
+                }
+                true
+            });
+            json(run.join("meta.json"))
         } else {
             meta.clone()
         };
@@ -1341,16 +1342,17 @@ pub fn detect_applied_outcome(run: &Path, meta: &Value) -> DetectAppliedOutcome 
             });
             if write_json(pdir.join(".applied"), &pdoc).is_ok() {
                 let mut pupdated = if !crate::archive::is_record(&pdir) {
-                    let mut m = pmeta.clone();
-                    m["appliedAt"] = json!(at);
-                    if !head.is_empty() {
-                        m["appliedHead"] = json!(head);
-                    }
-                    if !tail_id.is_empty() {
-                        m["supersededBy"] = json!(&tail_id);
-                    }
-                    let _ = write_json(pdir.join("meta.json"), &m);
-                    m
+                    let _ = update_run_meta(&pdir, |m| {
+                        m["appliedAt"] = json!(at);
+                        if !head.is_empty() {
+                            m["appliedHead"] = json!(head);
+                        }
+                        if !tail_id.is_empty() {
+                            m["supersededBy"] = json!(&tail_id);
+                        }
+                        true
+                    });
+                    json(pdir.join("meta.json"))
                 } else {
                     pmeta.clone()
                 };
@@ -1540,14 +1542,15 @@ pub fn mark_applied(
         }
         write_json(rdir.join(".applied"), &applied_doc)?;
         let updated_meta = if rdir.join("meta.json").is_file() && !crate::archive::is_record(&rdir) {
-            let mut m = json(rdir.join("meta.json"));
-            m["appliedAt"] = json!(at);
-            m["appliedHead"] = json!(commit_sha);
-            if is_ancestor && !tail_id.is_empty() {
-                m["supersededBy"] = json!(&tail_id);
-            }
-            let _ = write_json(rdir.join("meta.json"), &m);
-            m
+            let _ = update_run_meta(&rdir, |m| {
+                m["appliedAt"] = json!(at);
+                m["appliedHead"] = json!(commit_sha);
+                if is_ancestor && !tail_id.is_empty() {
+                    m["supersededBy"] = json!(&tail_id);
+                }
+                true
+            });
+            json(rdir.join("meta.json"))
         } else {
             json(rdir.join("meta.json"))
         };
@@ -4311,12 +4314,13 @@ fn apply_checked(
                     .unwrap_or_default();
                 let state = json!({"at":at,"head":head,"tree":s(&meta["base"],"tree")});
                 write_json(run.join(".applied"), &state)?;
-                let mut updated = json(run.join("meta.json"));
-                updated["appliedAt"] = json!(at);
-                if !head.is_empty() {
-                    updated["appliedHead"] = json!(head);
-                }
-                let _ = write_json(run.join("meta.json"), &updated);
+                let _ = update_run_meta(run, |updated| {
+                    updated["appliedAt"] = json!(at);
+                    if !head.is_empty() {
+                        updated["appliedHead"] = json!(head);
+                    }
+                    true
+                });
                 crate::refs::pin_slot(run, &meta, "applied", s(&meta["base"], "tree"));
                 crate::index::upsert_run(run);
                 crate::premerge::spawn_worker_force(source);
@@ -5242,14 +5246,10 @@ pub fn commit_applied(
                     let _ = write_json(&applied_path, &state);
                 }
             }
-            let meta_path = run.join("meta.json");
-            if meta_path.is_file() {
-                let mut m = json(&meta_path);
-                if m.is_object() {
-                    m["appliedHead"] = json!(&head);
-                    let _ = write_json(&meta_path, &m);
-                }
-            }
+            let _ = update_run_meta(run, |m| {
+                m["appliedHead"] = json!(&head);
+                true
+            });
         }
     }
     Ok((head, subject, stage_paths.len()))
@@ -5999,12 +5999,14 @@ fn apply_inner(
         loop {
             write_json(chain.join(".applied"), &state)?;
             write_json(chain.join(".sync-base"), &state)?;
-            let mut chain_meta = json(chain.join("meta.json"));
-            chain_meta["appliedAt"] = json!(at);
-            if !head.is_empty() {
-                chain_meta["appliedHead"] = json!(head);
-            }
-            let _ = write_json(chain.join("meta.json"), &chain_meta);
+            let _ = update_run_meta(&chain, |chain_meta| {
+                chain_meta["appliedAt"] = json!(at);
+                if !head.is_empty() {
+                    chain_meta["appliedHead"] = json!(head);
+                }
+                true
+            });
+            let chain_meta = json(chain.join("meta.json"));
             crate::refs::pin_slots(
                 &chain,
                 &chain_meta,

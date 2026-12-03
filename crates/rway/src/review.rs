@@ -4748,11 +4748,10 @@ pub fn run_accept_and_review(
                             if let Some(ref pk) = pool_key {
                                 sw_record["pool"] = json!(pk);
                             }
-                            let mut owner_disk = json(run.join("meta.json"));
-                            if owner_disk.is_object() {
+                            let _ = update_run_meta(run, |owner_disk| {
                                 owner_disk["reviewAgyAccountSwitch"] = sw_record;
-                                let _ = write_json(run.join("meta.json"), &owner_disk);
-                            }
+                                true
+                            });
                             let mut ev_payload = json!({
                                 "role": "reviewer",
                                 "mode": "review",

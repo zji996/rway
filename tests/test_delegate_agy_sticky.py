@@ -587,17 +587,16 @@ class DelegateAgyStickyTests(unittest.TestCase):
         # Switch active account to beta.
         self.assertEqual(self.cli("agy", "account", "use", "beta").returncode, 0)
 
-        quota_path = Path(self.env["XDG_STATE_HOME"]) / "delegate/agy-quota.json"
-        quota_path.parent.mkdir(parents=True, exist_ok=True)
+        models_path = Path(self.env["XDG_STATE_HOME"]) / "delegate/agy-models.json"
+        models_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Case 1: alpha's cached catalog CONTAINS gemini-4-neon-high -> stays sticky on alpha.
-        quota_path.write_text(
+        models_path.write_text(
             json.dumps(
                 {
                     "schemaVersion": 1,
                     "accounts": {
                         "alpha": {
-                            "ok": True,
                             "availableModels": ["gemini-4-neon-high", "gemini-3-pro-high"],
                         }
                     },
@@ -615,13 +614,12 @@ class DelegateAgyStickyTests(unittest.TestCase):
 
         # Case 2: alpha's cached catalog LACKS gemini-4-neon-high -> auto fresh onto beta,
         # same worktree changes preserved, status + show include switch reason.
-        quota_path.write_text(
+        models_path.write_text(
             json.dumps(
                 {
                     "schemaVersion": 1,
                     "accounts": {
                         "alpha": {
-                            "ok": True,
                             "availableModels": ["gemini-3-pro-high", "claude-sonnet-4-6"],
                         }
                     },
@@ -757,8 +755,8 @@ class DelegateAgyStickyTests(unittest.TestCase):
         models_lines = [json.loads(l) for l in self.models_log.read_text(encoding="utf-8").splitlines() if l.strip()]
         self.assertGreater(len(models_lines), models_before)
         self.assertEqual(models_lines[-1]["email"], "alpha@example.test")
-        quota_path = Path(self.env["XDG_STATE_HOME"]) / "delegate/agy-quota.json"
-        qdoc = json.loads(quota_path.read_text(encoding="utf-8"))
+        models_path = Path(self.env["XDG_STATE_HOME"]) / "delegate/agy-models.json"
+        qdoc = json.loads(models_path.read_text(encoding="utf-8"))
         alpha_q = qdoc["accounts"]["alpha"]
         self.assertIn("gemini-4-hydrogen-high", alpha_q.get("availableModels", []))
         self.assertIn("gemini-3-8-flash-high", alpha_q.get("availableModels", []))
@@ -791,7 +789,7 @@ class DelegateAgyStickyTests(unittest.TestCase):
             "    )\n"
             "    sys.exit(1)\n"
         )
-        quota_path.unlink()
+        models_path.unlink()
         self.assertEqual(self.cli("agy", "account", "use", "alpha").returncode, 0)
         run_cap1, _ = self._start_and_wait(repo, "cap test", "--no-scout", "--thinking", "high")
         # Both accounts drop Neon on the server while cached catalogs are still fresh.
@@ -833,8 +831,8 @@ class DelegateAgyStickyTests(unittest.TestCase):
             "    sys.stderr.write('fatal: unexpected internal crash\\n')\n"
             "    sys.exit(1)\n"
         )
-        if quota_path.exists():
-            quota_path.unlink()
+        if models_path.exists():
+            models_path.unlink()
         self.assertEqual(self.cli("agy", "account", "use", "alpha").returncode, 0)
         run_other1, _ = self._start_and_wait(repo, "other err test", "--no-scout", "--thinking", "high")
         self.assertEqual(self.cli("agy", "account", "use", "beta").returncode, 0)

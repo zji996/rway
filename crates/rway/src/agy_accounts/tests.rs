@@ -5014,3 +5014,247 @@ fn pending_host_login_defer_apply_cancel_force_and_wrapper_guard() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn concurrent_three_file_split_preserves_quota_models_health_and_reads_legacy_quota_json() {
+    use std::sync::{Arc, Barrier};
+
+    let base = std::env::temp_dir().join(format!(
+        "delegate-agy-3file-concurrent-{}-{}",
+        std::process::id(),
+        now_ns()
+    ));
+    let root = base.join("accounts");
+    let state_root = base.join("state");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&state_root).unwrap();
+
+    // Seed two valid slots in accounts.json.
+    for (id, email) in [("alpha", "alpha@example.test"), ("beta", "beta@example.test")] {
+        let sdir = slot_dir(&root, id);
+        ensure_dir_mode(&sdir, 0o700).unwrap();
+        write_secret_0600(
+            &sdir.join("oauth_creds.json"),
+            json!({"access_token": format!("acc-{id}"), "refresh_token": format!("ref-{id}")})
+                .to_string()
+                .as_bytes(),
+            true,
+        )
+        .unwrap();
+        write_secret_0600(
+            &sdir.join("google_accounts.json"),
+            json!({"active": email, "old": []}).to_string().as_bytes(),
+            true,
+        )
+        .unwrap();
+    }
+    save_state(
+        &root,
+        &json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "active": "alpha",
+            "mode": "auto",
+            "accounts": {
+                "alpha": {"email": "alpha@example.test", "loginGen": 1},
+                "beta": {"email": "beta@example.test", "loginGen": 1},
+            }
+        }),
+    )
+    .unwrap();
+
+    let now_ep = 1_764_500_000i64;
+    let reset_iso = format_epoch(now_ep + 7200, false, "%Y-%m-%dT%H:%M:%SZ");
+
+    // 1. Backward compatibility: legacy single-file `agy-quota.json` containing quota + models + health.
+    save_quota_cache_in(
+        &state_root,
+        &json!({
+            "schemaVersion": 1,
+            "updatedAt": format_epoch(now_ep - 60, false, "%Y-%m-%dT%H:%M:%SZ"),
+            "updatedEpoch": now_ep - 60,
+            "accounts": {
+                "alpha": {
+                    "fetchedAt": format_epoch(now_ep - 60, false, "%Y-%m-%dT%H:%M:%SZ"),
+                    "fetchedEpoch": now_ep - 60,
+                    "ok": true,
+                    "entries": [{
+                        "pool": "Gemini Models",
+                        "window": "fiveHour",
+                        "windowLabel": "Five Hour Limit Remaining",
+                        "remainingPct": 0.0,
+                        "resetAt": reset_iso,
+                        "source": "passive_error",
+                        "fetchedEpoch": now_ep - 30
+                    }],
+                    "modelCatalog": [{"id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}],
+                    "availableModels": ["gemini-4-neon-high"],
+                    "modelCatalogUpdatedEpoch": now_ep - 60,
+                    "modelCatalogAgyVersion": "1.5.20"
+                },
+                "beta": {
+                    "fetchedAt": "",
+                    "fetchedEpoch": 0,
+                    "ok": false,
+                    "authFailedEpoch": now_ep - 20,
+                    "authFailedAt": format_epoch(now_ep - 20, false, "%Y-%m-%dT%H:%M:%SZ"),
+                    "lastError": "401 unauthorized",
+                    "entries": []
+                }
+            }
+        }),
+    )
+    .unwrap();
+
+    assert!(!models_cache_path_in(&state_root).exists());
+    assert!(!health_cache_path_in(&state_root).exists());
+    assert!(!account_known_missing_model_in(
+        &state_root,
+        "alpha",
+        "agy/gemini-4-neon",
+        "high",
+        now_ep
+    ));
+    assert!(account_known_missing_model_in(
+        &state_root,
+        "alpha",
+        "agy/claude-opus-4-6",
+        "high",
+        now_ep
+    ));
+    let legacy_auth = detect_auth_failures_in(&state_root);
+    assert_eq!(legacy_auth.len(), 1);
+    assert_eq!(legacy_auth[0].id, "beta");
+
+    // 2. Concurrent updates across all three single-writer files (quota / models / health).
+    let barrier = Arc::new(Barrier::new(3));
+    let root_q = root.clone();
+    let state_q = state_root.clone();
+    let b_q = Arc::clone(&barrier);
+    let reset_q = reset_iso.clone();
+    let t_quota = thread::spawn(move || {
+        b_q.wait();
+        for i in 0..8 {
+            let ep = now_ep + i;
+            refresh_quotas_singleflight_in(
+                &root_q,
+                &state_q,
+                &QuotaRefreshOptions {
+                    force: true,
+                    min_interval_secs: 0,
+                    failure_backoff_secs: 0,
+                    lock_wait_timeout: Duration::from_secs(5),
+                    slot_filter: Some(vec!["alpha".to_string()]),
+                    check_token_expiry_lead: false,
+                },
+                || ep,
+                |id, email| SlotQuotaFetch {
+                    id: id.to_string(),
+                    ok: true,
+                    identity_mismatch: false,
+                    expected_email: email.to_string(),
+                    observed_email: String::new(),
+                    error: None,
+                    parsed: ParsedAgyUsage {
+                        entries: vec![QuotaPoolEntry {
+                            pool: "Gemini Models".into(),
+                            window: "fiveHour".into(),
+                            window_label: "Five Hour Limit Remaining".into(),
+                            remaining_pct: 88.0,
+                            reset_at: reset_q.clone(),
+                        }],
+                        unknown_lines: Vec::new(),
+                    },
+                    refreshed_creds: 0,
+                },
+            )
+            .unwrap();
+        }
+    });
+
+    let state_m = state_root.clone();
+    let b_m = Arc::clone(&barrier);
+    let t_models = thread::spawn(move || {
+        b_m.wait();
+        for i in 0..8 {
+            record_account_model_catalog_in(
+                &state_m,
+                "alpha",
+                &[
+                    AgyModelEntry {
+                        id: "gemini-4-neon-high".into(),
+                        name: "Gemini 4 Neon (High)".into(),
+                    },
+                    AgyModelEntry {
+                        id: "gemini-4-hydrogen-high".into(),
+                        name: "Gemini 4 Hydrogen (High)".into(),
+                    },
+                ],
+                Some("1.5.21"),
+                now_ep + 100 + i,
+            )
+            .unwrap();
+        }
+    });
+
+    let state_h = state_root.clone();
+    let b_h = Arc::clone(&barrier);
+    let t_health = thread::spawn(move || {
+        b_h.wait();
+        for i in 0..8 {
+            mark_slot_quota_exhausted_passive_in(
+                &state_h,
+                "beta",
+                "agy/claude-opus-4-6",
+                now_ep + 200 + i,
+            )
+            .unwrap();
+            mark_slot_auth_failed_in(&state_h, "beta", now_ep + 200 + i, "401 invalid_grant")
+                .unwrap();
+        }
+    });
+
+    t_quota.join().unwrap();
+    t_models.join().unwrap();
+    t_health.join().unwrap();
+
+    // All three files exist independently with strict single-writer separation.
+    assert!(quota_cache_path_in(&state_root).is_file());
+    assert!(models_cache_path_in(&state_root).is_file());
+    assert!(health_cache_path_in(&state_root).is_file());
+
+    let raw_quota = load_raw_quota_cache_in(&state_root);
+    assert!(
+        raw_quota["accounts"]["alpha"].get("modelCatalog").is_none(),
+        "agy-quota.json must stay quota-only: {raw_quota}"
+    );
+    assert!(
+        raw_quota["accounts"]["beta"].get("authFailedEpoch").is_none(),
+        "agy-quota.json must not hold health markers: {raw_quota}"
+    );
+
+    let merged = load_quota_cache_in(&state_root);
+    assert_eq!(
+        merged["accounts"]["alpha"]["entries"][0]["remainingPct"].as_f64(),
+        Some(88.0)
+    );
+    assert_eq!(
+        merged["accounts"]["alpha"]["modelCatalogAgyVersion"].as_str(),
+        Some("1.5.21")
+    );
+    assert!(
+        !account_known_missing_model_in(&state_root, "alpha", "agy/gemini-4-hydrogen", "high", now_ep + 300)
+    );
+    assert_eq!(
+        merged["accounts"]["beta"]["authFailedEpoch"].as_i64(),
+        Some(now_ep + 207)
+    );
+    let beta_claude_passive = merged["accounts"]["beta"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| s(e, "source") == "passive_error" && s(e, "window") == "fiveHour")
+        .expect("beta passive exhaustion preserved");
+    assert_eq!(beta_claude_passive["remainingPct"].as_f64(), Some(0.0));
+
+    let _ = fs::remove_dir_all(&base);
+}

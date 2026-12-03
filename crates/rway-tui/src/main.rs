@@ -307,6 +307,8 @@ const STATE_WATCH_EXACT_NAMES: &[&str] = &[
     "work.jsonl",
     "dag-queue.json",
     "agy-quota.json",
+    "agy-models.json",
+    "agy-health.json",
     "quota-rate-shift.json",
     "quota-rate-ack.json",
 ];
@@ -456,6 +458,8 @@ const SNAPSHOT_SIG_FILES: &[&str] = &[
     "work.jsonl",
     "dag-queue.json",
     "agy-quota.json",
+    "agy-models.json",
+    "agy-health.json",
     "agy-usage.jsonl",
     "quota-rate-shift.json",
     "quota-rate-ack.json",

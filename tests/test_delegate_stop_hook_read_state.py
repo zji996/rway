@@ -109,9 +109,28 @@ class DelegateStopHookReadStateTests(unittest.TestCase):
         proc.wait(timeout=5)
         return proc.pid
 
+    def read_sessions_json(self) -> dict:
+        out = {}
+        legacy = self.state_dir() / "sessions.json"
+        if legacy.is_file():
+            doc = json.loads(legacy.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                out.update(doc)
+        shards = self.state_dir() / "sessions"
+        if shards.is_dir():
+            for p in sorted(shards.glob("*.json")):
+                rec = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(rec, dict) and rec.get("id"):
+                    out[rec["id"]] = rec
+        return out
+
     def write_sessions_json(self, doc: dict) -> None:
         sdir = self.state_dir()
         sdir.mkdir(parents=True, exist_ok=True)
+        shards = sdir / "sessions"
+        if shards.is_dir():
+            for p in shards.glob("*.json"):
+                p.unlink(missing_ok=True)
         (sdir / "sessions.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 
     def backdate_events_and_runs(self, hours: float, run_dirs: list[Path] | None = None) -> None:
@@ -549,7 +568,7 @@ class DelegateStopHookReadStateTests(unittest.TestCase):
         # W002 (owned by dead gone_sid, stale 10h), W003 (no caller recorded, stale 9h).
         # Preserve chat_sid & third_sid in sessions.json (they ran `delegate events` above).
         self.spawn_alive_caller(owner_sid)
-        existing_sessions = json.loads((self.state_dir() / "sessions.json").read_text(encoding="utf-8"))
+        existing_sessions = self.read_sessions_json()
         existing_sessions[gone_sid] = {"pid": self.get_dead_pid(), "lastSeenAt": iso_ago(10)}
         self.write_sessions_json(existing_sessions)
         (self.state_dir() / "work.jsonl").write_text(

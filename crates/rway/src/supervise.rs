@@ -1254,11 +1254,7 @@ fn escalate(
         meta["agentVersion"] = json!(version);
     }
     sync_agy_account_fields(run, meta);
-    if let Some(obj) = meta.as_object_mut() {
-        obj.remove("agyAccount");
-        obj.remove("agyAccountSwitch");
-    }
-    write_meta_preserving_caller(run, meta)?;
+    write_meta_preserving_caller_clearing(run, meta, &["agyAccount", "agyAccountSwitch"])?;
     Ok(true)
 }
 
@@ -1481,12 +1477,11 @@ pub(crate) fn try_agy_exhaustion_handoff(
 
     meta["agyHandoff"] = handoff_record.clone();
     meta["agyAccountSwitch"] = sw_record.clone();
-    let mut disk = json(run.join("meta.json"));
-    if disk.is_object() {
+    let _ = update_run_meta(run, |disk| {
         disk["agyHandoff"] = handoff_record;
         disk["agyAccountSwitch"] = sw_record;
-        let _ = write_json(run.join("meta.json"), &disk);
-    }
+        true
+    });
 
     let run_id = crate::events::run_id_for(run, meta);
     let repo = crate::events::repo_for_meta(meta);
@@ -1659,12 +1654,11 @@ pub(crate) fn try_agy_model_missing_fresh_retry(
 
     meta["agyModelFallback"] = fallback_record.clone();
     meta["agyAccountSwitch"] = sw_record.clone();
-    let mut disk = json(run.join("meta.json"));
-    if disk.is_object() {
+    let _ = update_run_meta(run, |disk| {
         disk["agyModelFallback"] = fallback_record.clone();
         disk["agyAccountSwitch"] = sw_record;
-        let _ = write_json(run.join("meta.json"), &disk);
-    }
+        true
+    });
 
     let run_id = crate::events::run_id_for(run, meta);
     let repo = crate::events::repo_for_meta(meta);
@@ -1839,12 +1833,11 @@ pub(crate) fn try_agy_404_auto_retry(
 
     meta["agy404AutoRecovered"] = json!(true);
     meta["agy404AutoRecovery"] = recovery_record.clone();
-    let mut disk = json(run.join("meta.json"));
-    if disk.is_object() {
+    let _ = update_run_meta(run, |disk| {
         disk["agy404AutoRecovered"] = json!(true);
         disk["agy404AutoRecovery"] = recovery_record.clone();
-        let _ = write_json(run.join("meta.json"), &disk);
-    }
+        true
+    });
 
     let run_id = crate::events::run_id_for(run, meta);
     let repo = crate::events::repo_for_meta(meta);
@@ -2311,35 +2304,35 @@ pub(crate) fn mark_scout_consumed_by(
     }
     let meta_path = scout_dir.join("meta.json");
     if meta_path.is_file() && !crate::archive::is_record(scout_dir) {
-        let mut smeta = json(&meta_path);
-        if smeta.is_object() {
-            let now = iso();
-            let mut changed = false;
-            if s(&smeta, "repliedAt").trim().is_empty() {
-                smeta["repliedAt"] = json!(&now);
-                changed = true;
-            }
-            if s(&smeta, "resultReadAt").trim().is_empty() {
-                smeta["resultReadAt"] = json!(&now);
-                changed = true;
-            }
-            if adopted {
-                let wid = writer_id.unwrap_or("").trim();
-                if !wid.is_empty() && s(&smeta, "scoutAdoptedBy").trim() != wid {
-                    smeta["scoutAdoptedBy"] = json!(wid);
-                    changed = true;
-                } else if wid.is_empty() && s(&smeta, "scoutAdoptedBy").trim().is_empty() {
-                    smeta["scoutAdoptedBy"] = json!("writer");
+        let now = iso();
+        let meta_ok = json(&meta_path).is_object();
+        if meta_ok {
+            let _ = update_run_meta(scout_dir, |smeta| {
+                let mut changed = false;
+                if s(smeta, "repliedAt").trim().is_empty() {
+                    smeta["repliedAt"] = json!(&now);
                     changed = true;
                 }
-                if s(&smeta, "scoutAdoptedAt").trim().is_empty() {
-                    smeta["scoutAdoptedAt"] = json!(&now);
+                if s(smeta, "resultReadAt").trim().is_empty() {
+                    smeta["resultReadAt"] = json!(&now);
                     changed = true;
                 }
-            }
-            if changed {
-                let _ = write_json(&meta_path, &smeta);
-            }
+                if adopted {
+                    let wid = writer_id.unwrap_or("").trim();
+                    if !wid.is_empty() && s(smeta, "scoutAdoptedBy").trim() != wid {
+                        smeta["scoutAdoptedBy"] = json!(wid);
+                        changed = true;
+                    } else if wid.is_empty() && s(smeta, "scoutAdoptedBy").trim().is_empty() {
+                        smeta["scoutAdoptedBy"] = json!("writer");
+                        changed = true;
+                    }
+                    if s(smeta, "scoutAdoptedAt").trim().is_empty() {
+                        smeta["scoutAdoptedAt"] = json!(&now);
+                        changed = true;
+                    }
+                }
+                changed
+            });
             if adopted {
                 let sum_path = scout_dir.join("summary.json");
                 if sum_path.is_file() {

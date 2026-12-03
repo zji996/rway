@@ -2,22 +2,125 @@ use super::*;
 
 pub(super) const MODEL_CATALOG_TTL_SECS: i64 = 8 * 3600;
 const MODEL_CATALOG_FAILURE_BACKOFF_SECS: i64 = 5 * 60;
+const MODELS_CACHE_SCHEMA_VERSION: u64 = 1;
+
+pub(super) const MODEL_CATALOG_KEYS: &[&str] = &[
+    "modelCatalog",
+    "availableModels",
+    "unsupportedModels",
+    "modelCatalogUpdatedAt",
+    "modelCatalogUpdatedEpoch",
+    "modelCatalogAgyVersion",
+    "modelCatalogLastAttemptEpoch",
+    "modelCatalogLastAttemptAgyVersion",
+    "modelCatalogLastError",
+    "modelCatalogInvalidatedEpoch",
+];
+
+pub fn models_cache_path_in(state_root: &Path) -> PathBuf {
+    state_root.join("agy-models.json")
+}
+
+pub(super) fn models_lock_path_in(state_root: &Path) -> PathBuf {
+    state_root.join("agy-models.lock")
+}
+
+fn empty_models_cache() -> Value {
+    json!({
+        "schemaVersion": MODELS_CACHE_SCHEMA_VERSION,
+        "updatedAt": "",
+        "updatedEpoch": 0,
+        "accounts": {}
+    })
+}
+
+pub(super) fn extract_legacy_models_from_quota(quota_doc: &Value) -> Value {
+    let mut out = empty_models_cache();
+    let Some(accts) = quota_doc["accounts"].as_object() else {
+        return out;
+    };
+    let mut dst_accts = Map::new();
+    for (id, acct) in accts {
+        let mut m = Map::new();
+        for key in MODEL_CATALOG_KEYS {
+            if let Some(v) = acct.get(*key).filter(|v| !v.is_null()) {
+                m.insert((*key).to_string(), v.clone());
+            }
+        }
+        if !m.is_empty() {
+            dst_accts.insert(id.clone(), Value::Object(m));
+        }
+    }
+    if !dst_accts.is_empty() {
+        out["updatedAt"] = quota_doc["updatedAt"].clone();
+        out["updatedEpoch"] = quota_doc["updatedEpoch"].clone();
+        out["accounts"] = Value::Object(dst_accts);
+    }
+    out
+}
+
+/// Read `<state>/agy-models.json` without legacy fallback (returns `None` if absent/invalid).
+pub(super) fn load_models_cache_raw_in(state_root: &Path) -> Option<Value> {
+    let path = models_cache_path_in(state_root);
+    if !path.is_file() {
+        return None;
+    }
+    let v = json(&path);
+    if v.is_object() && v["accounts"].is_object() {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// Lock-free read of `<state>/agy-models.json` with backward-compatible fallback to legacy
+/// model catalog fields stored in `<state>/agy-quota.json` when `agy-models.json` does not exist.
+pub fn load_models_cache_in(state_root: &Path) -> Value {
+    if let Some(v) = load_models_cache_raw_in(state_root) {
+        return v;
+    }
+    let legacy = load_raw_quota_cache_in(state_root);
+    extract_legacy_models_from_quota(&legacy)
+}
+
+pub(super) fn save_models_cache_in(state_root: &Path, doc: &Value) -> Res<()> {
+    let path = models_cache_path_in(state_root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    write_json(&path, doc)
+}
+
+/// One-time migration from legacy `agy-quota.json` model catalog fields to `<state>/agy-models.json`
+/// before `quota.rs` rewrites `agy-quota.json` as quota-only.
+pub(super) fn migrate_legacy_models_if_needed(state_root: &Path) -> Res<()> {
+    if models_cache_path_in(state_root).is_file() {
+        return Ok(());
+    }
+    let legacy = extract_legacy_models_from_quota(&load_raw_quota_cache_in(state_root));
+    if legacy["accounts"].as_object().is_none_or(Map::is_empty) {
+        return Ok(());
+    }
+    let _lock = crate::locks::acquire(
+        crate::locks::LockKind::AgyModels,
+        &models_lock_path_in(state_root),
+        true,
+    )
+    .map_err(|e| format!("lock {}: {e}", models_lock_path_in(state_root).display()))?;
+    if models_cache_path_in(state_root).is_file() {
+        return Ok(());
+    }
+    let legacy = extract_legacy_models_from_quota(&load_raw_quota_cache_in(state_root));
+    if legacy["accounts"].as_object().is_none_or(Map::is_empty) {
+        return Ok(());
+    }
+    save_models_cache_in(state_root, &legacy)
+}
 
 pub(super) fn copy_preserved_model_catalog(prev_acct: &Value, acct_doc: &mut Value) {
-    for key in [
-        "modelCatalog",
-        "availableModels",
-        "unsupportedModels",
-        "modelCatalogUpdatedAt",
-        "modelCatalogUpdatedEpoch",
-        "modelCatalogAgyVersion",
-        "modelCatalogLastAttemptEpoch",
-        "modelCatalogLastAttemptAgyVersion",
-        "modelCatalogLastError",
-        "modelCatalogInvalidatedEpoch",
-    ] {
-        if let Some(v) = prev_acct.get(key).filter(|v| !v.is_null()) {
-            acct_doc[key] = v.clone();
+    for key in MODEL_CATALOG_KEYS {
+        if let Some(v) = prev_acct.get(*key).filter(|v| !v.is_null()) {
+            acct_doc[*key] = v.clone();
         }
     }
 }
@@ -247,42 +350,21 @@ pub(super) fn fetch_models_for_slot(
     }
 }
 
-pub(super) struct ModelCatalogRefreshLockGuard {
-    pub(super) file: File,
-}
-
-impl Drop for ModelCatalogRefreshLockGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
 fn acquire_model_catalog_refresh_lock(
     state_root: &Path,
     timeout: Duration,
-) -> Option<ModelCatalogRefreshLockGuard> {
-    let _ = fs::create_dir_all(state_root);
+) -> Res<Option<crate::locks::LockGuard>> {
     let path = state_root.join("agy-model-catalog-refresh.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .ok()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            return Some(ModelCatalogRefreshLockGuard { file });
-        }
-        if timeout.is_zero() || Instant::now() >= deadline {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(50));
+    match crate::locks::try_acquire_for(
+        crate::locks::LockKind::AgyModelsRefresh,
+        &path,
+        true,
+        timeout,
+        Duration::from_millis(50),
+    ) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(format!("lock {}: {e}", path.display())),
     }
 }
 
@@ -441,7 +523,7 @@ fn slot_needs_model_catalog_refresh(
     }
 }
 
-fn ensure_acct_cache_entry<'a>(cache: &'a mut Value, account_id: &str) -> &'a mut Value {
+fn ensure_acct_models_entry<'a>(cache: &'a mut Value, account_id: &str) -> &'a mut Value {
     if !cache["accounts"].is_object() {
         cache["accounts"] = json!({});
     }
@@ -449,17 +531,7 @@ fn ensure_acct_cache_entry<'a>(cache: &'a mut Value, account_id: &str) -> &'a mu
         .as_object_mut()
         .unwrap()
         .entry(account_id.to_string())
-        .or_insert_with(|| {
-            json!({
-                "fetchedAt": "",
-                "fetchedEpoch": 0,
-                "ok": true,
-                "entries": [],
-                "unknownLines": [],
-                "refreshedCreds": 0,
-                "history": [],
-            })
-        })
+        .or_insert_with(|| json!({}))
 }
 
 pub(super) fn apply_model_catalog_success_to_acct(
@@ -581,23 +653,23 @@ where
         return Ok(load_quota_cache_in(state_root));
     }
 
-    let pre_cache = load_quota_cache_in(state_root);
+    let pre_cache = load_models_cache_in(state_root);
     let pre_now = now_fn();
     if !opts.force
         && !all_targets.iter().any(|(id, _)| {
             slot_needs_model_catalog_refresh(root, &pre_cache, id, agy_version, pre_now, opts)
         })
     {
-        return Ok(pre_cache);
+        return Ok(load_quota_cache_in(state_root));
     }
 
     let Some(_refresh_guard) =
-        acquire_model_catalog_refresh_lock(state_root, opts.lock_wait_timeout)
+        acquire_model_catalog_refresh_lock(state_root, opts.lock_wait_timeout)?
     else {
         return Ok(load_quota_cache_in(state_root));
     };
 
-    let mid_cache = load_quota_cache_in(state_root);
+    let mid_cache = load_models_cache_in(state_root);
     let mid_now = now_fn();
     let targets: Vec<(String, String)> = all_targets
         .into_iter()
@@ -606,7 +678,7 @@ where
         })
         .collect();
     if targets.is_empty() {
-        return Ok(mid_cache);
+        return Ok(load_quota_cache_in(state_root));
     }
 
     let mut results: Vec<SlotModelsFetch> = Vec::with_capacity(targets.len());
@@ -628,11 +700,16 @@ where
     });
 
     let now_ep = now_fn();
-    let _lock = crate::locks::acquire_state(state_root).ok();
-    let mut cache = load_quota_cache_in(state_root);
-    cache["schemaVersion"] = json!(QUOTA_CACHE_SCHEMA_VERSION);
+    let now_iso = format_epoch(now_ep, false, "%Y-%m-%dT%H:%M:%SZ");
+    let models_lock_path = models_lock_path_in(state_root);
+    let _lock = crate::locks::acquire(crate::locks::LockKind::AgyModels, &models_lock_path, true)
+        .map_err(|e| format!("lock {}: {e}", models_lock_path.display()))?;
+    let mut cache = load_models_cache_in(state_root);
+    cache["schemaVersion"] = json!(MODELS_CACHE_SCHEMA_VERSION);
+    cache["updatedAt"] = json!(now_iso);
+    cache["updatedEpoch"] = json!(now_ep);
     for res in results {
-        let acct = ensure_acct_cache_entry(&mut cache, &res.id);
+        let acct = ensure_acct_models_entry(&mut cache, &res.id);
         if res.ok && !res.identity_mismatch && !res.models.is_empty() {
             apply_model_catalog_success_to_acct(
                 acct,
@@ -655,8 +732,9 @@ where
             );
         }
     }
-    save_quota_cache_in(state_root, &cache)?;
-    Ok(cache)
+    save_models_cache_in(state_root, &cache)?;
+    drop(_lock);
+    Ok(load_quota_cache_in(state_root))
 }
 
 pub fn refresh_model_catalogs_singleflight(
@@ -674,7 +752,7 @@ pub fn refresh_model_catalogs_singleflight(
         None => crate::agy::cached_version(),
     };
     if !opts.force {
-        let pre_cache = load_quota_cache_in(&state_root);
+        let pre_cache = load_models_cache_in(&state_root);
         let state = load_state(&root);
         let now_ep = epoch() as i64;
         let any_needed = state["accounts"]
@@ -697,7 +775,7 @@ pub fn refresh_model_catalogs_singleflight(
                 )
             });
         if !any_needed {
-            return Ok(pre_cache);
+            return Ok(load_quota_cache_in(&state_root));
         }
     }
     let agy_bin = match explicit_bin {
@@ -838,11 +916,17 @@ where
     }
     let now_ep = now_fn();
     {
-        let _lock = crate::locks::acquire_state(state_root).ok();
-        let mut cache = load_quota_cache_in(state_root);
-        let acct = ensure_acct_cache_entry(&mut cache, account_id);
+        let models_lock_path = models_lock_path_in(state_root);
+        let _lock =
+            crate::locks::acquire(crate::locks::LockKind::AgyModels, &models_lock_path, true)
+                .map_err(|e| format!("lock {}: {e}", models_lock_path.display()))?;
+        let mut cache = load_models_cache_in(state_root);
+        cache["schemaVersion"] = json!(MODELS_CACHE_SCHEMA_VERSION);
+        cache["updatedAt"] = json!(format_epoch(now_ep, false, "%Y-%m-%dT%H:%M:%SZ"));
+        cache["updatedEpoch"] = json!(now_ep);
+        let acct = ensure_acct_models_entry(&mut cache, account_id);
         acct["modelCatalogInvalidatedEpoch"] = json!(now_ep);
-        let _ = save_quota_cache_in(state_root, &cache);
+        save_models_cache_in(state_root, &cache)?;
     }
     let opts = ModelCatalogRefreshOptions::forced(
         Some(vec![account_id.to_string()]),
@@ -876,9 +960,18 @@ pub fn invalidate_and_refresh_slot_model_catalog(
         }
         Err(err) => {
             let now_ep = epoch() as i64;
-            let _lock = crate::locks::acquire_state(&state_root).ok();
-            let mut cache = load_quota_cache_in(&state_root);
-            let acct = ensure_acct_cache_entry(&mut cache, account_id);
+            let models_lock_path = models_lock_path_in(&state_root);
+            let _lock = crate::locks::acquire(
+                crate::locks::LockKind::AgyModels,
+                &models_lock_path,
+                true,
+            )
+            .map_err(|e| format!("lock {}: {e}", models_lock_path.display()))?;
+            let mut cache = load_models_cache_in(&state_root);
+            cache["schemaVersion"] = json!(MODELS_CACHE_SCHEMA_VERSION);
+            cache["updatedAt"] = json!(format_epoch(now_ep, false, "%Y-%m-%dT%H:%M:%SZ"));
+            cache["updatedEpoch"] = json!(now_ep);
+            let acct = ensure_acct_models_entry(&mut cache, account_id);
             acct["modelCatalogInvalidatedEpoch"] = json!(now_ep);
             apply_model_catalog_failure_to_acct(
                 acct,
@@ -887,8 +980,9 @@ pub fn invalidate_and_refresh_slot_model_catalog(
                 (!missing_model.trim().is_empty()).then_some(missing_model.trim()),
                 now_ep,
             );
-            let _ = save_quota_cache_in(&state_root, &cache);
-            Ok(cache)
+            save_models_cache_in(&state_root, &cache)?;
+            drop(_lock);
+            Ok(load_quota_cache_in(&state_root))
         }
     }
 }
@@ -1140,7 +1234,7 @@ pub fn account_known_missing_model_in(
     if account_id.is_empty() {
         return false;
     }
-    let cache = load_quota_cache_in(state_root);
+    let cache = load_models_cache_in(state_root);
     acct_known_missing_model(&cache["accounts"][account_id], model, thinking, now_ep)
 }
 
@@ -1148,8 +1242,8 @@ pub fn account_known_missing_model(account_id: &str, model: &str, thinking: &str
     account_known_missing_model_in(&state_dir(), account_id, model, thinking, epoch() as i64)
 }
 
-/// Persist an account's `agy models` catalog (id + display name) into `<state>/agy-quota.json`
-/// while preserving all existing quota entries, history, and timestamps.
+/// Persist an account's `agy models` catalog (id + display name) into `<state>/agy-models.json`
+/// under `LockKind::AgyModels` without touching `agy-quota.json`.
 /// When `models` is empty, treats the catalog as unknown and skips persisting.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn record_account_model_catalog_in(
@@ -1171,11 +1265,16 @@ pub fn record_account_model_catalog_in(
     if valid_models.is_empty() {
         return Ok(());
     }
-    let _lock = crate::locks::acquire_state(state_root).ok();
-    let mut cache = load_quota_cache_in(state_root);
-    let acct = ensure_acct_cache_entry(&mut cache, account_id);
+    let models_lock_path = models_lock_path_in(state_root);
+    let _lock = crate::locks::acquire(crate::locks::LockKind::AgyModels, &models_lock_path, true)
+        .map_err(|e| format!("lock {}: {e}", models_lock_path.display()))?;
+    let mut cache = load_models_cache_in(state_root);
+    cache["schemaVersion"] = json!(MODELS_CACHE_SCHEMA_VERSION);
+    cache["updatedAt"] = json!(format_epoch(now_ep, false, "%Y-%m-%dT%H:%M:%SZ"));
+    cache["updatedEpoch"] = json!(now_ep);
+    let acct = ensure_acct_models_entry(&mut cache, account_id);
     apply_model_catalog_success_to_acct(acct, &valid_models, agy_version, None, now_ep);
-    save_quota_cache_in(state_root, &cache)
+    save_models_cache_in(state_root, &cache)
 }
 
 fn strip_effort_display_suffix(label: &str) -> String {

@@ -2318,50 +2318,42 @@ pub fn run_agent_cancellable(
             None
         };
         if let Some(ref acct) = prep.account_id {
-            if meta_path.is_file() || is_extra_reviewer {
-                let mut disk = if meta_path.is_file() {
-                    json(&meta_path)
-                } else {
-                    json!({})
-                };
-                if disk.is_object() {
-                    let mut dirty = false;
-                    if s(&disk, pin_key) != acct.as_str() {
-                        disk[pin_key] = json!(acct);
+            let meta_run_dir = meta_path.parent().unwrap_or(run);
+            let _ = update_or_create_run_meta(meta_run_dir, is_extra_reviewer, |disk| {
+                let mut dirty = false;
+                if s(disk, pin_key) != acct.as_str() {
+                    disk[pin_key] = json!(acct);
+                    dirty = true;
+                }
+                if !preserve_switch {
+                    if let Some(ref sw) = effective_switched {
+                        let mut sw_obj = json!({
+                            "kind": sw.kind,
+                            "from": sw.from,
+                            "to": sw.to,
+                            "reason": sw.reason,
+                            "at": iso(),
+                        });
+                        if let Some(ref model) = sw.model {
+                            sw_obj["model"] = json!(model);
+                        }
+                        if let Some(ref pool) = sw.pool {
+                            sw_obj["pool"] = json!(pool);
+                        }
+                        disk[switch_key] = sw_obj;
                         dirty = true;
-                    }
-                    if !preserve_switch {
-                        if let Some(ref sw) = effective_switched {
-                            let mut sw_obj = json!({
-                                "kind": sw.kind,
-                                "from": sw.from,
-                                "to": sw.to,
-                                "reason": sw.reason,
-                                "at": iso(),
-                            });
-                            if let Some(ref model) = sw.model {
-                                sw_obj["model"] = json!(model);
-                            }
-                            if let Some(ref pool) = sw.pool {
-                                sw_obj["pool"] = json!(pool);
-                            }
-                            disk[switch_key] = sw_obj;
+                    } else if (fresh_agy || meta["stickyModelMissing"].is_object())
+                        && !b(meta, "isAgy404Retry")
+                        && disk.get(switch_key).is_some()
+                    {
+                        if let Some(obj) = disk.as_object_mut() {
+                            obj.remove(switch_key);
                             dirty = true;
-                        } else if (fresh_agy || meta["stickyModelMissing"].is_object())
-                            && !b(meta, "isAgy404Retry")
-                            && disk.get(switch_key).is_some()
-                        {
-                            if let Some(obj) = disk.as_object_mut() {
-                                obj.remove(switch_key);
-                                dirty = true;
-                            }
                         }
                     }
-                    if dirty {
-                        let _ = write_json(&meta_path, &disk);
-                    }
                 }
-            }
+                dirty
+            });
         }
         if !is_handoff {
             if let Some(ref sw) = effective_switched {

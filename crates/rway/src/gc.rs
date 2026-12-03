@@ -360,7 +360,10 @@ pub fn worker_command(_args: &[String]) -> Res<i32> {
     // P2-1: Cold-start / version-mismatch / corrupt index rebuild in the background worker.
     if crate::index::needs_rebuild(&state) {
         crate::index::rebuild_all();
+    } else {
+        crate::index::prune_stale_in(&state);
     }
+    let _ = crate::common::prune_expired_session_shards_in(&state, epoch() as i64);
     // Keep `<state>/eta-model.json` fresh in the background so read-only `snapshot --json`
     // never has to full-scan `events.jsonl`.
     let _ = crate::speed::load_or_refresh_eta_model_in(&state, epoch() as i64, true);

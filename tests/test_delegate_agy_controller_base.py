@@ -527,14 +527,15 @@ class DelegateAgyControllerBaseTests(unittest.TestCase):
         )
         self.until(lambda: (Path(r1["dir"]) / "exit_code").exists(), "agy-job finished")
 
-        # Delegate itself recorded `lastSeenAt`, `tty`, and `cwd` in `<state>/sessions.json` with no CLAUDE_PID / .claude/ dependency.
-        sessions_path = self.state_dir() / "sessions.json"
-        self.assertTrue(sessions_path.is_file(), "sessions.json should be populated by touch_caller_session")
-        sessions = json.loads(sessions_path.read_text(encoding="utf-8"))
-        self.assertIn("agy-owner-ts", sessions)
-        self.assertTrue(sessions["agy-owner-ts"].get("lastSeenAt"))
-        self.assertEqual(sessions["agy-owner-ts"].get("tty"), "tmux:%42")
-        self.assertEqual(sessions["agy-owner-ts"].get("cwd"), str(repo.resolve()))
+        # Delegate itself recorded `lastSeenAt`, `tty`, and `cwd` in `<state>/sessions/<hash>.json` with no CLAUDE_PID / .claude/ dependency.
+        import hashlib
+        owner_shard = self.state_dir() / "sessions" / f"{hashlib.sha1(b'agy-owner-ts').hexdigest()}.json"
+        self.assertTrue(owner_shard.is_file(), "session shard should be populated by touch_caller_session")
+        owner_rec = json.loads(owner_shard.read_text(encoding="utf-8"))
+        self.assertEqual(owner_rec.get("id"), "agy-owner-ts")
+        self.assertTrue(owner_rec.get("lastSeenAt"))
+        self.assertEqual(owner_rec.get("tty"), "tmux:%42")
+        self.assertEqual(owner_rec.get("cwd"), str(repo.resolve()))
 
         def run_stop(env: dict[str, str]):
             hook_env = {
@@ -559,8 +560,10 @@ class DelegateAgyControllerBaseTests(unittest.TestCase):
         # While agy-owner-ts's delegate timestamp is fresh (<6h), agy-bystander-ts is NOT blocked.
         self.assertIsNone(run_stop(agy2_env))
 
-        # Backdate agy-owner-ts's sessions.json lastSeenAt (no pid needed) and run timestamps past 6h -> takeover fires!
+        # Backdate agy-owner-ts's session lastSeenAt (no pid needed) and run timestamps past 6h -> takeover fires!
         old_iso = iso_ago(7.0)
+        owner_shard.unlink(missing_ok=True)
+        sessions_path = self.state_dir() / "sessions.json"
         sessions_path.write_text(json.dumps({"agy-owner-ts": {"lastSeenAt": old_iso}}, indent=2) + "\n", encoding="utf-8")
         ev_file = self.state_dir() / "events.jsonl"
         rows = []

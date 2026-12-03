@@ -187,6 +187,9 @@ class DelegateAgyModelCatalogTests(unittest.TestCase):
     def _quota_path(self) -> Path:
         return Path(self.env["XDG_STATE_HOME"]) / "delegate/agy-quota.json"
 
+    def _models_path(self) -> Path:
+        return Path(self.env["XDG_STATE_HOME"]) / "delegate/agy-models.json"
+
     def _wait_done(self, run_id: str) -> dict:
         self.until(
             lambda: json.loads(self.cli("status", "--json", run_id).stdout).get("state")
@@ -388,7 +391,7 @@ class DelegateAgyModelCatalogTests(unittest.TestCase):
 
         # Wait for the detached background `_agy-models-refresh` to finish updating alpha.
         doc_after = self.wait_json(
-            qpath,
+            self._models_path(),
             lambda doc: "gemini-4-neon-high" in doc["accounts"]["alpha"].get("availableModels", []),
             timeout=15,
         )
@@ -416,7 +419,7 @@ class DelegateAgyModelCatalogTests(unittest.TestCase):
         self.assertEqual(s1.returncode, 0, s1.stderr)
         r1 = json.loads(s1.stdout)["run"]
         self._wait_done(r1)
-        q1 = json.loads(self._quota_path().read_text(encoding="utf-8"))
+        q1 = json.loads(self._models_path().read_text(encoding="utf-8"))
         self.assertEqual(q1["accounts"]["alpha"]["modelCatalogAgyVersion"], "1.5.20")
         self.assertNotIn("gemini-4-neon-high", q1["accounts"]["alpha"]["availableModels"])
 
@@ -435,7 +438,7 @@ class DelegateAgyModelCatalogTests(unittest.TestCase):
         self.assertEqual(s2.returncode, 0, s2.stderr)
         r2 = json.loads(s2.stdout)["run"]
         self._wait_done(r2)
-        q2 = json.loads(self._quota_path().read_text(encoding="utf-8"))
+        q2 = json.loads(self._models_path().read_text(encoding="utf-8"))
         self.assertEqual(q2["accounts"]["alpha"]["modelCatalogAgyVersion"], "1.5.21")
         self.assertIn("gemini-4-neon-high", q2["accounts"]["alpha"]["availableModels"])
         m_calls = self._read_jsonl(self.models_log)
@@ -517,7 +520,7 @@ class DelegateAgyModelCatalogTests(unittest.TestCase):
         self.assertEqual([c["account"] for c in run_calls], ["alpha", "beta"])
         m_calls = self._read_jsonl(self.models_log)
         self.assertEqual([c["email"] for c in m_calls], ["alpha@example.test"])
-        q_after = json.loads(qpath.read_text(encoding="utf-8"))
+        q_after = json.loads(self._models_path().read_text(encoding="utf-8"))
         self.assertEqual(q_after["accounts"]["alpha"]["availableModels"], ["gemini-4-hydrogen-high"])
 
     def test_pick_model_with_real_1520_catalog_and_explicit_agy_bin_version(self):

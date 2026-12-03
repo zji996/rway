@@ -88,7 +88,7 @@ pub fn record(run: &Path) {
     {
         return;
     }
-    let mut meta = json(run.join("meta.json"));
+    let meta = json(run.join("meta.json"));
     if s(&meta, "mode") != "write" || meta["sourceBuildBytes"].as_u64().is_some() {
         return;
     }
@@ -154,9 +154,13 @@ pub fn record(run: &Path) {
         total = total.saturating_add(bytes);
         sizes.push(json!({"path": if relative.as_os_str().is_empty() { ".".into() } else { relative.to_string_lossy().into_owned() }, "bytes":bytes}));
     }
-    meta["sourceBuildBytes"] = json!(total);
-    meta["sourceBuildPaths"] = json!(sizes);
-    meta["sourceBuildMeasuredAt"] = json!(iso());
-    meta["sourceBuildMeasuredNs"] = json!(now_ns().to_string());
-    let _ = write_json(run.join("meta.json"), &meta);
+    let measured_at = iso();
+    let measured_ns = now_ns().to_string();
+    let _ = update_run_meta(run, |m| {
+        m["sourceBuildBytes"] = json!(total);
+        m["sourceBuildPaths"] = json!(sizes);
+        m["sourceBuildMeasuredAt"] = json!(measured_at);
+        m["sourceBuildMeasuredNs"] = json!(measured_ns);
+        true
+    });
 }

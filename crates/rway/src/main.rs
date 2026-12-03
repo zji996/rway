@@ -85,10 +85,11 @@ use std::time::{Duration, Instant};
 pub(crate) fn mark_result_read(run: &Path) {
     let meta_path = run.join("meta.json");
     if meta_path.is_file() {
-        let mut meta = json(&meta_path);
-        if meta.is_object() {
-            meta["resultReadAt"] = json!(iso());
-            let _ = write_json(&meta_path, &meta);
+        let now = iso();
+        if let Ok(true) = update_run_meta(run, |meta| {
+            meta["resultReadAt"] = json!(now);
+            true
+        }) {
             index::upsert_run(run);
         }
     }
@@ -2399,7 +2400,7 @@ fn adopt_command(args: &[String]) -> Res<i32> {
         let mut work_ids: Vec<String> = Vec::new();
         for round in &chain {
             seen_runs.insert(round.clone());
-            let mut meta = json(round.join("meta.json"));
+            let meta = json(round.join("meta.json"));
             if !meta.is_object() {
                 continue;
             }
@@ -2408,9 +2409,11 @@ fn adopt_command(args: &[String]) -> Res<i32> {
             if !wid.is_empty() && !work_ids.contains(&wid) {
                 work_ids.push(wid);
             }
-            meta["caller"] = json!(&new_caller);
-            meta["callerSource"] = json!(new_source);
-            write_json(round.join("meta.json"), &meta)?;
+            update_run_meta(round, |m| {
+                m["caller"] = json!(&new_caller);
+                m["callerSource"] = json!(new_source);
+                true
+            })?;
             index::upsert_run(round);
             board::refresh_for_run(round);
             round_ids.push(rid);
@@ -2879,22 +2882,24 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
             }
             let tail_id = events::run_id_for(run, &run_meta);
             for other in propagate_targets {
-                let mut other_meta = json(other.join("meta.json"));
                 let mut other_applied = applied_json.clone();
                 if !tail_id.is_empty() && other_applied.is_object() {
                     other_applied["supersededBy"] = json!(&tail_id);
                 }
                 let _ = write_json(other.join(".applied"), &other_applied);
-                if !s(&applied_json, "at").is_empty() {
-                    other_meta["appliedAt"] = applied_json["at"].clone();
-                }
-                if !s(&applied_json, "head").is_empty() {
-                    other_meta["appliedHead"] = applied_json["head"].clone();
-                }
-                if !tail_id.is_empty() {
-                    other_meta["supersededBy"] = json!(&tail_id);
-                }
-                let _ = write_json(other.join("meta.json"), &other_meta);
+                let _ = update_run_meta(&other, |m| {
+                    if !s(&applied_json, "at").is_empty() {
+                        m["appliedAt"] = applied_json["at"].clone();
+                    }
+                    if !s(&applied_json, "head").is_empty() {
+                        m["appliedHead"] = applied_json["head"].clone();
+                    }
+                    if !tail_id.is_empty() {
+                        m["supersededBy"] = json!(&tail_id);
+                    }
+                    true
+                });
+                let other_meta = json(other.join("meta.json"));
                 if run.join(".sync-base").is_file() {
                     let _ = write(other.join(".sync-base"), read(run.join(".sync-base")));
                 }

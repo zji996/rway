@@ -3601,12 +3601,14 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     let child_meta = json(child.join("meta.json"));
     let child_id = crate::events::run_id_for(&child, &child_meta);
     if parent.join("meta.json").is_file() && !crate::archive::is_record(&parent) {
-        let mut parent_meta = json(parent.join("meta.json"));
-        parent_meta["repliedAt"] = json!(iso());
-        if !child_id.is_empty() {
-            parent_meta["repliedBy"] = json!(&child_id);
-        }
-        let _ = write_json(parent.join("meta.json"), &parent_meta);
+        let replied_at = iso();
+        let _ = update_run_meta(&parent, |parent_meta| {
+            parent_meta["repliedAt"] = json!(&replied_at);
+            if !child_id.is_empty() {
+                parent_meta["repliedBy"] = json!(&child_id);
+            }
+            true
+        });
         crate::index::upsert_run(&parent);
     }
     if let Some(scout_dir) = resolve_linked_scout_dir(&parent, &meta) {

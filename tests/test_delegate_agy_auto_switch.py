@@ -467,15 +467,11 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
         self.assertIn("git status", calls[1]["content"])
         self.assertNotIn("partial-from-alpha", calls[1]["content"])
 
-        # Verify passive exhaustion was marked on alpha in quota cache
-        qcache = json.loads(
-            (Path(self.env["XDG_STATE_HOME"]) / "delegate/agy-quota.json").read_text(encoding="utf-8")
+        # Verify passive exhaustion was marked on alpha in `<state>/agy-health.json`
+        hcache = json.loads(
+            (Path(self.env["XDG_STATE_HOME"]) / "delegate/agy-health.json").read_text(encoding="utf-8")
         )
-        alpha_fh = [
-            e
-            for e in qcache["accounts"]["alpha"]["entries"]
-            if "gemini" in e["pool"].lower() and e["window"] == "fiveHour"
-        ][0]
+        alpha_fh = hcache["accounts"]["alpha"]["passiveExhausted"]["gemini"]
         self.assertEqual(alpha_fh["source"], "passive_error")
         self.assertEqual(alpha_fh["remainingPct"], 0.0)
 

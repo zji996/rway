@@ -28,9 +28,8 @@ use crate::{has, parse_simple, value};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -248,11 +247,11 @@ pub use pool_eval::{
     clear_slot_auth_failed_in, count_running_pool_tasks, count_running_pool_tasks_in,
     count_running_totals_in, count_running_writers, count_running_writers_in,
     current_account_for_model, current_account_for_model_in, evaluate_pool_quota,
-    evaluate_slot_pool, is_agy_entity_not_found_404_error, is_auth_failure_error,
-    is_auto_mode_enabled, is_auto_mode_state, is_quota_exhausted_error, load_pool_current_in,
-    mark_slot_auth_failed, mark_slot_auth_failed_in, mark_slot_quota_exhausted_passive,
-    mark_slot_quota_exhausted_passive_in, save_pool_current_in, set_all_pool_currents_in,
-    set_pool_current_in,
+    evaluate_slot_pool, health_cache_path_in, is_agy_entity_not_found_404_error,
+    is_auth_failure_error, is_auto_mode_enabled, is_auto_mode_state, is_quota_exhausted_error,
+    load_health_cache_in, load_pool_current_in, mark_slot_auth_failed, mark_slot_auth_failed_in,
+    mark_slot_quota_exhausted_passive, mark_slot_quota_exhausted_passive_in,
+    save_pool_current_in, set_all_pool_currents_in, set_pool_current_in,
 };
 #[allow(unused_imports)]
 pub use model_catalog::{
@@ -260,7 +259,8 @@ pub use model_catalog::{
     account_known_missing_model, account_known_missing_model_in, attempt_unrecognized_model_error,
     attempt_unrecognized_model_error_since, effective_agy_model_id, ensure_model_catalogs_ready,
     invalidate_and_refresh_slot_model_catalog, is_unrecognized_model_error,
-    parse_agy_models_output, preflight_agy_model_for_dispatch, record_account_model_catalog_in,
+    load_models_cache_in, models_cache_path_in, parse_agy_models_output,
+    preflight_agy_model_for_dispatch, record_account_model_catalog_in,
     refresh_model_catalogs_singleflight, refresh_models_worker_command,
     spawn_background_model_catalog_refresh,
 };
@@ -291,10 +291,10 @@ pub(crate) use host_login::run_isolated_agy_oauth_to_slot;
 pub(crate) use quota::probe_host_agy_auth;
 pub(crate) use store::{home_has_core_token, live_email};
 use store::{accounts_meta_path, pending_host_login_path, slot_dir, ensure_dir_mode, write_secret_0600, write_executable_0755, acquire_accounts_lock, load_state, save_state, load_pending_host_login, effective_pending_host_login, save_pending_host_login, clear_pending_host_login, collect_home_cred_emails, slot_email, slot_token_expiry, slot_present_files, slot_has_core_token, home_has_any_live_creds, path_basename, RunningAgyScanMode, find_slot_by_email, running_agy_to_json, cred_file_valid_for_email, prepare_slot_file_writeback, save_live_to_slot, cred_file_carries_email, save_live_to_slot_checked, install_slot_to_home, format_running_proc_line, should_strip_dbus, TempHome, symlink_dir_entries_except};
-use quota::{strip_ansi, save_quota_cache_in, models_timeout_secs, preserve_real_toolchain_envs, run_agy_models_cmd, IDENTITY_MISMATCH_MSG, push_unique_email_ci, extract_identity_emails_from_output, extract_identity_emails_from_agy_logs, verify_slot_identity, seed_keyring_markers, slot_needs_refresh, find_duplicate_quota_slot_groups};
+use quota::{strip_ansi, load_raw_quota_cache_in, models_timeout_secs, preserve_real_toolchain_envs, run_agy_models_cmd, IDENTITY_MISMATCH_MSG, push_unique_email_ci, extract_identity_emails_from_output, extract_identity_emails_from_agy_logs, verify_slot_identity, seed_keyring_markers, slot_needs_refresh, find_duplicate_quota_slot_groups};
 use quota_alerts::{find_acct_pool_window_entry, find_acct_pool_window_entry_meta, acct_pool_tier, format_cli_quota_estimate_line, snapshot_json_opts};
-use pool_eval::{slot_is_auth_failed, aggregate_running_totals};
-use model_catalog::{copy_preserved_model_catalog};
+use pool_eval::{slot_is_auth_failed, aggregate_running_totals, load_health_cache_raw_in, migrate_legacy_health_if_needed, clear_slot_health_on_quota_ok_in};
+use model_catalog::{MODEL_CATALOG_KEYS, copy_preserved_model_catalog, load_models_cache_raw_in, migrate_legacy_models_if_needed};
 use auto_switch::{resolve_pick_model_alias, format_pick_pool_eval_cell, format_pick_header_line};
 use cli::{is_executable_file, format_bare_agy_running_error, detect_bare_running_agy_for_home, current_process_shell_wrapper_ancestors, cmd_list, cmd_status, cmd_use, cmd_remove, cmd_note, cmd_pick, cmd_login_dispatch, cmd_account_dispatch};
 use host_login::{cmd_add, cmd_login};
@@ -304,7 +304,7 @@ pub use pool_eval::{model_matches_pool};
 #[cfg(test)]
 use store::{is_agy_argv, extract_running_agy_meta, parse_delegate_run_dir, parse_delegate_agy_home_pid};
 #[cfg(test)]
-use quota::{SlotQuotaFetch, build_quota_history_point, refresh_quotas_singleflight_in, refresh_backup_slots_keepalive_in};
+use quota::{SlotQuotaFetch, build_quota_history_point, save_quota_cache_in, refresh_quotas_singleflight_in, refresh_backup_slots_keepalive_in};
 #[cfg(test)]
 use model_catalog::{MODEL_CATALOG_TTL_SECS, SlotModelsFetch, fetch_models_for_slot, apply_model_catalog_success_to_acct, ensure_model_catalogs_ready_in, invalidate_and_refresh_slot_model_catalog_in};
 #[cfg(test)]

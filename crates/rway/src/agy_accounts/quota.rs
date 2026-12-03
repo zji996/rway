@@ -135,12 +135,12 @@ pub fn quota_cache_path_in(state_root: &Path) -> PathBuf {
     state_root.join("agy-quota.json")
 }
 
-/// Lock-free read of `<state>/agy-quota.json`.
-pub fn load_quota_cache() -> Value {
-    load_quota_cache_in(&state_dir())
+pub(super) fn quota_lock_path_in(state_root: &Path) -> PathBuf {
+    state_root.join("agy-quota.lock")
 }
 
-pub fn load_quota_cache_in(state_root: &Path) -> Value {
+/// Lock-free read of ONLY `<state>/agy-quota.json` (no models/health overlay).
+pub(super) fn load_raw_quota_cache_in(state_root: &Path) -> Value {
     let v = json(quota_cache_path_in(state_root));
     if v.is_object() && v["accounts"].is_object() {
         v
@@ -152,6 +152,168 @@ pub fn load_quota_cache_in(state_root: &Path) -> Value {
             "accounts": {}
         })
     }
+}
+
+fn ensure_merged_acct_entry<'a>(merged: &'a mut Value, id: &str) -> &'a mut Value {
+    if !merged["accounts"].is_object() {
+        merged["accounts"] = json!({});
+    }
+    merged["accounts"]
+        .as_object_mut()
+        .unwrap()
+        .entry(id.to_string())
+        .or_insert_with(|| {
+            json!({
+                "fetchedAt": "",
+                "fetchedEpoch": 0,
+                "ok": true,
+                "entries": [],
+                "unknownLines": [],
+                "refreshedCreds": 0,
+                "history": [],
+            })
+        })
+}
+
+/// Merge the three single-writer state files (`agy-quota.json`, `agy-models.json`,
+/// `agy-health.json`) into the unified per-account view consumed by read paths.
+/// Backward compatible: when `agy-models.json` or `agy-health.json` is absent,
+/// any legacy fields stored directly in `agy-quota.json` remain visible untouched.
+fn merge_agy_state_docs(
+    mut quota: Value,
+    models_opt: Option<Value>,
+    health_opt: Option<Value>,
+) -> Value {
+    if !quota.is_object() || !quota["accounts"].is_object() {
+        quota = json!({
+            "schemaVersion": QUOTA_CACHE_SCHEMA_VERSION,
+            "updatedAt": "",
+            "updatedEpoch": 0,
+            "accounts": {}
+        });
+    }
+
+    if let Some(models) = models_opt {
+        if let Some(m_accts) = models["accounts"].as_object() {
+            for (id, m_acct) in m_accts {
+                if !m_acct.is_object() {
+                    continue;
+                }
+                let dst = ensure_merged_acct_entry(&mut quota, id);
+                copy_preserved_model_catalog(m_acct, dst);
+            }
+        }
+    }
+
+    if let Some(health) = health_opt {
+        if let Some(h_accts) = health["accounts"].as_object() {
+            for (id, h_acct) in h_accts {
+                if !h_acct.is_object() {
+                    continue;
+                }
+                let dst = ensure_merged_acct_entry(&mut quota, id);
+                let dst_ok = b(dst, "ok");
+                let dst_fetched_ep = dst["fetchedEpoch"].as_i64().unwrap_or(0);
+
+                let cleared_ep = h_acct["authClearedEpoch"].as_i64().unwrap_or(0);
+                if cleared_ep > 0 {
+                    let legacy_auth_ep = dst["authFailedEpoch"].as_i64().unwrap_or(0);
+                    if legacy_auth_ep > 0 && cleared_ep >= legacy_auth_ep {
+                        if let Some(obj) = dst.as_object_mut() {
+                            obj.remove("authFailedEpoch");
+                            obj.remove("authFailedAt");
+                            if !dst_ok && dst_fetched_ep == 0 {
+                                obj.remove("lastError");
+                                obj.remove("error");
+                            }
+                        }
+                    }
+                }
+
+                let h_auth_ep = h_acct["authFailedEpoch"].as_i64().unwrap_or(0);
+                if h_auth_ep > 0 {
+                    let existing_auth_ep = dst["authFailedEpoch"].as_i64().unwrap_or(0);
+                    if h_auth_ep >= existing_auth_ep {
+                        dst["authFailedEpoch"] = json!(h_auth_ep);
+                        if let Some(at) = h_acct["authFailedAt"].as_str().filter(|s| !s.is_empty()) {
+                            dst["authFailedAt"] = json!(at);
+                        }
+                    }
+                    if !(dst_ok && dst_fetched_ep > h_auth_ep) {
+                        if dst_fetched_ep == 0 {
+                            dst["ok"] = json!(false);
+                        }
+                        if let Some(err) = h_acct["lastError"]
+                            .as_str()
+                            .or_else(|| h_acct["error"].as_str())
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            dst["lastError"] = json!(err);
+                            dst["error"] = json!(err);
+                        }
+                    }
+                }
+
+                if let Some(passive_map) = h_acct["passiveExhausted"].as_object() {
+                    for (pool_key, p_entry) in passive_map {
+                        let p_ep = p_entry["fetchedEpoch"].as_i64().unwrap_or(0);
+                        if dst_ok && dst_fetched_ep > p_ep {
+                            continue;
+                        }
+                        let Some(pool) = classify_quota_pool_name(s(p_entry, "pool")).or(
+                            match pool_key.as_str() {
+                                "gemini" => Some(QuotaPool::Gemini),
+                                "claude_gpt" => Some(QuotaPool::ClaudeGpt),
+                                _ => None,
+                            },
+                        ) else {
+                            continue;
+                        };
+                        if !dst["entries"].is_array() {
+                            dst["entries"] = json!([]);
+                        }
+                        let entries = dst["entries"].as_array_mut().unwrap();
+                        let p_reset = s(p_entry, "resetAt").to_string();
+                        let mut updated = false;
+                        for entry in entries.iter_mut() {
+                            if classify_quota_pool_name(s(entry, "pool")) == Some(pool)
+                                && s(entry, "window") == "fiveHour"
+                            {
+                                let existing_reset = s(entry, "resetAt").to_string();
+                                let keep_existing =
+                                    iso_epoch(&existing_reset).is_some_and(|rep| rep > p_ep);
+                                entry["remainingPct"] = json!(0.0);
+                                entry["source"] = json!("passive_error");
+                                entry["fetchedEpoch"] = json!(p_ep);
+                                if !keep_existing && !p_reset.is_empty() {
+                                    entry["resetAt"] = json!(&p_reset);
+                                }
+                                updated = true;
+                            }
+                        }
+                        if !updated {
+                            entries.push(p_entry.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    quota
+}
+
+/// Lock-free unified read of `<state>/agy-quota.json` overlaid with `<state>/agy-models.json`
+/// and `<state>/agy-health.json` (backward-compatible with legacy single-file `agy-quota.json`).
+pub fn load_quota_cache() -> Value {
+    load_quota_cache_in(&state_dir())
+}
+
+pub fn load_quota_cache_in(state_root: &Path) -> Value {
+    let raw_quota = load_raw_quota_cache_in(state_root);
+    let models = load_models_cache_raw_in(state_root);
+    let health = load_health_cache_raw_in(state_root);
+    merge_agy_state_docs(raw_quota, models, health)
 }
 
 pub(super) fn save_quota_cache_in(state_root: &Path, doc: &Value) -> Res<()> {
@@ -331,14 +493,16 @@ pub struct AgyAuthFailure {
     pub last_error: Option<String>,
 }
 
-/// Strictly read-only, zero-lock, zero-subprocess scan of `<state>/agy-quota.json`
-/// for any configured agy slot (active or backup) currently in `authFailed` state.
+/// Strictly read-only, zero-lock, zero-subprocess scan of `<state>/agy-health.json`
+/// (with legacy fallback to `<state>/agy-quota.json`) for any configured agy slot currently
+/// in `authFailed` state.
 pub fn detect_auth_failures_in(state_root: &Path) -> Vec<AgyAuthFailure> {
     let qpath = state_root.join("agy-quota.json");
-    if !qpath.is_file() {
+    let hpath = health_cache_path_in(state_root);
+    if !qpath.is_file() && !hpath.is_file() {
         return Vec::new();
     }
-    let cache = json(&qpath);
+    let cache = load_quota_cache_in(state_root);
     let Some(accts) = cache["accounts"].as_object() else {
         return Vec::new();
     };
@@ -1100,39 +1264,21 @@ impl QuotaRefreshOptions {
     }
 }
 
-pub(super) struct QuotaRefreshLockGuard {
-    pub(super) file: File,
-}
-
-impl Drop for QuotaRefreshLockGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-fn acquire_quota_refresh_lock(state_root: &Path, timeout: Duration) -> Option<QuotaRefreshLockGuard> {
-    let _ = fs::create_dir_all(state_root);
+fn acquire_quota_refresh_lock(
+    state_root: &Path,
+    timeout: Duration,
+) -> Res<Option<crate::locks::LockGuard>> {
     let path = state_root.join("agy-quota-refresh.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .ok()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            return Some(QuotaRefreshLockGuard { file });
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(50));
+    match crate::locks::try_acquire_for(
+        crate::locks::LockKind::AgyQuotaRefresh,
+        &path,
+        true,
+        timeout,
+        Duration::from_millis(50),
+    ) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(format!("lock {}: {e}", path.display())),
     }
 }
 
@@ -1224,7 +1370,7 @@ where
         return Ok(pre_cache);
     }
 
-    let Some(_refresh_guard) = acquire_quota_refresh_lock(state_root, opts.lock_wait_timeout) else {
+    let Some(_refresh_guard) = acquire_quota_refresh_lock(state_root, opts.lock_wait_timeout)? else {
         // Lock busy past timeout -> degrade cleanly to existing cache.
         return Ok(load_quota_cache_in(state_root));
     };
@@ -1262,157 +1408,184 @@ where
     let now_iso = format_epoch(now_ep, false, "%Y-%m-%dT%H:%M:%SZ");
     let cutoff = now_ep - QUOTA_HISTORY_RETENTION_SECS;
 
-    let _lock = crate::locks::acquire_state(state_root).ok();
-    let mut cache = load_quota_cache_in(state_root);
-    if !cache["accounts"].is_object() {
-        cache["accounts"] = json!({});
-    }
-    cache["schemaVersion"] = json!(QUOTA_CACHE_SCHEMA_VERSION);
-    let any_ok = results.iter().any(|r| r.ok && !r.identity_mismatch);
-    if any_ok || cache["updatedEpoch"].as_i64().unwrap_or(0) == 0 {
-        cache["updatedAt"] = json!(now_iso);
-        cache["updatedEpoch"] = json!(now_ep);
-    }
+    // Smooth one-time migration before rewriting `agy-quota.json` as quota-only.
+    migrate_legacy_models_if_needed(state_root)?;
+    migrate_legacy_health_if_needed(state_root)?;
 
-    for res in results {
-        let prev_acct = cache["accounts"][&res.id].clone();
-        let mut history: Vec<Value> = prev_acct["history"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|pt| pt["epoch"].as_i64().unwrap_or(0) >= cutoff)
-            .collect();
+    let mut auth_failures_to_mark: Vec<(String, String)> = Vec::new();
+    let mut ok_slots: Vec<String> = Vec::new();
 
-        if res.identity_mismatch {
-            // Identity mismatch: NEVER store the fetched quota entries or append to history.
-            // Preserve prior cached entries/history/timestamp (if any) and mark `identityMismatch`.
-            let prev_entries = prev_acct["entries"].as_array().cloned().unwrap_or_default();
-            let prev_unknown = prev_acct["unknownLines"]
+    {
+        let quota_lock_path = quota_lock_path_in(state_root);
+        let _lock =
+            crate::locks::acquire(crate::locks::LockKind::AgyQuota, &quota_lock_path, true)
+                .map_err(|e| format!("lock {}: {e}", quota_lock_path.display()))?;
+        let mut cache = load_raw_quota_cache_in(state_root);
+        if !cache["accounts"].is_object() {
+            cache["accounts"] = json!({});
+        }
+        cache["schemaVersion"] = json!(QUOTA_CACHE_SCHEMA_VERSION);
+        let any_ok = results.iter().any(|r| r.ok && !r.identity_mismatch);
+        if any_ok || cache["updatedEpoch"].as_i64().unwrap_or(0) == 0 {
+            cache["updatedAt"] = json!(now_iso);
+            cache["updatedEpoch"] = json!(now_ep);
+        }
+
+        for res in results {
+            let prev_acct = cache["accounts"][&res.id].clone();
+            let mut history: Vec<Value> = prev_acct["history"]
                 .as_array()
                 .cloned()
-                .unwrap_or_default();
-            let prev_fetched_at = s(&prev_acct, "fetchedAt").to_string();
-            let prev_fetched_ep = prev_acct["fetchedEpoch"].as_i64().unwrap_or(0);
-            let (keep_at, keep_ep) = if !prev_fetched_at.is_empty() || prev_fetched_ep > 0 {
-                (prev_fetched_at, prev_fetched_ep)
-            } else {
-                (now_iso.clone(), now_ep)
-            };
-            let mut acct_doc = json!({
-                "fetchedAt": keep_at,
-                "fetchedEpoch": keep_ep,
-                "lastAttemptEpoch": now_ep,
-                "ok": false,
-                "identityMismatch": true,
-                "mismatchAt": now_iso,
-                "error": res.error.unwrap_or_else(|| IDENTITY_MISMATCH_MSG.to_string()),
-                "entries": prev_entries,
-                "unknownLines": prev_unknown,
-                "refreshedCreds": 0,
-                "history": history,
-            });
-            if !res.expected_email.is_empty() {
-                acct_doc["expectedEmail"] = json!(res.expected_email);
-            }
-            if !res.observed_email.is_empty() {
-                acct_doc["observedEmail"] = json!(res.observed_email);
-            }
-            copy_preserved_model_catalog(&prev_acct, &mut acct_doc);
-            cache["accounts"][&res.id] = acct_doc;
-            continue;
-        }
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|pt| pt["epoch"].as_i64().unwrap_or(0) >= cutoff)
+                .collect();
 
-        if !res.ok {
-            // Query failed (timeout, network error, 401, etc.):
-            // preserve previous entries & `fetchedEpoch` and enter 5m failure backoff.
-            let prev_entries = prev_acct["entries"].as_array().cloned().unwrap_or_default();
-            let prev_unknown = prev_acct["unknownLines"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            let prev_fetched_at = s(&prev_acct, "fetchedAt").to_string();
-            let prev_fetched_ep = prev_acct["fetchedEpoch"].as_i64().unwrap_or(0);
-            let raw_err = res.error.clone().unwrap_or_else(|| "quota refresh failed".into());
-            let err_msg = sanitize_error_for_storage(&raw_err);
-            let err_msg = if err_msg.is_empty() {
-                "quota refresh failed".to_string()
-            } else {
-                err_msg
-            };
-            let mut acct_doc = json!({
-                "fetchedAt": prev_fetched_at,
-                "fetchedEpoch": prev_fetched_ep,
-                "lastAttemptEpoch": now_ep,
-                "lastError": err_msg,
-                "ok": false,
-                "error": err_msg,
-                "entries": prev_entries,
-                "unknownLines": prev_unknown,
-                "refreshedCreds": 0,
-                "history": history,
-            });
-            if is_auth_failure_error(&raw_err) || is_auth_failure_error(&err_msg) {
-                acct_doc["authFailedAt"] = json!(now_iso);
-                acct_doc["authFailedEpoch"] = json!(now_ep);
-            } else if prev_acct["authFailedEpoch"].as_i64().unwrap_or(0) > 0 {
-                acct_doc["authFailedAt"] = prev_acct["authFailedAt"].clone();
-                acct_doc["authFailedEpoch"] = prev_acct["authFailedEpoch"].clone();
+            if res.identity_mismatch {
+                // Identity mismatch: NEVER store the fetched quota entries or append to history.
+                // Preserve prior cached entries/history/timestamp (if any) and mark `identityMismatch`.
+                let prev_entries = prev_acct["entries"].as_array().cloned().unwrap_or_default();
+                let prev_unknown = prev_acct["unknownLines"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let prev_fetched_at = s(&prev_acct, "fetchedAt").to_string();
+                let prev_fetched_ep = prev_acct["fetchedEpoch"].as_i64().unwrap_or(0);
+                let (keep_at, keep_ep) = if !prev_fetched_at.is_empty() || prev_fetched_ep > 0 {
+                    (prev_fetched_at, prev_fetched_ep)
+                } else {
+                    (now_iso.clone(), now_ep)
+                };
+                let mut acct_doc = json!({
+                    "fetchedAt": keep_at,
+                    "fetchedEpoch": keep_ep,
+                    "lastAttemptEpoch": now_ep,
+                    "ok": false,
+                    "identityMismatch": true,
+                    "mismatchAt": now_iso,
+                    "error": res.error.unwrap_or_else(|| IDENTITY_MISMATCH_MSG.to_string()),
+                    "entries": prev_entries,
+                    "unknownLines": prev_unknown,
+                    "refreshedCreds": 0,
+                    "history": history,
+                });
+                if !res.expected_email.is_empty() {
+                    acct_doc["expectedEmail"] = json!(res.expected_email);
+                }
+                if !res.observed_email.is_empty() {
+                    acct_doc["observedEmail"] = json!(res.observed_email);
+                }
+                cache["accounts"][&res.id] = acct_doc;
+                continue;
             }
-            copy_preserved_model_catalog(&prev_acct, &mut acct_doc);
-            cache["accounts"][&res.id] = acct_doc;
-            continue;
-        }
 
-        if let Some(pt) = build_quota_history_point(now_ep, &res.parsed.entries) {
-            let dup = history.last().is_some_and(|prev| {
-                (now_ep - prev["epoch"].as_i64().unwrap_or(0)).abs() <= 10
-                    && prev["weekly"] == pt["weekly"]
-                    && prev["fiveHour"] == pt["fiveHour"]
-                    && prev["pools"] == pt["pools"]
-            });
-            if !dup {
-                history.push(pt);
+            if !res.ok {
+                // Query failed (timeout, network error, 401, etc.):
+                // preserve previous entries & `fetchedEpoch` and enter 5m failure backoff.
+                let prev_entries = prev_acct["entries"].as_array().cloned().unwrap_or_default();
+                let prev_unknown = prev_acct["unknownLines"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let prev_fetched_at = s(&prev_acct, "fetchedAt").to_string();
+                let prev_fetched_ep = prev_acct["fetchedEpoch"].as_i64().unwrap_or(0);
+                let raw_err = res.error.clone().unwrap_or_else(|| "quota refresh failed".into());
+                let err_msg = sanitize_error_for_storage(&raw_err);
+                let err_msg = if err_msg.is_empty() {
+                    "quota refresh failed".to_string()
+                } else {
+                    err_msg
+                };
+                if is_auth_failure_error(&raw_err) || is_auth_failure_error(&err_msg) {
+                    auth_failures_to_mark.push((res.id.clone(), err_msg.clone()));
+                }
+                let acct_doc = json!({
+                    "fetchedAt": prev_fetched_at,
+                    "fetchedEpoch": prev_fetched_ep,
+                    "lastAttemptEpoch": now_ep,
+                    "lastError": err_msg,
+                    "ok": false,
+                    "error": err_msg,
+                    "entries": prev_entries,
+                    "unknownLines": prev_unknown,
+                    "refreshedCreds": 0,
+                    "history": history,
+                });
+                cache["accounts"][&res.id] = acct_doc;
+                continue;
             }
-        }
-        if history.len() > QUOTA_HISTORY_LIMIT {
-            let drop_n = history.len() - QUOTA_HISTORY_LIMIT;
-            history.drain(0..drop_n);
-        }
 
-        let entries_json: Vec<Value> = res
-            .parsed
-            .entries
-            .iter()
-            .map(|e| {
-                json!({
-                    "pool": e.pool,
-                    "window": e.window,
-                    "windowLabel": e.window_label,
-                    "remainingPct": e.remaining_pct,
-                    "resetAt": e.reset_at,
+            if let Some(pt) = build_quota_history_point(now_ep, &res.parsed.entries) {
+                let dup = history.last().is_some_and(|prev| {
+                    (now_ep - prev["epoch"].as_i64().unwrap_or(0)).abs() <= 10
+                        && prev["weekly"] == pt["weekly"]
+                        && prev["fiveHour"] == pt["fiveHour"]
+                        && prev["pools"] == pt["pools"]
+                });
+                if !dup {
+                    history.push(pt);
+                }
+            }
+            if history.len() > QUOTA_HISTORY_LIMIT {
+                let drop_n = history.len() - QUOTA_HISTORY_LIMIT;
+                history.drain(0..drop_n);
+            }
+
+            let entries_json: Vec<Value> = res
+                .parsed
+                .entries
+                .iter()
+                .map(|e| {
+                    json!({
+                        "pool": e.pool,
+                        "window": e.window,
+                        "windowLabel": e.window_label,
+                        "remainingPct": e.remaining_pct,
+                        "resetAt": e.reset_at,
+                    })
                 })
-            })
-            .collect();
+                .collect();
 
-        let mut acct_doc = json!({
-            "fetchedAt": now_iso,
-            "fetchedEpoch": now_ep,
-            "lastAttemptEpoch": now_ep,
-            "ok": true,
-            "entries": entries_json,
-            "unknownLines": res.parsed.unknown_lines,
-            "refreshedCreds": res.refreshed_creds,
-            "history": history,
-        });
-        copy_preserved_model_catalog(&prev_acct, &mut acct_doc);
-        cache["accounts"][&res.id] = acct_doc;
+            let acct_doc = json!({
+                "fetchedAt": now_iso,
+                "fetchedEpoch": now_ep,
+                "lastAttemptEpoch": now_ep,
+                "ok": true,
+                "entries": entries_json,
+                "unknownLines": res.parsed.unknown_lines,
+                "refreshedCreds": res.refreshed_creds,
+                "history": history,
+            });
+            cache["accounts"][&res.id] = acct_doc;
+            ok_slots.push(res.id);
+        }
+
+        // Legacy models/health were migrated into `agy-models.json` / `agy-health.json` above;
+        // scrub any lingering non-quota keys from untouched accounts so `agy-quota.json` stays quota-only.
+        if let Some(accts) = cache["accounts"].as_object_mut() {
+            for acct in accts.values_mut() {
+                if let Some(obj) = acct.as_object_mut() {
+                    for k in MODEL_CATALOG_KEYS {
+                        obj.remove(*k);
+                    }
+                    obj.remove("authFailedAt");
+                    obj.remove("authFailedEpoch");
+                }
+            }
+        }
+
+        save_quota_cache_in(state_root, &cache)?;
     }
 
-    save_quota_cache_in(state_root, &cache)?;
-    drop(_lock);
+    for (id, err_msg) in auth_failures_to_mark {
+        mark_slot_auth_failed_in(state_root, &id, now_ep, &err_msg)?;
+    }
+    for id in ok_slots {
+        let _ = clear_slot_health_on_quota_ok_in(state_root, &id, now_ep)?;
+    }
+
     crate::quota_rate::refresh_and_emit_in(state_root, now_ep);
-    Ok(cache)
+    Ok(load_quota_cache_in(state_root))
 }
 
 pub fn refresh_quotas_singleflight(

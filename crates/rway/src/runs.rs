@@ -1786,11 +1786,17 @@ pub fn remove_after_apply(run: &Path) -> (Vec<String>, bool) {
             .into_iter()
             .filter(|other| other == run || !shared)
         {
-            let mut released = json(other.join("meta.json"));
-            if s(&released["worktree"], "path") == path && !active(&state(&other)) {
-                released["worktree"]["path"] = json!(format!("{path}#released"));
-                let _ = write_json(other.join("meta.json"), &released);
-                if other != run {
+            if !active(&state(&other)) {
+                let updated = update_run_meta(&other, |released| {
+                    if s(&released["worktree"], "path") == path {
+                        released["worktree"]["path"] = json!(format!("{path}#released"));
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if updated && other != run {
                     crate::index::upsert_run(&other);
                 }
             }
@@ -1798,6 +1804,7 @@ pub fn remove_after_apply(run: &Path) -> (Vec<String>, bool) {
     }
     let keep = [
         "meta.json",
+        ".meta.lock",
         "archive.json",
         "appends.json",
         "pending-reply.json",
@@ -1885,11 +1892,19 @@ pub fn auto_clean_run(run: &Path, remove_worktree: bool, reason: &str) -> Res<Op
             if other == run {
                 continue;
             }
-            let mut released = json(other.join("meta.json"));
-            if s(&released["worktree"], "path") == wt_path && !active(&state(&other)) {
-                released["worktree"]["path"] = json!(format!("{wt_path}#released"));
-                let _ = write_json(other.join("meta.json"), &released);
-                crate::index::upsert_run(&other);
+            if !active(&state(&other)) {
+                let updated = update_run_meta(&other, |released| {
+                    if s(&released["worktree"], "path") == wt_path {
+                        released["worktree"]["path"] = json!(format!("{wt_path}#released"));
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if updated {
+                    crate::index::upsert_run(&other);
+                }
             }
         }
     }
@@ -1950,7 +1965,7 @@ pub fn measure_worktree_bytes(path: &Path) -> Option<(u64, Option<u64>)> {
 }
 
 pub fn record_worktree_bytes(run: &Path) {
-    let mut meta = json(run.join("meta.json"));
+    let meta = json(run.join("meta.json"));
     if s(&meta, "mode") != "write" || meta["worktreeBytes"].as_u64().is_some() {
         return;
     }
@@ -1959,11 +1974,13 @@ pub fn record_worktree_bytes(run: &Path) {
         return;
     }
     if let Some((total, target_bytes)) = measure_worktree_bytes(path) {
-        meta["worktreeBytes"] = json!(total);
-        if let Some(tb) = target_bytes {
-            meta["targetBytes"] = json!(tb);
-        }
-        let _ = write_json(run.join("meta.json"), &meta);
+        let _ = update_run_meta(run, |m| {
+            m["worktreeBytes"] = json!(total);
+            if let Some(tb) = target_bytes {
+                m["targetBytes"] = json!(tb);
+            }
+            true
+        });
     }
 }
 pub fn prune() {

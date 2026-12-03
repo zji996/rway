@@ -868,14 +868,17 @@ pub fn mark_merge_run_applied(merge_run: &Path, applied_head: &str) {
             "viaMerge": merge_id,
         });
         let _ = write_json(src_dir.join(".applied"), &applied_state);
-        let mut src_meta = json(src_dir.join("meta.json"));
-        if src_meta.is_object() {
+        if update_run_meta(&src_dir, |src_meta| {
             src_meta["appliedAt"] = json!(&at);
             if !applied_head.is_empty() {
                 src_meta["appliedHead"] = json!(applied_head);
             }
             src_meta["appliedViaMerge"] = json!(&merge_id);
-            let _ = write_json(src_dir.join("meta.json"), &src_meta);
+            true
+        })
+        .unwrap_or(false)
+        {
+            let src_meta = json(src_dir.join("meta.json"));
             crate::eta::record_calibration_applied(&src_dir, &src_meta, &at);
         }
         crate::index::upsert_run(&src_dir);

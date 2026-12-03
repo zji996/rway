@@ -418,22 +418,27 @@ class DelegateApplySafetyTests(unittest.TestCase):
         sdir.mkdir(parents=True, exist_ok=True)
         dead_pid = self.get_dead_pid()
 
+        def write_sessions(doc: dict) -> None:
+            shards = sdir / "sessions"
+            if shards.is_dir():
+                for p in shards.glob("*.json"):
+                    p.unlink(missing_ok=True)
+            (sdir / "sessions.json").write_text(
+                json.dumps(doc, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
         # Case A: Dead caller in SAME cwd (only 5 minutes ago, << 6h):
         # First, if `new_sid` has NEVER used delegate in this repo, Stop hook stays silent!
-        (sdir / "sessions.json").write_text(
-            json.dumps(
-                {
-                    old_sid: {
-                        "pid": dead_pid,
-                        "cwd": str(repo.resolve()),
-                        "tty": "tmux:%1",
-                        "lastSeenAt": iso_ago(0.08),
-                    }
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+        write_sessions(
+            {
+                old_sid: {
+                    "pid": dead_pid,
+                    "cwd": str(repo.resolve()),
+                    "tty": "tmux:%1",
+                    "lastSeenAt": iso_ago(0.08),
+                }
+            }
         )
         self.assertIsNone(
             self.run_stop_hook(
@@ -445,25 +450,20 @@ class DelegateApplySafetyTests(unittest.TestCase):
         )
 
         # Once `new_sid` is recorded in `sessions.json` for this repo, Stop hook prompts `delegate adopt <run>`!
-        (sdir / "sessions.json").write_text(
-            json.dumps(
-                {
-                    old_sid: {
-                        "pid": dead_pid,
-                        "cwd": str(repo.resolve()),
-                        "tty": "tmux:%1",
-                        "lastSeenAt": iso_ago(0.08),
-                    },
-                    new_sid: {
-                        "cwd": str(repo.resolve()),
-                        "repos": [str(repo.resolve())],
-                        "lastSeenAt": iso_ago(0.01),
-                    },
+        write_sessions(
+            {
+                old_sid: {
+                    "pid": dead_pid,
+                    "cwd": str(repo.resolve()),
+                    "tty": "tmux:%1",
+                    "lastSeenAt": iso_ago(0.08),
                 },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+                new_sid: {
+                    "cwd": str(repo.resolve()),
+                    "repos": [str(repo.resolve())],
+                    "lastSeenAt": iso_ago(0.01),
+                },
+            }
         )
         blk_cwd = self.run_stop_hook(
             repo,
@@ -478,25 +478,20 @@ class DelegateApplySafetyTests(unittest.TestCase):
         # Case B: Dead caller in DIFFERENT cwd AND DIFFERENT terminal (< 6h) -> NOT blocked (preserves W058)!
         other_dir = self.work / "somewhere-else"
         other_dir.mkdir(exist_ok=True)
-        (sdir / "sessions.json").write_text(
-            json.dumps(
-                {
-                    old_sid: {
-                        "pid": dead_pid,
-                        "cwd": str(other_dir.resolve()),
-                        "tty": "tmux:%1",
-                        "lastSeenAt": iso_ago(0.08),
-                    },
-                    new_sid: {
-                        "cwd": str(repo.resolve()),
-                        "repos": [str(repo.resolve())],
-                        "lastSeenAt": iso_ago(0.01),
-                    },
+        write_sessions(
+            {
+                old_sid: {
+                    "pid": dead_pid,
+                    "cwd": str(other_dir.resolve()),
+                    "tty": "tmux:%1",
+                    "lastSeenAt": iso_ago(0.08),
                 },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+                new_sid: {
+                    "cwd": str(repo.resolve()),
+                    "repos": [str(repo.resolve())],
+                    "lastSeenAt": iso_ago(0.01),
+                },
+            }
         )
         self.assertIsNone(
             self.run_stop_hook(
@@ -527,26 +522,21 @@ class DelegateApplySafetyTests(unittest.TestCase):
             lambda: (live_proc.kill(), live_proc.wait(timeout=5)) if live_proc.poll() is None else None
         )
         ticks = self.read_proc_start_ticks(live_proc.pid)
-        (sdir / "sessions.json").write_text(
-            json.dumps(
-                {
-                    old_sid: {
-                        "pid": live_proc.pid,
-                        "startTicks": ticks,
-                        "cwd": str(repo.resolve()),
-                        "lastSeenAt": iso_ago(0.05),
-                    },
-                    new_sid: {
-                        "pid": live_proc.pid,
-                        "startTicks": ticks,
-                        "cwd": str(repo.resolve()),
-                        "lastSeenAt": iso_ago(0.01),
-                    },
+        write_sessions(
+            {
+                old_sid: {
+                    "pid": live_proc.pid,
+                    "startTicks": ticks,
+                    "cwd": str(repo.resolve()),
+                    "lastSeenAt": iso_ago(0.05),
                 },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+                new_sid: {
+                    "pid": live_proc.pid,
+                    "startTicks": ticks,
+                    "cwd": str(repo.resolve()),
+                    "lastSeenAt": iso_ago(0.01),
+                },
+            }
         )
         blk_clear = self.run_stop_hook(repo, new_env, session_id=new_sid)
         self.assertIsNotNone(blk_clear)

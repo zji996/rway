@@ -128,21 +128,11 @@ pub(super) fn write_executable_0755(path: &Path, data: &[u8]) -> Res<()> {
     Ok(())
 }
 
-pub(super) fn acquire_accounts_lock(root: &Path) -> Res<File> {
+pub(super) fn acquire_accounts_lock(root: &Path) -> Res<crate::locks::LockGuard> {
     ensure_dir_mode(root, 0o700)?;
     let lock_path = accounts_lock_path(root);
-    let f = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&lock_path)
-        .map_err(|e| format!("open lock {}: {e}", lock_path.display()))?;
-    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-    f.lock()
-        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
-    Ok(f)
+    crate::locks::acquire(crate::locks::LockKind::AgyAccounts, &lock_path, true)
+        .map_err(|e| format!("lock {}: {e}", lock_path.display()))
 }
 
 pub fn validate_id(id: &str) -> Res<()> {

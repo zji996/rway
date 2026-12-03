@@ -15,6 +15,36 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub const SCHEMA_VERSION: u64 = 2;
+/// Retain active runs plus terminal runs from the last 7 days in `<state>/index.json`.
+/// Older cleaned/archived history remains queryable on demand from disk/archive (P11).
+pub const INDEX_RETENTION_SECS: i64 = 7 * 86_400;
+
+fn entry_reference_epoch(entry: &Value) -> Option<i64> {
+    iso_epoch(s(&entry["status"], "finishedAt"))
+        .or_else(|| iso_epoch(s(&entry["status"], "startedAt")))
+        .or_else(|| {
+            entry["startedNs"]
+                .as_u64()
+                .filter(|&ns| ns > 0)
+                .map(|ns| (ns / 1_000_000_000) as i64)
+        })
+        .or_else(|| iso_epoch(s(&entry["meta"], "appliedAt")))
+}
+
+/// Pure in-memory retention predicate for `<state>/index.json` (zero `stat()` syscalls).
+/// Retains all active runs regardless of age and terminal/uncleaned runs within 7 days.
+pub(crate) fn should_retain_in_index(entry: &Value, now_ep: i64) -> bool {
+    let st = s(&entry["status"], "state");
+    if runs::active(st) {
+        return true;
+    }
+    if let Some(ts) = entry_reference_epoch(entry) {
+        if now_ep > 0 && now_ep - ts > INDEX_RETENTION_SECS {
+            return false;
+        }
+    }
+    true
+}
 
 pub fn index_path(state: &Path) -> PathBuf {
     state.join("index.json")
@@ -302,6 +332,31 @@ fn upsert_entry_locked(
     status: Value,
     idx_meta: Value,
 ) {
+    upsert_entry_locked_at(
+        state,
+        key,
+        repo,
+        runs_root,
+        started_ns,
+        sig,
+        status,
+        idx_meta,
+        epoch() as i64,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_entry_locked_at(
+    state: &Path,
+    key: &str,
+    repo: &str,
+    runs_root: &str,
+    started_ns: u64,
+    sig: &str,
+    status: Value,
+    idx_meta: Value,
+    now_ep: i64,
+) {
     let _ = fs::create_dir_all(state);
     let mut doc = load_index(state);
     if !doc["runs"].is_object() {
@@ -310,22 +365,65 @@ fn upsert_entry_locked(
     doc["schemaVersion"] = json!(SCHEMA_VERSION);
     doc["updatedAt"] = json!(iso());
     doc["seq"] = json!(crate::events::latest_seq());
+    let entry = json!({
+        "sig": sig,
+        "repo": repo,
+        "runsRoot": runs_root,
+        "startedNs": started_ns,
+        "status": status,
+        "meta": idx_meta,
+    });
     if let Some(map) = doc["runs"].as_object_mut() {
-        // Prune obviously deleted run directories opportunistically (cheap stat).
-        map.retain(|k, _| k == key || Path::new(k).join("meta.json").is_file());
-        map.insert(
-            key.to_string(),
-            json!({
-                "sig": sig,
-                "repo": repo,
-                "runsRoot": runs_root,
-                "startedNs": started_ns,
-                "status": status,
-                "meta": idx_meta,
-            }),
-        );
+        // Pure in-memory 7-day retention pruning: ZERO per-entry `stat()` inside `.state.lock`.
+        // Deleted run directories are pruned out-of-lock by `_gc-worker` (`prune_stale_in`).
+        map.retain(|k, v| k == key || should_retain_in_index(v, now_ep));
+        if should_retain_in_index(&entry, now_ep) {
+            map.insert(key.to_string(), entry);
+        } else {
+            map.remove(key);
+        }
     }
     let _ = write_json(index_path(state), &doc);
+}
+
+/// Remove missing run directories and >7d terminal entries from `<state>/index.json`.
+/// Performs all filesystem `stat()` checks OUTSIDE `.state.lock` so the global lock is only
+/// held briefly for the final atomic commit when entries actually need pruning.
+pub fn prune_stale_in(state: &Path) {
+    prune_stale_in_at(state, epoch() as i64);
+}
+
+pub(crate) fn prune_stale_in_at(state: &Path, now_ep: i64) -> usize {
+    let doc = load_index(state);
+    let Some(map) = doc["runs"].as_object() else {
+        return 0;
+    };
+    let mut to_remove: HashSet<String> = HashSet::new();
+    for (k, v) in map {
+        if !should_retain_in_index(v, now_ep) || !Path::new(k).join("meta.json").is_file() {
+            to_remove.insert(k.clone());
+        }
+    }
+    if to_remove.is_empty() {
+        return 0;
+    }
+    let Ok(_guard) = crate::locks::acquire_state(state) else {
+        return 0;
+    };
+    let mut latest = load_index(state);
+    let mut removed = 0usize;
+    if let Some(latest_map) = latest["runs"].as_object_mut() {
+        let before = latest_map.len();
+        latest_map.retain(|k, v| !to_remove.contains(k) && should_retain_in_index(v, now_ep));
+        removed = before.saturating_sub(latest_map.len());
+    }
+    if removed > 0 {
+        latest["schemaVersion"] = json!(SCHEMA_VERSION);
+        latest["updatedAt"] = json!(iso());
+        latest["seq"] = json!(crate::events::latest_seq());
+        let _ = write_json(index_path(state), &latest);
+    }
+    removed
 }
 
 /// Remove a cleaned run from `<state>/index.json` under `<state>/.state.lock`.
@@ -347,10 +445,12 @@ pub fn remove_run(run: &Path) {
     let _ = write_json(index_path(&state), &doc);
 }
 
-/// Rebuild `<state>/index.json` from all known repositories and runs.
+/// Rebuild `<state>/index.json` from all known repositories and runs (retaining active runs
+/// plus terminal runs from the last 7 days; older history stays on disk/archive).
 pub fn rebuild_all() {
     let state = state_dir();
     let wsig = work_file_sig(&state);
+    let now_ep = epoch() as i64;
     let repos = discover_snapshot_repos(&state, &[], None);
     let mut entries = serde_json::Map::new();
     for (repo_path, runs_dir) in repos {
@@ -362,17 +462,17 @@ pub fn rebuild_all() {
             let st = runs::status(&run);
             let idx_meta = runs::index_meta(&run);
             let sig = run_sig(&run, &wsig);
-            entries.insert(
-                key,
-                json!({
-                    "sig": sig,
-                    "repo": repo_str,
-                    "runsRoot": runs_root_str,
-                    "startedNs": started_ns,
-                    "status": st,
-                    "meta": idx_meta,
-                }),
-            );
+            let entry = json!({
+                "sig": sig,
+                "repo": repo_str,
+                "runsRoot": runs_root_str,
+                "startedNs": started_ns,
+                "status": st,
+                "meta": idx_meta,
+            });
+            if should_retain_in_index(&entry, now_ep) {
+                entries.insert(key, entry);
+            }
         }
     }
     let Ok(_guard) = crate::locks::acquire_state(&state) else {
@@ -1260,5 +1360,137 @@ mod tests {
             all_names,
             vec!["active-pending", "recent-dispatched", "stale-dispatched"]
         );
+    }
+
+    #[test]
+    fn index_slimming_evicts_over_7d_cleaned_history_and_keeps_active_and_recent() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-index-slim-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        let runs_dir = dir.join("runs");
+        let active_dir = runs_dir.join("20261120-010000-long-active");
+        let recent_dir = runs_dir.join("20261202-010000-recent-done");
+        let fresh_dir = runs_dir.join("20261204-010000-fresh");
+        let vanished_dir = runs_dir.join("20261203-010000-vanished");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::create_dir_all(&recent_dir).unwrap();
+        fs::create_dir_all(&fresh_dir).unwrap();
+        write_json(active_dir.join("meta.json"), &json!({"run": "long-active"})).unwrap();
+        write_json(recent_dir.join("meta.json"), &json!({"run": "recent-done"})).unwrap();
+        write_json(fresh_dir.join("meta.json"), &json!({"run": "fresh"})).unwrap();
+
+        let now_ep = iso_epoch("2026-12-04T03:00:00Z").unwrap();
+        let old_10d_iso = format_epoch(now_ep - 10 * 86_400, false, "%Y-%m-%dT%H:%M:%SZ");
+        let recent_2d_iso = format_epoch(now_ep - 2 * 86_400, false, "%Y-%m-%dT%H:%M:%SZ");
+        let fresh_iso = format_epoch(now_ep - 60, false, "%Y-%m-%dT%H:%M:%SZ");
+
+        let old_cleaned_key = runs_dir.join("20261124-010000-old-cleaned").to_string_lossy().into_owned();
+        let old_applied_key = runs_dir.join("20261123-010000-old-applied").to_string_lossy().into_owned();
+        let active_key = active_dir.to_string_lossy().into_owned();
+        let recent_key = recent_dir.to_string_lossy().into_owned();
+        let vanished_key = vanished_dir.to_string_lossy().into_owned();
+        let fresh_key = fresh_dir.to_string_lossy().into_owned();
+
+        write_json(
+            index_path(&state),
+            &json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "updatedAt": fresh_iso,
+                "seq": 10,
+                "runs": {
+                    &active_key: {
+                        "sig": "s1",
+                        "repo": "/repo",
+                        "runsRoot": runs_dir.to_string_lossy(),
+                        "startedNs": ((now_ep - 10 * 86_400) as u64) * 1_000_000_000,
+                        "status": {"state": "running", "startedAt": old_10d_iso},
+                        "meta": {}
+                    },
+                    &recent_key: {
+                        "sig": "s2",
+                        "repo": "/repo",
+                        "runsRoot": runs_dir.to_string_lossy(),
+                        "startedNs": ((now_ep - 2 * 86_400) as u64) * 1_000_000_000,
+                        "status": {"state": "delivered", "finishedAt": recent_2d_iso},
+                        "meta": {}
+                    },
+                    &old_cleaned_key: {
+                        "sig": "s3",
+                        "repo": "/repo",
+                        "runsRoot": runs_dir.to_string_lossy(),
+                        "startedNs": ((now_ep - 10 * 86_400) as u64) * 1_000_000_000,
+                        "status": {"state": "cleaned", "cleaned": true, "finishedAt": old_10d_iso},
+                        "meta": {}
+                    },
+                    &old_applied_key: {
+                        "sig": "s4",
+                        "repo": "/repo",
+                        "runsRoot": runs_dir.to_string_lossy(),
+                        "startedNs": ((now_ep - 10 * 86_400) as u64) * 1_000_000_000,
+                        "status": {"state": "delivered", "applied": true, "finishedAt": old_10d_iso},
+                        "meta": {}
+                    },
+                    &vanished_key: {
+                        "sig": "s5",
+                        "repo": "/repo",
+                        "runsRoot": runs_dir.to_string_lossy(),
+                        "startedNs": ((now_ep - 86_400) as u64) * 1_000_000_000,
+                        "status": {"state": "delivered", "finishedAt": recent_2d_iso},
+                        "meta": {}
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        // Hot-path upsert evicts >7d terminal entries purely in memory (zero stat on other keys).
+        {
+            let _guard = crate::locks::acquire_state(&state).unwrap();
+            upsert_entry_locked_at(
+                &state,
+                &fresh_key,
+                "/repo",
+                &runs_dir.to_string_lossy(),
+                (now_ep as u64) * 1_000_000_000,
+                "s6",
+                json!({"state": "delivered", "finishedAt": fresh_iso}),
+                json!({}),
+                now_ep,
+            );
+        }
+
+        let after_upsert = load_index(&state);
+        let runs_map = after_upsert["runs"].as_object().unwrap();
+        assert!(runs_map.contains_key(&active_key), "active >7d run must stay");
+        assert!(runs_map.contains_key(&recent_key), "recent <=7d run must stay");
+        assert!(runs_map.contains_key(&fresh_key), "fresh upserted run must stay");
+        assert!(
+            runs_map.contains_key(&vanished_key),
+            "hot path upsert must not stat other entries inside .state.lock"
+        );
+        assert!(
+            !runs_map.contains_key(&old_cleaned_key),
+            "over-7d cleaned history must be evicted from index.json"
+        );
+        assert!(
+            !runs_map.contains_key(&old_applied_key),
+            "over-7d applied history must be evicted from index.json"
+        );
+
+        // Background GC prune stats outside `.state.lock` and removes vanished directory entry.
+        let pruned = prune_stale_in_at(&state, now_ep);
+        assert_eq!(pruned, 1);
+        let after_prune = load_index(&state);
+        let runs_map2 = after_prune["runs"].as_object().unwrap();
+        assert!(!runs_map2.contains_key(&vanished_key));
+        assert!(runs_map2.contains_key(&active_key));
+        assert!(runs_map2.contains_key(&recent_key));
+        assert!(runs_map2.contains_key(&fresh_key));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

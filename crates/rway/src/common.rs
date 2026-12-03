@@ -216,9 +216,114 @@ fn current_cwd_canonical() -> Option<String> {
     Some(canon.to_string_lossy().into_owned())
 }
 
-/// Lock-free best-effort recording of the caller's activity timestamp, terminal, cwd,
+/// Directory storing per-session shard files (`<state>/sessions/<sha1(id)>.json`).
+pub fn sessions_dir_in(state: &Path) -> PathBuf {
+    state.join("sessions")
+}
+
+/// Deterministic shard path for a single caller session ID (`<state>/sessions/<sha1(id)>.json`).
+pub fn session_shard_path_in(state: &Path, caller_id: &str) -> PathBuf {
+    let hash = sha1_smol::Sha1::from(caller_id).digest().to_string();
+    sessions_dir_in(state).join(format!("{hash}.json"))
+}
+
+/// Lock-free read of a single caller session record: checks the per-session shard first,
+/// falling back read-only to legacy `<state>/sessions.json` for smooth upgrades.
+pub fn load_session_record_in(state: &Path, caller_id: &str) -> Option<Value> {
+    let cid = caller_id.trim();
+    if cid.is_empty() {
+        return None;
+    }
+    let shard = session_shard_path_in(state, cid);
+    if shard.is_file() {
+        let v = json(&shard);
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    let legacy = json(state.join("sessions.json"));
+    legacy.get(cid).filter(|v| v.is_object()).cloned()
+}
+
+/// Lock-free read of all known caller sessions: loads legacy `<state>/sessions.json` as base
+/// and overlays all per-session shards under `<state>/sessions/*.json`.
+pub fn load_all_sessions_in(state: &Path) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    let legacy_path = state.join("sessions.json");
+    if legacy_path.is_file() {
+        if let Some(map) = json(&legacy_path).as_object() {
+            for (k, v) in map {
+                if !k.is_empty() && v.is_object() {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    let dir = sessions_dir_in(state);
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".json") || name.contains(".tmp") {
+                continue;
+            }
+            let v = json(&p);
+            if !v.is_object() {
+                continue;
+            }
+            let id = s(&v, "id").trim();
+            if !id.is_empty() {
+                out.insert(id.to_string(), v);
+            }
+        }
+    }
+    out
+}
+
+/// Atomically write a single caller session shard (`<state>/sessions/<sha1(id)>.json`).
+/// Each session owns its own file, so concurrent sessions never contend or clobber each other.
+pub fn write_session_shard_in(state: &Path, caller_id: &str, mut rec: Value) -> Res<()> {
+    let cid = caller_id.trim();
+    if cid.is_empty() {
+        return Ok(());
+    }
+    if let Some(obj) = rec.as_object_mut() {
+        obj.insert("id".to_string(), serde_json::json!(cid));
+    }
+    write_json(session_shard_path_in(state, cid), &rec)
+}
+
+/// Prune session shards older than 14 days (called by background GC).
+pub fn prune_expired_session_shards_in(state: &Path, now_epoch: i64) -> usize {
+    let dir = sessions_dir_in(state);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let cutoff = now_epoch - 14 * 86_400;
+    let mut removed = 0usize;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".json") || name.contains(".tmp") {
+            continue;
+        }
+        let v = json(&p);
+        if let Some(ts) = iso_epoch(s(&v, "lastSeenAt")) {
+            if ts < cutoff && fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Lock-free single-writer recording of the caller's activity timestamp, terminal, cwd,
 /// repos where delegate was used, and enclosing harness PID (when detected) into
-/// `<state>/sessions.json` so the Stop hook can tell whether a session is still live
+/// `<state>/sessions/<hash>.json` so the Stop hook can tell whether a session is still live
 /// using delegate's own timestamps, gate cross-session penetration to sessions that
 /// actually used delegate in this repo, and suggest `delegate adopt <run>` after `/clear`.
 pub fn touch_caller_session() {
@@ -230,16 +335,23 @@ pub fn touch_caller_session_for_repo(explicit_repo: Option<&Path>) {
         return;
     };
     let state = state_dir();
-    if fs::create_dir_all(&state).is_err() {
+    touch_caller_session_for_repo_in(&state, &id, source, explicit_repo);
+}
+
+pub fn touch_caller_session_for_repo_in(
+    state: &Path,
+    id: &str,
+    source: &str,
+    explicit_repo: Option<&Path>,
+) {
+    let id = id.trim();
+    if id.is_empty() {
         return;
     }
-    let path = state.join("sessions.json");
-    let mut doc = json(&path);
-    if !doc.is_object() {
-        doc = serde_json::json!({});
+    if fs::create_dir_all(sessions_dir_in(state)).is_err() {
+        return;
     }
-    let now_epoch = epoch() as i64;
-    let cutoff = now_epoch - 14 * 86_400;
+    let prev = load_session_record_in(state, id).unwrap_or(Value::Null);
     let harness = find_session_harness_pid(Some(source));
     let tty = current_terminal_id(harness.map_or(0, |(_, _, tty_nr)| tty_nr));
     let cwd = current_cwd_canonical();
@@ -263,72 +375,65 @@ pub fn touch_caller_session_for_repo(explicit_repo: Option<&Path>) {
             push_entry(cwd_repo);
         }
     }
-    if let Some(map) = doc.as_object_mut() {
-        let prev = map.get(&id).cloned().unwrap_or(Value::Null);
-        map.retain(|k, v| {
-            k == &id
-                || iso_epoch(s(v, "lastSeenAt")).is_none_or(|ts| ts >= cutoff)
-        });
-        let mut rec = serde_json::json!({
-            "lastSeenAt": iso(),
-        });
-        if let Some((pid, start_ticks, _tty_nr)) = harness {
-            rec["pid"] = serde_json::json!(pid);
-            rec["startTicks"] = serde_json::json!(start_ticks);
-        } else if let Some(prev_pid) = prev["pid"]
-            .as_u64()
-            .filter(|&p| p > 0 && p <= u32::MAX as u64)
-        {
-            let prev_ticks = prev["startTicks"].as_u64();
-            if pid_alive_with_ticks(prev_pid as u32, prev_ticks) {
-                rec["pid"] = serde_json::json!(prev_pid);
-                if let Some(ticks) = prev_ticks {
-                    rec["startTicks"] = serde_json::json!(ticks);
-                }
+    let mut rec = serde_json::json!({
+        "id": id,
+        "lastSeenAt": iso(),
+    });
+    if let Some((pid, start_ticks, _tty_nr)) = harness {
+        rec["pid"] = serde_json::json!(pid);
+        rec["startTicks"] = serde_json::json!(start_ticks);
+    } else if let Some(prev_pid) = prev["pid"]
+        .as_u64()
+        .filter(|&p| p > 0 && p <= u32::MAX as u64)
+    {
+        let prev_ticks = prev["startTicks"].as_u64();
+        if pid_alive_with_ticks(prev_pid as u32, prev_ticks) {
+            rec["pid"] = serde_json::json!(prev_pid);
+            if let Some(ticks) = prev_ticks {
+                rec["startTicks"] = serde_json::json!(ticks);
             }
         }
-        if let Some(t) = tty.or_else(|| {
-            let old = s(&prev, "tty");
-            (!old.is_empty()).then(|| old.to_string())
-        }) {
-            rec["tty"] = serde_json::json!(t);
-        }
-        if let Some(c) = cwd {
-            rec["cwd"] = serde_json::json!(c);
-        } else {
-            let old = s(&prev, "cwd");
-            if !old.is_empty() {
-                rec["cwd"] = serde_json::json!(old);
-            }
-        }
-        let mut repos: Vec<String> = strings(&prev["repos"]);
-        if repos.is_empty() {
-            let old_cwd = s(&prev, "cwd").trim();
-            if !old_cwd.is_empty() {
-                let p = Path::new(old_cwd);
-                let migrated = git_top_fast(p)
-                    .unwrap_or_else(|| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-                let ms = migrated.to_string_lossy().into_owned();
-                if !ms.is_empty() {
-                    repos.push(ms);
-                }
-            }
-        }
-        for r in repo_entries {
-            if !repos.contains(&r) {
-                repos.push(r);
-            }
-        }
-        if repos.len() > 64 {
-            let keep_from = repos.len() - 64;
-            repos = repos.split_off(keep_from);
-        }
-        if !repos.is_empty() {
-            rec["repos"] = serde_json::json!(repos);
-        }
-        map.insert(id, rec);
     }
-    let _ = write_json(&path, &doc);
+    if let Some(t) = tty.or_else(|| {
+        let old = s(&prev, "tty");
+        (!old.is_empty()).then(|| old.to_string())
+    }) {
+        rec["tty"] = serde_json::json!(t);
+    }
+    if let Some(c) = cwd {
+        rec["cwd"] = serde_json::json!(c);
+    } else {
+        let old = s(&prev, "cwd");
+        if !old.is_empty() {
+            rec["cwd"] = serde_json::json!(old);
+        }
+    }
+    let mut repos: Vec<String> = strings(&prev["repos"]);
+    if repos.is_empty() {
+        let old_cwd = s(&prev, "cwd").trim();
+        if !old_cwd.is_empty() {
+            let p = Path::new(old_cwd);
+            let migrated = git_top_fast(p)
+                .unwrap_or_else(|| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+            let ms = migrated.to_string_lossy().into_owned();
+            if !ms.is_empty() {
+                repos.push(ms);
+            }
+        }
+    }
+    for r in repo_entries {
+        if !repos.contains(&r) {
+            repos.push(r);
+        }
+    }
+    if repos.len() > 64 {
+        let keep_from = repos.len() - 64;
+        repos = repos.split_off(keep_from);
+    }
+    if !repos.is_empty() {
+        rec["repos"] = serde_json::json!(repos);
+    }
+    let _ = write_session_shard_in(state, id, rec);
 }
 pub fn setting(name: &str, default: &str) -> String {
     env::var(format!("DELEGATE_{name}"))
@@ -885,26 +990,164 @@ pub fn write_json(path: impl AsRef<Path>, val: &Value) -> Res<()> {
     atomic_write(path, format!("{val}\n"))
 }
 
-/// Write `<run>/meta.json` while preserving `caller` and `callerSource` if they were
-/// updated on disk by another command (e.g. `delegate adopt` on a running run), syncing
-/// the newer on-disk values back into the in-memory `meta` before writing.
-pub fn write_meta_preserving_caller(run: &Path, meta: &mut Value) -> Res<()> {
+pub fn run_meta_lock_path(run: &Path) -> PathBuf {
+    run.join(".meta.lock")
+}
+
+/// Atomically read-modify-write `<run>/meta.json` under the per-run `LockKind::RunLocal` lock
+/// (`<run>/.meta.lock`). When `create_if_missing` is true and `meta.json` does not yet exist
+/// (e.g. extra reviewer subdirectory), initializes an empty JSON object under the lock before
+/// invoking `mutate`. Returns `Ok(true)` if `meta.json` was written, `Ok(false)` otherwise.
+pub fn update_or_create_run_meta<F>(
+    run: &Path,
+    create_if_missing: bool,
+    mutate: F,
+) -> Res<bool>
+where
+    F: FnOnce(&mut Value) -> bool,
+{
     let path = run.join("meta.json");
+    if !create_if_missing && !path.is_file() {
+        return Ok(false);
+    }
+    let lock_path = run_meta_lock_path(run);
+    let _lock = crate::locks::acquire(crate::locks::LockKind::RunLocal, &lock_path, true)
+        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    let mut disk = if path.is_file() {
+        json(&path)
+    } else if create_if_missing {
+        serde_json::json!({})
+    } else {
+        return Ok(false);
+    };
+    if !disk.is_object() {
+        return Ok(false);
+    }
+    if !mutate(&mut disk) {
+        return Ok(false);
+    }
+    write_json(&path, &disk)?;
+    Ok(true)
+}
+
+/// Atomically read-modify-write `<run>/meta.json` under the per-run `LockKind::RunLocal` lock
+/// (`<run>/.meta.lock`). Returns `Ok(true)` if `meta.json` was updated, `Ok(false)` if missing
+/// or unchanged.
+pub fn update_run_meta<F>(run: &Path, mutate: F) -> Res<bool>
+where
+    F: FnOnce(&mut Value) -> bool,
+{
+    update_or_create_run_meta(run, false, mutate)
+}
+
+/// Write `<run>/meta.json` under `<run>/.meta.lock` (`LockKind::RunLocal`) while preserving
+/// concurrently-updated fields on disk (`caller`, `callerSource`, `resultReadAt`, `appliedAt`,
+/// `agyAccount`, reply/adoption/switch fields, etc.), syncing newer on-disk values back into
+/// the in-memory `meta` before atomically writing.
+pub fn write_meta_preserving_caller(run: &Path, meta: &mut Value) -> Res<()> {
+    write_meta_preserving_caller_clearing(run, meta, &[])
+}
+
+/// Same as `write_meta_preserving_caller`, except keys listed in `clear_keys` are intentionally
+/// removed rather than merged back from disk (e.g. clearing `agyAccount` on model escalation).
+pub fn write_meta_preserving_caller_clearing(
+    run: &Path,
+    meta: &mut Value,
+    clear_keys: &[&str],
+) -> Res<()> {
+    let path = run.join("meta.json");
+    let lock_path = run_meta_lock_path(run);
+    let _lock = crate::locks::acquire(crate::locks::LockKind::RunLocal, &lock_path, true)
+        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
     let disk = json(&path);
     if disk.is_object() {
-        let disk_caller = s(&disk, "caller").trim().to_string();
-        let mem_caller = s(meta, "caller").trim().to_string();
-        let disk_source = s(&disk, "callerSource").trim().to_string();
-        let mem_source = s(meta, "callerSource").trim().to_string();
-        if !disk_caller.is_empty() && disk_caller != mem_caller {
-            meta["caller"] = serde_json::json!(disk_caller);
-            if !disk_source.is_empty() {
+        let should_clear = |k: &str| clear_keys.contains(&k);
+        if !should_clear("caller") {
+            let disk_caller = s(&disk, "caller").trim().to_string();
+            let mem_caller = s(meta, "caller").trim().to_string();
+            let disk_source = s(&disk, "callerSource").trim().to_string();
+            let mem_source = s(meta, "callerSource").trim().to_string();
+            if !disk_caller.is_empty() && disk_caller != mem_caller {
+                meta["caller"] = serde_json::json!(disk_caller);
+                if !disk_source.is_empty() {
+                    meta["callerSource"] = serde_json::json!(disk_source);
+                } else if let Some(obj) = meta.as_object_mut() {
+                    obj.remove("callerSource");
+                }
+            } else if !disk_source.is_empty() && disk_source != mem_source {
                 meta["callerSource"] = serde_json::json!(disk_source);
-            } else if let Some(obj) = meta.as_object_mut() {
-                obj.remove("callerSource");
             }
-        } else if !disk_source.is_empty() && disk_source != mem_source {
-            meta["callerSource"] = serde_json::json!(disk_source);
+        }
+        // Preserve `resultReadAt` (keep newer non-empty timestamp).
+        if !should_clear("resultReadAt") {
+            let disk_read = s(&disk, "resultReadAt").trim().to_string();
+            let mem_read = s(meta, "resultReadAt").trim().to_string();
+            if !disk_read.is_empty() && (mem_read.is_empty() || disk_read > mem_read) {
+                meta["resultReadAt"] = serde_json::json!(disk_read);
+            }
+        }
+        // Preserve concurrently-written account pins (`overlay.rs` writes these directly to disk).
+        for key in ["agyAccount", "reviewAgyAccount", "scoutAgyAccount"] {
+            if should_clear(key) {
+                continue;
+            }
+            let disk_val = s(&disk, key).trim().to_string();
+            let mem_val = s(meta, key).trim().to_string();
+            if !disk_val.is_empty() && disk_val != mem_val {
+                meta[key] = serde_json::json!(disk_val);
+            }
+        }
+        // Preserve lifecycle string fields set concurrently by external commands.
+        for key in [
+            "appliedAt",
+            "appliedHead",
+            "appliedViaMerge",
+            "repliedAt",
+            "repliedBy",
+            "continuedBy",
+            "supersededBy",
+            "scoutAdoptedBy",
+            "scoutAdoptedAt",
+            "workClosedAt",
+            "workClosedId",
+            "workClosedKind",
+        ] {
+            if should_clear(key) {
+                continue;
+            }
+            let disk_val = s(&disk, key).trim().to_string();
+            if !disk_val.is_empty() && s(meta, key).trim().is_empty() {
+                meta[key] = serde_json::json!(disk_val);
+            }
+        }
+        // Preserve structured/numeric metadata written concurrently when absent in `meta`.
+        for key in [
+            "agyAccountSwitch",
+            "reviewAgyAccountSwitch",
+            "agyHandoff",
+            "agyModelFallback",
+            "agy404AutoRecovered",
+            "agy404AutoRecovery",
+            "worktreeBytes",
+            "targetBytes",
+            "sourceBuildBytes",
+            "sourceBuildPaths",
+            "sourceBuildMeasuredAt",
+            "sourceBuildMeasuredNs",
+        ] {
+            if should_clear(key) {
+                continue;
+            }
+            if let Some(dv) = disk.get(key).filter(|v| !v.is_null()) {
+                if meta.get(key).is_none_or(Value::is_null) {
+                    meta[key] = dv.clone();
+                }
+            }
+        }
+    }
+    if let Some(obj) = meta.as_object_mut() {
+        for key in clear_keys {
+            obj.remove(*key);
         }
     }
     write_json(&path, meta)
@@ -2308,6 +2551,217 @@ mod git_lock_tests {
         }
         // Once dropped, subsequent reads see fresh disk contents.
         assert_eq!(json(&p)["v"].as_i64(), Some(2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_run_meta_updates_preserve_result_read_caller_and_agy_account() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-meta-concurrent-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        write_json(
+            dir.join("meta.json"),
+            &serde_json::json!({
+                "run": "20261204-030000-meta-race",
+                "name": "meta-race",
+                "phase": "queued",
+                "caller": "orig-caller",
+            }),
+        )
+        .unwrap();
+
+        let barrier = Arc::new(Barrier::new(4));
+
+        // Thread 1: repeatedly marks `resultReadAt` (same path as `main::mark_result_read`).
+        let d1 = dir.clone();
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            for i in 0..25 {
+                let ts = format!("2026-12-04T03:00:{i:02}Z");
+                update_run_meta(&d1, |m| {
+                    m["resultReadAt"] = serde_json::json!(ts);
+                    true
+                })
+                .unwrap();
+            }
+        });
+
+        // Thread 2: repeatedly writes in-memory `meta` via `write_meta_preserving_caller` (supervisor).
+        let d2 = dir.clone();
+        let b2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            let mut mem = json(d2.join("meta.json"));
+            b2.wait();
+            for i in 0..25 {
+                mem["phase"] = serde_json::json!(format!("step-{i}"));
+                write_meta_preserving_caller(&d2, &mut mem).unwrap();
+            }
+        });
+
+        // Thread 3: writes `agyAccount` (same path as `overlay.rs`).
+        let d3 = dir.clone();
+        let b3 = Arc::clone(&barrier);
+        let t3 = std::thread::spawn(move || {
+            b3.wait();
+            for _ in 0..25 {
+                update_run_meta(&d3, |m| {
+                    m["agyAccount"] = serde_json::json!("acct-beta");
+                    true
+                })
+                .unwrap();
+            }
+        });
+
+        // Thread 4: writes `caller`/`callerSource` (adopt), `appliedAt`, `scoutAdopted*`, `workClosed*`.
+        let d4 = dir.clone();
+        let b4 = Arc::clone(&barrier);
+        let t4 = std::thread::spawn(move || {
+            b4.wait();
+            for _ in 0..25 {
+                update_run_meta(&d4, |m| {
+                    m["caller"] = serde_json::json!("adopted-caller-99");
+                    m["callerSource"] = serde_json::json!("ANTIGRAVITY_CONVERSATION_ID");
+                    m["appliedAt"] = serde_json::json!("2026-12-04T03:05:00Z");
+                    m["scoutAdoptedBy"] = serde_json::json!("20261204-030600-writer");
+                    m["scoutAdoptedAt"] = serde_json::json!("2026-12-04T03:06:00Z");
+                    m["workClosedAt"] = serde_json::json!("2026-12-04T03:07:00Z");
+                    m["workClosedId"] = serde_json::json!("W543");
+                    m["workClosedKind"] = serde_json::json!("closed");
+                    true
+                })
+                .unwrap();
+            }
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        t3.join().unwrap();
+        t4.join().unwrap();
+
+        let final_meta = json(dir.join("meta.json"));
+        assert!(
+            !s(&final_meta, "resultReadAt").is_empty(),
+            "resultReadAt lost: {final_meta}"
+        );
+        assert_eq!(s(&final_meta, "caller"), "adopted-caller-99");
+        assert_eq!(
+            s(&final_meta, "callerSource"),
+            "ANTIGRAVITY_CONVERSATION_ID"
+        );
+        assert_eq!(s(&final_meta, "agyAccount"), "acct-beta");
+        assert_eq!(s(&final_meta, "appliedAt"), "2026-12-04T03:05:00Z");
+        assert_eq!(s(&final_meta, "scoutAdoptedBy"), "20261204-030600-writer");
+        assert_eq!(s(&final_meta, "scoutAdoptedAt"), "2026-12-04T03:06:00Z");
+        assert_eq!(s(&final_meta, "workClosedAt"), "2026-12-04T03:07:00Z");
+        assert_eq!(s(&final_meta, "workClosedId"), "W543");
+        assert_eq!(s(&final_meta, "workClosedKind"), "closed");
+        assert_eq!(s(&final_meta, "phase"), "step-24");
+
+        // Verify `update_or_create_run_meta` creates a missing extra-reviewer meta.json under lock.
+        let extra_dir = dir.join("extra-reviewer");
+        fs::create_dir_all(&extra_dir).unwrap();
+        assert!(
+            update_or_create_run_meta(&extra_dir, true, |m| {
+                m["agyAccount"] = serde_json::json!("acct-gamma");
+                true
+            })
+            .unwrap()
+        );
+        assert_eq!(s(&json(extra_dir.join("meta.json")), "agyAccount"), "acct-gamma");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_session_shards_have_no_conflicts_and_fallback_to_legacy_sessions_json() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-sessions-shard-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        let repo_a = dir.join("repo-a");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo_a).unwrap();
+
+        // Seed legacy monolithic `sessions.json` to verify read-only backward compatibility.
+        write_json(
+            state.join("sessions.json"),
+            &serde_json::json!({
+                "legacy-sess-1": {
+                    "lastSeenAt": "2026-12-04T01:00:00Z",
+                    "cwd": repo_a.to_string_lossy(),
+                    "repos": [repo_a.to_string_lossy()]
+                }
+            }),
+        )
+        .unwrap();
+
+        let n_threads = 8usize;
+        let barrier = Arc::new(Barrier::new(n_threads));
+        let mut handles = Vec::new();
+        for idx in 0..n_threads {
+            let st = state.clone();
+            let rp = repo_a.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let sid = format!("concurrent-sess-{idx}");
+                b.wait();
+                for _ in 0..10 {
+                    touch_caller_session_for_repo_in(
+                        &st,
+                        &sid,
+                        "CLAUDE_CODE_SESSION_ID",
+                        Some(&rp),
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Each session wrote its own shard file; legacy `sessions.json` is still readable.
+        let all = load_all_sessions_in(&state);
+        assert!(all.contains_key("legacy-sess-1"), "legacy fallback missing");
+        for idx in 0..n_threads {
+            let sid = format!("concurrent-sess-{idx}");
+            assert!(
+                session_shard_path_in(&state, &sid).is_file(),
+                "missing shard for {sid}"
+            );
+            let rec = all.get(&sid).expect("session missing from merged map");
+            assert!(!s(rec, "lastSeenAt").is_empty());
+            assert!(
+                strings(&rec["repos"]).iter().any(|r| r.ends_with("repo-a")),
+                "repo missing for {sid}: {rec}"
+            );
+        }
+
+        // Plant an expired (>14d) shard and verify GC pruning removes only the expired one.
+        let now_ep = 1_764_800_000i64;
+        write_session_shard_in(
+            &state,
+            "expired-sess",
+            serde_json::json!({
+                "lastSeenAt": format_epoch(now_ep - 20 * 86_400, false, "%Y-%m-%dT%H:%M:%SZ"),
+            }),
+        )
+        .unwrap();
+        assert!(session_shard_path_in(&state, "expired-sess").is_file());
+        let removed = prune_expired_session_shards_in(&state, now_ep);
+        assert_eq!(removed, 1);
+        assert!(!session_shard_path_in(&state, "expired-sess").exists());
+        assert!(session_shard_path_in(&state, "concurrent-sess-0").is_file());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

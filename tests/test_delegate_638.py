@@ -760,7 +760,7 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
                         f"use exited (rc={proc.returncode}) without blocking on .lock"
                     )
                 wchan = Path(f"/proc/{proc.pid}/wchan").read_text().strip()
-                if "lock" not in wchan:
+                if "lock" not in wchan and "sleep" not in wchan:
                     return False
                 for fd in Path(f"/proc/{proc.pid}/fd").iterdir():
                     try:

@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,12 @@ pub enum LockKind {
     SourceWatchApply = 40,
     /// `<source_watch>/lock` — source-watch observation & baseline lock.
     SourceWatch = 50,
+    /// `<state>/agy-quota-refresh.lock` — singleflight guard around `agy -p /usage` refresh.
+    AgyQuotaRefresh = 60,
+    /// `<state>/agy-model-catalog-refresh.lock` — singleflight guard around `agy models` refresh.
+    AgyModelsRefresh = 62,
+    /// `<config>/agy-accounts/.lock` — credential slot & `accounts.json` write lock.
+    AgyAccounts = 70,
     /// `<state>/.state.lock` — THE single machine-wide short-lived control-plane write lock
     /// (<5ms, zero git/subprocess/sleep; never acquires outer pool/source_watch locks).
     State = 90,
@@ -56,6 +62,12 @@ pub enum LockKind {
     LegacyStart = 92,
     /// `<state>/.work.lock` — transition compatibility lock acquired ONLY if already present on disk.
     LegacyWork = 94,
+    /// `<state>/agy-quota.lock` — short-lived single-writer lock for `<state>/agy-quota.json`.
+    AgyQuota = 100,
+    /// `<state>/agy-models.lock` — short-lived single-writer lock for `<state>/agy-models.json`.
+    AgyModels = 102,
+    /// `<state>/agy-health.lock` — short-lived single-writer lock for `<state>/agy-health.json`.
+    AgyHealth = 104,
     /// `<history>/<key>/history.lock` — per-repo history log.
     History = 110,
     /// `<history>/<key>/board.lock` — per-repo `BOARD.md` write lock.
@@ -80,6 +92,12 @@ impl LockKind {
             LockKind::PoolClaim => "PoolClaim",
             LockKind::SourceWatchApply => "SourceWatchApply",
             LockKind::SourceWatch => "SourceWatch",
+            LockKind::AgyQuotaRefresh => "AgyQuotaRefresh",
+            LockKind::AgyModelsRefresh => "AgyModelsRefresh",
+            LockKind::AgyAccounts => "AgyAccounts",
+            LockKind::AgyQuota => "AgyQuota",
+            LockKind::AgyModels => "AgyModels",
+            LockKind::AgyHealth => "AgyHealth",
             LockKind::History => "History",
             LockKind::Board => "Board",
             LockKind::Jobserver => "Jobserver",
@@ -312,29 +330,43 @@ fn push_held(kind: LockKind, path: PathBuf) {
     });
 }
 
+fn ensure_lock_file_mode_0600(f: &File) {
+    if let Ok(meta) = f.metadata() {
+        if (meta.mode() & 0o777) != 0o600 {
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
 fn open_lock_file(path: &Path) -> io::Result<File> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             let _ = fs::create_dir_all(parent);
         }
     }
-    OpenOptions::new()
+    let f = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path)
+        .mode(0o600)
+        .open(path)?;
+    ensure_lock_file_mode_0600(&f);
+    Ok(f)
 }
 
 /// Open (or create) `path` WITHOUT creating missing parent directories.
 /// Returns `io::ErrorKind::NotFound` if the parent directory has been removed or renamed away.
 fn open_lock_file_existing_parent(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
+    let f = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path)
+        .mode(0o600)
+        .open(path)?;
+    ensure_lock_file_mode_0600(&f);
+    Ok(f)
 }
 
 fn same_inode(f: &File, path: &Path) -> bool {
@@ -344,19 +376,42 @@ fn same_inode(f: &File, path: &Path) -> bool {
     }
 }
 
+fn is_safe_subcmd_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.len() <= 40
+        && !tok.starts_with('-')
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Format a sanitized owner command string containing ONLY the binary basename and
+/// safe subcommand name (e.g. `rway start` / `rway wait`), never prompts, paths, or flags.
+pub(crate) fn sanitize_cmdline_from_args<I, S>(args: I) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    let Some(first) = iter.next() else {
+        return crate::common::cli_name().to_string();
+    };
+    let bin = Path::new(first.as_ref())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::common::cli_name());
+    if let Some(second) = iter.next() {
+        let sub = second.as_ref().trim();
+        if is_safe_subcmd_token(sub) {
+            return format!("{bin} {sub}");
+        }
+    }
+    bin.to_string()
+}
+
 fn current_cmdline() -> String {
-    let args: Vec<String> = std::env::args().collect();
-    if args.is_empty() {
-        return String::new();
-    }
-    let joined = args.join(" ");
-    if joined.chars().count() > 200 {
-        let mut s: String = joined.chars().take(200).collect();
-        s.push_str("...");
-        s
-    } else {
-        joined
-    }
+    sanitize_cmdline_from_args(std::env::args())
 }
 
 fn write_owner_metadata_with_role(f: &mut File, kind: LockKind, role: Option<&str>) {
@@ -717,6 +772,31 @@ pub fn try_acquire_with_retry(
         }
     }
     Err(io::Error::from(io::ErrorKind::WouldBlock))
+}
+
+/// Time-bounded non-blocking lock acquisition enforcing `LockKind` order, `0600` mode,
+/// and sanitized owner metadata. When `timeout.is_zero()`, performs a single `LOCK_NB` attempt.
+pub fn try_acquire_for(
+    kind: LockKind,
+    path: &Path,
+    exclusive: bool,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> io::Result<LockGuard> {
+    let deadline = Instant::now() + timeout;
+    let sleep_step = poll_interval.max(Duration::from_millis(1));
+    loop {
+        match try_acquire(kind, path, exclusive) {
+            Ok(guard) => return Ok(guard),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                if timeout.is_zero() || Instant::now() >= deadline {
+                    return Err(err);
+                }
+                std::thread::sleep(sleep_step);
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Blocking acquisition enforcing global lock ordering and emitting a diagnostic if wait > 10s
@@ -1110,5 +1190,72 @@ mod tests {
         raw_holder.join().unwrap();
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn lock_file_enforces_0600_mode_and_sanitized_subcommand_only() {
+        let path = temp_lock("secure.lock");
+        let guard = acquire(LockKind::AgyAccounts, &path, true).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "lock file must be created 0600, got {mode:o}");
+        let raw = fs::read_to_string(&path).unwrap();
+        let owner: Value = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(owner["pid"].as_u64(), Some(std::process::id() as u64));
+        assert_eq!(owner["kind"].as_str(), Some("AgyAccounts"));
+        assert!(!owner["at"].as_str().unwrap_or("").is_empty());
+        drop(guard);
+
+        // Pre-existing world-readable lock file is tightened back to 0600 on next acquire.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let guard2 = acquire(LockKind::AgyQuota, &path, true).unwrap();
+        let mode2 = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode2, 0o600, "existing lock file must be tightened to 0600");
+        drop(guard2);
+
+        // Sanitizer MUST keep only binary + subcommand and strip prompts, paths, tokens, flags.
+        let s1 = sanitize_cmdline_from_args([
+            "/home/user/.local/bin/rway",
+            "start",
+            "--workdir",
+            "/secret/repo/path",
+            "top-secret prompt with Bearer ya29.SECRET_TOKEN",
+        ]);
+        assert_eq!(s1, "rway start");
+        assert!(!s1.contains("secret"));
+        assert!(!s1.contains("SECRET_TOKEN"));
+        assert!(!s1.contains("/secret/repo/path"));
+
+        let s2 = sanitize_cmdline_from_args(["/usr/local/bin/rway", "wait", "--timeout", "60"]);
+        assert_eq!(s2, "rway wait");
+
+        let s3 = sanitize_cmdline_from_args(["rway", "--flag-first", "secret"]);
+        assert_eq!(s3, "rway");
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn agy_lock_hierarchy_allows_ascending_order() {
+        let base = temp_lock("agy-refresh.lock");
+        let dir = base.parent().unwrap();
+        let g1 = acquire(LockKind::AgyQuotaRefresh, &base, true).unwrap();
+        let g2 = acquire(LockKind::AgyAccounts, &dir.join("accounts.lock"), true).unwrap();
+        let g3 = acquire(LockKind::State, &dir.join(".state.lock"), true).unwrap();
+        let g4 = acquire(LockKind::AgyQuota, &dir.join("agy-quota.lock"), true).unwrap();
+        let g5 = acquire(LockKind::AgyModels, &dir.join("agy-models.lock"), true).unwrap();
+        let g6 = acquire(LockKind::AgyHealth, &dir.join("agy-health.lock"), true).unwrap();
+        let g7 = acquire(LockKind::RunLocal, &dir.join("meta.lock"), true).unwrap();
+        drop((g7, g6, g5, g4, g3, g2, g1));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "lock order violation")]
+    fn reversed_agy_lock_order_panics_in_debug() {
+        let p1 = temp_lock("agy-quota.lock");
+        let p2 = p1.parent().unwrap().join("accounts.lock");
+        let _g1 = acquire(LockKind::AgyQuota, &p1, true).unwrap();
+        let _g2 = try_acquire(LockKind::AgyAccounts, &p2, true);
     }
 }

@@ -151,9 +151,19 @@ impl Drop for Slot {
             // Serialize release with the next reservation's acquisition.  This
             // prevents a new reservation from moving a holder and then having
             // the old slot restore it to all CPUs afterward.
-            let guard = path
-                .parent()
-                .and_then(|dir| crate::locks::acquire(crate::locks::LockKind::Lane, &dir.join(".lock"), true).ok());
+            let guard = path.parent().and_then(|dir| {
+                match crate::locks::acquire(crate::locks::LockKind::Lane, &dir.join(".lock"), true) {
+                    Ok(g) => Some(g),
+                    Err(e) => {
+                        eprintln!(
+                            "{}: measure release lock failed ({}): {e}",
+                            crate::common::cli_name(),
+                            dir.join(".lock").display()
+                        );
+                        None
+                    }
+                }
+            });
             let _ = fs::remove_file(&path);
             let target = remaining_cpus().unwrap_or_else(|| format_cpus(&online_cpus()));
             // Lane commands started during the reservation were pinned to the
@@ -518,7 +528,8 @@ pub fn acquire(
     // Hold the measurement lock while changing existing lane holders.  A
     // concurrent Slot::drop uses the same lock, so a successor reservation
     // cannot be undone by the predecessor's restore step.
-    let guard = crate::locks::acquire(crate::locks::LockKind::Lane, &dir.join(".lock"), true).ok();
+    let guard = crate::locks::acquire(crate::locks::LockKind::Lane, &dir.join(".lock"), true)
+        .map_err(|e| format!("acquire measure lane lock {}: {e}", dir.join(".lock").display()))?;
     let holder_cpus = remaining_cpus().unwrap_or_else(|| format_cpus(&online_cpus()));
     let (holders, moved) = move_holders(run, &holder_cpus, queued);
     record(run, "start", label, &cpus, queued, None, &moved);

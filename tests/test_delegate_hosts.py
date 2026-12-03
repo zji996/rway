@@ -465,15 +465,15 @@ class DelegateHostsTests(unittest.TestCase):
         )
         self.assertEqual(res_stranger.returncode, 0, res_stranger.stderr)
         self.assertEqual(res_stranger.stdout.strip(), "", f"stranger session must never be blocked: {res_stranger.stdout}")
-        sessions_after = json.loads((self.state_dir() / "sessions.json").read_text(encoding="utf-8"))
-        self.assertNotIn(stranger_sid, sessions_after, "hook check must never insert stranger session into sessions.json")
+        sessions_after = self._read_sessions()
+        self.assertNotIn(stranger_sid, sessions_after, "hook check must never insert stranger session into sessions")
 
-        # 3) Session that HAS used delegate in this repo (`delegate events` records it in sessions.json for repo)
+        # 3) Session that HAS used delegate in this repo (`delegate events` records it in session shard for repo)
         #    stops -> STILL receives the 30m stall-chain penetration block!
         active_env = self.clean_env({"CLAUDE_CODE_SESSION_ID": active_user_sid})
         ev_res = self.run_delegate(["events", "--since", "0"], repo, active_env)
         self.assertEqual(ev_res.returncode, 0, ev_res.stderr)
-        sessions_used = json.loads((self.state_dir() / "sessions.json").read_text(encoding="utf-8"))
+        sessions_used = self._read_sessions()
         self.assertIn(active_user_sid, sessions_used)
         self.assertIn(str(repo.resolve()), sessions_used[active_user_sid].get("repos", []))
 
@@ -516,6 +516,21 @@ class DelegateHostsTests(unittest.TestCase):
         meta_rpi = json.loads((Path(r_rpi["dir"]) / "meta.json").read_text(encoding="utf-8"))
         self.assertEqual(meta_rpi["caller"], "rpi-sess-456")
         self.assertEqual(meta_rpi["callerSource"], "RPI_SESSION_ID")
+
+    def _read_sessions(self) -> dict:
+        out = {}
+        legacy = self.state_dir() / "sessions.json"
+        if legacy.is_file():
+            doc = json.loads(legacy.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                out.update(doc)
+        sdir = self.state_dir() / "sessions"
+        if sdir.is_dir():
+            for p in sorted(sdir.glob("*.json")):
+                rec = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(rec, dict) and rec.get("id"):
+                    out[rec["id"]] = rec
+        return out
 
     def _init_git_repo(self, path: Path) -> Path:
         path.mkdir(parents=True, exist_ok=True)
@@ -602,7 +617,7 @@ class DelegateHostsTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout.strip(), "", f"legacy session from repo_a must not be blocked in repo_b: {res.stdout}")
 
-        updated = json.loads(sessions_path.read_text(encoding="utf-8"))
+        updated = self._read_sessions()
         repos_list = updated[legacy_sid].get("repos", [])
         self.assertIn(str(repo_a.resolve()), repos_list)
         self.assertNotIn(str(repo_b.resolve()), repos_list)
@@ -629,15 +644,17 @@ class DelegateHostsTests(unittest.TestCase):
             )
         )
         self.assertEqual(r_a["state"], "answered")
-        sessions_path = self.state_dir() / "sessions.json"
-        sdoc = json.loads(sessions_path.read_text(encoding="utf-8"))
+        sdoc = self._read_sessions()
         self.assertIn(str(repo_a.resolve()), sdoc[user_sid].get("repos", []))
         self.assertNotIn(str(parent.resolve()), sdoc[user_sid].get("repos", []))
 
         # 2) Even if `repos` explicitly contains non-git ancestor `parent` (e.g. `delegate events` run in $HOME),
         #    stopping in unrelated child git repo `repo_b` MUST NOT penetrate!
         sdoc[user_sid]["repos"] = [str(parent.resolve())]
-        sessions_path.write_text(json.dumps(sdoc, indent=2) + "\n", encoding="utf-8")
+        import hashlib
+        shard_path = self.state_dir() / "sessions" / f"{hashlib.sha1(user_sid.encode()).hexdigest()}.json"
+        shard_path.parent.mkdir(parents=True, exist_ok=True)
+        shard_path.write_text(json.dumps(sdoc[user_sid], indent=2) + "\n", encoding="utf-8")
 
         hook_env = {
             **self.clean_env(),

@@ -1275,83 +1275,68 @@ fn touch_caller_session_for(
     if caller_id.is_empty() || !write_disk {
         return (harness_pt, cur_tty, cur_cwd);
     }
-    let path = state.join("sessions.json");
-    let mut doc = json(&path);
-    if !doc.is_object() {
+    // NEVER register a brand-new session from Stop hook: only refresh sessions
+    // that have already invoked delegate, so stranger sessions stay outside
+    // cross-session penetration/takeover scope.
+    let Some(prev) = load_session_record_in(state, caller_id) else {
         return (harness_pt, cur_tty, cur_cwd);
-    }
-    let cutoff = now - 14 * 86_400;
-    let mut updated = false;
-    if let Some(map) = doc.as_object_mut() {
-        // NEVER register a brand-new session from Stop hook: only refresh sessions
-        // that have already invoked delegate, so stranger sessions stay outside
-        // cross-session penetration/takeover scope.
-        let Some(prev) = map.get(caller_id).cloned() else {
-            return (harness_pt, cur_tty, cur_cwd);
-        };
-        let mut rec = json!({
-            "lastSeenAt": format_epoch(now, false, "%Y-%m-%dT%H:%M:%SZ"),
-        });
-        if let Some((pid, ticks, _)) = harness {
-            rec["pid"] = json!(pid);
-            rec["startTicks"] = json!(ticks);
-        } else if let Some(prev_pid) = prev["pid"]
-            .as_u64()
-            .filter(|&p| p > 0 && p <= u32::MAX as u64)
-        {
-            let prev_ticks = prev["startTicks"].as_u64();
-            if pid_alive_with_ticks(prev_pid as u32, prev_ticks) {
-                rec["pid"] = json!(prev_pid);
-                if let Some(t) = prev_ticks {
-                    rec["startTicks"] = json!(t);
-                    if harness_pt.is_none() {
-                        harness_pt = Some((prev_pid as u32, t));
-                    }
+    };
+    let mut rec = json!({
+        "id": caller_id,
+        "lastSeenAt": format_epoch(now, false, "%Y-%m-%dT%H:%M:%SZ"),
+    });
+    if let Some((pid, ticks, _)) = harness {
+        rec["pid"] = json!(pid);
+        rec["startTicks"] = json!(ticks);
+    } else if let Some(prev_pid) = prev["pid"]
+        .as_u64()
+        .filter(|&p| p > 0 && p <= u32::MAX as u64)
+    {
+        let prev_ticks = prev["startTicks"].as_u64();
+        if pid_alive_with_ticks(prev_pid as u32, prev_ticks) {
+            rec["pid"] = json!(prev_pid);
+            if let Some(t) = prev_ticks {
+                rec["startTicks"] = json!(t);
+                if harness_pt.is_none() {
+                    harness_pt = Some((prev_pid as u32, t));
                 }
             }
         }
-        if !cur_tty.is_empty() {
-            rec["tty"] = json!(cur_tty);
-        } else {
-            let prev_tty = s(&prev, "tty").trim();
-            if !prev_tty.is_empty() {
-                rec["tty"] = json!(prev_tty);
-                cur_tty = prev_tty.to_string();
-            }
-        }
-        let prev_cwd = s(&prev, "cwd").trim();
-        let mut prev_repos = strings(&prev["repos"]);
-        // Legacy sessions.json entries only stored `cwd` (no `repos`). Migrate the
-        // previous `cwd` into `repos` BEFORE updating `rec["cwd"] = cur_cwd`, so
-        // refreshing `lastSeenAt` in a new unrelated repo never overwrites the
-        // original repo or grants cross-session scope to `cur_cwd`.
-        if prev_repos.is_empty() && !prev_cwd.is_empty() {
-            let migrated = git_toplevel_pure(prev_cwd)
-                .map(|p| norm_path_str(&p.to_string_lossy()))
-                .unwrap_or_else(|| norm_path_str(prev_cwd));
-            if !migrated.is_empty() {
-                prev_repos.push(migrated);
-            }
-        }
-        if !cur_cwd.is_empty() {
-            rec["cwd"] = json!(cur_cwd);
-        } else if !prev_cwd.is_empty() {
-            let nc = norm_path_str(prev_cwd);
-            rec["cwd"] = json!(nc);
-            cur_cwd = nc;
-        }
-        if !prev_repos.is_empty() {
-            rec["repos"] = json!(prev_repos);
-        }
-        map.insert(caller_id.to_string(), rec);
-        map.retain(|k, v| {
-            k == caller_id || iso_epoch(s(v, "lastSeenAt")).is_none_or(|ts| ts >= cutoff)
-        });
-        updated = true;
     }
-    if updated {
-        let _ = write_json(&path, &doc);
+    if !cur_tty.is_empty() {
+        rec["tty"] = json!(cur_tty);
+    } else {
+        let prev_tty = s(&prev, "tty").trim();
+        if !prev_tty.is_empty() {
+            rec["tty"] = json!(prev_tty);
+            cur_tty = prev_tty.to_string();
+        }
     }
+    let prev_cwd = s(&prev, "cwd").trim();
+    let mut prev_repos = strings(&prev["repos"]);
+    // Legacy sessions.json entries only stored `cwd` (no `repos`). Migrate the
+    // previous `cwd` into `repos` BEFORE updating `rec["cwd"] = cur_cwd`, so
+    // refreshing `lastSeenAt` in a new unrelated repo never overwrites the
+    // original repo or grants cross-session scope to `cur_cwd`.
+    if prev_repos.is_empty() && !prev_cwd.is_empty() {
+        let migrated = git_toplevel_pure(prev_cwd)
+            .map(|p| norm_path_str(&p.to_string_lossy()))
+            .unwrap_or_else(|| norm_path_str(prev_cwd));
+        if !migrated.is_empty() {
+            prev_repos.push(migrated);
+        }
+    }
+    if !cur_cwd.is_empty() {
+        rec["cwd"] = json!(cur_cwd);
+    } else if !prev_cwd.is_empty() {
+        let nc = norm_path_str(prev_cwd);
+        rec["cwd"] = json!(nc);
+        cur_cwd = nc;
+    }
+    if !prev_repos.is_empty() {
+        rec["repos"] = json!(prev_repos);
+    }
+    let _ = write_session_shard_in(state, caller_id, rec);
     (harness_pt, cur_tty, cur_cwd)
 }
 
@@ -1519,8 +1504,7 @@ impl CallerLivenessChecker {
         cur_tty: String,
         cur_cwd: String,
     ) -> Self {
-        let sessions_val = json(state.join("sessions.json"));
-        let sessions = sessions_val.as_object().cloned().unwrap_or_default();
+        let sessions = load_all_sessions_in(state);
         Self {
             cursors_doc,
             sessions,

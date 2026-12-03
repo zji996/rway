@@ -1261,12 +1261,14 @@ pub(crate) fn apply_fast_forward(
             }
             write_json(chain.join(".applied"), &chain_state)?;
             write_json(chain.join(".sync-base"), &chain_state)?;
-            let mut chain_meta = json(chain.join("meta.json"));
-            chain_meta["appliedAt"] = json!(at);
-            if !plan.base_head.is_empty() {
-                chain_meta["appliedHead"] = json!(plan.base_head);
-            }
-            let _ = write_json(chain.join("meta.json"), &chain_meta);
+            let _ = update_run_meta(&chain, |chain_meta| {
+                chain_meta["appliedAt"] = json!(at);
+                if !plan.base_head.is_empty() {
+                    chain_meta["appliedHead"] = json!(plan.base_head);
+                }
+                true
+            });
+            let chain_meta = json(chain.join("meta.json"));
             if !after_tree.is_empty() {
                 refs::pin_slots(
                     &chain,
@@ -3325,7 +3327,7 @@ fn process_mainline_blocked_run(
     if !sync_report.base_tree.is_empty() {
         meta["netBaseTree"] = json!(sync_report.base_tree);
     }
-    let _ = write_json(run.join("meta.json"), &meta);
+    let _ = write_meta_preserving_caller(run, &mut meta);
     let _ = changes::record(&mut meta, run);
 
     let mut eval_meta = meta.clone();

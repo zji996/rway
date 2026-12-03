@@ -658,15 +658,16 @@ fn build_account_quota_estimate_json(
 /// without scanning `/proc` (isolated-state safe for unit/integration tests).
 pub fn quota_snapshot_for_alerts_in(state: &Path, now_ep: i64) -> Option<Value> {
     let qpath = state.join("agy-quota.json");
+    let hpath = health_cache_path_in(state);
     let root = accounts_root();
     let use_real_accounts = state == state_dir() && accounts_meta_path(&root).is_file();
     if use_real_accounts {
         return Some(snapshot_json_opts(RunningAgyScanMode::Skip, None));
     }
-    if !qpath.is_file() {
+    if !qpath.is_file() && !hpath.is_file() {
         return None;
     }
-    let quota_cache = json(&qpath);
+    let quota_cache = load_quota_cache_in(state);
     if !quota_cache.is_object() {
         return None;
     }

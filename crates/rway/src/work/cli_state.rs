@@ -26,18 +26,18 @@ fn mark_work_closed_runs(
         }
     }
     for rdir in dirs {
-        let meta_path = rdir.join("meta.json");
-        if meta_path.is_file() {
-            let mut meta = json(&meta_path);
+        let _ = update_run_meta(&rdir, |meta| {
             if let Some(obj) = meta.as_object_mut() {
                 obj.insert("workClosedAt".into(), json!(now_iso));
                 obj.insert("workClosedId".into(), json!(&item.id));
                 if !item.closed_kind.is_empty() {
                     obj.insert("workClosedKind".into(), json!(&item.closed_kind));
                 }
-                let _ = write_json(&meta_path, &meta);
+                true
+            } else {
+                false
             }
-        }
+        });
         let sum_path = rdir.join("summary.json");
         if sum_path.is_file() {
             let mut sum = json(&sum_path);
@@ -253,21 +253,21 @@ fn unmark_work_closed_runs(state: &Path, item: &WorkItem) {
             if !rdir.is_dir() || crate::archive::is_record(&rdir) || !seen.insert(rdir.clone()) {
                 continue;
             }
-            let meta_path = rdir.join("meta.json");
-            if meta_path.is_file() {
-                let mut meta = json(&meta_path);
-                if let Some(obj) = meta.as_object_mut() {
-                    let mut touched = false;
-                    for key in ["workClosedAt", "workClosedId", "workClosedKind"] {
-                        if obj.remove(key).is_some() {
-                            touched = true;
-                        }
-                    }
-                    if touched {
-                        let _ = write_json(&meta_path, &meta);
-                        crate::index::upsert_run(&rdir);
+            if update_run_meta(&rdir, |meta| {
+                let Some(obj) = meta.as_object_mut() else {
+                    return false;
+                };
+                let mut touched = false;
+                for key in ["workClosedAt", "workClosedId", "workClosedKind"] {
+                    if obj.remove(key).is_some() {
+                        touched = true;
                     }
                 }
+                touched
+            })
+            .unwrap_or(false)
+            {
+                crate::index::upsert_run(&rdir);
             }
         }
     }

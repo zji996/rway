@@ -208,10 +208,15 @@ impl AgyCredOverlay {
         }
         if let (Some((meta_path, pin_key)), Some(ref acct)) = (pin_target, &prep.account_id) {
             if meta_path.is_file() {
-                let mut disk = json(meta_path);
-                if disk.is_object() && s(&disk, pin_key) != acct.as_str() {
-                    disk[pin_key] = json!(acct);
-                    let _ = write_json(meta_path, &disk);
+                if let Some(run_dir) = meta_path.parent() {
+                    let _ = update_run_meta(run_dir, |disk| {
+                        if s(disk, pin_key) != acct.as_str() {
+                            disk[pin_key] = json!(acct);
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 }
             }
         }

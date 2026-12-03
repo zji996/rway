@@ -314,7 +314,8 @@ pub fn load_pool_current_in(state_root: &Path) -> BTreeMap<QuotaPool, String> {
 }
 
 pub fn save_pool_current_in(state_root: &Path, map: &BTreeMap<QuotaPool, String>) -> Res<()> {
-    let _lock = crate::locks::acquire_state(state_root).ok();
+    let _lock = crate::locks::acquire_state(state_root)
+        .map_err(|e| format!("acquire state lock for agy-auto-switch: {e}"))?;
     let mut pc = Map::new();
     for (pool, id) in map {
         if !id.trim().is_empty() {
@@ -334,7 +335,8 @@ pub fn save_pool_current_in(state_root: &Path, map: &BTreeMap<QuotaPool, String>
 }
 
 pub fn set_pool_current_in(state_root: &Path, pool: QuotaPool, account_id: &str) -> Res<()> {
-    let _lock = crate::locks::acquire_state(state_root).ok();
+    let _lock = crate::locks::acquire_state(state_root)
+        .map_err(|e| format!("acquire state lock for agy-auto-switch: {e}"))?;
     let mut map = load_pool_current_in(state_root);
     map.insert(pool, account_id.to_string());
     let mut pc = Map::new();
@@ -362,7 +364,8 @@ pub fn set_all_pool_currents_in(state_root: &Path, account_id: &str) -> Res<()> 
 }
 
 pub fn clear_pool_current_slot_in(state_root: &Path, removed_id: &str) -> Res<()> {
-    let _lock = crate::locks::acquire_state(state_root).ok();
+    let _lock = crate::locks::acquire_state(state_root)
+        .map_err(|e| format!("acquire state lock for agy-auto-switch: {e}"))?;
     let mut map = load_pool_current_in(state_root);
     let before = map.len();
     map.retain(|_, v| v != removed_id);
@@ -704,8 +707,170 @@ pub fn attempt_agy_404_error(run: &Path, attempt: i64) -> Option<String> {
 }
 
 
+const HEALTH_CACHE_SCHEMA_VERSION: u64 = 1;
+
+pub fn health_cache_path_in(state_root: &Path) -> PathBuf {
+    state_root.join("agy-health.json")
+}
+
+pub(super) fn health_lock_path_in(state_root: &Path) -> PathBuf {
+    state_root.join("agy-health.lock")
+}
+
+fn empty_health_cache() -> Value {
+    json!({
+        "schemaVersion": HEALTH_CACHE_SCHEMA_VERSION,
+        "updatedAt": "",
+        "updatedEpoch": 0,
+        "accounts": {}
+    })
+}
+
+pub(super) fn extract_legacy_health_from_quota(quota_doc: &Value) -> Value {
+    let mut out = empty_health_cache();
+    let Some(accts) = quota_doc["accounts"].as_object() else {
+        return out;
+    };
+    let mut dst_accts = Map::new();
+    for (id, acct) in accts {
+        let mut h = Map::new();
+        let auth_ep = acct["authFailedEpoch"].as_i64().unwrap_or(0);
+        if auth_ep > 0 {
+            h.insert("authFailedEpoch".into(), json!(auth_ep));
+            if let Some(at) = acct["authFailedAt"].as_str().filter(|s| !s.is_empty()) {
+                h.insert("authFailedAt".into(), json!(at));
+            }
+            if let Some(err) = acct["lastError"]
+                .as_str()
+                .or_else(|| acct["error"].as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                h.insert("lastError".into(), json!(err));
+                h.insert("error".into(), json!(err));
+            }
+        }
+        let mut passive = Map::new();
+        if let Some(entries) = acct["entries"].as_array() {
+            for entry in entries {
+                if s(entry, "source") == "passive_error" && s(entry, "window") == "fiveHour" {
+                    if let Some(pool) = classify_quota_pool_name(s(entry, "pool")) {
+                        passive.insert(pool.key().to_string(), entry.clone());
+                    }
+                }
+            }
+        }
+        if !passive.is_empty() {
+            h.insert("passiveExhausted".into(), Value::Object(passive));
+        }
+        if !h.is_empty() {
+            dst_accts.insert(id.clone(), Value::Object(h));
+        }
+    }
+    if !dst_accts.is_empty() {
+        out["updatedAt"] = quota_doc["updatedAt"].clone();
+        out["updatedEpoch"] = quota_doc["updatedEpoch"].clone();
+        out["accounts"] = Value::Object(dst_accts);
+    }
+    out
+}
+
+/// Read `<state>/agy-health.json` without legacy fallback (returns `None` if absent/invalid).
+pub(super) fn load_health_cache_raw_in(state_root: &Path) -> Option<Value> {
+    let path = health_cache_path_in(state_root);
+    if !path.is_file() {
+        return None;
+    }
+    let v = json(&path);
+    if v.is_object() && v["accounts"].is_object() {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// Lock-free read of `<state>/agy-health.json` with backward-compatible fallback to legacy
+/// `authFailed*` / `passive_error` fields in `<state>/agy-quota.json` when `agy-health.json`
+/// does not exist.
+pub fn load_health_cache_in(state_root: &Path) -> Value {
+    if let Some(v) = load_health_cache_raw_in(state_root) {
+        return v;
+    }
+    let legacy = load_raw_quota_cache_in(state_root);
+    extract_legacy_health_from_quota(&legacy)
+}
+
+pub(super) fn save_health_cache_in(state_root: &Path, doc: &Value) -> Res<()> {
+    let path = health_cache_path_in(state_root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    write_json(&path, doc)
+}
+
+/// One-time migration from legacy `agy-quota.json` health fields to `<state>/agy-health.json`
+/// before `quota.rs` rewrites `agy-quota.json` as quota-only.
+pub(super) fn migrate_legacy_health_if_needed(state_root: &Path) -> Res<()> {
+    if health_cache_path_in(state_root).is_file() {
+        return Ok(());
+    }
+    let legacy = extract_legacy_health_from_quota(&load_raw_quota_cache_in(state_root));
+    if legacy["accounts"].as_object().is_none_or(Map::is_empty) {
+        return Ok(());
+    }
+    let lock_path = health_lock_path_in(state_root);
+    let _lock = crate::locks::acquire(crate::locks::LockKind::AgyHealth, &lock_path, true)
+        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    if health_cache_path_in(state_root).is_file() {
+        return Ok(());
+    }
+    let legacy = extract_legacy_health_from_quota(&load_raw_quota_cache_in(state_root));
+    if legacy["accounts"].as_object().is_none_or(Map::is_empty) {
+        return Ok(());
+    }
+    save_health_cache_in(state_root, &legacy)
+}
+
+fn ensure_acct_health_entry<'a>(doc: &'a mut Value, account_id: &str) -> &'a mut Value {
+    if !doc["accounts"].is_object() {
+        doc["accounts"] = json!({});
+    }
+    doc["accounts"]
+        .as_object_mut()
+        .unwrap()
+        .entry(account_id.to_string())
+        .or_insert_with(|| json!({}))
+}
+
+fn existing_future_five_hour_reset(
+    state_root: &Path,
+    health_acct: &Value,
+    account_id: &str,
+    pool: QuotaPool,
+    now_ep: i64,
+) -> Option<String> {
+    let existing_health = s(&health_acct["passiveExhausted"][pool.key()], "resetAt");
+    if iso_epoch(existing_health).is_some_and(|rep| rep > now_ep) {
+        return Some(existing_health.to_string());
+    }
+    let raw_quota = load_raw_quota_cache_in(state_root);
+    if let Some(entries) = raw_quota["accounts"][account_id]["entries"].as_array() {
+        for entry in entries {
+            if classify_quota_pool_name(s(entry, "pool")) == Some(pool)
+                && s(entry, "window") == "fiveHour"
+            {
+                let reset = s(entry, "resetAt");
+                if iso_epoch(reset).is_some_and(|rep| rep > now_ep) {
+                    return Some(reset.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Soft-mark `account_id`'s `fiveHour` entry for `model`'s quota pool as passively exhausted (0%)
-/// in `<state>/agy-quota.json`. Preserves `weekly`, `history`, and account-level `fetchedEpoch`.
+/// in `<state>/agy-health.json` under `LockKind::AgyHealth` (single writer; never touches
+/// `agy-quota.json` or `agy-models.json`).
 /// Synthesizes `resetAt = now + 15m` when no future `resetAt` is already cached.
 pub fn mark_slot_quota_exhausted_passive_in(
     state_root: &Path,
@@ -720,59 +885,34 @@ pub fn mark_slot_quota_exhausted_passive_in(
     let Some(pool) = classify_model_pool(model) else {
         return Ok(());
     };
-    let _lock = crate::locks::acquire_state(state_root).ok();
-    let mut cache = load_quota_cache_in(state_root);
-    if !cache["accounts"].is_object() {
-        cache["accounts"] = json!({});
-    }
-    let acct = cache["accounts"]
-        .as_object_mut()
-        .unwrap()
-        .entry(account_id.to_string())
-        .or_insert_with(|| {
-            json!({
-                "fetchedAt": "",
-                "fetchedEpoch": 0,
-                "ok": true,
-                "entries": [],
-                "unknownLines": [],
-                "refreshedCreds": 0,
-                "history": [],
-            })
-        });
-    if !acct["entries"].is_array() {
-        acct["entries"] = json!([]);
-    }
+    let lock_path = health_lock_path_in(state_root);
+    let _lock = crate::locks::acquire(crate::locks::LockKind::AgyHealth, &lock_path, true)
+        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    let mut doc = load_health_cache_in(state_root);
+    let now_iso = format_epoch(now_ep, false, "%Y-%m-%dT%H:%M:%SZ");
+    doc["schemaVersion"] = json!(HEALTH_CACHE_SCHEMA_VERSION);
+    doc["updatedAt"] = json!(&now_iso);
+    doc["updatedEpoch"] = json!(now_ep);
     let synth_reset = format_epoch(now_ep + PASSIVE_SYNTH_RESET_SECS, false, "%Y-%m-%dT%H:%M:%SZ");
-    let entries = acct["entries"].as_array_mut().unwrap();
-    let mut updated = false;
-    for entry in entries.iter_mut() {
-        if classify_quota_pool_name(s(entry, "pool")) == Some(pool)
-            && s(entry, "window") == "fiveHour"
-        {
-            let existing_reset = s(entry, "resetAt").to_string();
-            let keep_reset = iso_epoch(&existing_reset).is_some_and(|rep| rep > now_ep);
-            entry["remainingPct"] = json!(0.0);
-            entry["source"] = json!("passive_error");
-            entry["fetchedEpoch"] = json!(now_ep);
-            if !keep_reset {
-                entry["resetAt"] = json!(&synth_reset);
-            }
-            updated = true;
-        }
+    let reset_at = {
+        let acct_ro = &doc["accounts"][account_id];
+        existing_future_five_hour_reset(state_root, acct_ro, account_id, pool, now_ep)
+            .unwrap_or(synth_reset)
+    };
+    let acct = ensure_acct_health_entry(&mut doc, account_id);
+    if !acct["passiveExhausted"].is_object() {
+        acct["passiveExhausted"] = json!({});
     }
-    if !updated {
-        entries.push(json!({
-            "pool": pool.label(),
-            "window": "fiveHour",
-            "windowLabel": "Five Hour Limit Remaining",
-            "remainingPct": 0.0,
-            "resetAt": synth_reset,
-            "source": "passive_error",
-            "fetchedEpoch": now_ep,
-        }));
-    }
-    save_quota_cache_in(state_root, &cache)
+    acct["passiveExhausted"][pool.key()] = json!({
+        "pool": pool.label(),
+        "window": "fiveHour",
+        "windowLabel": "Five Hour Limit Remaining",
+        "remainingPct": 0.0,
+        "resetAt": reset_at,
+        "source": "passive_error",
+        "fetchedEpoch": now_ep,
+    });
+    save_health_cache_in(state_root, &doc)
 }
 
 pub fn mark_slot_quota_exhausted_passive(
@@ -783,8 +923,9 @@ pub fn mark_slot_quota_exhausted_passive(
     mark_slot_quota_exhausted_passive_in(&state_dir(), account_id, model, now_ep)
 }
 
-/// Record OAuth/401 auth failure timestamp on `account_id` in `<state>/agy-quota.json` so
-/// auto-switch excludes this broken slot until credentials are updated or `/usage` succeeds.
+/// Record OAuth/401 auth failure timestamp on `account_id` in `<state>/agy-health.json` under
+/// `LockKind::AgyHealth` so auto-switch excludes this broken slot until credentials are updated
+/// or `/usage` succeeds.
 pub fn mark_slot_auth_failed_in(
     state_root: &Path,
     account_id: &str,
@@ -795,35 +936,26 @@ pub fn mark_slot_auth_failed_in(
     if account_id.is_empty() {
         return Ok(());
     }
-    let _lock = crate::locks::acquire_state(state_root).ok();
-    let mut cache = load_quota_cache_in(state_root);
-    if !cache["accounts"].is_object() {
-        cache["accounts"] = json!({});
-    }
+    let lock_path = health_lock_path_in(state_root);
+    let _lock = crate::locks::acquire(crate::locks::LockKind::AgyHealth, &lock_path, true)
+        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    let mut doc = load_health_cache_in(state_root);
     let now_iso = format_epoch(now_ep, false, "%Y-%m-%dT%H:%M:%SZ");
-    let acct = cache["accounts"]
-        .as_object_mut()
-        .unwrap()
-        .entry(account_id.to_string())
-        .or_insert_with(|| {
-            json!({
-                "fetchedAt": "",
-                "fetchedEpoch": 0,
-                "ok": false,
-                "entries": [],
-                "unknownLines": [],
-                "refreshedCreds": 0,
-                "history": [],
-            })
-        });
+    doc["schemaVersion"] = json!(HEALTH_CACHE_SCHEMA_VERSION);
+    doc["updatedAt"] = json!(&now_iso);
+    doc["updatedEpoch"] = json!(now_ep);
+    let acct = ensure_acct_health_entry(&mut doc, account_id);
     acct["authFailedAt"] = json!(now_iso);
     acct["authFailedEpoch"] = json!(now_ep);
+    if let Some(obj) = acct.as_object_mut() {
+        obj.remove("authClearedEpoch");
+    }
     let clean_reason = sanitize_error_for_storage(reason);
     if !clean_reason.is_empty() {
         acct["lastError"] = json!(clean_reason);
         acct["error"] = json!(clean_reason);
     }
-    save_quota_cache_in(state_root, &cache)
+    save_health_cache_in(state_root, &doc)
 }
 
 pub fn mark_slot_auth_failed(account_id: &str, now_ep: i64, reason: &str) -> Res<()> {
@@ -831,15 +963,65 @@ pub fn mark_slot_auth_failed(account_id: &str, now_ep: i64, reason: &str) -> Res
 }
 
 /// Atomically clear `authFailedEpoch`, `authFailedAt`, `lastError`, and `error` for a slot
-/// in `<state>/agy-quota.json` (called immediately after successful OAuth re-login).
+/// in `<state>/agy-health.json` under `LockKind::AgyHealth` (called after successful OAuth re-login).
 pub fn clear_slot_auth_failed_in(state_root: &Path, account_id: &str) -> Res<bool> {
     let account_id = account_id.trim();
     if account_id.is_empty() {
         return Ok(false);
     }
-    let _lock = crate::locks::acquire_state(state_root).ok();
-    let mut cache = load_quota_cache_in(state_root);
-    let Some(acct) = cache["accounts"]
+    let lock_path = health_lock_path_in(state_root);
+    let _lock = crate::locks::acquire(crate::locks::LockKind::AgyHealth, &lock_path, true)
+        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    let legacy_auth_ep = load_raw_quota_cache_in(state_root)["accounts"][account_id]["authFailedEpoch"]
+        .as_i64()
+        .unwrap_or(0);
+    let mut doc = load_health_cache_in(state_root);
+    let had_entry = doc["accounts"].get(account_id).is_some();
+    if !had_entry && legacy_auth_ep <= 0 {
+        return Ok(false);
+    }
+    let acct = ensure_acct_health_entry(&mut doc, account_id);
+    let mut changed = false;
+    if let Some(obj) = acct.as_object_mut() {
+        for key in ["authFailedEpoch", "authFailedAt", "lastError", "error"] {
+            if obj.remove(key).is_some() {
+                changed = true;
+            }
+        }
+        if legacy_auth_ep > 0 {
+            let cleared_ep = (epoch() as i64).max(legacy_auth_ep);
+            if obj.get("authClearedEpoch").and_then(Value::as_i64).unwrap_or(0) < cleared_ep {
+                obj.insert("authClearedEpoch".into(), json!(cleared_ep));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let now_ep = epoch() as i64;
+        doc["schemaVersion"] = json!(HEALTH_CACHE_SCHEMA_VERSION);
+        doc["updatedAt"] = json!(format_epoch(now_ep, false, "%Y-%m-%dT%H:%M:%SZ"));
+        doc["updatedEpoch"] = json!(now_ep);
+        save_health_cache_in(state_root, &doc)?;
+    }
+    Ok(changed)
+}
+
+/// Clear stale auth-failure and passive-exhaustion markers in `<state>/agy-health.json`
+/// superseded by a newer successful `/usage` refresh at `now_ep`.
+pub(super) fn clear_slot_health_on_quota_ok_in(
+    state_root: &Path,
+    account_id: &str,
+    now_ep: i64,
+) -> Res<bool> {
+    let account_id = account_id.trim();
+    if account_id.is_empty() || !health_cache_path_in(state_root).is_file() {
+        return Ok(false);
+    }
+    let lock_path = health_lock_path_in(state_root);
+    let _lock = crate::locks::acquire(crate::locks::LockKind::AgyHealth, &lock_path, true)
+        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    let mut doc = load_health_cache_in(state_root);
+    let Some(acct) = doc["accounts"]
         .as_object_mut()
         .and_then(|m| m.get_mut(account_id))
         .and_then(Value::as_object_mut)
@@ -847,13 +1029,32 @@ pub fn clear_slot_auth_failed_in(state_root: &Path, account_id: &str) -> Res<boo
         return Ok(false);
     };
     let mut changed = false;
-    for key in ["authFailedEpoch", "authFailedAt", "lastError", "error"] {
-        if acct.remove(key).is_some() {
+    let auth_ep = acct
+        .get("authFailedEpoch")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if auth_ep > 0 && now_ep >= auth_ep {
+        for key in ["authFailedEpoch", "authFailedAt", "lastError", "error"] {
+            if acct.remove(key).is_some() {
+                changed = true;
+            }
+        }
+    }
+    if let Some(passive) = acct
+        .get_mut("passiveExhausted")
+        .and_then(Value::as_object_mut)
+    {
+        let before = passive.len();
+        passive.retain(|_, v| v["fetchedEpoch"].as_i64().unwrap_or(0) >= now_ep);
+        if passive.len() != before {
             changed = true;
         }
     }
     if changed {
-        save_quota_cache_in(state_root, &cache)?;
+        doc["schemaVersion"] = json!(HEALTH_CACHE_SCHEMA_VERSION);
+        doc["updatedAt"] = json!(format_epoch(now_ep, false, "%Y-%m-%dT%H:%M:%SZ"));
+        doc["updatedEpoch"] = json!(now_ep);
+        save_health_cache_in(state_root, &doc)?;
     }
     Ok(changed)
 }
