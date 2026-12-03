@@ -7,6 +7,10 @@
       "tests/**",
       "scripts/**",
       "evals/**"
+    ],
+    "exempt": [],
+    "largeFileAllowlist": [
+      "docs/assets/logo.png"
     ]
   }
 }

@@ -104,11 +104,20 @@ pub struct SizeBudgetRule {
 }
 
 #[derive(Debug, Clone)]
+pub struct SizeExemptEntry {
+    pub path: String,
+    pub max_lines: usize,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct RiskConfig {
     pub disabled: BTreeSet<String>,
     pub large_deletion_lines: usize,
     pub size_budgets: Vec<SizeBudgetRule>,
     pub prod_lines: crate::lines::ProdLinesConfig,
+    pub size_exempt: Vec<SizeExemptEntry>,
+    pub large_file_allowlist: Vec<String>,
     pub extra: Vec<CustomRiskRule>,
 }
 
@@ -119,6 +128,8 @@ impl Default for RiskConfig {
             large_deletion_lines: DEFAULT_LARGE_DELETION_LINES,
             size_budgets: Vec::new(),
             prod_lines: crate::lines::ProdLinesConfig::default(),
+            size_exempt: Vec::new(),
+            large_file_allowlist: Vec::new(),
             extra: Vec::new(),
         }
     }
@@ -2630,7 +2641,7 @@ struct EffectiveSizeLimits {
 }
 
 /// Zero-config incremental ratchet defaults for production files (`1,500` prod lines with
-/// `>= +100` growth deadband; `> 2,500` monolith tightened to `>= +60` at Medium severity) and
+/// `>= +100` growth deadband; `> 2,500` monolith tightened to `>= +30` at High severity) and
 /// individual test functions (`150` lines with `>= +40` growth deadband).
 /// Repo-explicit `riskRules.sizeBudgets` rules appended after this take precedence.
 pub fn default_size_budget_rules() -> Vec<SizeBudgetRule> {
@@ -2639,12 +2650,117 @@ pub fn default_size_budget_rules() -> Vec<SizeBudgetRule> {
         max_lines: Some(crate::lines::RATCHET_PROD_LINE_LIMIT as usize),
         min_growth_lines: Some(100),
         monolith_lines: Some(crate::lines::MONOLITH_PROD_LINE_LIMIT as usize),
-        monolith_min_growth_lines: Some(60),
+        monolith_min_growth_lines: Some(30),
         max_test_fn_lines: Some(150),
         min_test_fn_growth_lines: Some(40),
         max_tokens: None,
         label: None,
     }]
+}
+
+const SIZE_EXEMPT_MIN_REASON_CHARS: usize = 15;
+const TEST_FILE_LINE_LIMIT: usize = crate::lines::TEST_FILE_LINE_LIMIT as usize;
+const TEST_FILE_MIN_GROWTH: usize = 80;
+const LARGE_FILE_BYTE_LIMIT: u64 = 524_288; // 512 KiB
+
+/// Load optional `size.exempt` and `size.largeFileAllowlist` from `<repo>/.iteration-speed.json`.
+pub fn load_iteration_speed_size_rules(repo_root: &Path) -> (Vec<SizeExemptEntry>, Vec<String>) {
+    let path = repo_root.join(".iteration-speed.json");
+    if !path.is_file() {
+        return (Vec::new(), Vec::new());
+    }
+    let doc = json(&path);
+    let Some(size_obj) = doc.get("size").and_then(Value::as_object) else {
+        return (Vec::new(), Vec::new());
+    };
+    let exempt = size_obj
+        .get("exempt")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let p = obj
+                        .get("path")
+                        .and_then(Value::as_str)?
+                        .trim()
+                        .trim_start_matches("./");
+                    let max_lines = obj.get("maxLines").and_then(Value::as_u64)? as usize;
+                    let reason = obj.get("reason").and_then(Value::as_str)?.trim();
+                    if p.is_empty() || max_lines == 0 {
+                        return None;
+                    }
+                    Some(SizeExemptEntry {
+                        path: p.to_string(),
+                        max_lines,
+                        reason: reason.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let allowlist = size_obj
+        .get("largeFileAllowlist")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().trim_start_matches("./").to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    (exempt, allowlist)
+}
+
+fn find_valid_size_exempt<'a>(
+    path: &str,
+    exempt: &'a [SizeExemptEntry],
+) -> Option<&'a SizeExemptEntry> {
+    let norm = path.trim_start_matches("./");
+    exempt.iter().find(|e| {
+        e.reason.chars().count() >= SIZE_EXEMPT_MIN_REASON_CHARS
+            && (e.path == norm || glob_match(&e.path, norm))
+    })
+}
+
+fn is_large_file_auto_exempt(path: &str) -> bool {
+    let norm = path.trim_start_matches("./");
+    if is_lockfile(norm) {
+        return true;
+    }
+    if let Some((dir, base)) = norm.rsplit_once('/') {
+        let lower_base = base.to_ascii_lowercase();
+        if lower_base.ends_with(".sql")
+            && dir
+                .split('/')
+                .any(|seg| seg.eq_ignore_ascii_case("migrations"))
+        {
+            return true;
+        }
+        if dir
+            .split('/')
+            .any(|seg| seg.eq_ignore_ascii_case("generated") || seg.eq_ignore_ascii_case("gen"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_in_large_file_allowlist(path: &str, allowlist: &[String]) -> bool {
+    let norm = path.trim_start_matches("./");
+    allowlist
+        .iter()
+        .any(|pat| pat == norm || glob_match(pat, norm))
+}
+
+fn count_text_lines(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        text.lines().count()
+    }
 }
 
 fn resolve_size_limits(path: &str, rules: &[SizeBudgetRule]) -> EffectiveSizeLimits {
@@ -2951,28 +3067,85 @@ fn supports_test_fn_span_path(path: &str) -> bool {
 /// (or grew below the ratchet deadband) are never flagged.
 /// Production file line checks count production code lines via `lines::prod_code_lines` so adding
 /// inline `#[cfg(test)]` tests never triggers a size alert.
+#[cfg(test)]
 pub fn detect_size_budget_risks(
     files: &[DiffFile],
     risk_cfg: &RiskConfig,
     snapshots: &BTreeMap<String, (Option<String>, Option<String>)>,
 ) -> Vec<RiskItem> {
+    detect_size_budget_risks_with_bytes(files, risk_cfg, snapshots, None)
+}
+
+pub fn detect_size_budget_risks_with_bytes(
+    files: &[DiffFile],
+    risk_cfg: &RiskConfig,
+    snapshots: &BTreeMap<String, (Option<String>, Option<String>)>,
+    file_bytes: Option<&BTreeMap<String, u64>>,
+) -> Vec<RiskItem> {
     let check_size = !risk_cfg.disabled.contains("size_budget");
     let check_test_fn = !risk_cfg.disabled.contains("test_fn_size");
-    if (!check_size && !check_test_fn) || risk_cfg.size_budgets.is_empty() {
+    if !check_size && !check_test_fn {
         return Vec::new();
     }
     let mut items = Vec::new();
 
     for file in files {
-        if file.is_deleted
-            || file.is_binary
-            || file.is_pure_rename_or_copy()
-            || file.is_version_only_rename()
+        if file.is_deleted || file.is_pure_rename_or_copy() || file.is_version_only_rename() {
+            continue;
+        }
+
+        let first_line = file
+            .hunks
+            .first()
+            .map(DiffHunk::first_changed_line)
+            .unwrap_or(1);
+        let first_hunk = (!file.hunks.is_empty()).then_some(0);
+
+        // 1) Unregistered > 512 KiB large files (covers both binary and single-line large text).
+        if check_size
+            && !is_large_file_auto_exempt(&file.path)
+            && !is_in_large_file_allowlist(&file.path, &risk_cfg.large_file_allowlist)
         {
+            let size_bytes = file_bytes
+                .and_then(|m| m.get(&file.path).copied())
+                .or_else(|| {
+                    snapshots
+                        .get(&file.path)
+                        .and_then(|(_, a)| a.as_ref().map(|s| s.len() as u64))
+                })
+                .or_else(|| {
+                    (file.is_new && !file.is_binary)
+                        .then(|| reconstruct_new_file_text(file).len() as u64)
+                });
+            if let Some(bytes) = size_bytes {
+                if bytes > LARGE_FILE_BYTE_LIMIT {
+                    let kib = (bytes as f64) / 1024.0;
+                    items.push(RiskItem {
+                        severity: Severity::High,
+                        file: file.path.clone(),
+                        line: first_line,
+                        rule_id: "size_budget".into(),
+                        category: "体量".into(),
+                        source: "规则".into(),
+                        reason: format!(
+                            "未登记大文件超过 512 KiB 上限（{kib:.1} KiB，请确认非误提交或登记到 .iteration-speed.json 的 size.largeFileAllowlist）"
+                        ),
+                        hunk_index: first_hunk,
+                        file_level: file.is_binary || file.hunks.is_empty(),
+                        verdict_file: None,
+                    });
+                }
+            }
+        }
+
+        if file.is_binary || risk_cfg.size_budgets.is_empty() {
             continue;
         }
         let limits = resolve_size_limits(&file.path, &risk_cfg.size_budgets);
-        let need_size = check_size && (limits.line_limit.is_some() || limits.max_tokens.is_some());
+        let is_test_file = !crate::lines::is_excluded(&file.path, &[])
+            && crate::lines::is_test_code_path(&file.path);
+        let need_size = check_size
+            && (limits.line_limit.is_some() || limits.max_tokens.is_some() || is_test_file);
         let need_test_fn = check_test_fn && limits.test_fn_limit.is_some();
         if !need_size && !need_test_fn {
             continue;
@@ -2984,12 +3157,6 @@ pub fn detect_size_budget_risks(
             _ => continue,
         };
 
-        let first_line = file
-            .hunks
-            .first()
-            .map(DiffHunk::first_changed_line)
-            .unwrap_or(1);
-        let first_hunk = (!file.hunks.is_empty()).then_some(0);
         let label_prefix = limits
             .label
             .as_deref()
@@ -2997,70 +3164,59 @@ pub fn detect_size_budget_risks(
             .unwrap_or_default();
 
         if check_size {
+            let exempt = find_valid_size_exempt(&file.path, &risk_cfg.size_exempt);
+            let mut handled_prod = false;
             if let Some(spec) = limits.line_limit {
                 if let Some(after_lines) = crate::lines::prod_code_lines(
                     &file.path,
                     &after_owned,
                     &risk_cfg.prod_lines,
                 ) {
-                    let before_lines = if file.is_new || before_owned.is_empty() {
-                        0
-                    } else {
-                        let before_path = file.rename_from.as_deref().unwrap_or(&file.path);
-                        crate::lines::prod_code_lines(
-                            before_path,
-                            &before_owned,
-                            &risk_cfg.prod_lines,
-                        )
-                        .unwrap_or(0)
-                    };
-                    let limit = spec.max_lines;
-                    if after_lines > limit {
-                        if before_lines <= limit {
-                            let reason = if file.is_new || before_lines == 0 {
-                                format!(
-                                    "{label_prefix}新增生产文件行数超过阈值（{after_lines} 行，阈值 {limit}）"
-                                )
-                            } else {
-                                format!(
-                                    "{label_prefix}本改动使生产文件行数跨过阈值（{before_lines}→{after_lines} 行，阈值 {limit}）"
-                                )
-                            };
+                    handled_prod = true;
+                    if let Some(ex) = exempt {
+                        if after_lines > ex.max_lines {
                             items.push(RiskItem {
-                                severity: Severity::Medium,
+                                severity: Severity::High,
                                 file: file.path.clone(),
                                 line: first_line,
                                 rule_id: "size_budget".into(),
                                 category: "体量".into(),
                                 source: "规则".into(),
-                                reason,
+                                reason: format!(
+                                    "{label_prefix}已突破 size.exempt.maxLines 安全阀（{after_lines} 行 > maxLines {}）",
+                                    ex.max_lines
+                                ),
                                 hunk_index: first_hunk,
                                 file_level: false,
                                 verdict_file: None,
                             });
+                        }
+                    } else {
+                        let before_lines = if file.is_new || before_owned.is_empty() {
+                            0
                         } else {
-                            let delta = after_lines.saturating_sub(before_lines);
-                            let (is_monolith, required_growth, severity) =
-                                match (spec.monolith_lines, spec.monolith_min_growth) {
-                                    (Some(mono_lim), Some(mono_growth))
-                                        if before_lines > mono_lim || after_lines > mono_lim =>
-                                    {
-                                        (true, mono_growth.max(1), Severity::Medium)
-                                    }
-                                    _ => (false, spec.min_growth.max(1), Severity::Low),
-                                };
-                            if delta >= required_growth {
-                                let reason = if is_monolith {
+                            let before_path = file.rename_from.as_deref().unwrap_or(&file.path);
+                            crate::lines::prod_code_lines(
+                                before_path,
+                                &before_owned,
+                                &risk_cfg.prod_lines,
+                            )
+                            .unwrap_or(0)
+                        };
+                        let limit = spec.max_lines;
+                        if after_lines > limit {
+                            if before_lines <= limit {
+                                let reason = if file.is_new || before_lines == 0 {
                                     format!(
-                                        "{label_prefix}巨石文件生产代码继续增长（{before_lines}→{after_lines} 行，+{delta}，阈值 {limit}）"
+                                        "{label_prefix}新增生产文件行数超过阈值（{after_lines} 行，阈值 {limit}）"
                                     )
                                 } else {
                                     format!(
-                                        "{label_prefix}生产文件已超行数阈值且本改动继续增长（{before_lines}→{after_lines} 行，+{delta}，阈值 {limit}）"
+                                        "{label_prefix}本改动使生产文件行数跨过阈值（{before_lines}→{after_lines} 行，阈值 {limit}）"
                                     )
                                 };
                                 items.push(RiskItem {
-                                    severity,
+                                    severity: Severity::Medium,
                                     file: file.path.clone(),
                                     line: first_line,
                                     rule_id: "size_budget".into(),
@@ -3071,7 +3227,112 @@ pub fn detect_size_budget_risks(
                                     file_level: false,
                                     verdict_file: None,
                                 });
+                            } else {
+                                let delta = after_lines.saturating_sub(before_lines);
+                                let (is_monolith, required_growth, severity) =
+                                    match (spec.monolith_lines, spec.monolith_min_growth) {
+                                        (Some(mono_lim), Some(mono_growth))
+                                            if before_lines > mono_lim || after_lines > mono_lim =>
+                                        {
+                                            (true, mono_growth.max(1), Severity::High)
+                                        }
+                                        _ => (false, spec.min_growth.max(1), Severity::Low),
+                                    };
+                                if delta >= required_growth {
+                                    let reason = if is_monolith {
+                                        format!(
+                                            "{label_prefix}巨石文件生产代码继续增长（{before_lines}→{after_lines} 行，+{delta}，阈值 {limit}）"
+                                        )
+                                    } else {
+                                        format!(
+                                            "{label_prefix}生产文件已超行数阈值且本改动继续增长（{before_lines}→{after_lines} 行，+{delta}，阈值 {limit}）"
+                                        )
+                                    };
+                                    items.push(RiskItem {
+                                        severity,
+                                        file: file.path.clone(),
+                                        line: first_line,
+                                        rule_id: "size_budget".into(),
+                                        category: "体量".into(),
+                                        source: "规则".into(),
+                                        reason,
+                                        hunk_index: first_hunk,
+                                        file_level: false,
+                                        verdict_file: None,
+                                    });
+                                }
                             }
+                        }
+                    }
+                }
+            }
+
+            // 2) Giant test file anti-bloat (> 3,500 lines new/crossed, or already > 3,500 with >= +80 growth).
+            if !handled_prod && is_test_file {
+                let after_lines = count_text_lines(&after_owned);
+                if let Some(ex) = exempt {
+                    if after_lines > ex.max_lines {
+                        items.push(RiskItem {
+                            severity: Severity::High,
+                            file: file.path.clone(),
+                            line: first_line,
+                            rule_id: "size_budget".into(),
+                            category: "体量".into(),
+                            source: "规则".into(),
+                            reason: format!(
+                                "{label_prefix}测试文件已突破 size.exempt.maxLines 安全阀（{after_lines} 行 > maxLines {}）",
+                                ex.max_lines
+                            ),
+                            hunk_index: first_hunk,
+                            file_level: false,
+                            verdict_file: None,
+                        });
+                    }
+                } else if after_lines > TEST_FILE_LINE_LIMIT {
+                    let before_lines = if file.is_new || before_owned.is_empty() {
+                        0
+                    } else {
+                        count_text_lines(&before_owned)
+                    };
+                    if before_lines <= TEST_FILE_LINE_LIMIT {
+                        let reason = if file.is_new || before_lines == 0 {
+                            format!(
+                                "{label_prefix}新增巨型测试文件超过阈值（{after_lines} 行，阈值 {TEST_FILE_LINE_LIMIT}）"
+                            )
+                        } else {
+                            format!(
+                                "{label_prefix}本改动使测试文件总行数跨过阈值（{before_lines}→{after_lines} 行，阈值 {TEST_FILE_LINE_LIMIT}）"
+                            )
+                        };
+                        items.push(RiskItem {
+                            severity: Severity::High,
+                            file: file.path.clone(),
+                            line: first_line,
+                            rule_id: "size_budget".into(),
+                            category: "体量".into(),
+                            source: "规则".into(),
+                            reason,
+                            hunk_index: first_hunk,
+                            file_level: false,
+                            verdict_file: None,
+                        });
+                    } else {
+                        let delta = after_lines.saturating_sub(before_lines);
+                        if delta >= TEST_FILE_MIN_GROWTH {
+                            items.push(RiskItem {
+                                severity: Severity::High,
+                                file: file.path.clone(),
+                                line: first_line,
+                                rule_id: "size_budget".into(),
+                                category: "体量".into(),
+                                source: "规则".into(),
+                                reason: format!(
+                                    "{label_prefix}巨型测试文件继续膨胀（{before_lines}→{after_lines} 行，+{delta}，阈值 {TEST_FILE_LINE_LIMIT}）"
+                                ),
+                                hunk_index: first_hunk,
+                                file_level: false,
+                                verdict_file: None,
+                            });
                         }
                     }
                 }
@@ -3240,9 +3501,10 @@ fn collect_size_snapshots(
         }
         let limits = resolve_size_limits(&file.path, &risk_cfg.size_budgets);
         let need_lines = check_size
-            && limits.line_limit.is_some()
             && !crate::lines::is_excluded(&file.path, &[])
-            && crate::lines::is_prod_code_path(&file.path, &risk_cfg.prod_lines);
+            && ((limits.line_limit.is_some()
+                && crate::lines::is_prod_code_path(&file.path, &risk_cfg.prod_lines))
+                || crate::lines::is_test_code_path(&file.path));
         let need_tokens = check_size && limits.max_tokens.is_some();
         let need_test_fn = check_test_fn
             && limits.test_fn_limit.is_some()
@@ -3258,6 +3520,59 @@ fn collect_size_snapshots(
         };
         let after = git_show_file(top, after_ref, &file.path);
         out.insert(file.path.clone(), (before, after));
+    }
+    out
+}
+
+fn collect_file_byte_sizes(
+    files: &[DiffFile],
+    risk_cfg: &RiskConfig,
+    tree_refs: Option<&(PathBuf, String, String)>,
+) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    if risk_cfg.disabled.contains("size_budget") {
+        return out;
+    }
+    let Some((top, _, after_ref)) = tree_refs else {
+        return out;
+    };
+    if after_ref.is_empty() {
+        return out;
+    }
+    let paths: Vec<&str> = files
+        .iter()
+        .filter(|f| {
+            !f.is_deleted
+                && !f.is_pure_rename_or_copy()
+                && !f.is_version_only_rename()
+                && !is_large_file_auto_exempt(&f.path)
+                && !is_in_large_file_allowlist(&f.path, &risk_cfg.large_file_allowlist)
+        })
+        .map(|f| f.path.as_str())
+        .collect();
+    if paths.is_empty() {
+        return out;
+    }
+    let mut args = vec!["ls-tree", "-r", "-l", "-z", after_ref.as_str(), "--"];
+    args.extend(paths);
+    let Ok(raw) = git(top, &args) else {
+        return out;
+    };
+    for rec in raw.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let Some(tab) = rec.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let header = String::from_utf8_lossy(&rec[..tab]);
+        let path = String::from_utf8_lossy(&rec[tab + 1..]).into_owned();
+        // `<mode> <type> <object> <size>`
+        if let Some(size_str) = header.split_whitespace().nth(3) {
+            if let Ok(bytes) = size_str.parse::<u64>() {
+                out.insert(path, bytes);
+            }
+        }
     }
     out
 }
@@ -4295,10 +4610,14 @@ fn load_effective_configs(
     };
     let mut combined = default_size_budget_rules();
     if !top_str.is_empty() {
-        combined.extend(load_repo_governance_size_budgets(Path::new(top_str)));
-        if let Ok(line_cfg) = crate::lines::load_repo_line_stats_config(Path::new(top_str)) {
+        let top_path = Path::new(top_str);
+        combined.extend(load_repo_governance_size_budgets(top_path));
+        if let Ok(line_cfg) = crate::lines::load_repo_line_stats_config(top_path) {
             risk_cfg.prod_lines = line_cfg.prod;
         }
+        let (exempt, allowlist) = load_iteration_speed_size_rules(top_path);
+        risk_cfg.size_exempt = exempt;
+        risk_cfg.large_file_allowlist = allowlist;
     }
     combined.extend(risk_cfg.size_budgets);
     risk_cfg.size_budgets = combined;
@@ -4536,10 +4855,13 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
     );
     let size_snapshots =
         collect_size_snapshots(&parsed_files, &risk_cfg, resolved.tree_refs.as_ref());
-    rule_risks.extend(detect_size_budget_risks(
+    let file_bytes =
+        collect_file_byte_sizes(&parsed_files, &risk_cfg, resolved.tree_refs.as_ref());
+    rule_risks.extend(detect_size_budget_risks_with_bytes(
         &parsed_files,
         &risk_cfg,
         &size_snapshots,
+        Some(&file_bytes),
     ));
 
     let review_doc = {
@@ -5748,10 +6070,13 @@ pub fn render_risky_diff(
     );
     let size_snapshots =
         collect_size_snapshots(&parsed_files, &risk_cfg, resolved.tree_refs.as_ref());
-    rule_risks.extend(detect_size_budget_risks(
+    let file_bytes =
+        collect_file_byte_sizes(&parsed_files, &risk_cfg, resolved.tree_refs.as_ref());
+    rule_risks.extend(detect_size_budget_risks_with_bytes(
         &parsed_files,
         &risk_cfg,
         &size_snapshots,
+        Some(&file_bytes),
     ));
     let review_doc = {
         let f = json(run.join("review.json"));
@@ -6776,15 +7101,15 @@ fn crossed_fn() {
             "crates/a/src/big_growth.rs".into(),
             (Some(prod_lines(1600)), Some(prod_lines(1700))),
         );
-        // 6. Existing monolith 2,600 -> 2,659 (+59 < 60) -> SILENT
+        // 6. Existing monolith 2,600 -> 2,629 (+29 < 30) -> SILENT
         snaps.insert(
             "crates/a/src/mono_small.rs".into(),
-            (Some(prod_lines(2600)), Some(prod_lines(2659))),
+            (Some(prod_lines(2600)), Some(prod_lines(2629))),
         );
-        // 7. Existing monolith 2,600 -> 2,660 (+60 >= 60) -> Medium
+        // 7. Existing monolith 2,600 -> 2,630 (+30 >= 30) -> High
         snaps.insert(
             "crates/a/src/mono_big.rs".into(),
-            (Some(prod_lines(2600)), Some(prod_lines(2660))),
+            (Some(prod_lines(2600)), Some(prod_lines(2630))),
         );
         // 8. Pure test file: file-level prod lines skipped, but single test fn ratchet (150/+40) applies!
         let before_tf = format!(
@@ -6811,8 +7136,8 @@ fn crossed_fn() {
         assert!(find("crates/a/src/inline_only.rs").is_none(), "inline #[cfg(test)] must never trigger");
         assert!(find("crates/a/src/small_edit.rs").is_none(), "+99 must be silent");
         assert_eq!(find("crates/a/src/big_growth.rs").expect("big_growth").severity, Severity::Low);
-        assert!(find("crates/a/src/mono_small.rs").is_none(), "monolith +59 must be silent");
-        assert_eq!(find("crates/a/src/mono_big.rs").expect("mono_big").severity, Severity::Medium);
+        assert!(find("crates/a/src/mono_small.rs").is_none(), "monolith +29 must be silent");
+        assert_eq!(find("crates/a/src/mono_big.rs").expect("mono_big").severity, Severity::High);
 
         let tf_risks: Vec<&RiskItem> = risks
             .iter()
@@ -6839,6 +7164,186 @@ fn crossed_fn() {
         let r_no_sz = detect_size_budget_risks(&files, &cfg_no_sz, &snaps);
         assert!(!r_no_sz.iter().any(|r| r.file == "crates/a/src/new_big.rs"));
         assert!(r_no_sz.iter().any(|r| r.file == "crates/a/tests/pure_test.rs"));
+    }
+
+    #[test]
+    fn size_exempt_test_file_ratchet_and_large_file_rules_work() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-card-w556-{}-{}",
+            std::process::id(),
+            crate::common::now_ns()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        fs::write(
+            tmp.join(".iteration-speed.json"),
+            json!({
+                "size": {
+                    "exempt": [
+                        {
+                            "path": "crates/a/src/solver.rs",
+                            "maxLines": 2700,
+                            "reason": "高内聚数值求解器单内核，强拆会割裂每帧热循环状态"
+                        },
+                        {
+                            "path": "crates/a/src/short_reason.rs",
+                            "maxLines": 5000,
+                            "reason": "too short"
+                        }
+                    ],
+                    "largeFileAllowlist": [
+                        "fixtures/allowed_golden.json"
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (_, _, _, cfg, _) = load_effective_configs(&json!({
+            "top": tmp.display().to_string()
+        }));
+        assert_eq!(cfg.size_exempt.len(), 2);
+        assert_eq!(cfg.large_file_allowlist, vec!["fixtures/allowed_golden.json"]);
+
+        let make_diff = |path: &str, is_new: bool, is_binary: bool| -> DiffFile {
+            DiffFile {
+                path: path.into(),
+                header_lines: vec![],
+                hunks: if is_binary {
+                    vec![]
+                } else {
+                    vec![DiffHunk {
+                        header: "@@ -1,1 +1,2 @@".into(),
+                        old_start: 1,
+                        old_count: 1,
+                        new_start: 1,
+                        new_count: 2,
+                        lines: vec![DiffLine {
+                            kind: DiffLineKind::Add,
+                            old_line: None,
+                            new_line: Some(1),
+                            text: "x".into(),
+                        }],
+                        added: 1,
+                        deleted: 0,
+                    }]
+                },
+                is_new,
+                is_deleted: false,
+                is_binary,
+                is_rename: false,
+                is_copy: false,
+                rename_from: None,
+                similarity: None,
+                added: 1,
+                deleted: 0,
+            }
+        };
+
+        let prod_lines = |n: usize| "pub fn f() {}\n".repeat(n);
+        let test_lines = |n: usize| "fn helper() {}\n".repeat(n);
+
+        // Case A: exempt within maxLines -> silent; short reason -> still flagged; test file >3500 / +80 -> High; >512 KiB -> High.
+        let files = vec![
+            make_diff("crates/a/src/solver.rs", false, false),
+            make_diff("crates/a/src/short_reason.rs", false, false),
+            make_diff("crates/a/tests/crossed_test.rs", false, false),
+            make_diff("crates/a/src/huge_tests.rs", false, false),
+            make_diff("crates/a/tests/huge_small_edit.rs", false, false),
+            make_diff("fixtures/unregistered_blob.bin", true, true),
+            make_diff("fixtures/single_line.json", true, false),
+            make_diff("fixtures/allowed_golden.json", true, false),
+            make_diff("Cargo.lock", false, false),
+            make_diff("crates/cp/migrations/0001_init.sql", true, false),
+            make_diff("crates/cp/generated/api.rs", true, false),
+        ];
+        let mut snaps = BTreeMap::new();
+        snaps.insert(
+            "crates/a/src/solver.rs".into(),
+            (Some(prod_lines(2600)), Some(prod_lines(2650))),
+        );
+        snaps.insert(
+            "crates/a/src/short_reason.rs".into(),
+            (Some(prod_lines(2600)), Some(prod_lines(2640))),
+        );
+        snaps.insert(
+            "crates/a/tests/crossed_test.rs".into(),
+            (Some(test_lines(3490)), Some(test_lines(3510))),
+        );
+        snaps.insert(
+            "crates/a/src/huge_tests.rs".into(),
+            (Some(test_lines(3600)), Some(test_lines(3680))),
+        );
+        snaps.insert(
+            "crates/a/tests/huge_small_edit.rs".into(),
+            (Some(test_lines(3600)), Some(test_lines(3679))),
+        );
+        snaps.insert(
+            "fixtures/single_line.json".into(),
+            (Some(String::new()), Some("x".repeat(600_000))),
+        );
+        snaps.insert(
+            "fixtures/allowed_golden.json".into(),
+            (Some(String::new()), Some("x".repeat(600_000))),
+        );
+
+        let mut bytes = BTreeMap::new();
+        bytes.insert("fixtures/unregistered_blob.bin".into(), 600_000);
+        bytes.insert("Cargo.lock".into(), 700_000);
+        bytes.insert("crates/cp/migrations/0001_init.sql".into(), 700_000);
+        bytes.insert("crates/cp/generated/api.rs".into(), 700_000);
+
+        let risks = detect_size_budget_risks_with_bytes(&files, &cfg, &snaps, Some(&bytes));
+        let find = |p: &str| risks.iter().find(|r| r.file == p);
+
+        assert!(find("crates/a/src/solver.rs").is_none(), "valid exempt <= maxLines should be silent");
+        assert_eq!(
+            find("crates/a/src/short_reason.rs").expect("short reason invalid").severity,
+            Severity::High
+        );
+        assert_eq!(
+            find("crates/a/tests/crossed_test.rs").expect("test crossed 3500").severity,
+            Severity::High
+        );
+        assert_eq!(
+            find("crates/a/src/huge_tests.rs").expect("test +80").severity,
+            Severity::High
+        );
+        assert!(
+            find("crates/a/tests/huge_small_edit.rs").is_none(),
+            "test +79 < 80 must be silent"
+        );
+        assert_eq!(
+            find("fixtures/unregistered_blob.bin").expect("binary > 512 KiB").severity,
+            Severity::High
+        );
+        assert_eq!(
+            find("fixtures/single_line.json").expect("single-line text > 512 KiB").severity,
+            Severity::High
+        );
+        assert!(find("fixtures/allowed_golden.json").is_none());
+        assert!(find("Cargo.lock").is_none());
+        assert!(find("crates/cp/migrations/0001_init.sql").is_none());
+        assert!(find("crates/cp/generated/api.rs").is_none());
+
+        // Case B: exempt exceeds maxLines -> High risk mentioning safety valve
+        snaps.insert(
+            "crates/a/src/solver.rs".into(),
+            (Some(prod_lines(2690)), Some(prod_lines(2701))),
+        );
+        let risks_b = detect_size_budget_risks_with_bytes(&files, &cfg, &snaps, Some(&bytes));
+        let breached = risks_b
+            .iter()
+            .find(|r| r.file == "crates/a/src/solver.rs")
+            .expect("exceeding exempt.maxLines must alert");
+        assert_eq!(breached.severity, Severity::High);
+        assert!(
+            breached.reason.contains("maxLines"),
+            "reason should mention maxLines safety valve: {}",
+            breached.reason
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

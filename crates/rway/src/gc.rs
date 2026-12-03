@@ -364,6 +364,9 @@ pub fn worker_command(_args: &[String]) -> Res<i32> {
         crate::index::prune_stale_in(&state);
     }
     let _ = crate::common::prune_expired_session_shards_in(&state, epoch() as i64);
+    // P11: Losslessly roll >8 MiB `events.jsonl` prefix (>14d & before active cursors) into
+    // `<state>/archive/events/events-<from>-<to>.jsonl.gz` (read back transparently on demand).
+    let _ = crate::events::rotate_old_events_in(&state);
     // Keep `<state>/eta-model.json` fresh in the background so read-only `snapshot --json`
     // never has to full-scan `events.jsonl`.
     let _ = crate::speed::load_or_refresh_eta_model_in(&state, epoch() as i64, true);

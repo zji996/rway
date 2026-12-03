@@ -44,11 +44,14 @@ const TEST_GLOBS: &[&str] = &[
 
 const DAY_SECS: i64 = 86_400;
 const SEVEN_DAYS_SECS: i64 = 7 * DAY_SECS;
-const CACHE_VERSION: u64 = 5;
+const THIRTY_DAYS_SECS: i64 = 30 * DAY_SECS;
+const HOTSPOT_MIN_CHURN_LINES: u64 = 5;
+const CACHE_VERSION: u64 = 6;
 const MAX_DAILY_TOTAL_POINTS: usize = 90;
 const MINUS_SIGN: char = '\u{2212}'; // U+2212 '−'
 pub(crate) const RATCHET_PROD_LINE_LIMIT: u64 = 1_500;
 pub(crate) const MONOLITH_PROD_LINE_LIMIT: u64 = 2_500;
+pub(crate) const TEST_FILE_LINE_LIMIT: u64 = 3_500;
 const TOP_MONOLITHS_LIMIT: usize = 10;
 const TOP_HOTSPOTS_LIMIT: usize = 5;
 const MAX_CACHED_RECENT_TOUCHES: usize = 500;
@@ -398,6 +401,7 @@ pub struct RepoHealthStats {
     pub over_2500_count: u64,
     pub top_monoliths: Vec<FileLineEntry>,
     pub top_hotspots: Vec<HotspotEntry>,
+    pub top_test_hotspots: Vec<HotspotEntry>,
 }
 
 impl RepoHealthStats {
@@ -407,6 +411,7 @@ impl RepoHealthStats {
             "over2500Count": self.over_2500_count,
             "topMonoliths": self.top_monoliths.iter().map(FileLineEntry::to_json).collect::<Vec<_>>(),
             "topHotspots": self.top_hotspots.iter().map(HotspotEntry::to_json).collect::<Vec<_>>(),
+            "topTestHotspots": self.top_test_hotspots.iter().map(HotspotEntry::to_json).collect::<Vec<_>>(),
         })
     }
 
@@ -421,6 +426,11 @@ impl RepoHealthStats {
                 .unwrap_or_default(),
             top_hotspots: v
                 .get("topHotspots")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(HotspotEntry::from_json).collect())
+                .unwrap_or_default(),
+            top_test_hotspots: v
+                .get("topTestHotspots")
                 .and_then(Value::as_array)
                 .map(|arr| arr.iter().filter_map(HotspotEntry::from_json).collect())
                 .unwrap_or_default(),
@@ -452,6 +462,34 @@ struct RepoProdScan {
     over_1500_count: u64,
     over_2500_count: u64,
     prod_files: Vec<(String, u64)>,
+    test_files: Vec<(String, u64)>,
+}
+
+fn rank_hotspots(files: &[(String, u64)], recent_touches: &BTreeMap<String, u32>) -> Vec<HotspotEntry> {
+    let mut out: Vec<HotspotEntry> = files
+        .iter()
+        .filter_map(|(path, lines)| {
+            let lines = *lines;
+            let commits = recent_touches.get(path).copied().unwrap_or(0);
+            if commits == 0 || lines == 0 {
+                return None;
+            }
+            Some(HotspotEntry {
+                path: path.clone(),
+                prod_lines: lines,
+                recent_commits: commits,
+                score: lines.saturating_mul(u64::from(commits)),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.prod_lines.cmp(&a.prod_lines))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    out.truncate(TOP_HOTSPOTS_LIMIT);
+    out
 }
 
 impl RepoProdScan {
@@ -466,6 +504,13 @@ impl RepoProdScan {
             self.over_2500_count = self.over_2500_count.saturating_add(1);
         }
         self.prod_files.push((path.to_string(), prod_lines));
+    }
+
+    fn record_test(&mut self, path: &str, total_lines: u64) {
+        if total_lines == 0 {
+            return;
+        }
+        self.test_files.push((path.to_string(), total_lines));
     }
 
     fn into_health(self, recent_touches: &BTreeMap<String, u32>) -> RepoHealthStats {
@@ -485,36 +530,15 @@ impl RepoProdScan {
         });
         top_monoliths.truncate(TOP_MONOLITHS_LIMIT);
 
-        let mut top_hotspots: Vec<HotspotEntry> = self
-            .prod_files
-            .iter()
-            .filter_map(|(path, prod_lines)| {
-                let prod_lines = *prod_lines;
-                let commits = recent_touches.get(path).copied().unwrap_or(0);
-                if commits == 0 || prod_lines == 0 {
-                    return None;
-                }
-                Some(HotspotEntry {
-                    path: path.clone(),
-                    prod_lines,
-                    recent_commits: commits,
-                    score: prod_lines.saturating_mul(u64::from(commits)),
-                })
-            })
-            .collect();
-        top_hotspots.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| b.prod_lines.cmp(&a.prod_lines))
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        top_hotspots.truncate(TOP_HOTSPOTS_LIMIT);
+        let top_hotspots = rank_hotspots(&self.prod_files, recent_touches);
+        let top_test_hotspots = rank_hotspots(&self.test_files, recent_touches);
 
         RepoHealthStats {
             over_1500_count: self.over_1500_count,
             over_2500_count: self.over_2500_count,
             top_monoliths,
             top_hotspots,
+            top_test_hotspots,
         }
     }
 }
@@ -526,7 +550,7 @@ struct RepoCacheEntry {
     prod_config: ProdLinesConfig,
     covered_since: i64,
     commits: Vec<CommitStat>,
-    recent_touches_7d: BTreeMap<String, u32>,
+    recent_touches_30d: BTreeMap<String, u32>,
     total_lines: TotalLineCounts,
     daily_totals: Vec<DailyTotalPoint>,
     health: RepoHealthStats,
@@ -535,7 +559,7 @@ struct RepoCacheEntry {
 impl RepoCacheEntry {
     fn to_json(&self) -> Value {
         let mut touches_obj = Map::new();
-        for (k, &v) in &self.recent_touches_7d {
+        for (k, &v) in &self.recent_touches_30d {
             touches_obj.insert(k.clone(), json!(v));
         }
         json!({
@@ -546,7 +570,7 @@ impl RepoCacheEntry {
             "prodCommand": self.prod_config.prod_command,
             "coveredSince": self.covered_since,
             "commits": self.commits.iter().map(CommitStat::to_json).collect::<Vec<_>>(),
-            "recentTouches7d": Value::Object(touches_obj),
+            "recentTouches30d": Value::Object(touches_obj),
             "totalLines": self.total_lines.to_json(),
             "dailyTotals": self.daily_totals.iter().map(DailyTotalPoint::to_json).collect::<Vec<_>>(),
             "health": self.health.to_json(),
@@ -582,8 +606,9 @@ impl RepoCacheEntry {
             .iter()
             .filter_map(CommitStat::from_json)
             .collect();
-        let recent_touches_7d = v
-            .get("recentTouches7d")
+        let recent_touches_30d = v
+            .get("recentTouches30d")
+            .or_else(|| v.get("recentTouches7d"))
             .and_then(Value::as_object)
             .map(|m| {
                 m.iter()
@@ -607,7 +632,7 @@ impl RepoCacheEntry {
             prod_config,
             covered_since,
             commits,
-            recent_touches_7d,
+            recent_touches_30d,
             total_lines,
             daily_totals,
             health,
@@ -1003,6 +1028,13 @@ fn is_prod_test_path(norm: &str) -> bool {
         "go" => stem.ends_with("_test"),
         _ => false,
     }
+}
+
+/// Whether `path` is a non-vendored source-code test file (used by `topTestHotspots` and `card`).
+pub(crate) fn is_test_code_path(path: &str) -> bool {
+    let norm = path.trim_start_matches("./");
+    let base = norm.rsplit('/').next().unwrap_or(norm);
+    is_source_code_extension(base) && !has_prod_vendor_dir(norm) && is_prod_test_path(norm)
 }
 
 fn is_default_prod_tooling_path(norm: &str) -> bool {
@@ -1862,14 +1894,20 @@ fn parse_git_log_numstat_z_with_touches(
                 continue;
             }
             let counts = LineCounts { added, deleted };
+            let meaningful_touch = track_touch && added.saturating_add(deleted) >= HOTSPOT_MIN_CHURN_LINES;
             match classify_path(&path) {
                 LineCategory::Code => {
                     code.add(counts);
-                    if track_touch && (added > 0 || deleted > 0) {
+                    if meaningful_touch {
                         *touches.entry(path.into_owned()).or_insert(0) += 1;
                     }
                 }
-                LineCategory::Test => test.add(counts),
+                LineCategory::Test => {
+                    test.add(counts);
+                    if meaningful_touch {
+                        *touches.entry(path.into_owned()).or_insert(0) += 1;
+                    }
+                }
                 LineCategory::Docs => docs.add(counts),
             }
         }
@@ -2255,6 +2293,9 @@ fn accumulate_file_counts(
     counts: BlobCounts,
     prod_cfg: &ProdLinesConfig,
 ) {
+    if is_test_code_path(path) {
+        scan.record_test(path, counts.lines);
+    }
     match classify_path(path) {
         LineCategory::Code => {
             let inline_test = if path.ends_with(".rs") {
@@ -3906,7 +3947,10 @@ fn render_human(
                 format_commas(r.counts.docs),
             ));
             let sub_indent = format!("{}{col_gap}", " ".repeat(label_w));
-            if r.health.over_2500_count > 0 || r.health.over_1500_count > 0 {
+            if r.health.over_2500_count > 0
+                || r.health.over_1500_count > 0
+                || !r.health.top_test_hotspots.is_empty()
+            {
                 let mut parts: Vec<String> = Vec::new();
                 if r.health.over_2500_count > 0 {
                     parts.push(format!("巨石(>2.5k): {}", r.health.over_2500_count));
@@ -3916,7 +3960,7 @@ fn render_human(
                 }
                 if let Some(hot) = r.health.top_hotspots.first() {
                     parts.push(format!(
-                        "热点: {} ({}, {}x/7d)",
+                        "热点: {} ({}, {}x/30d)",
                         hot.path,
                         format_commas(hot.prod_lines),
                         hot.recent_commits
@@ -3926,6 +3970,14 @@ fn render_human(
                         "最大: {} ({})",
                         biggest.path,
                         format_commas(biggest.prod_lines)
+                    ));
+                }
+                if let Some(thot) = r.health.top_test_hotspots.first() {
+                    parts.push(format!(
+                        "测试热点: {} ({}, {}x/30d)",
+                        thot.path,
+                        format_commas(thot.prod_lines),
+                        thot.recent_commits
                     ));
                 }
                 out.push_str(&format!("{sub_indent}{}\n", parts.join(" · ")));
@@ -4032,6 +4084,7 @@ fn render_json(
                 "over2500Count": r.health.over_2500_count,
                 "topMonoliths": r.health.top_monoliths.iter().map(FileLineEntry::to_json).collect::<Vec<_>>(),
                 "topHotspots": r.health.top_hotspots.iter().map(HotspotEntry::to_json).collect::<Vec<_>>(),
+                "topTestHotspots": r.health.top_test_hotspots.iter().map(HotspotEntry::to_json).collect::<Vec<_>>(),
                 "subsystemGrowth": r.subsystem_growth.iter().map(SubsystemDelta::to_json).collect::<Vec<_>>(),
             })
         })
@@ -4241,8 +4294,8 @@ pub fn command(args: &[String]) -> Res<i32> {
         .iter()
         .map(|sp| sp.since_epoch)
         .min()
-        .unwrap_or(now_ep - SEVEN_DAYS_SECS)
-        .min(now_ep - SEVEN_DAYS_SECS);
+        .unwrap_or(now_ep - THIRTY_DAYS_SECS)
+        .min(now_ep - THIRTY_DAYS_SECS);
 
     let today_ymd = format_epoch(now_ep, true, "%Y-%m-%d");
     let mut cache = load_cache(&state);
@@ -4283,7 +4336,7 @@ pub fn command(args: &[String]) -> Res<i32> {
             continue;
         };
 
-        let touch_since_7d = now_ep.saturating_sub(SEVEN_DAYS_SECS);
+        let touch_since_30d = now_ep.saturating_sub(THIRTY_DAYS_SECS);
         let cache_key = repo.display().to_string();
         let existing_entry = cache.get(&cache_key).cloned();
         let head_and_exclude_match = existing_entry
@@ -4307,15 +4360,15 @@ pub fn command(args: &[String]) -> Res<i32> {
                 ent.health.clone(),
             )
         } else {
-            let (commits, recent_touches_7d) = if commits_hit {
+            let (commits, recent_touches_30d) = if commits_hit {
                 let ent = existing_entry.as_ref().unwrap();
-                (ent.commits.clone(), ent.recent_touches_7d.clone())
+                (ent.commits.clone(), ent.recent_touches_30d.clone())
             } else {
                 match fetch_repo_commits_git(
                     &repo,
                     &head_sha,
                     earliest_needed,
-                    touch_since_7d,
+                    touch_since_30d,
                     &repo_cfg.exclude,
                 ) {
                     Ok(pair) => pair,
@@ -4356,7 +4409,7 @@ pub fn command(args: &[String]) -> Res<i32> {
                         continue;
                     }
                 };
-                let health = scan.into_health(&recent_touches_7d);
+                let health = scan.into_health(&recent_touches_30d);
                 let mut daily_totals = existing_entry
                     .as_ref()
                     .filter(|ent| {
@@ -4380,7 +4433,7 @@ pub fn command(args: &[String]) -> Res<i32> {
                     prod_config: repo_cfg.prod.clone(),
                     covered_since,
                     commits: commits.clone(),
-                    recent_touches_7d,
+                    recent_touches_30d,
                     total_lines,
                     daily_totals: daily_totals.clone(),
                     health: health.clone(),
@@ -5543,7 +5596,7 @@ fn prod_after() {}
         assert_eq!(health.top_hotspots[0].score, 1750 * 3);
         assert_eq!(health.top_hotspots[1].path, "crates/core/src/big.rs");
 
-        // Cache v5 round-trip
+        // Cache v6 round-trip
         let mut cache = HashMap::new();
         cache.insert(
             repo.display().to_string(),
@@ -5553,7 +5606,7 @@ fn prod_after() {}
                 prod_config: default_prod.clone(),
                 covered_since: 0,
                 commits: vec![],
-                recent_touches_7d: touches.clone(),
+                recent_touches_30d: touches.clone(),
                 total_lines: totals,
                 daily_totals: vec![],
                 health: health.clone(),
@@ -5562,7 +5615,7 @@ fn prod_after() {}
         save_cache(&state, &cache);
         let reloaded = load_cache(&state);
         assert_eq!(reloaded[&repo.display().to_string()].health, health);
-        assert_eq!(reloaded[&repo.display().to_string()].recent_touches_7d, touches);
+        assert_eq!(reloaded[&repo.display().to_string()].recent_touches_30d, touches);
 
         // Subsystem net growth since `.iteration-speed.json` baseline commit
         let sub_growth = compute_subsystem_growth_since_baseline(&repo, &head, &[], &default_prod);
@@ -5597,7 +5650,7 @@ fn prod_after() {}
         assert!(!rendered.contains("超出门禁"), "{rendered}");
         assert!(!rendered.contains("需整理"), "{rendered}");
         assert!(
-            rendered.contains("巨石(>2.5k): 1 · 超1.5k: 2 · 热点: services/worker/engine.py (1,750, 3x/7d)"),
+            rendered.contains("巨石(>2.5k): 1 · 超1.5k: 2 · 热点: services/worker/engine.py (1,750, 3x/30d)"),
             "{rendered}"
         );
         assert!(
@@ -5606,5 +5659,102 @@ fn prod_after() {}
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hotspots_30d_filters_micro_edits_and_tracks_top_test_hotspots() {
+        let now: i64 = 1_770_000_000;
+        let t_recent = now - 10 * DAY_SECS; // within 30d (outside 7d!)
+        let t_old = now - 35 * DAY_SECS; // outside 30d
+
+        // Build synthetic `git log --numstat -z` stream:
+        // Commit 1 (10d ago): micro-edit (+2/-1 = 3 < 5) on big.rs -> filtered out
+        // Commit 2 (10d ago): +6/-0 on big.rs, +10/-0 on tests/huge_tests.rs -> counted
+        // Commit 3 (10d ago): +3/-2 (= 5 >= 5) on tests/huge_tests.rs -> counted
+        // Commit 4 (35d ago): +50/-0 on big.rs & tests/huge_tests.rs -> outside 30d, ignored
+        let mut raw = Vec::new();
+        let mut push_commit = |sha: &str, ct: i64, entries: &[(&str, &str, &str)]| {
+            raw.extend_from_slice(format!("\x1e{sha}\x1f{ct}\x1fmsg\x1e\0").as_bytes());
+            for (a, d, p) in entries {
+                raw.extend_from_slice(format!("{a}\t{d}\t{p}\0").as_bytes());
+            }
+        };
+        push_commit("c1", t_recent, &[("2", "1", "crates/a/src/big.rs")]);
+        push_commit(
+            "c2",
+            t_recent + 10,
+            &[
+                ("6", "0", "crates/a/src/big.rs"),
+                ("10", "0", "crates/a/src/sessions_tests.rs"),
+            ],
+        );
+        push_commit(
+            "c3",
+            t_recent + 20,
+            &[
+                ("3", "2", "crates/a/src/sessions_tests.rs"),
+                ("4", "0", "crates/a/src/tiny_test.rs"), // 4 < 5 -> filtered
+            ],
+        );
+        push_commit(
+            "c4",
+            t_old,
+            &[
+                ("50", "0", "crates/a/src/big.rs"),
+                ("50", "0", "crates/a/src/sessions_tests.rs"),
+            ],
+        );
+
+        let touch_since = now - THIRTY_DAYS_SECS;
+        let (_, touches) = parse_git_log_numstat_z_with_touches(&raw, &[], Some(touch_since));
+        assert_eq!(touches.get("crates/a/src/big.rs").copied(), Some(1));
+        assert_eq!(
+            touches.get("crates/a/src/sessions_tests.rs").copied(),
+            Some(2)
+        );
+        assert!(!touches.contains_key("crates/a/src/tiny_test.rs"));
+
+        let mut scan = RepoProdScan::default();
+        let mut totals = TotalLineCounts::default();
+        let prod_cfg = ProdLinesConfig::default();
+        accumulate_file_counts(
+            &mut totals,
+            &mut scan,
+            "crates/a/src/big.rs",
+            BlobCounts {
+                lines: 2000,
+                rust_inline_test: 0,
+            },
+            &prod_cfg,
+        );
+        accumulate_file_counts(
+            &mut totals,
+            &mut scan,
+            "crates/a/src/sessions_tests.rs",
+            BlobCounts {
+                lines: 7000,
+                rust_inline_test: 0,
+            },
+            &prod_cfg,
+        );
+
+        let health = scan.into_health(&touches);
+        assert_eq!(health.top_hotspots.len(), 1);
+        assert_eq!(health.top_hotspots[0].path, "crates/a/src/big.rs");
+        assert_eq!(health.top_hotspots[0].recent_commits, 1);
+        assert_eq!(health.top_hotspots[0].score, 2000);
+
+        assert_eq!(health.top_test_hotspots.len(), 1);
+        assert_eq!(
+            health.top_test_hotspots[0].path,
+            "crates/a/src/sessions_tests.rs"
+        );
+        assert_eq!(health.top_test_hotspots[0].prod_lines, 7000);
+        assert_eq!(health.top_test_hotspots[0].recent_commits, 2);
+        assert_eq!(health.top_test_hotspots[0].score, 14_000);
+
+        // JSON round-trip preserves topTestHotspots
+        let rt = RepoHealthStats::from_json(&health.to_json());
+        assert_eq!(rt.top_test_hotspots, health.top_test_hotspots);
     }
 }

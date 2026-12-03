@@ -41,6 +41,266 @@ pub fn events_path() -> PathBuf {
     state_dir().join("events.jsonl")
 }
 
+/// Rotate `<state>/events.jsonl` when it exceeds 8 MiB by archiving contiguous old events
+/// (> 14 days old and strictly earlier than all active read cursors) into
+/// `<state>/archive/events/events-<from_seq>-<to_seq>.jsonl.gz` (P11 lossless archive).
+pub const EVENTS_ROTATE_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+pub const EVENTS_ARCHIVE_MIN_AGE_SECS: i64 = 14 * 86_400;
+
+pub fn events_archive_dir(state: &Path) -> PathBuf {
+    state.join("archive").join("events")
+}
+
+fn parse_archive_segment_name(name: &str) -> Option<(u64, u64, bool)> {
+    let (core, is_gz) = if let Some(s) = name.strip_suffix(".jsonl.gz") {
+        (s, true)
+    } else {
+        let s = name.strip_suffix(".jsonl")?;
+        (s, false)
+    };
+    let rest = core.strip_prefix("events-")?;
+    let (from_s, to_s) = rest.split_once('-')?;
+    let from_seq = from_s.parse::<u64>().ok()?;
+    let to_seq = to_s.parse::<u64>().ok()?;
+    (from_seq <= to_seq).then_some((from_seq, to_seq, is_gz))
+}
+
+fn read_archive_segment_lines(path: &Path, is_gz: bool) -> Option<String> {
+    if !is_gz {
+        return fs::read_to_string(path).ok();
+    }
+    let out = std::process::Command::new("gzip")
+        .arg("-dc")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn read_archived_events_since(
+    state: &Path,
+    since: u64,
+    upper_exclusive: Option<u64>,
+) -> Vec<Value> {
+    let dir = events_archive_dir(state);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut segments: Vec<(u64, u64, bool, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let name_str = name.to_str()?;
+            let (from_seq, to_seq, is_gz) = parse_archive_segment_name(name_str)?;
+            if to_seq <= since {
+                return None;
+            }
+            if upper_exclusive.is_some_and(|hi| from_seq >= hi) {
+                return None;
+            }
+            Some((from_seq, to_seq, is_gz, e.path()))
+        })
+        .collect();
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    segments.sort_by_key(|(from, to, _, _)| (*from, *to));
+    let mut out = Vec::new();
+    let mut seen_max = since;
+    for (_, _, is_gz, path) in segments {
+        let Some(text) = read_archive_segment_lines(&path, is_gz) else {
+            continue;
+        };
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let Some(seq) = v["seq"].as_u64() else {
+                continue;
+            };
+            if seq > seen_max && upper_exclusive.is_none_or(|hi| seq < hi) {
+                seen_max = seq;
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+fn min_active_cursor_seq(state: &Path, now_ep: i64, active_window_secs: i64) -> Option<u64> {
+    let doc = load_cursors_doc(state);
+    let mut min_seq: Option<u64> = None;
+    let mut consider = |entry: &Value| {
+        let seq = entry["seq"].as_u64().unwrap_or(0);
+        if seq == 0 {
+            return;
+        }
+        let updated = s(entry, "updatedAt");
+        let is_active = if updated.is_empty() {
+            true
+        } else {
+            iso_epoch(updated)
+                .map(|ts| now_ep <= 0 || now_ep.saturating_sub(ts) <= active_window_secs)
+                .unwrap_or(true)
+        };
+        if is_active {
+            min_seq = Some(min_seq.map_or(seq, |cur| cur.min(seq)));
+        }
+    };
+    consider(&doc["default"]);
+    if let Some(callers) = doc["callers"].as_object() {
+        for entry in callers.values() {
+            consider(entry);
+        }
+    }
+    min_seq
+}
+
+fn write_archive_segment(dir: &Path, from_seq: u64, to_seq: u64, content: &[u8]) -> Res<PathBuf> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let gz_path = dir.join(format!("events-{from_seq}-{to_seq}.jsonl.gz"));
+    let tmp = atomic_tmp_path(&gz_path);
+    let compressed = (|| -> io::Result<bool> {
+        let output = fs::File::create(&tmp)?;
+        let mut child = std::process::Command::new("gzip")
+            .arg("-c")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::from(output))
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(content)?;
+        }
+        let status = child.wait()?;
+        if status.success() {
+            if let Ok(f) = fs::File::open(&tmp) {
+                let _ = f.sync_data();
+            }
+        }
+        Ok(status.success())
+    })();
+    match compressed {
+        Ok(true) => {
+            fs::rename(&tmp, &gz_path).map_err(|e| e.to_string())?;
+            Ok(gz_path)
+        }
+        _ => {
+            let _ = fs::remove_file(&tmp);
+            let plain_path = dir.join(format!("events-{from_seq}-{to_seq}.jsonl"));
+            let plain_tmp = atomic_tmp_path(&plain_path);
+            let mut f = fs::File::create(&plain_tmp).map_err(|e| e.to_string())?;
+            f.write_all(content).map_err(|e| e.to_string())?;
+            let _ = f.sync_data();
+            drop(f);
+            fs::rename(&plain_tmp, &plain_path).map_err(|e| e.to_string())?;
+            Ok(plain_path)
+        }
+    }
+}
+
+/// Losslessly roll old events (>14d and earlier than all active cursors) out of
+/// `<state>/events.jsonl` when the file exceeds 8 MiB. Safe to invoke from `_gc-worker`.
+pub fn rotate_old_events_in(state: &Path) -> Res<Option<PathBuf>> {
+    rotate_old_events_in_at(
+        state,
+        epoch() as i64,
+        EVENTS_ROTATE_THRESHOLD_BYTES,
+        EVENTS_ARCHIVE_MIN_AGE_SECS,
+    )
+}
+
+pub(crate) fn rotate_old_events_in_at(
+    state: &Path,
+    now_ep: i64,
+    threshold_bytes: u64,
+    min_age_secs: i64,
+) -> Res<Option<PathBuf>> {
+    let events_file = state.join("events.jsonl");
+    if fs::metadata(&events_file).map(|m| m.len()).unwrap_or(0) <= threshold_bytes {
+        return Ok(None);
+    }
+    let _guard = crate::locks::acquire_state(state).map_err(|e| e.to_string())?;
+    if fs::metadata(&events_file).map(|m| m.len()).unwrap_or(0) <= threshold_bytes {
+        return Ok(None);
+    }
+
+    let min_cursor = min_active_cursor_seq(state, now_ep, min_age_secs);
+    let cutoff_ep = now_ep.saturating_sub(min_age_secs);
+    let f = OpenOptions::new()
+        .read(true)
+        .open(&events_file)
+        .map_err(|e| e.to_string())?;
+    let reader = BufReader::new(f);
+
+    let mut archive_buf = Vec::new();
+    let mut keep_buf = Vec::new();
+    let mut archiving = true;
+    let mut first_archived_seq: Option<u64> = None;
+    let mut last_archived_seq: u64 = 0;
+
+    for line_res in reader.lines() {
+        let line = line_res.map_err(|e| e.to_string())?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if archiving {
+            let eligible = serde_json::from_str::<Value>(trimmed).ok().and_then(|v| {
+                let seq = v["seq"].as_u64()?;
+                let ts = iso_epoch(s(&v, "at"))?;
+                let old_enough = ts < cutoff_ep;
+                let before_cursor = min_cursor.is_none_or(|c| seq < c);
+                (old_enough && before_cursor).then_some(seq)
+            });
+            if let Some(seq) = eligible {
+                if first_archived_seq.is_none() {
+                    first_archived_seq = Some(seq);
+                }
+                last_archived_seq = seq;
+                archive_buf.extend_from_slice(trimmed.as_bytes());
+                archive_buf.push(b'\n');
+                continue;
+            }
+            archiving = false;
+        }
+        keep_buf.extend_from_slice(trimmed.as_bytes());
+        keep_buf.push(b'\n');
+    }
+
+    let Some(from_seq) = first_archived_seq else {
+        return Ok(None);
+    };
+    let archive_path = write_archive_segment(
+        &events_archive_dir(state),
+        from_seq,
+        last_archived_seq,
+        &archive_buf,
+    )?;
+
+    // Preserve monotonic seq even if keep_buf is empty.
+    let seq_file = state.join("events.seq");
+    let preserved_seq = current_max_seq_locked(&events_file, &seq_file).max(last_archived_seq);
+    let _ = atomic_write(&seq_file, format!("{preserved_seq}\n"));
+
+    let tmp_events = atomic_tmp_path(&events_file);
+    let mut out_f = fs::File::create(&tmp_events).map_err(|e| e.to_string())?;
+    out_f.write_all(&keep_buf).map_err(|e| e.to_string())?;
+    let _ = out_f.sync_data();
+    drop(out_f);
+    fs::rename(&tmp_events, &events_file).map_err(|e| e.to_string())?;
+
+    Ok(Some(archive_path))
+}
+
 /// Resolve a canonical repository root path string for a run's `meta.json`.
 pub fn repo_for_meta(meta: &Value) -> String {
     let src = crate::history::source_root_for_meta(meta);
@@ -319,37 +579,39 @@ fn file_sig(path: &Path) -> Option<(i64, i64, u64)> {
 pub fn read_since_in(state: &Path, since: u64) -> Vec<Value> {
     let path = state.join("events.jsonl");
     if since == 0 {
-        let Ok(f) = OpenOptions::new().read(true).open(&path) else {
-            return Vec::new();
-        };
-        let reader = BufReader::new(f);
-        let mut out = Vec::new();
-        for line in reader.lines().map_while(Result::ok) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            if v["seq"].as_u64().is_some_and(|seq| seq > since) {
-                out.push(v);
+        let mut active = Vec::new();
+        if let Ok(f) = OpenOptions::new().read(true).open(&path) {
+            let reader = BufReader::new(f);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if v["seq"].as_u64().is_some_and(|seq| seq > since) {
+                    active.push(v);
+                }
             }
         }
-        return out;
+        let first_active_seq = active.first().and_then(|v| v["seq"].as_u64());
+        let mut archived = read_archived_events_since(state, 0, first_active_seq);
+        archived.extend(active);
+        return archived;
     }
 
     // `events.jsonl` has strictly monotonic `seq`: read growing chunks from EOF and stop as soon
     // as we cross `seq <= since`, avoiding full-file scans on multi-megabyte event logs.
     let Ok(mut f) = OpenOptions::new().read(true).open(&path) else {
-        return Vec::new();
+        return read_archived_events_since(state, since, None);
     };
     let Ok(meta) = f.metadata() else {
-        return Vec::new();
+        return read_archived_events_since(state, since, None);
     };
     let file_len = meta.len();
     if file_len == 0 {
-        return Vec::new();
+        return read_archived_events_since(state, since, None);
     }
 
     let mut window_bytes: u64 = 16 * 1024;
@@ -390,8 +652,16 @@ pub fn read_since_in(state: &Path, since: u64) -> Vec<Value> {
                 }
             }
         }
-        if saw_at_or_below || start == 0 {
+        if saw_at_or_below {
             return out;
+        }
+        if start == 0 {
+            // Reached start of active `events.jsonl` without seeing `seq <= since`:
+            // transparently read older archived segments on demand (P11).
+            let first_active_seq = out.first().and_then(|v| v["seq"].as_u64());
+            let mut archived = read_archived_events_since(state, since, first_active_seq);
+            archived.extend(out);
+            return archived;
         }
         window_bytes = window_bytes.saturating_mul(4);
     }
@@ -2190,6 +2460,156 @@ mod tests {
 
         let all = read_since_in(&state, 0);
         assert_eq!(all.len(), 600);
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn rotate_old_events_archives_losslessly_and_read_since_reads_back() {
+        let state = std::env::temp_dir().join(format!(
+            "rway-events-rotate-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&state).unwrap();
+
+        // now = 2026-12-04T00:00:00Z; cutoff (14d) = 2026-11-20T00:00:00Z
+        let now_ep = iso_epoch("2026-12-04T00:00:00Z").unwrap();
+        let old_ts = "2026-11-01T00:00:00Z";
+        let recent_ts = "2026-12-01T00:00:00Z";
+        let pad = "z".repeat(120);
+
+        // seq 1..=20: old (>14d); seq 21..=30: recent (<14d)
+        let mut lines = String::new();
+        for seq in 1..=30u64 {
+            let at = if seq <= 20 { old_ts } else { recent_ts };
+            lines.push_str(&format!(
+                "{{\"seq\":{seq},\"at\":\"{at}\",\"run\":\"r{seq}\",\"repo\":\"/tmp/r\",\"kind\":\"started\",\"payload\":{{\"pad\":\"{pad}\"}}}}\n"
+            ));
+        }
+        fs::write(state.join("events.jsonl"), &lines).unwrap();
+        fs::write(state.join("events.seq"), "30\n").unwrap();
+        // Active caller cursor at seq=16 -> only seq 1..=15 (<16 and >14d) may be archived;
+        // seq 16..=20 (old, >= active cursor) and seq 21..=30 (recent) MUST remain in events.jsonl.
+        fs::write(
+            state.join("cursors.json"),
+            json!({
+                "default": {"seq": 25, "updatedAt": recent_ts, "readRuns": {}},
+                "callers": {
+                    "sess-a": {"seq": 16, "updatedAt": recent_ts, "readRuns": {}},
+                    "sess-stale": {"seq": 2, "updatedAt": "2026-10-01T00:00:00Z", "readRuns": {}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Below threshold -> no-op
+        assert!(
+            rotate_old_events_in_at(&state, now_ep, 100 * 1024 * 1024, EVENTS_ARCHIVE_MIN_AGE_SECS)
+                .unwrap()
+                .is_none()
+        );
+
+        // Above threshold (use 1 KiB threshold to trigger rotation in unit test)
+        let archived = rotate_old_events_in_at(&state, now_ep, 1024, EVENTS_ARCHIVE_MIN_AGE_SECS)
+            .unwrap()
+            .expect("should archive old prefix");
+        let fname = archived.file_name().unwrap().to_str().unwrap();
+        assert!(
+            fname == "events-1-15.jsonl.gz" || fname == "events-1-15.jsonl",
+            "unexpected archive name: {fname}"
+        );
+        assert!(archived.is_file());
+
+        // Active events.jsonl retains seq 16..=30 intact.
+        let active_raw = fs::read_to_string(state.join("events.jsonl")).unwrap();
+        let active_seqs: Vec<u64> = active_raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter_map(|v| v["seq"].as_u64())
+            .collect();
+        assert_eq!(active_seqs, (16..=30).collect::<Vec<u64>>());
+
+        // Transparent on-demand read-back for old seq (since=5 -> seq 6..=30)
+        let since_5: Vec<u64> = read_since_in(&state, 5)
+            .into_iter()
+            .filter_map(|v| v["seq"].as_u64())
+            .collect();
+        assert_eq!(since_5, (6..=30).collect::<Vec<u64>>());
+
+        // Full stream read-back (since=0 -> seq 1..=30)
+        let since_0: Vec<u64> = read_since_in(&state, 0)
+            .into_iter()
+            .filter_map(|v| v["seq"].as_u64())
+            .collect();
+        assert_eq!(since_0, (1..=30).collect::<Vec<u64>>());
+
+        // Hot-path query inside active file (since=20 -> seq 21..=30)
+        let since_20: Vec<u64> = read_since_in(&state, 20)
+            .into_iter()
+            .filter_map(|v| v["seq"].as_u64())
+            .collect();
+        assert_eq!(since_20, (21..=30).collect::<Vec<u64>>());
+
+        // Subsequent emit continues monotonically at seq 31.
+        let next_seq = emit_in(&state, "r31", "/tmp/r", "started", json!({})).unwrap();
+        assert_eq!(next_seq, 31);
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn rotate_old_events_fails_closed_on_read_error_without_truncating() {
+        let state = std::env::temp_dir().join(format!(
+            "rway-events-rotate-failclosed-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&state).unwrap();
+
+        let now_ep = iso_epoch("2026-12-04T00:00:00Z").unwrap();
+        let old_ts = "2026-11-01T00:00:00Z";
+        let recent_ts = "2026-12-01T00:00:00Z";
+        let pad = "z".repeat(120);
+
+        let mut raw: Vec<u8> = Vec::new();
+        for seq in 1..=5u64 {
+            raw.extend_from_slice(
+                format!(
+                    "{{\"seq\":{seq},\"at\":\"{old_ts}\",\"run\":\"r{seq}\",\"repo\":\"/tmp/r\",\"kind\":\"started\",\"payload\":{{\"pad\":\"{pad}\"}}}}\n"
+                )
+                .as_bytes(),
+            );
+        }
+        // Invalid UTF-8 line followed by a valid recent event.
+        raw.extend_from_slice(b"\xff\xfeinvalid-utf8\n");
+        raw.extend_from_slice(
+            format!(
+                "{{\"seq\":6,\"at\":\"{recent_ts}\",\"run\":\"r6\",\"repo\":\"/tmp/r\",\"kind\":\"started\",\"payload\":{{\"pad\":\"{pad}\"}}}}\n"
+            )
+            .as_bytes(),
+        );
+        let events_file = state.join("events.jsonl");
+        fs::write(&events_file, &raw).unwrap();
+        fs::write(
+            state.join("cursors.json"),
+            json!({"default": {"seq": 6, "updatedAt": recent_ts, "readRuns": {}}, "callers": {}})
+                .to_string(),
+        )
+        .unwrap();
+
+        let res = rotate_old_events_in_at(&state, now_ep, 256, EVENTS_ARCHIVE_MIN_AGE_SECS);
+        assert!(res.is_err(), "invalid UTF-8 read error must fail closed");
+        assert!(
+            !events_archive_dir(&state).exists(),
+            "no archive segment should be created on read error"
+        );
+        assert_eq!(
+            fs::read(&events_file).unwrap(),
+            raw,
+            "events.jsonl must remain completely untouched on read error"
+        );
 
         let _ = fs::remove_dir_all(&state);
     }

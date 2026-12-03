@@ -393,6 +393,17 @@ pub fn prune_stale_in(state: &Path) {
     prune_stale_in_at(state, epoch() as i64);
 }
 
+fn is_stale_applied_cleaned_shell(run_dir: &Path, entry: &Value, now_ep: i64) -> bool {
+    let marker = run_dir.join(".applied-cleaned");
+    if !marker.exists() {
+        return false;
+    }
+    let ts = entry_reference_epoch(entry)
+        .or_else(|| fs::metadata(&marker).ok().map(|m| m.mtime()))
+        .or_else(|| fs::metadata(run_dir.join("meta.json")).ok().map(|m| m.mtime()));
+    ts.is_some_and(|t| now_ep > 0 && now_ep - t > INDEX_RETENTION_SECS)
+}
+
 pub(crate) fn prune_stale_in_at(state: &Path, now_ep: i64) -> usize {
     let doc = load_index(state);
     let Some(map) = doc["runs"].as_object() else {
@@ -400,7 +411,11 @@ pub(crate) fn prune_stale_in_at(state: &Path, now_ep: i64) -> usize {
     };
     let mut to_remove: HashSet<String> = HashSet::new();
     for (k, v) in map {
-        if !should_retain_in_index(v, now_ep) || !Path::new(k).join("meta.json").is_file() {
+        let run_dir = Path::new(k);
+        if !should_retain_in_index(v, now_ep)
+            || !run_dir.join("meta.json").is_file()
+            || is_stale_applied_cleaned_shell(run_dir, v, now_ep)
+        {
             to_remove.insert(k.clone());
         }
     }
@@ -1490,6 +1505,54 @@ mod tests {
         assert!(runs_map2.contains_key(&active_key));
         assert!(runs_map2.contains_key(&recent_key));
         assert!(runs_map2.contains_key(&fresh_key));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_stale_in_evicts_over_7d_applied_cleaned_shell_without_json_timestamps() {
+        let dir = std::env::temp_dir().join(format!(
+            "rway-index-shell-prune-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        let runs_dir = dir.join("runs");
+        let shell_run = runs_dir.join("20261101-shell");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&shell_run).unwrap();
+        fs::write(shell_run.join("meta.json"), "{}\n").unwrap();
+        fs::write(shell_run.join(".applied-cleaned"), "").unwrap();
+
+        let shell_key = run_key(&shell_run);
+        let shell_mtime = fs::metadata(shell_run.join(".applied-cleaned"))
+            .unwrap()
+            .mtime();
+        let now_ep = shell_mtime + INDEX_RETENTION_SECS + 3600;
+
+        write_json(
+            index_path(&state),
+            &json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "updatedAt": "",
+                "seq": 1,
+                "runs": {
+                    shell_key.clone(): {
+                        "sig": "s1",
+                        "repo": "/repo",
+                        "runsRoot": runs_dir.to_string_lossy(),
+                        "startedNs": 0,
+                        "status": {"state": "applied"},
+                        "meta": {}
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(prune_stale_in_at(&state, now_ep), 1);
+        let after = load_index(&state);
+        assert!(!after["runs"].as_object().unwrap().contains_key(&shell_key));
 
         let _ = fs::remove_dir_all(&dir);
     }
