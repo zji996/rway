@@ -330,3 +330,69 @@ fn reviewer_meta_clears_bound_gpu_cuda_visible_devices() {
     assert_eq!(rm["env"]["CUDA_VISIBLE_DEVICES"], json!(""));
     assert_eq!(rm["env"]["KEEP"], json!("yes"));
 }
+
+#[test]
+fn inspect_readonly_with_nodes_merges_cache_admin_and_formats_summaries() {
+    let dir = std::env::temp_dir().join(format!(
+        "rway-gpu-readonly-test-{}-{}",
+        std::process::id(),
+        now_ns()
+    ));
+    let state = dir.join("state");
+    let cache = dir.join("cache");
+    fs::create_dir_all(state.join("gpu")).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+
+    let nodes = parse_nodes(&json!([
+        {"id": "gpu-box-3080-0", "host": "gpu-box", "gpuIndex": 0, "vramGb": 20},
+        {"id": "gpu-box-3080-1", "host": "gpu-box", "gpuIndex": 1, "vramGb": 20},
+        {"id": "local-170hx", "host": "localhost", "gpuIndex": 1, "vramGb": 40}
+    ]));
+
+    // Cold cache (no gpu-status.json yet): readonly message directs to `gpu status` (not `--cached`)
+    let cold = inspect_readonly_with_nodes(&nodes, &state, &cache, 1_796_000_000).unwrap();
+    let cold_err = cold.views[0].probe_error.as_deref().unwrap_or("");
+    assert!(cold_err.contains("gpu status"), "cold_err={cold_err}");
+    assert!(!cold_err.contains("--cached"), "cold_err={cold_err}");
+
+    write_json(
+        cache.join("gpu-status.json"),
+        &json!({
+            "schemaVersion": 2,
+            "updatedAt": "2026-12-04T01:00:00Z",
+            "stale": false,
+            "gpus": [
+                {"id": "gpu-box-3080-0", "online": true, "memUsedMiB": 256, "memTotalMiB": 20480, "utilPct": 0, "tempC": 32},
+                {"id": "gpu-box-3080-1", "online": true, "memUsedMiB": 256, "memTotalMiB": 20480, "utilPct": 0, "tempC": 33},
+                {"id": "local-170hx", "online": true, "memUsedMiB": 24576, "memTotalMiB": 40960, "utilPct": 99, "tempC": 70, "processes": [{"pid": 123, "name": "python3", "usedMiB": 24500}]}
+            ]
+        }),
+    )
+    .unwrap();
+
+    // Unconfigured nodes -> None (P7 zero placeholder)
+    assert!(inspect_readonly_with_nodes(&[], &state, &cache, 1_796_000_000).is_none());
+
+    // All ready + 1 external: status stays silent (zero idle noise), board resume shows `空闲 2/3（外占 1）`
+    let snap = inspect_readonly_with_nodes(&nodes, &state, &cache, 1_796_000_000).unwrap();
+    assert_eq!(snap.ready, 2);
+    assert_eq!(snap.external, 1);
+    assert!(!snap.should_show_in_status());
+    assert!(snap.format_status_compact_line().is_none());
+    assert_eq!(snap.format_resume_brief(), "空闲 2/3（外占 1）");
+    assert_eq!(snap.to_snapshot_json()["gpus"].as_array().unwrap().len(), 3);
+
+    // Mark gpu-box-3080-1 draining -> status now displays 1-line summary
+    write_json(
+        state.join("gpu/admin.json"),
+        &json!({"gpu-box-3080-1": {"mode": "draining", "reason": "维护", "updatedAt": "2026-12-04T01:05:00Z"}}),
+    )
+    .unwrap();
+    let snap2 = inspect_readonly_with_nodes(&nodes, &state, &cache, 1_796_000_000).unwrap();
+    assert_eq!(snap2.draining, 1);
+    assert!(snap2.should_show_in_status());
+    let line = snap2.format_status_compact_line().unwrap();
+    assert!(line.contains("排空 1"), "{line}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

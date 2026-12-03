@@ -7,8 +7,9 @@ use crate::gpu::format_gpu_capsule_candidates;
 use crate::model::*;
 use crate::ui_events::render_events_tab;
 use crate::ui_modals::{
-    render_account_switch_modal, render_colab_stop_modal, render_command_modal, render_help_modal,
-    render_host_login_switch_modal, render_text_overlay,
+    render_account_switch_modal, render_colab_stop_modal, render_command_modal,
+    render_gpu_detail_modal, render_help_modal, render_host_login_switch_modal,
+    render_text_overlay,
 };
 use crate::ui_overview::render_overview_pane;
 use crate::ui_quota::render_quota_tab;
@@ -143,6 +144,11 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             command,
             note,
         } => render_command_modal(frame, area, action_label, command, note),
+        Overlay::GpuDetail { selected, scroll } => {
+            if let Some(ref gpu) = app.gpu {
+                render_gpu_detail_modal(frame, gpu, *selected, *scroll, area);
+            }
+        }
         Overlay::Help => render_help_modal(frame, area),
     }
 }
@@ -771,11 +777,15 @@ fn top_bar_gpu_capsule(app: &App, max_w: usize) -> Option<(String, Style)> {
     let text = format_gpu_capsule_candidates(gpu)
         .into_iter()
         .find(|cand| display_width(cand) <= max_w)?;
-    let style = if gpu.is_busy() {
+    let style = if gpu.has_attention() {
+        Style::default()
+            .fg(STATUS_FAILED)
+            .add_modifier(Modifier::BOLD)
+    } else if gpu.is_busy() {
         Style::default()
             .fg(STATUS_RUNNING)
             .add_modifier(Modifier::BOLD)
-    } else if gpu.stale {
+    } else if gpu.stale || gpu.is_managed_table() {
         muted()
     } else {
         Style::default().fg(STATUS_QUEUED)

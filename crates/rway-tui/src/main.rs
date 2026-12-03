@@ -1044,7 +1044,7 @@ fn run_dump_html(cli: &CliArgs, cols: u16, rows: u16) -> Result<(), String> {
         let gpu = if env::var_os("DELEGATE_GPU_STATUS_FILE").is_some_and(|v| !v.is_empty()) {
             load_gpu_state_from_file(home.as_deref())
         } else {
-            None
+            snap.gpus.clone()
         };
         (snap, colab, gpu)
     } else {
@@ -1061,7 +1061,11 @@ fn run_dump_html(cli: &CliArgs, cols: u16, rows: u16) -> Result<(), String> {
             client.collect_snapshot(&repos, home.as_deref(), Some(&cwd))
         };
         let colab = load_colab_state_from_file(home.as_deref());
-        let gpu = load_gpu_state_from_file(home.as_deref());
+        let gpu = if env::var_os("DELEGATE_GPU_STATUS_FILE").is_some_and(|v| !v.is_empty()) {
+            load_gpu_state_from_file(home.as_deref())
+        } else {
+            snap.gpus.clone()
+        };
         (snap, colab, gpu)
     };
 
@@ -1150,7 +1154,7 @@ fn main() {
     );
     let (tx_quota, rx_quota, quota_handle) = spawn_quota_worker(quota_client);
     let (tx_colab, rx_colab, colab_handle) = spawn_colab_worker(home.clone());
-    let (tx_gpu, rx_gpu, gpu_handle) = spawn_gpu_worker(home);
+    let (tx_gpu, rx_gpu, gpu_handle) = spawn_gpu_worker(delegate_bin.clone(), home);
 
     let initial = AppSnapshot {
         refreshed_at: local_hms(),
@@ -1206,7 +1210,7 @@ fn main() {
     let mut gpu_in_flight = true;
     let _ = tx_gpu.send(GpuCmd::Refresh {
         manual: false,
-        snapshot_hosts: Vec::new(),
+        dedicated: false,
     });
     let mut was_on_overview = false;
     let mut initial_snapshot_seen = false;
@@ -1385,8 +1389,10 @@ fn main() {
             }
         }
 
-        // Sparse background GPU polling (30s with active remoteExec / 300s idle; never blocks render).
-        let gpu_interval = if app.has_active_remote_exec() {
+        // Sparse background GPU polling (30s with active remoteExec or busy local/remote GPU; 300s idle).
+        let gpu_interval = if app.has_active_remote_exec()
+            || app.gpu.as_ref().is_some_and(rway_tui::gpu::GpuState::is_busy)
+        {
             Duration::from_secs(GPU_ACTIVE_POLL_SECS)
         } else {
             Duration::from_secs(GPU_IDLE_POLL_SECS)
@@ -1397,7 +1403,7 @@ fn main() {
             last_gpu_refresh = Instant::now();
             let _ = tx_gpu.send(GpuCmd::Refresh {
                 manual: false,
-                snapshot_hosts: app.snapshot_remote_hosts(),
+                dedicated: false,
             });
         }
 
@@ -1407,26 +1413,12 @@ fn main() {
                 GpuEvent::Refreshed {
                     state,
                     manual,
+                    dedicated,
                     error,
                 } => {
                     gpu_in_flight = false;
-                    app.gpu_refreshing = false;
                     last_gpu_refresh = Instant::now();
-                    if app.gpu != state {
-                        app.gpu = state;
-                        app.dirty = true;
-                    } else if manual {
-                        app.dirty = true;
-                    }
-                    if manual && app.colab.is_none() {
-                        if let Some(err) = error {
-                            if app.gpu.is_some() {
-                                app.set_toast(format!("GPU 刷新失败（沿用缓存）：{err}"));
-                            }
-                        } else if app.gpu.is_some() {
-                            app.set_toast("GPU 状态已刷新");
-                        }
-                    }
+                    app.apply_gpu_refresh(state, error, manual, dedicated);
                 }
             }
         }
@@ -1689,7 +1681,7 @@ fn main() {
                                     last_gpu_refresh = Instant::now();
                                     let _ = tx_gpu.send(GpuCmd::Refresh {
                                         manual: false,
-                                        snapshot_hosts: app.snapshot_remote_hosts(),
+                                        dedicated: false,
                                     });
                                 }
                                 app.set_toast("刷新中…");
@@ -1805,7 +1797,7 @@ fn main() {
                                     last_gpu_refresh = Instant::now();
                                     let _ = tx_gpu.send(GpuCmd::Refresh {
                                         manual: false,
-                                        snapshot_hosts: app.snapshot_remote_hosts(),
+                                        dedicated: false,
                                     });
                                 }
                             }
@@ -1816,7 +1808,7 @@ fn main() {
                                     last_gpu_refresh = Instant::now();
                                     let _ = tx_gpu.send(GpuCmd::Refresh {
                                         manual: true,
-                                        snapshot_hosts: app.snapshot_remote_hosts(),
+                                        dedicated: false,
                                     });
                                 }
                                 if app.colab_stopping {
@@ -1834,6 +1826,20 @@ fn main() {
                                     if app.colab.is_some() {
                                         app.set_toast("正在刷新 Colab 状态…");
                                     }
+                                }
+                            }
+                            AppAction::RefreshGpu => {
+                                if !gpu_in_flight {
+                                    gpu_in_flight = true;
+                                    app.gpu_refreshing = true;
+                                    last_gpu_refresh = Instant::now();
+                                    let _ = tx_gpu.send(GpuCmd::Refresh {
+                                        manual: true,
+                                        dedicated: true,
+                                    });
+                                    app.set_toast("正在刷新 GPU 节点状态…");
+                                } else {
+                                    app.set_toast("GPU 状态已在刷新中…");
                                 }
                             }
                             AppAction::StopColab(session_name) => {

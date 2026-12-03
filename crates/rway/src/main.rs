@@ -4469,6 +4469,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
             let arch_usage = archive::usage();
             let disk_health = disk::inspect_readonly(&state_root, &cache_dir(), now_ts);
             let colab_snap = colab::inspect_readonly_in(&cache_dir(), now_ts);
+            let gpu_snap = gpu::inspect_readonly_in(&state_root, &cache_dir(), now_ts);
             let owner_drop_diags =
                 owner_drop::diagnostics_readonly(&state_root, Some(&cur_repo_canon));
             let table_repos = tables::collect_target_repos(
@@ -4549,6 +4550,9 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 }
                 if let Some(ref snap) = colab_snap {
                     summary["colab"] = snap.to_summary_json();
+                }
+                if let Some(ref gsnap) = gpu_snap {
+                    summary["gpus"] = gsnap.to_summary_json();
                 }
                 if !tables_report.summary_json.is_empty() {
                     summary["tables"] = json!(tables_report.summary_json);
@@ -4661,6 +4665,11 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 print_status_lanes()?;
                 if let Some(ref snap) = colab_snap {
                     if let Some(line) = snap.format_status_compact_line() {
+                        println!("{line}");
+                    }
+                }
+                if let Some(ref gsnap) = gpu_snap {
+                    if let Some(line) = gsnap.format_status_compact_line() {
                         println!("{line}");
                     }
                 }

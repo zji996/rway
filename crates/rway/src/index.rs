@@ -845,6 +845,7 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
         .collect();
 
     let drop_snap = crate::owner_drop::inspect_readonly(&state, &unified_work.items, root.as_deref());
+    let gpu_snap = crate::gpu::inspect_readonly_in(&state, &cache_dir(), now_ts);
     let mut payload = json!({
         "schemaVersion": SCHEMA_VERSION,
         "generatedAt": iso(),
@@ -867,6 +868,9 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
         "eta": eta_summary,
         "diskHealth": disk_health.to_json(),
     });
+    if let Some(ref gpus) = gpu_snap {
+        payload["gpus"] = gpus.to_snapshot_json();
+    }
     if !drop_snap.pending.is_empty() {
         payload["ownerDrops"] = json!(drop_snap
             .pending

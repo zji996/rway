@@ -2583,6 +2583,7 @@ pub struct AppSnapshot {
     pub alerts_from_snapshot: bool,
     pub eta: SnapshotEta,
     pub disk_health: Option<DiskHealthSnapshot>,
+    pub gpus: Option<crate::gpu::GpuState>,
     pub host_load: Option<HostLoad>,
     pub generated_epoch: Option<i64>,
     pub today_ymd: String,
@@ -2615,6 +2616,7 @@ impl AppSnapshot {
         self.alerts.hash(&mut h);
         self.eta.hash(&mut h);
         self.disk_health.hash(&mut h);
+        self.gpus.hash(&mut h);
         self.host_load.hash(&mut h);
         self.warnings.hash(&mut h);
         h.finish()

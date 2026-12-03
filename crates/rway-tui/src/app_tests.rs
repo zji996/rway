@@ -288,3 +288,137 @@ fn first_run_inactive_slots_auto_focus_quota_and_double_enter_switches() {
         AppAction::SwitchAgyAccount("alpha".to_string())
     );
 }
+
+#[test]
+fn gpu_state_sync_preserves_across_collect_snapshot_probe_error_and_clamps_overlay() {
+    use crate::colab::ColabState;
+    use crate::gpu::{GpuDevice, GpuNodeState, GpuState};
+
+    let mk_dev = |id: &str| GpuDevice {
+        id: id.to_string(),
+        host: "gpu-box".to_string(),
+        name: "RTX 3080 20GB".to_string(),
+        short_name: "3080".to_string(),
+        state: GpuNodeState::Ready,
+        online: true,
+        ..GpuDevice::default()
+    };
+    let three = GpuState {
+        devices: vec![
+            mk_dev("gpu-box-3080-0"),
+            mk_dev("gpu-box-3080-1"),
+            mk_dev("local-170hx"),
+        ],
+        stale: false,
+        ..GpuState::default()
+    };
+
+    let mut app = App::new(
+        AppSnapshot::default(),
+        PathBuf::from("rway"),
+        PathBuf::from("."),
+        5,
+    );
+    app.colab = Some(ColabState::default());
+
+    // 1. Snapshot with gpus populates app.gpu
+    let snap_with_gpu = AppSnapshot {
+        alerts_from_snapshot: true,
+        gpus: Some(three.clone()),
+        ..AppSnapshot::default()
+    };
+    app.apply_snapshot(snap_with_gpu, true);
+    assert_eq!(app.gpu.as_ref().map(|g| g.devices.len()), Some(3));
+
+    // 2. Fallback / `--repo` collect_snapshot (`alerts_from_snapshot == false`, `gpus == None`)
+    //    must NOT wipe the managed GPU node table!
+    let snap_collect = AppSnapshot {
+        alerts_from_snapshot: false,
+        gpus: None,
+        refreshed_at: "03:00:01".to_string(),
+        ..AppSnapshot::default()
+    };
+    app.apply_snapshot(snap_collect, true);
+    assert_eq!(app.gpu.as_ref().map(|g| g.devices.len()), Some(3));
+
+    // 3. First background probe failure (`state = None, error = Some(...)`) preserves snapshot-loaded
+    //    GPU table marked stale instead of clearing to None, and dedicated refresh emits toast even
+    //    when Colab is also configured!
+    app.apply_gpu_refresh(None, Some("超时 (>10s)".to_string()), true, true);
+    let kept = app.gpu.as_ref().expect("gpu table must survive probe failure");
+    assert_eq!(kept.devices.len(), 3);
+    assert!(kept.stale);
+    assert_eq!(kept.last_error.as_deref(), Some("超时 (>10s)"));
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("GPU 刷新失败") && m.contains("超时")),
+        "dedicated RefreshGpu should toast even when colab is present: {:?}",
+        app.toast
+    );
+
+    // Dedicated successful refresh also emits toast with Colab present
+    app.apply_gpu_refresh(Some(three.clone()), None, true, true);
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("GPU 状态已刷新")),
+        "dedicated RefreshGpu success should toast: {:?}",
+        app.toast
+    );
+
+    // 4. Open Overlay::GpuDetail on index 2, then shrink devices to 1 -> selection clamps to 0
+    //    and `k` / `y` never go out of bounds.
+    app.overlay = Overlay::GpuDetail {
+        selected: 2,
+        scroll: 4,
+    };
+    let one = GpuState {
+        devices: vec![mk_dev("gpu-box-3080-0")],
+        ..GpuState::default()
+    };
+    app.set_gpu_state(Some(one));
+    assert_eq!(
+        app.overlay,
+        Overlay::GpuDetail {
+            selected: 0,
+            scroll: 0
+        }
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+        AppAction::CopyClipboard("rway gpu show gpu-box-3080-0".to_string())
+    );
+    // Also verify direct out-of-bounds clamping inside handle_key if mutated directly
+    app.overlay = Overlay::GpuDetail {
+        selected: 9,
+        scroll: 0,
+    };
+    app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+        AppAction::CopyClipboard("rway gpu show gpu-box-3080-0".to_string())
+    );
+
+    // 5. Real `rway snapshot --json` with `gpus == None` clears managed table AND closes Overlay::GpuDetail
+    let snap_unconfigured = AppSnapshot {
+        alerts_from_snapshot: true,
+        gpus: None,
+        ..AppSnapshot::default()
+    };
+    app.apply_snapshot(snap_unconfigured, true);
+    assert!(app.gpu.is_none());
+    assert_eq!(app.overlay, Overlay::None);
+
+    // 6. If Overlay::GpuDetail were ever left open with empty devices, pressing any key auto-closes
+    //    it instead of swallowing keys forever.
+    app.overlay = Overlay::GpuDetail {
+        selected: 0,
+        scroll: 0,
+    };
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
+        AppAction::Redraw
+    );
+    assert_eq!(app.overlay, Overlay::None);
+}

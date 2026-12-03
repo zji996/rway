@@ -7,7 +7,7 @@ use crate::colab::{
     format_idle_reason_detail, format_rate_1dp, format_rate_2dp, format_relative_iso,
     ColabIdleAlert, ColabIdleReason, ColabState,
 };
-use crate::gpu::GpuState;
+use crate::gpu::{GpuDevice, GpuNodeState, GpuState};
 use crate::model::current_utc_epoch;
 use crate::ui::{
     bold_primary, muted, primary, rounded_block, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
@@ -375,15 +375,16 @@ pub(crate) fn render_colab_detail_card(frame: &mut Frame, app: &App, area: Rect)
 }
 
 pub(crate) fn gpu_card_needed_height(gpu: &GpuState) -> usize {
-    let mut rows = 1usize; // host/freshness summary header
-    rows += gpu.devices.len().clamp(1, 4);
-    if gpu.devices.len() > 4 {
+    let mut rows = 1usize; // summary header
+    let max_rows = if gpu.is_managed_table() { 5 } else { 4 };
+    rows += gpu.devices.len().clamp(1, max_rows);
+    if gpu.devices.len() > max_rows {
         rows += 1;
     }
     if gpu.last_error.is_some() {
         rows += 1;
     }
-    (rows + 2).clamp(4, 9)
+    (rows + 2).clamp(4, 10)
 }
 
 pub(crate) fn compute_resource_panel_needed_height(app: &App, area_width: u16) -> usize {
@@ -413,6 +414,84 @@ fn gpu_freshness_label(app: &App, gpu: &GpuState, now_epoch: i64) -> String {
     }
 }
 
+fn gpu_device_row_style(dev: &GpuDevice, state_stale: bool) -> Style {
+    if dev.is_managed() {
+        match dev.state {
+            GpuNodeState::Attention => Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD),
+            GpuNodeState::Active => Style::default()
+                .fg(STATUS_RUNNING)
+                .add_modifier(Modifier::BOLD),
+            GpuNodeState::External | GpuNodeState::Draining => Style::default()
+                .fg(STATUS_PENDING)
+                .add_modifier(Modifier::BOLD),
+            GpuNodeState::Disabled => muted(),
+            GpuNodeState::Ready => {
+                if state_stale || dev.stale {
+                    muted()
+                } else {
+                    primary()
+                }
+            }
+        }
+    } else {
+        match dev.util_pct {
+            Some(u) if u >= 75 => Style::default()
+                .fg(STATUS_PENDING)
+                .add_modifier(Modifier::BOLD),
+            Some(u) if u >= 15 => Style::default()
+                .fg(STATUS_RUNNING)
+                .add_modifier(Modifier::BOLD),
+            _ if state_stale => muted(),
+            _ => primary(),
+        }
+    }
+}
+
+fn gpu_managed_summary_header(gpu: &GpuState, upd_str: &str, inner_w: usize) -> String {
+    let c = gpu.counts();
+    let denom = c.enabled.max(c.total);
+    let mut parts = Vec::new();
+    if inner_w < 46 {
+        parts.push(format!("空{}/{denom}", c.ready));
+        if c.active > 0 {
+            parts.push(format!("用{}", c.active));
+        }
+        if c.external > 0 {
+            parts.push(format!("外{}", c.external));
+        }
+        if c.draining > 0 {
+            parts.push(format!("排{}", c.draining));
+        }
+        if c.attention > 0 {
+            parts.push(format!("⚠{}", c.attention));
+        }
+        if c.disabled > 0 {
+            parts.push(format!("停{}", c.disabled));
+        }
+        format!("{} · {upd_str}", parts.join(" "))
+    } else {
+        parts.push(format!("空闲 {}/{denom}", c.ready));
+        if c.active > 0 {
+            parts.push(format!("使用中 {}", c.active));
+        }
+        if c.external > 0 {
+            parts.push(format!("外占 {}", c.external));
+        }
+        if c.draining > 0 {
+            parts.push(format!("排空 {}", c.draining));
+        }
+        if c.attention > 0 {
+            parts.push(format!("异常 {}", c.attention));
+        }
+        if c.disabled > 0 {
+            parts.push(format!("停用 {}", c.disabled));
+        }
+        format!("{} · {upd_str} · g 详情", parts.join(" · "))
+    }
+}
+
 pub(crate) fn build_gpu_detail_lines(
     app: &App,
     gpu: &GpuState,
@@ -421,6 +500,33 @@ pub(crate) fn build_gpu_detail_lines(
 ) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let upd_str = gpu_freshness_label(app, gpu, now_epoch);
+
+    if gpu.is_managed_table() {
+        let hdr = gpu_managed_summary_header(gpu, &upd_str, inner_w);
+        lines.push(Line::from(Span::styled(truncate(&hdr, inner_w), muted())));
+
+        for dev in gpu.devices.iter().take(5) {
+            let row_txt = dev.format_node_row(inner_w);
+            let row_style = gpu_device_row_style(dev, gpu.stale);
+            lines.push(Line::from(Span::styled(
+                truncate(&row_txt, inner_w),
+                row_style,
+            )));
+        }
+        if gpu.devices.len() > 5 {
+            lines.push(Line::from(Span::styled(
+                format!("… 另有 {} 张 GPU（按 g 全览）", gpu.devices.len() - 5),
+                muted(),
+            )));
+        }
+        if let Some(ref err) = gpu.last_error {
+            lines.push(Line::from(Span::styled(
+                truncate(&format!("⚠ 探测: {err}"), inner_w),
+                Style::default().fg(STATUS_PENDING),
+            )));
+        }
+        return lines;
+    }
 
     let mut unique_hosts: Vec<&str> = Vec::new();
     for d in &gpu.devices {
@@ -447,16 +553,7 @@ pub(crate) fn build_gpu_detail_lines(
 
     for dev in gpu.devices.iter().take(4) {
         let metrics = dev.summary_line();
-        let row_style = match dev.util_pct {
-            Some(u) if u >= 75 => Style::default()
-                .fg(STATUS_PENDING)
-                .add_modifier(Modifier::BOLD),
-            Some(u) if u >= 15 => Style::default()
-                .fg(STATUS_RUNNING)
-                .add_modifier(Modifier::BOLD),
-            _ if gpu.stale => muted(),
-            _ => primary(),
-        };
+        let row_style = gpu_device_row_style(dev, gpu.stale);
         let row_txt = if single_host.is_none() && !dev.host.trim().is_empty() {
             let with_host = format!("[{}] {metrics}", dev.host.trim());
             if display_width(&with_host) <= inner_w {
@@ -491,27 +588,70 @@ pub(crate) fn render_gpu_detail_card(frame: &mut Frame, app: &App, area: Rect) {
     let Some(ref gpu) = app.gpu else {
         return;
     };
-    let (title_txt, title_style) = if app.gpu_refreshing {
-        (" GPU 算力 · 刷新中… ", muted())
+    let (title_txt, title_style, focus_border) = if gpu.is_managed_table() {
+        let c = gpu.counts();
+        let denom = c.enabled.max(c.total);
+        if gpu.has_attention() {
+            (
+                format!(" GPU 节点表 · ⚠ 异常 {} (g 详情) ", c.attention),
+                Style::default()
+                    .fg(STATUS_FAILED)
+                    .add_modifier(Modifier::BOLD),
+                true,
+            )
+        } else if app.gpu_refreshing {
+            (" GPU 节点表 · 刷新中… ".to_string(), muted(), false)
+        } else if gpu.stale {
+            (
+                " GPU 节点表 · 缓存旧 (g 详情) ".to_string(),
+                Style::default().fg(STATUS_PENDING),
+                false,
+            )
+        } else if c.active > 0 || c.external > 0 {
+            (
+                format!(" GPU 节点表 · {}/{denom} 活跃 (g 详情) ", c.active + c.external),
+                Style::default()
+                    .fg(STATUS_RUNNING)
+                    .add_modifier(Modifier::BOLD),
+                false,
+            )
+        } else {
+            (
+                format!(" GPU 节点表 · 空闲 {}/{denom} (g 详情) ", c.ready),
+                Style::default().fg(STATUS_QUEUED),
+                false,
+            )
+        }
+    } else if app.gpu_refreshing {
+        (" GPU 算力 · 刷新中… ".to_string(), muted(), false)
     } else if gpu.stale {
-        (" GPU 算力 · 缓存旧 ", Style::default().fg(STATUS_PENDING))
+        (
+            " GPU 算力 · 缓存旧 ".to_string(),
+            Style::default().fg(STATUS_PENDING),
+            false,
+        )
     } else if gpu.is_busy() {
         (
-            " GPU 算力 · 计算中 ",
+            " GPU 算力 · 计算中 ".to_string(),
             Style::default()
                 .fg(STATUS_RUNNING)
                 .add_modifier(Modifier::BOLD),
+            false,
         )
     } else {
-        (" GPU 算力 · 空闲 ", Style::default().fg(STATUS_QUEUED))
+        (
+            " GPU 算力 · 空闲 ".to_string(),
+            Style::default().fg(STATUS_QUEUED),
+            false,
+        )
     };
 
     let block = rounded_block(
         Line::from(Span::styled(
-            truncate(title_txt, area.width.saturating_sub(2) as usize),
+            truncate(&title_txt, area.width.saturating_sub(2) as usize),
             title_style,
         )),
-        false,
+        focus_border,
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -669,16 +809,36 @@ fn render_combined_compute_card(
                 .add_modifier(Modifier::BOLD),
             true,
         )
+    } else if gpu.has_attention() {
+        (
+            " 算力资源 · ⚠ GPU 异常 (g 详情) │ Colab ",
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD),
+            true,
+        )
     } else if gpu.is_busy() || colab.active_assignments > 0 {
         (
-            " 算力资源 · GPU │ Colab ",
+            if gpu.is_managed_table() {
+                " 算力资源 · GPU (g详情) │ Colab "
+            } else {
+                " 算力资源 · GPU │ Colab "
+            },
             Style::default()
                 .fg(STATUS_RUNNING)
                 .add_modifier(Modifier::BOLD),
             false,
         )
     } else {
-        (" 算力资源 · GPU │ Colab ", bold_primary(), false)
+        (
+            if gpu.is_managed_table() {
+                " 算力资源 · GPU (g详情) │ Colab "
+            } else {
+                " 算力资源 · GPU │ Colab "
+            },
+            bold_primary(),
+            false,
+        )
     };
 
     let block = rounded_block(
@@ -709,39 +869,60 @@ fn render_combined_compute_card(
 
     let mut gpu_cols: Vec<(String, Style)> = Vec::new();
     let upd_str = gpu_freshness_label(app, gpu, now_epoch);
-    let first_host = gpu
-        .devices
-        .first()
-        .map(|d| d.host.trim())
-        .filter(|h| !h.is_empty());
-    let gpu_hdr = match first_host {
-        Some(h) if gpu.devices.iter().all(|d| d.host.trim() == h) => {
-            format!("GPU · {h} · {upd_str}")
-        }
-        _ => format!("GPU · {} 卡 · {upd_str}", gpu.devices.len()),
-    };
-    gpu_cols.push((
-        truncate(&gpu_hdr, left_w),
-        if gpu.is_busy() {
+    if gpu.is_managed_table() {
+        let gpu_hdr = if left_w < 30 {
+            gpu_managed_summary_header(gpu, &upd_str, left_w)
+        } else {
+            format!("GPU {}", gpu_managed_summary_header(gpu, &upd_str, left_w.saturating_sub(4)))
+        };
+        let hdr_style = if gpu.has_attention() {
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD)
+        } else if gpu.is_busy() {
             Style::default()
                 .fg(STATUS_RUNNING)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(STATUS_QUEUED)
-        },
-    ));
-    for dev in gpu.devices.iter().take(3) {
-        let st = match dev.util_pct {
-            Some(u) if u >= 75 => Style::default()
-                .fg(STATUS_PENDING)
-                .add_modifier(Modifier::BOLD),
-            Some(u) if u >= 15 => Style::default()
-                .fg(STATUS_RUNNING)
-                .add_modifier(Modifier::BOLD),
-            _ if gpu.stale => muted(),
-            _ => primary(),
         };
-        gpu_cols.push((truncate(&dev.summary_line(), left_w), st));
+        gpu_cols.push((truncate(&gpu_hdr, left_w), hdr_style));
+        for dev in gpu.devices.iter().take(4) {
+            let st = gpu_device_row_style(dev, gpu.stale);
+            gpu_cols.push((truncate(&dev.format_node_row(left_w), left_w), st));
+        }
+        if gpu.devices.len() > 4 {
+            gpu_cols.push((
+                truncate(&format!("… +{} 卡 (按 g)", gpu.devices.len() - 4), left_w),
+                muted(),
+            ));
+        }
+    } else {
+        let first_host = gpu
+            .devices
+            .first()
+            .map(|d| d.host.trim())
+            .filter(|h| !h.is_empty());
+        let gpu_hdr = match first_host {
+            Some(h) if gpu.devices.iter().all(|d| d.host.trim() == h) => {
+                format!("GPU · {h} · {upd_str}")
+            }
+            _ => format!("GPU · {} 卡 · {upd_str}", gpu.devices.len()),
+        };
+        gpu_cols.push((
+            truncate(&gpu_hdr, left_w),
+            if gpu.is_busy() {
+                Style::default()
+                    .fg(STATUS_RUNNING)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(STATUS_QUEUED)
+            },
+        ));
+        for dev in gpu.devices.iter().take(3) {
+            let st = gpu_device_row_style(dev, gpu.stale);
+            gpu_cols.push((truncate(&dev.summary_line(), left_w), st));
+        }
     }
     if let Some(ref err) = gpu.last_error {
         gpu_cols.push((

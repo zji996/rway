@@ -2261,7 +2261,11 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // 远端/本地 GPU 算力（有状态时展示，无配置/不可达时静默隐藏）
     if let Some(ref gpu) = app.gpu {
-        let hdr_style = if gpu.is_busy() {
+        let hdr_style = if gpu.has_attention() {
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD)
+        } else if gpu.is_busy() {
             Style::default()
                 .fg(STATUS_RUNNING)
                 .add_modifier(Modifier::BOLD)
@@ -2270,7 +2274,17 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             Style::default().fg(STATUS_QUEUED).add_modifier(Modifier::BOLD)
         };
-        let hdr_txt = if gpu.is_busy() {
+        let hdr_txt = if gpu.is_managed_table() {
+            if gpu.has_attention() {
+                "▸ GPU 节点表 · ⚠ 异常 (按 g 详情)"
+            } else if gpu.is_busy() {
+                "▸ GPU 节点表 · 活跃 (按 g 详情)"
+            } else if gpu.stale {
+                "▸ GPU 节点表 · 缓存旧 (按 g 详情)"
+            } else {
+                "▸ GPU 节点表 · 空闲 (按 g 详情)"
+            }
+        } else if gpu.is_busy() {
             "▸ GPU 算力 · 计算中"
         } else if gpu.stale {
             "▸ GPU 算力 · 缓存旧"

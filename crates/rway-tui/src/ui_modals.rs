@@ -4,6 +4,7 @@
 
 use crate::app::{App, Overlay};
 use crate::colab::{format_balance_2dp, format_rate_1dp};
+use crate::gpu::{GpuNodeState, GpuState};
 use crate::markdown::render_markdown;
 use crate::ui::{
     bold_primary, muted, primary, rounded_block, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
@@ -177,7 +178,8 @@ pub(crate) fn render_help_modal(frame: &mut Frame, area: Rect) {
     let rows = [
         ("1–4 / [ ]", "切换 4 个标签页（总览 / 工作 / 额度 / 事件）"),
         ("L / .", "全局仓库作用域：循环切仓 / 当前目录仓↔全部（总览/工作页 l 同 L）"),
-        ("↑↓ / j k / g G", "移动选择 / 滚动焦点区 / 跳顶跳底"),
+        ("↑↓ / j k / Home G", "移动选择 / 滚动焦点区 / 跳顶跳底（无 GPU 时 g 同 Home）"),
+        ("g", "打开 GPU 节点 L2 详情浮层（已配置 gpus[] 时）"),
         ("Tab / Shift+Tab", "切换焦点栏（总览在 4 张交互卡间循环）"),
         ("→ / ← / Space", "展开 / 收起工作项运行子行或折叠组（额度页展模型）"),
         ("Enter", "工作项展开运行 / 运行子行看全文 / 总览下钻（绝不写盘）"),
@@ -520,5 +522,330 @@ pub(crate) fn render_colab_stop_modal(
         lines.push(Line::from(Span::styled(l, primary())));
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+pub(crate) fn render_gpu_detail_modal(
+    frame: &mut Frame,
+    gpu: &GpuState,
+    selected: usize,
+    scroll: usize,
+    area: Rect,
+) {
+    if gpu.devices.is_empty() {
+        return;
+    }
+    let idx = selected.min(gpu.devices.len() - 1);
+    let dev = &gpu.devices[idx];
+
+    let w = area.width.saturating_sub(4).clamp(46, 98);
+    let h = area.height.saturating_sub(4).clamp(14, 30);
+    let modal = centered_rect(area, w, h);
+    frame.render_widget(Clear, modal);
+
+    let title_style = match dev.state {
+        GpuNodeState::Attention => Style::default()
+            .fg(STATUS_FAILED)
+            .add_modifier(Modifier::BOLD),
+        GpuNodeState::Active => Style::default()
+            .fg(STATUS_RUNNING)
+            .add_modifier(Modifier::BOLD),
+        GpuNodeState::External | GpuNodeState::Draining => Style::default()
+            .fg(STATUS_PENDING)
+            .add_modifier(Modifier::BOLD),
+        _ => bold_primary(),
+    };
+    let title = format!(
+        " GPU 节点 L2 详情 ({}/{}) · {} ",
+        idx + 1,
+        gpu.devices.len(),
+        dev.display_id()
+    );
+    let footer = if gpu.devices.len() > 1 {
+        " ↑↓/jk 切卡 · PgUp/Dn 滚动 · y 复制命令 · r 刷新 · Esc/g 关闭 "
+    } else {
+        " PgUp/Dn 滚动 · y 复制命令 · r 刷新 · Esc/g 关闭 "
+    };
+
+    let iw = w.saturating_sub(2) as usize;
+    let block = rounded_block(
+        Line::from(Span::styled(truncate(&title, iw), title_style)),
+        true,
+    )
+    .title_bottom(Line::from(Span::styled(truncate(footer, iw), muted())));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let inner_w = inner.width as usize;
+    let inner_h = inner.height as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if gpu.devices.len() > 1 {
+        for (i, d) in gpu.devices.iter().enumerate() {
+            let marker = if i == idx { "▶ " } else { "  " };
+            let row = format!("{marker}{}", d.format_node_row(inner_w.saturating_sub(2)));
+            let style = if i == idx {
+                Style::default()
+                    .fg(STATUS_RUNNING)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                match d.state {
+                    GpuNodeState::Attention => Style::default().fg(STATUS_FAILED),
+                    GpuNodeState::Disabled => muted(),
+                    _ => primary(),
+                }
+            };
+            lines.push(Line::from(Span::styled(
+                pad_right(&truncate(&row, inner_w), inner_w),
+                style,
+            )));
+        }
+        lines.push(Line::from(Span::styled("─".repeat(inner_w), muted())));
+    }
+
+    let locality = if dev.local || dev.host == "localhost" {
+        "本机直跑"
+    } else {
+        "远端同步"
+    };
+    let state_style = match dev.state {
+        GpuNodeState::Attention => Style::default()
+            .fg(STATUS_FAILED)
+            .add_modifier(Modifier::BOLD),
+        GpuNodeState::Active => Style::default()
+            .fg(STATUS_RUNNING)
+            .add_modifier(Modifier::BOLD),
+        GpuNodeState::External | GpuNodeState::Draining => Style::default()
+            .fg(STATUS_PENDING)
+            .add_modifier(Modifier::BOLD),
+        GpuNodeState::Disabled => muted(),
+        GpuNodeState::Ready => Style::default().fg(STATUS_QUEUED),
+    };
+    lines.push(Line::from(vec![
+        Span::styled("节点: ", muted()),
+        Span::styled(
+            truncate(
+                &format!(
+                    "{} · {} ({} · {locality})",
+                    dev.display_id(),
+                    dev.name,
+                    dev.host_display()
+                ),
+                inner_w.saturating_sub(14),
+            ),
+            bold_primary(),
+        ),
+        Span::raw("  "),
+        Span::styled(dev.state_label.clone(), state_style),
+    ]));
+
+    let pci_line = match (&dev.pci_bus_id, &dev.actual_pci_bus_id) {
+        (Some(exp), Some(act)) if exp == act => format!("{exp}（已核验一致）"),
+        (Some(exp), Some(act)) => format!("期望 {exp} ≠ 实测 {act}（⚠ 失配）"),
+        (Some(exp), None) => format!("{exp}（未实测）"),
+        (None, Some(act)) => format!("{act}（未在配置锁定）"),
+        (None, None) => "未配置".to_string(),
+    };
+    lines.push(Line::from(vec![
+        Span::styled("PCI : ", muted()),
+        Span::styled(
+            truncate(&pci_line, inner_w.saturating_sub(6)),
+            if dev.pci_mismatch {
+                Style::default()
+                    .fg(STATUS_FAILED)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                primary()
+            },
+        ),
+    ]));
+    if let Some(ref uuid) = dev.uuid {
+        lines.push(Line::from(vec![
+            Span::styled("UUID: ", muted()),
+            Span::styled(truncate(uuid, inner_w.saturating_sub(6)), muted()),
+        ]));
+    }
+
+    let mut spec_parts = Vec::new();
+    if let Some(gb) = dev.vram_gb {
+        spec_parts.push(format!("显存 {gb}G"));
+    }
+    spec_parts.push(format!("并发上限 {}", dev.max_concurrent.max(1)));
+    if let Some(tw) = dev.temp_warn_c {
+        spec_parts.push(format!("告警温度 {tw}°C"));
+    }
+    if !dev.tags.is_empty() {
+        spec_parts.push(format!("标签 {}", dev.tags.join(",")));
+    }
+    lines.push(Line::from(vec![
+        Span::styled("规格: ", muted()),
+        Span::styled(
+            truncate(&spec_parts.join(" · "), inner_w.saturating_sub(6)),
+            primary(),
+        ),
+    ]));
+
+    if dev.slice.is_some() || dev.memory_max.is_some() || dev.cpu_quota.is_some() {
+        let mut lims = Vec::new();
+        if let Some(ref sl) = dev.slice {
+            lims.push(format!("slice={sl}"));
+        }
+        if let Some(ref mm) = dev.memory_max {
+            lims.push(format!("MemoryMax={mm}"));
+        }
+        if let Some(ref cq) = dev.cpu_quota {
+            lims.push(format!("CPUQuota={cq}"));
+        }
+        lines.push(Line::from(vec![
+            Span::styled("限额: ", muted()),
+            Span::styled(
+                truncate(&lims.join(" · "), inner_w.saturating_sub(6)),
+                primary(),
+            ),
+        ]));
+    }
+
+    if dev.admin_mode != "enabled" && !dev.admin_mode.is_empty() {
+        let mut adm = dev.admin_mode.clone();
+        if let Some(ref r) = dev.admin_reason {
+            adm.push_str(&format!("（原因：{r}）"));
+        }
+        if let Some(ref u) = dev.admin_until {
+            adm.push_str(&format!(" · 自动恢复 {u}"));
+        }
+        lines.push(Line::from(vec![
+            Span::styled("运维: ", muted()),
+            Span::styled(
+                truncate(&adm, inner_w.saturating_sub(6)),
+                Style::default()
+                    .fg(STATUS_PENDING)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    let mut met_parts = Vec::new();
+    if let (Some(u), Some(t)) = (dev.mem_used_mib, dev.mem_total_mib) {
+        let free = dev.mem_free_mib.unwrap_or_else(|| t.saturating_sub(u));
+        met_parts.push(format!("显存 {u}/{t} MiB (剩 {free} MiB)"));
+    }
+    if let Some(u) = dev.util_pct {
+        met_parts.push(format!("利用率 {u}%"));
+    }
+    if let Some(t) = dev.temp_c {
+        met_parts.push(if dev.overheat {
+            format!("温度 {t}°C (超温!)")
+        } else {
+            format!("温度 {t}°C")
+        });
+    }
+    if let Some(p) = dev.power_w {
+        if let Some(pl) = dev.power_limit_w {
+            met_parts.push(format!("功耗 {p}/{pl}W"));
+        } else {
+            met_parts.push(format!("功耗 {p}W"));
+        }
+    }
+    if !met_parts.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("实时: ", muted()),
+            Span::styled(
+                truncate(&met_parts.join(" · "), inner_w.saturating_sub(6)),
+                if dev.overheat {
+                    Style::default()
+                        .fg(STATUS_FAILED)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    primary()
+                },
+            ),
+        ]));
+    }
+
+    if let Some(ref err) = dev.probe_error {
+        lines.push(Line::from(vec![
+            Span::styled("异常: ", Style::default().fg(STATUS_FAILED)),
+            Span::styled(
+                truncate(err, inner_w.saturating_sub(6)),
+                Style::default().fg(STATUS_FAILED),
+            ),
+        ]));
+    }
+
+    if !dev.tickets.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "rway 占槽（在跑 {} / 排队 {}）:",
+                dev.active_count, dev.queued_count
+            ),
+            bold_primary(),
+        )));
+        for t in &dev.tickets {
+            let role = if t.running { "running" } else { "queued" };
+            let who = if !t.work_id.is_empty() && !t.run.is_empty() {
+                format!("{}/{}", t.work_id, t.run)
+            } else if !t.run.is_empty() {
+                t.run.clone()
+            } else {
+                t.label.clone()
+            };
+            lines.push(Line::from(Span::styled(
+                truncate(&format!("  - [{role}] {who} (since {})", t.since), inner_w),
+                if t.running {
+                    Style::default().fg(STATUS_RUNNING)
+                } else {
+                    Style::default().fg(STATUS_PENDING)
+                },
+            )));
+        }
+    }
+
+    if !dev.processes.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("NVML 计算进程（{} 个）:", dev.processes.len()),
+            bold_primary(),
+        )));
+        for p in &dev.processes {
+            lines.push(Line::from(Span::styled(
+                truncate(
+                    &format!("  - PID {} · {} MiB · {}", p.pid, p.used_mib, p.name),
+                    inner_w,
+                ),
+                primary(),
+            )));
+        }
+    }
+
+    if let Some(ref note) = dev.note {
+        for l in wrap_text(&format!("备注: {note}"), inner_w) {
+            lines.push(Line::from(Span::styled(l, muted())));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    let cmd_hint = if dev.is_managed() {
+        format!(
+            "命令: rway gpu show {} · rway gpu check {} · rway gpu exec --gpu {} -- <cmd>",
+            dev.id, dev.id, dev.id
+        )
+    } else {
+        "命令: rway gpu status".to_string()
+    };
+    for l in wrap_text(&cmd_hint, inner_w) {
+        lines.push(Line::from(Span::styled(l, muted())));
+    }
+    if let Some(ref sf) = gpu.status_file {
+        lines.push(Line::from(Span::styled(
+            truncate(&format!("缓存: {sf}"), inner_w),
+            muted(),
+        )));
+    }
+
+    let max_scroll = lines.len().saturating_sub(inner_h);
+    let eff_scroll = scroll.min(max_scroll);
+    let visible: Vec<Line> = lines.into_iter().skip(eff_scroll).take(inner_h).collect();
+    frame.render_widget(Paragraph::new(visible), inner);
 }
 

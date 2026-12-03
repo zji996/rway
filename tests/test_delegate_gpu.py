@@ -726,6 +726,210 @@ class DelegateGpuTests(unittest.TestCase):
         self.assertTrue(r2["remoteOff"])
         self.assertIn("local-cargo:check", (Path(r2["dir"]) / "accept.log").read_text())
 
+    # ------------------------------------------------------------------
+    # Test 6 (W536 Phase 2): `rway gpu exec` local & remote isolation + fail-closed
+    # ------------------------------------------------------------------
+    def test_gpu_exec_local_and_remote_isolation_and_fail_closed(self):
+        # 1) Local GPU exec with PCI verification, CUDA env injection, systemd-run slice, and zero SSH
+        gpu_csv = (
+            "0, 00000000:81:00.0, GPU-3080-0, NVIDIA GeForce RTX 3080, 20480, 12241, 0, 31, 10.0, 320.0\n"
+            "1, 00000000:C4:00.0, GPU-170HX-1, NVIDIA CMP 170HX, 40960, 256, 2, 36, 20.0, 230.0\n"
+        )
+        local_smi = self._install_fake_nvidia_smi(self.bin, gpu_csv)
+        self.env["DELEGATE_GPU_NVIDIA_SMI_BIN"] = str(local_smi)
+        self._install_fake_local_python()
+        self._install_fake_ssh_and_rsync(fail_if_called=True)
+        sd_fail = self.work / "local-sd-fail"
+        self._install_fake_systemd_run(self.bin, fail_flag=sd_fail, use_env_override=True)
+
+        self.user_config({
+            "models": fixtures.REGISTERED_MODELS,
+            "env": {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": ""},
+            "gpus": [{
+                "id": "local-170hx",
+                "host": "localhost",
+                "gpuIndex": 1,
+                "pciBusId": "0000:c4:00.0",
+                "name": "CMP 170HX",
+                "vramGb": 40,
+                "tags": ["bf16", "40gb", "local"],
+                "slice": "delegate-gpu.slice",
+                "memoryMax": "48G",
+                "cpuQuota": "1600%",
+            }],
+        })
+        repo = self.repo({"a.txt": "hello\n"})
+
+        res = self.cli("gpu", "exec", "--gpu", "local-170hx", "--", "python", "exp.py", "--lr", "1e-4", cwd=repo)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("local-python-ok:exp.py --lr 1e-4", res.stdout)
+        self.assertFalse(self.ssh_calls.exists(), "localhost gpu exec must not invoke ssh")
+
+        calls = [json.loads(l) for l in self.local_calls.read_text().splitlines()]
+        self.assertEqual(calls[-1]["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+        self.assertEqual(calls[-1]["CUDA_VISIBLE_DEVICES"], "1")
+        self.assertEqual(calls[-1]["DELEGATE_GPU_NODE"], "local-170hx")
+
+        sd_recs = [json.loads(l) for l in self.systemd_calls.read_text().splitlines()]
+        sd_args = " ".join(sd_recs[-1])
+        self.assertIn("--slice=delegate-gpu.slice", sd_args)
+        self.assertIn("--property=MemoryMax=48G", sd_args)
+        self.assertIn("--property=CPUQuota=1600%", sd_args)
+
+        # Local systemd-run failure -> fail-closed exit 75 (never runs python bare)
+        sd_fail.touch()
+        before = len(self.local_calls.read_text().splitlines())
+        bad_sd = self.cli("gpu", "exec", "--gpu", "local-170hx", "--", "python", "must_not_run.py", cwd=repo)
+        self.assertEqual(bad_sd.returncode, 75, bad_sd.stdout + bad_sd.stderr)
+        self.assertEqual(len(self.local_calls.read_text().splitlines()), before)
+        sd_fail.unlink()
+
+        # Wrong PCI Bus ID -> fail-closed exit 1 (pick rejects mismatch) or exit 75
+        self.user_config({
+            "models": fixtures.REGISTERED_MODELS,
+            "gpus": [{
+                "id": "local-170hx",
+                "host": "localhost",
+                "gpuIndex": 1,
+                "pciBusId": "0000:81:00.0",
+                "vramGb": 40,
+            }],
+        })
+        bad_pci = self.cli("gpu", "exec", "--gpu", "local-170hx", "--", "python", "must_not_run.py", cwd=repo)
+        self.assertNotEqual(bad_pci.returncode, 0)
+        self.assertIn("PCI Bus ID", bad_pci.stderr)
+
+        # 2) Remote GPU exec: rsync upload/download, CUDA_VISIBLE_DEVICES, systemd-run limits, and fail-closed
+        remote_gpu_csv = (
+            "0, 00000000:01:00.0, GPU-R0, NVIDIA GeForce RTX 3080, 20480, 200, 1, 35, 18.0, 320.0\n"
+            "1, 00000000:02:00.0, GPU-R1, NVIDIA GeForce RTX 3080, 20480, 200, 1, 36, 18.0, 320.0\n"
+        )
+        self._install_fake_ssh_and_rsync(allowed_hosts=("gpu-box",))
+        self._install_fake_nvidia_smi(self.remote / "bin", remote_gpu_csv)
+        self._install_fake_remote_python()
+        r_sd_fail = self.work / "remote-sd-fail"
+        self._install_fake_systemd_run(self.remote / "bin", fail_flag=r_sd_fail)
+        self.env.pop("DELEGATE_GPU_NVIDIA_SMI_BIN", None)
+        self.env.pop("DELEGATE_GPU_SYSTEMD_RUN_BIN", None)
+
+        self.user_config({
+            "models": fixtures.REGISTERED_MODELS,
+            "gpus": [
+                {
+                    "id": "gpu-box-3080-0",
+                    "host": "gpu-box",
+                    "gpuIndex": 0,
+                    "pciBusId": "0000:01:00.0",
+                    "vramGb": 20,
+                    "tags": ["bf16", "20gb"],
+                    "root": "delegate",
+                    "slice": "delegate-gpu.slice",
+                    "memoryMax": "48G",
+                    "cpuQuota": "1600%",
+                },
+                {
+                    "id": "gpu-box-3080-1",
+                    "host": "gpu-box",
+                    "gpuIndex": 1,
+                    "pciBusId": "0000:02:00.0",
+                    "vramGb": 20,
+                    "tags": ["bf16", "20gb"],
+                    "root": "delegate",
+                    "slice": "delegate-gpu.slice",
+                    "memoryMax": "48G",
+                    "cpuQuota": "1600%",
+                },
+            ],
+        })
+        r_ok = self.cli("gpu", "exec", "--gpu", "gpu-box-3080-0", "--", "python", "remote_exp.py", cwd=repo)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        r_calls = [json.loads(l) for l in self.remote_calls.read_text().splitlines()]
+        self.assertEqual(r_calls[-1]["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+        self.assertEqual(r_calls[-1]["CUDA_VISIBLE_DEVICES"], "0")
+        self.assertEqual(r_calls[-1]["DELEGATE_GPU_NODE"], "gpu-box-3080-0")
+
+        # Remote systemd-run failure -> exit 75 fail-closed
+        r_sd_fail.touch()
+        r_before = len(self.remote_calls.read_text().splitlines())
+        r_bad = self.cli("gpu", "exec", "--gpu", "gpu-box-3080-0", "--", "python", "blocked.py", cwd=repo)
+        self.assertEqual(r_bad.returncode, 75, r_bad.stdout + r_bad.stderr)
+        self.assertIn("systemd-run failed", r_bad.stderr)
+        self.assertEqual(len(self.remote_calls.read_text().splitlines()), r_before)
+
+    # ------------------------------------------------------------------
+    # Test 7 (W536 Phase 2): Zero-lock zero-subprocess summaries in snapshot, status, board --resume
+    # ------------------------------------------------------------------
+    def test_gpu_readonly_summaries_in_snapshot_status_and_board_resume(self):
+        repo = self.repo({"a.txt": "x\n"})
+
+        # 1) Unconfigured gpus[] -> zero placeholder everywhere (P7)
+        self.user_config({"models": fixtures.REGISTERED_MODELS})
+        snap0 = json.loads(self.cli("snapshot", "--json", cwd=repo).stdout)
+        self.assertNotIn("gpus", snap0)
+        res0 = self.cli("board", "--resume", cwd=repo)
+        self.assertEqual(res0.returncode, 0, res0.stderr)
+        self.assertNotIn("GPU：", res0.stdout)
+        st0_json = json.loads(self.cli("status", cwd=repo).stdout)
+        self.assertNotIn("gpus", st0_json["statusSummary"])
+        st0_human = self.cli("status", cwd=repo, human=True)
+        self.assertEqual(st0_human.returncode, 0, st0_human.stderr)
+        self.assertNotIn("GPU：", st0_human.stdout)
+
+        # 2) Configured gpus[] + cached gpu-status.json -> zero subprocesses (fail-if-called nvidia-smi/ssh!)
+        self._install_fake_ssh_and_rsync(fail_if_called=True)
+        bad_smi = self.bin / "nvidia-smi-fail"
+        bad_smi.write_text("#!/bin/sh\necho 'must not spawn nvidia-smi' >&2\nexit 99\n")
+        bad_smi.chmod(0o755)
+        self.env["DELEGATE_GPU_NVIDIA_SMI_BIN"] = str(bad_smi)
+
+        self.user_config({
+            "models": fixtures.REGISTERED_MODELS,
+            "gpus": [
+                {"id": "gpu-box-3080-0", "host": "gpu-box", "gpuIndex": 0, "vramGb": 20},
+                {"id": "gpu-box-3080-1", "host": "gpu-box", "gpuIndex": 1, "vramGb": 20},
+                {"id": "local-170hx", "host": "localhost", "gpuIndex": 1, "vramGb": 40},
+            ],
+        })
+        self.gpu_status_file.write_text(json.dumps({
+            "schemaVersion": 2,
+            "updatedAt": "2026-12-04T01:00:00Z",
+            "stale": False,
+            "gpus": [
+                {"id": "gpu-box-3080-0", "online": True, "memUsedMiB": 256, "memTotalMiB": 20480, "utilPct": 0, "tempC": 32},
+                {"id": "gpu-box-3080-1", "online": True, "memUsedMiB": 256, "memTotalMiB": 20480, "utilPct": 0, "tempC": 33},
+                {"id": "local-170hx", "online": True, "memUsedMiB": 24576, "memTotalMiB": 40960, "utilPct": 99, "tempC": 70,
+                 "processes": [{"pid": 777, "name": "python3", "usedMiB": 24500}]},
+            ],
+        }))
+
+        snap1 = json.loads(self.cli("snapshot", "--json", cwd=repo).stdout)
+        self.assertTrue(snap1["gpus"]["configured"])
+        self.assertEqual(snap1["gpus"]["counts"]["ready"], 2)
+        self.assertEqual(snap1["gpus"]["counts"]["external"], 1)
+
+        res1 = self.cli("board", "--resume", cwd=repo)
+        self.assertEqual(res1.returncode, 0, res1.stderr)
+        self.assertIn("GPU：空闲 2/3（外占 1）", res1.stdout)
+        self.assertIn("## GPU 节点", res1.stdout)
+
+        # Idle/external without active/attention/draining -> human `status` prints zero idle noise
+        st1 = self.cli("status", cwd=repo, human=True)
+        self.assertEqual(st1.returncode, 0, st1.stderr)
+        self.assertNotIn("GPU：", st1.stdout)
+
+        # Drain one card -> human `status` prints 1-line GPU summary and JSON exports `statusSummary.gpus`
+        self.assertEqual(
+            self.cli("gpu", "drain", "gpu-box-3080-1", "--reason", "maint", cwd=repo).returncode,
+            0,
+        )
+        st2_human = self.cli("status", cwd=repo, human=True)
+        self.assertEqual(st2_human.returncode, 0, st2_human.stderr)
+        self.assertIn("GPU：", st2_human.stdout)
+        self.assertIn("排空 1", st2_human.stdout)
+        st2_json = json.loads(self.cli("status", cwd=repo).stdout)
+        self.assertEqual(st2_json["statusSummary"]["gpus"]["counts"]["draining"], 1)
+        self.assertFalse(self.ssh_calls.exists(), "readonly summaries must never spawn ssh")
+
 
 if __name__ == "__main__":
     unittest.main()

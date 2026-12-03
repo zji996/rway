@@ -530,7 +530,7 @@ pub fn complete_words_with_colab(
                     }
                     filter_prefix(crate::gpu::config::list_node_ids_for_completion(), cur)
                 }
-                "pick" => {
+                "pick" | "exec" => {
                     let last = prev.last().map(String::as_str).unwrap_or("");
                     if last == "--gpu" || last == "--exclude" {
                         let mut cands = crate::gpu::config::list_node_ids_for_completion();
@@ -540,8 +540,20 @@ pub fn complete_words_with_colab(
                         return filter_prefix(cands, cur);
                     }
                     if cur.starts_with('-') {
-                        return filter_prefix(
-                            [
+                        let flags: &[&str] = if prev[1] == "exec" {
+                            &[
+                                "--gpu",
+                                "--tag",
+                                "--min-vram",
+                                "--prefer",
+                                "--exclude",
+                                "--allow-shared",
+                                "--no-remote",
+                                "--stdin-inherit",
+                                "--label",
+                            ]
+                        } else {
+                            &[
                                 "--gpu",
                                 "--tag",
                                 "--min-vram",
@@ -551,10 +563,8 @@ pub fn complete_words_with_colab(
                                 "--cached",
                                 "--json",
                             ]
-                            .iter()
-                            .map(|s| (*s).to_string()),
-                            cur,
-                        );
+                        };
+                        return filter_prefix(flags.iter().map(|s| (*s).to_string()), cur);
                     }
                     Vec::new()
                 }

@@ -905,7 +905,7 @@ fn valid_systemd_env_key(k: &str) -> bool {
             .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
 }
 
-fn systemd_run_supports_no_expand(bin: &Path) -> bool {
+pub(crate) fn systemd_run_supports_no_expand(bin: &Path) -> bool {
     if env::var_os("DELEGATE_GPU_SYSTEMD_RUN_BIN").is_some() {
         return false;
     }
@@ -928,7 +928,7 @@ fn systemd_run_supports_no_expand(bin: &Path) -> bool {
 /// Build the full environment map for a local `systemd-run --user` GPU invocation so
 /// transient services receive all caller variables (`PATH`, `VIRTUAL_ENV`, `meta["env"]`,
 /// `forwardEnv`, inline vars) while enforcing GPU isolation variables.
-fn build_local_systemd_env(
+pub(crate) fn build_local_systemd_env(
     meta: &Value,
     node_id: &str,
     gpu_index: u32,
@@ -1153,7 +1153,7 @@ pub fn local_gpu_command(args: &[String]) -> Res<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
-fn wait_child_cancellable(
+pub(crate) fn wait_child_cancellable(
     child: &mut std::process::Child,
     systemd_unit: Option<&str>,
 ) -> Res<std::process::ExitStatus> {

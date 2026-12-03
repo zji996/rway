@@ -260,6 +260,10 @@ pub enum Overlay {
         step: Option<u64>,
         idle_reason: Option<String>,
     },
+    GpuDetail {
+        selected: usize,
+        scroll: usize,
+    },
     Help,
 }
 
@@ -279,6 +283,7 @@ pub enum AppAction {
     AckQuotaRateShift(Option<String>),
     RefreshQuota,
     RefreshColab,
+    RefreshGpu,
     StopColab(Option<String>),
     Quit,
     QuitAndPrint(String),
@@ -468,6 +473,48 @@ impl App {
     }
 
     /// Apply a newly collected snapshot; returns true if anything changed and a redraw is needed.
+    fn sync_gpu_overlay(&mut self) {
+        let len = self.gpu.as_ref().map_or(0, |g| g.devices.len());
+        match &mut self.overlay {
+            Overlay::GpuDetail { .. } if len == 0 => self.overlay = Overlay::None,
+            Overlay::GpuDetail { selected, scroll } if *selected >= len => {
+                *selected = len - 1;
+                *scroll = 0;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn set_gpu_state(&mut self, next: Option<GpuState>) {
+        self.gpu = next;
+        self.sync_gpu_overlay();
+    }
+
+    pub fn apply_gpu_refresh(
+        &mut self,
+        state: Option<GpuState>,
+        error: Option<String>,
+        manual: bool,
+        dedicated: bool,
+    ) {
+        self.gpu_refreshing = false;
+        let (dirty, toast) = crate::gpu::merge_gpu_refresh(
+            &mut self.gpu,
+            state,
+            error,
+            manual,
+            dedicated,
+            self.colab.is_some(),
+        );
+        self.sync_gpu_overlay();
+        if dirty {
+            self.dirty = true;
+        }
+        if let Some(msg) = toast {
+            self.set_toast(msg);
+        }
+    }
+
     pub fn apply_snapshot(&mut self, mut incoming: AppSnapshot, force_update_time: bool) -> bool {
         let was_loading = self.loading;
         self.loading = false;
@@ -479,6 +526,14 @@ impl App {
             return false;
         }
         let prev_work_key = self.current_work_selection_id();
+        if let Some(ref snap_gpu) = incoming.gpus {
+            self.set_gpu_state(Some(snap_gpu.clone()));
+        } else if incoming.alerts_from_snapshot
+            && !crate::gpu::gpu_status_override_set()
+            && self.gpu.as_ref().is_some_and(GpuState::is_managed_table)
+        {
+            self.set_gpu_state(None);
+        }
         self.snapshot = incoming;
         self.last_fingerprint = new_fp;
         self.rebuild_side_lists();
@@ -1302,22 +1357,6 @@ impl App {
             .iter()
             .flat_map(|g| &g.runs)
             .any(|r| r.remote_exec.as_ref().is_some_and(|re| re.active))
-    }
-
-    /// Collect unique remote execution hosts observed in the current snapshot.
-    pub fn snapshot_remote_hosts(&self) -> Vec<String> {
-        let mut hosts = Vec::new();
-        for repo in &self.snapshot.repos {
-            for r in &repo.runs {
-                if let Some(re) = &r.remote_exec {
-                    let h = re.host.trim();
-                    if !h.is_empty() && !hosts.iter().any(|x| x == h) {
-                        hosts.push(h.to_string());
-                    }
-                }
-            }
-        }
-        hosts
     }
 
     /// Rebuild the unified Work + Runs row list with status grouping, owner pinning,
@@ -3003,6 +3042,23 @@ impl App {
 
         match &mut self.overlay {
             Overlay::None => self.handle_main_key(key),
+            Overlay::GpuDetail { selected, scroll } => {
+                use crate::gpu::GpuDetailKeyOutcome;
+                match crate::gpu::step_gpu_detail_key(self.gpu.as_ref(), selected, scroll, key.code) {
+                    GpuDetailKeyOutcome::Close => {
+                        self.overlay = Overlay::None;
+                        self.dirty = true;
+                        AppAction::Redraw
+                    }
+                    GpuDetailKeyOutcome::Redraw => {
+                        self.dirty = true;
+                        AppAction::Redraw
+                    }
+                    GpuDetailKeyOutcome::Refresh => AppAction::RefreshGpu,
+                    GpuDetailKeyOutcome::Copy(cmd) => AppAction::CopyClipboard(cmd),
+                    GpuDetailKeyOutcome::Noop => AppAction::None,
+                }
+            }
             Overlay::Help => {
                 if matches!(
                     key.code,
@@ -3415,6 +3471,14 @@ impl App {
             KeyCode::Char('.') => return self.handle_toggle_cwd_repo_scope(),
             KeyCode::Char('X') => {
                 return self.open_colab_stop_confirm();
+            }
+            KeyCode::Char('g') if self.gpu.as_ref().is_some_and(|g| !g.devices.is_empty()) => {
+                self.overlay = Overlay::GpuDetail {
+                    selected: 0,
+                    scroll: 0,
+                };
+                self.dirty = true;
+                return AppAction::Redraw;
             }
             _ => {}
         }

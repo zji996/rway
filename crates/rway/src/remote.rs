@@ -620,7 +620,7 @@ pub fn programs(v: &Value) -> Vec<&str> {
         .filter_map(Value::as_str)
         .collect()
 }
-fn ssh_cmd(host: &str, script: &str, no_stdin: bool) -> Command {
+pub(crate) fn ssh_cmd(host: &str, script: &str, no_stdin: bool) -> Command {
     let mut c = Command::new("ssh");
     if no_stdin {
         c.arg("-n");
@@ -635,10 +635,10 @@ fn ssh_cmd(host: &str, script: &str, no_stdin: bool) -> Command {
     ]);
     c
 }
-fn ssh(host: &str, script: &str) -> Command {
+pub(crate) fn ssh(host: &str, script: &str) -> Command {
     ssh_cmd(host, script, false)
 }
-fn stdin_is_data_source() -> bool {
+pub(crate) fn stdin_is_data_source() -> bool {
     fd_is_data_source(libc::STDIN_FILENO)
 }
 fn fd_is_data_source(fd: libc::c_int) -> bool {
@@ -776,7 +776,7 @@ fn fifo_has_sibling_writer(fd: libc::c_int) -> bool {
 fn fifo_has_sibling_writer(_fd: libc::c_int) -> bool {
     false
 }
-fn output(c: Command) -> Res<String> {
+pub(crate) fn output(c: Command) -> Res<String> {
     capture(c, 30.0, false)
 }
 fn capture(mut c: Command, timeout: f64, cancellable: bool) -> Res<String> {
@@ -1052,7 +1052,7 @@ fn sync_managed(
     }
     Ok(missing)
 }
-fn sync(host: &str, local: &Path, remote: &str, down: bool, excludes: &[String]) -> Res<()> {
+pub(crate) fn sync(host: &str, local: &Path, remote: &str, down: bool, excludes: &[String]) -> Res<()> {
     let local = format!("{}/", local.display());
     let remote = format!("{host}:{remote}/");
     let mut c = Command::new("rsync");
@@ -1150,7 +1150,7 @@ pub fn host_alias(host: &str) -> String {
 const REMOTE_LOG_MAX_BYTES: usize = 256 * 1024;
 const REMOTE_LOG_KEEP_BYTES: usize = 32 * 1024;
 
-struct TailLogWriter {
+pub(crate) struct TailLogWriter {
     path: PathBuf,
     file: Option<fs::File>,
     written: usize,
@@ -1275,7 +1275,7 @@ impl Drop for ActiveRemoteGuard {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn relay(
+pub(crate) fn relay(
     reader: impl Read,
     stderr: bool,
     remote: String,
@@ -1351,7 +1351,7 @@ fn relay(
         }
     }
 }
-fn stop(host: &str, unit: &str, pidfile: &str, slice: bool) {
+pub(crate) fn stop(host: &str, unit: &str, pidfile: &str, slice: bool) {
     let mut script = format!("touch {cancel}; if test -f {p}; then p=$(cat {p}); /bin/kill -TERM -- -\"$p\" 2>/dev/null; sleep 1; /bin/kill -KILL -- -\"$p\" 2>/dev/null; fi; :", p=shell_quote(pidfile), cancel=shell_quote(&format!("{pidfile}.cancel")));
     if slice {
         script.push_str(&format!("; systemctl --user stop {}", shell_quote(unit)));

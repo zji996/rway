@@ -695,6 +695,13 @@ pub struct ResumeTableSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct ResumeGpuSummary {
+    pub brief: String,
+    pub detail_lines: Vec<String>,
+    pub raw: Value,
+}
+
+#[derive(Debug, Clone)]
 pub struct ResumeBoard {
     pub generated_at: String,
     pub active_cards: Vec<ResumeActiveCard>,
@@ -703,6 +710,7 @@ pub struct ResumeBoard {
     pub owner_items: Vec<ResumeOwnerItem>,
     pub deferred_owner_count: usize,
     pub colab: ResumeColabSummary,
+    pub gpu: Option<ResumeGpuSummary>,
     pub tables: Vec<ResumeTableSummary>,
 }
 
@@ -781,6 +789,7 @@ impl ResumeBoard {
                 obj
             }).collect::<Vec<_>>(),
             "colab": self.colab.raw,
+            "gpu": self.gpu.as_ref().map(|g| g.raw.clone()).unwrap_or_else(|| json!({"configured": false})),
             "tables": self.tables.iter().map(|t| t.raw.clone()).collect::<Vec<_>>(),
         })
     }
@@ -807,9 +816,14 @@ impl ResumeBoard {
             "未配置".to_string()
         };
 
+        let gpu_hdr = self
+            .gpu
+            .as_ref()
+            .map(|g| format!(" · GPU：{}", g.brief))
+            .unwrap_or_default();
         let mut out = String::new();
         out.push_str(&format!(
-            "Board 恢复摘要（更新于 {updated_hm}）· 推进中卡片 {} · 待合入交付 {} · 待所有者拍板 {} · Colab：{colab_brief}\n",
+            "Board 恢复摘要（更新于 {updated_hm}）· 推进中卡片 {} · 待合入交付 {} · 待所有者拍板 {} · Colab：{colab_brief}{gpu_hdr}\n",
             self.active_cards.len(),
             self.pending_deliveries.len(),
             self.owner_items.len(),
@@ -936,6 +950,15 @@ impl ResumeBoard {
             }
         } else {
             out.push_str(&format!("- {}\n", self.colab.compact_line));
+        }
+
+        if let Some(ref g) = self.gpu {
+            if !g.detail_lines.is_empty() {
+                out.push_str("\n## GPU 节点\n");
+                for line in &g.detail_lines {
+                    out.push_str(&format!("- {line}\n"));
+                }
+            }
         }
 
         if !self.tables.is_empty() {
@@ -1388,6 +1411,14 @@ pub fn build_resume_summary_in(
         })
         .collect();
 
+    let gpu = crate::gpu::inspect_readonly_in(state, cache, now_epoch).map(|gsnap| {
+        ResumeGpuSummary {
+            brief: gsnap.format_resume_brief(),
+            detail_lines: gsnap.format_resume_detail_lines(),
+            raw: gsnap.to_summary_json(),
+        }
+    });
+
     ResumeBoard {
         generated_at,
         active_cards: active_cards.into_iter().map(|(_, _, c)| c).collect(),
@@ -1396,6 +1427,7 @@ pub fn build_resume_summary_in(
         owner_items,
         deferred_owner_count,
         colab,
+        gpu,
         tables,
     }
 }

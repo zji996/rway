@@ -5334,10 +5334,13 @@ fn gpu_and_colab_side_by_side_compute_card_and_wide_top_bar_capsule() {
             mem_used_mib: Some(12288),
             mem_total_mib: Some(32607),
             power_w: Some(180),
+            online: true,
+            ..GpuDevice::default()
         }],
         updated_at_epoch: Some(1_700_000_000),
         stale: false,
         last_error: None,
+        status_file: None,
     });
 
     // Overview at 120x38: combined side-by-side compute card shows both GPU and Colab cleanly;
@@ -5453,6 +5456,170 @@ fn gpu_and_colab_side_by_side_compute_card_and_wide_top_bar_capsule() {
         "isolated --snapshot dump-html must not leak host GPU status"
     );
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn gpu_managed_node_table_and_g_key_l2_modal_across_widths() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use rway_tui::app::{AppAction, Overlay, ViewTab};
+    use rway_tui::colab::{ColabAccountState, ColabState};
+    use rway_tui::gpu::parse_gpu_status_json;
+
+    let mut app = make_work_sample_app(None);
+    app.tab = ViewTab::Overview;
+
+    app.colab = Some(ColabState {
+        cli_available: true,
+        balance_x100: Some(128_550),
+        rate_per_hr_x100: 196,
+        active_assignments: 1,
+        updated_at_epoch: Some(1_796_000_000),
+        accounts: vec![
+            ColabAccountState {
+                id: "pro-a".into(),
+                label: Some("主号".into()),
+                balance_x100: 78_550,
+                active_assignments: 1,
+                max_concurrent: 2,
+                ..ColabAccountState::default()
+            },
+            ColabAccountState {
+                id: "pro-b".into(),
+                label: Some("备号".into()),
+                balance_x100: 50_000,
+                active_assignments: 0,
+                max_concurrent: 2,
+                ..ColabAccountState::default()
+            },
+        ],
+        ..ColabState::default()
+    });
+
+    let gpu_json = r#"{
+        "schemaVersion": 2,
+        "configured": true,
+        "updatedAt": "2026-12-04T01:00:00Z",
+        "stale": false,
+        "statusFile": "/tmp/gpu-status.json",
+        "gpus": [
+            {
+                "id": "gpu-box-3080-0",
+                "host": "gpu-box",
+                "local": false,
+                "gpuIndex": 0,
+                "pciBusId": "0000:01:00.0",
+                "actualPciBusId": "0000:01:00.0",
+                "name": "RTX 3080 20GB",
+                "shortName": "3080",
+                "vramGb": 20,
+                "tags": ["bf16", "20gb", "remote"],
+                "slice": "delegate-gpu.slice",
+                "memoryMax": "48G",
+                "cpuQuota": "1600%",
+                "state": "active",
+                "stateLabel": "使用中",
+                "adminMode": "enabled",
+                "online": true,
+                "utilPct": 82,
+                "memUsedMiB": 14336,
+                "memTotalMiB": 20480,
+                "tempC": 68,
+                "powerW": 240,
+                "activeCount": 1,
+                "queuedCount": 0,
+                "tickets": [
+                    {"pid": 4242, "run": "20261204-010000-train-rl", "workId": "W536", "label": "uv run train.py", "since": "01:00:00", "running": true}
+                ]
+            },
+            {
+                "id": "gpu-box-3080-1",
+                "host": "gpu-box",
+                "local": false,
+                "gpuIndex": 1,
+                "pciBusId": "0000:02:00.0",
+                "actualPciBusId": "0000:02:00.0",
+                "name": "RTX 3080 20GB",
+                "shortName": "3080",
+                "vramGb": 20,
+                "state": "draining",
+                "stateLabel": "排空中",
+                "adminMode": "draining",
+                "adminReason": "维护",
+                "online": true,
+                "utilPct": 0,
+                "memUsedMiB": 512,
+                "memTotalMiB": 20480,
+                "tempC": 34
+            },
+            {
+                "id": "local-170hx",
+                "host": "localhost",
+                "local": true,
+                "gpuIndex": 1,
+                "pciBusId": "0000:c4:00.0",
+                "actualPciBusId": "0000:c4:00.0",
+                "name": "NVIDIA CMP 170HX",
+                "shortName": "170HX",
+                "vramGb": 40,
+                "state": "external",
+                "stateLabel": "外部占用",
+                "adminMode": "enabled",
+                "online": true,
+                "utilPct": 99,
+                "memUsedMiB": 24576,
+                "memTotalMiB": 40960,
+                "tempC": 70,
+                "powerW": 206,
+                "externalUsedMiB": 24576,
+                "externalHeavy": true,
+                "processes": [
+                    {"pid": 9001, "name": "/usr/bin/python3", "usedMiB": 24500}
+                ]
+            }
+        ]
+    }"#;
+    app.gpu = parse_gpu_status_json(gpu_json);
+
+    for (w, h) in [(80, 36), (120, 38), (160, 45)] {
+        let out = render_to_string(&mut app, w, h);
+        assert_lines_fit_width(&out, w as usize);
+        assert!(
+            out.contains("gpu-box-3080-0") || out.contains("gpu-box-30"),
+            "{w}x{h} missing gpu-box-3080-0:\n{out}"
+        );
+        assert!(out.contains("local-170hx"), "{w}x{h} missing local-170hx:\n{out}");
+        assert!(out.contains("Colab"), "{w}x{h} missing Colab:\n{out}");
+    }
+    let ov160 = render_to_string(&mut app, 160, 45);
+    assert!(ov160.contains("GPU 节点表"), "{ov160}");
+    assert!(ov160.contains("gpu-box-3080-0"), "{ov160}");
+    assert!(ov160.contains("W536"), "{ov160}");
+    assert!(ov160.contains("排空"), "{ov160}");
+    assert!(ov160.contains("70°"), "{ov160}");
+
+    let act = app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert_eq!(act, AppAction::Redraw);
+    assert!(matches!(app.overlay, Overlay::GpuDetail { selected: 0, .. }));
+    let modal0 = render_to_string(&mut app, 120, 38);
+    assert_lines_fit_width(&modal0, 120);
+    assert!(modal0.contains("GPU 节点 L2 详情 (1/3) · gpu-box-3080-0"), "{modal0}");
+    assert!(modal0.contains("0000:01:00.0"), "{modal0}");
+    assert!(modal0.contains("delegate-gpu.slice"), "{modal0}");
+    assert!(modal0.contains("MemoryMax=48G"), "{modal0}");
+    assert!(modal0.contains("W536/20261204-010000-train-rl"), "{modal0}");
+
+    let copy_act = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(copy_act, AppAction::CopyClipboard("rway gpu show gpu-box-3080-0".into()));
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    let modal2 = render_to_string(&mut app, 120, 38);
+    assert!(modal2.contains("GPU 节点 L2 详情 (3/3) · local-170hx"), "{modal2}");
+    assert!(modal2.contains("PID 9001"), "{modal2}");
+    assert!(modal2.contains("/usr/bin/python3"), "{modal2}");
+
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::None);
 }
 
 #[test]

@@ -449,6 +449,21 @@ pub(crate) fn tickets_in(dir: &Path) -> Vec<(PathBuf, Value)> {
     out.sort_by(|a, z| b(&z.1, "running").cmp(&b(&a.1, "running")).then(a.0.cmp(&z.0)));
     out
 }
+/// Strictly read-only ticket scan (non-blocking lock probe, never mutates or unlinks files).
+pub(crate) fn tickets_in_readonly(dir: &Path) -> Vec<(PathBuf, Value)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "ticket") && held(&p) {
+            out.push((p.clone(), json(&p)));
+        }
+    }
+    out.sort_by(|a, z| b(&z.1, "running").cmp(&b(&a.1, "running")).then(a.0.cmp(&z.0)));
+    out
+}
 fn tickets() -> Vec<(PathBuf, Value)> {
     tickets_in(&lane_dir())
 }

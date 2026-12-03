@@ -1,13 +1,16 @@
-//! Lightweight local/remote GPU telemetry worker (`nvidia-smi` via SSH + `gpu-status.json`).
+//! Unified GPU node telemetry consumer for `rway-tui`.
 //!
 //! Strictly adheres to:
-//! - P7: silently hidden when no GPU hosts / status file are configured or reachable.
-//! - P13: sparse background polling (5 min idle / 30 s active remote task, 5 s hard timeout),
-//!   never blocking the UI render thread.
+//! - W538 P1-1 (single source of truth): NEVER spawns `ssh` or `nvidia-smi` directly and NEVER
+//!   duplicates NVML CSV parsing. Always consumes either W535's `~/.cache/delegate/gpu-status.json`
+//!   (or `rway snapshot --json` `"gpus"`) or invokes `<rway> gpu status --json` in a background worker.
+//! - P7: silently hidden (`None`) when `gpus[]` is unconfigured.
+//! - P13: sparse background polling (5 min idle / 30 s active task, 10 s hard timeout),
+//!   never blocking the UI render thread; `--dump-html` performs zero GPU subprocesses.
 
-use crate::model::{current_utc_epoch, parse_iso_utc_epoch};
+use crate::model::parse_iso_utc_epoch;
+use crate::width::truncate;
 use serde_json::Value;
-use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::Read;
@@ -19,21 +22,354 @@ use std::time::{Duration, Instant};
 
 pub const GPU_IDLE_POLL_SECS: u64 = 300;
 pub const GPU_ACTIVE_POLL_SECS: u64 = 30;
-pub const GPU_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+pub const GPU_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum GpuNodeState {
+    #[default]
+    Ready,
+    Active,
+    External,
+    Draining,
+    Attention,
+    Disabled,
+}
+
+impl GpuNodeState {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "active" => Self::Active,
+            "external" => Self::External,
+            "draining" => Self::Draining,
+            "attention" => Self::Attention,
+            "disabled" => Self::Disabled,
+            _ => Self::Ready,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Ready => "空闲",
+            Self::Active => "使用中",
+            Self::External => "外部占用",
+            Self::Draining => "排空中",
+            Self::Attention => "异常",
+            Self::Disabled => "已停用",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Ready => "○",
+            Self::Active => "⚡",
+            Self::External => "◆",
+            Self::Draining => "◇",
+            Self::Attention => "⚠",
+            Self::Disabled => "×",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct GpuProcess {
+    pub pid: u32,
+    pub name: String,
+    pub used_mib: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct GpuTicket {
+    pub pid: Option<u32>,
+    pub run: String,
+    pub work_id: String,
+    pub label: String,
+    pub since: String,
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct GpuDevice {
+    pub id: String,
     pub host: String,
+    pub local: bool,
+    pub gpu_index: Option<u32>,
+    pub pci_bus_id: Option<String>,
+    pub actual_pci_bus_id: Option<String>,
+    pub pci_mismatch: bool,
+    pub uuid: Option<String>,
     pub name: String,
     pub short_name: String,
+    pub vram_gb: Option<u64>,
+    pub tags: Vec<String>,
+    pub max_concurrent: usize,
+    pub temp_warn_c: Option<u32>,
+    pub slice: Option<String>,
+    pub memory_max: Option<String>,
+    pub cpu_quota: Option<String>,
+    pub state: GpuNodeState,
+    pub state_label: String,
+    pub admin_mode: String,
+    pub admin_reason: Option<String>,
+    pub admin_until: Option<String>,
+    pub online: bool,
+    pub stale: bool,
+    pub overheat: bool,
+    pub probe_error: Option<String>,
+    pub probed_at: Option<String>,
     pub util_pct: Option<u32>,
     pub mem_used_mib: Option<u64>,
     pub mem_total_mib: Option<u64>,
+    pub mem_free_mib: Option<u64>,
+    pub temp_c: Option<u32>,
     pub power_w: Option<u32>,
+    pub power_limit_w: Option<u32>,
+    pub active_count: usize,
+    pub queued_count: usize,
+    pub external_used_mib: u64,
+    pub external_heavy: bool,
+    pub processes: Vec<GpuProcess>,
+    pub tickets: Vec<GpuTicket>,
+    pub note: Option<String>,
+}
+
+fn short_run_slug(run: &str) -> &str {
+    // Strip `YYYYMMDD-HHMMSS-` prefix when present so run tails stay readable in tight columns.
+    let bytes = run.as_bytes();
+    if bytes.len() > 16
+        && bytes[8] == b'-'
+        && bytes[15] == b'-'
+        && bytes[..8].iter().all(u8::is_ascii_digit)
+        && bytes[9..15].iter().all(u8::is_ascii_digit)
+    {
+        &run[16..]
+    } else {
+        run
+    }
+}
+
+fn process_basename(raw: &str) -> &str {
+    Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw)
 }
 
 impl GpuDevice {
-    /// Compact metrics string like `5090 · 42% · 12/32G · 180W`.
+    pub fn is_managed(&self) -> bool {
+        !self.id.trim().is_empty()
+    }
+
+    pub fn display_id(&self) -> &str {
+        if !self.id.trim().is_empty() {
+            self.id.trim()
+        } else if !self.short_name.trim().is_empty() {
+            self.short_name.trim()
+        } else if !self.name.trim().is_empty() {
+            self.name.trim()
+        } else {
+            "GPU"
+        }
+    }
+
+    pub fn default_inspect_cmd(&self) -> String {
+        if self.is_managed() {
+            if self.state == GpuNodeState::Attention {
+                format!("rway gpu check {}", self.id)
+            } else {
+                format!("rway gpu show {}", self.id)
+            }
+        } else {
+            "rway gpu status".to_string()
+        }
+    }
+
+    pub fn host_display(&self) -> String {
+        let host = if self.local || self.host == "localhost" || self.host.trim().is_empty() {
+            "local"
+        } else {
+            self.host.trim()
+        };
+        match self.gpu_index {
+            Some(idx) => format!("{host}:{idx}"),
+            None => host.to_string(),
+        }
+    }
+
+    pub fn mem_compact(&self) -> Option<String> {
+        if let (Some(used), Some(total)) = (self.mem_used_mib, self.mem_total_mib) {
+            if total > 0 {
+                return Some(format!(
+                    "{}/{}G",
+                    mib_to_gib_rounded(used),
+                    mib_to_gib_rounded(total)
+                ));
+            }
+        }
+        self.vram_gb.map(|g| format!("{g}G"))
+    }
+
+    pub fn occupant_label(&self, wide: bool) -> String {
+        match self.state {
+            GpuNodeState::Disabled => {
+                if wide {
+                    if let Some(ref r) = self.admin_reason {
+                        format!("停用({})", truncate(r, 12))
+                    } else {
+                        "已停用".to_string()
+                    }
+                } else {
+                    "停用".to_string()
+                }
+            }
+            GpuNodeState::Draining => {
+                if self.active_count > 0 {
+                    format!("排空({})", self.active_count)
+                } else {
+                    "排空".to_string()
+                }
+            }
+            GpuNodeState::Attention => {
+                if self.pci_mismatch {
+                    "PCI错".to_string()
+                } else if self.overheat {
+                    "超温".to_string()
+                } else if !self.online {
+                    "离线".to_string()
+                } else {
+                    "异常".to_string()
+                }
+            }
+            GpuNodeState::Active => {
+                let first = self
+                    .tickets
+                    .iter()
+                    .find(|t| t.running)
+                    .or_else(|| self.tickets.first());
+                let base = match first {
+                    Some(t) if !t.work_id.is_empty() => {
+                        if wide && !t.run.is_empty() {
+                            format!("{}/{}", t.work_id, truncate(short_run_slug(&t.run), 12))
+                        } else {
+                            t.work_id.clone()
+                        }
+                    }
+                    Some(t) if !t.run.is_empty() => {
+                        truncate(short_run_slug(&t.run), if wide { 16 } else { 8 })
+                    }
+                    Some(t) if !t.label.is_empty() => {
+                        truncate(&t.label, if wide { 16 } else { 8 })
+                    }
+                    _ => format!("在跑{}", self.active_count.max(1)),
+                };
+                if self.queued_count > 0 {
+                    format!("{base}+{}", self.queued_count)
+                } else {
+                    base
+                }
+            }
+            GpuNodeState::External => {
+                if let Some(p) = self.processes.iter().max_by_key(|p| p.used_mib) {
+                    let pname = process_basename(&p.name);
+                    if wide {
+                        format!("[外部 {}]", truncate(pname, 12))
+                    } else {
+                        format!("外:{}", truncate(pname, 8))
+                    }
+                } else if wide {
+                    "[外部占用]".to_string()
+                } else {
+                    "外占".to_string()
+                }
+            }
+            GpuNodeState::Ready => "空闲".to_string(),
+        }
+    }
+
+    /// Adaptive node-table row for `ui_compute.rs` across 24..100 column cards.
+    pub fn format_node_row(&self, max_w: usize) -> String {
+        if !self.is_managed() {
+            return self.summary_line();
+        }
+        let id = self.id.trim();
+        let mem = self.mem_compact().unwrap_or_else(|| "--".to_string());
+        let temp_wide = self.temp_c.map(|t| {
+            if self.overheat {
+                format!("{t}°C!")
+            } else {
+                format!("{t}°C")
+            }
+        });
+        let temp_short = self.temp_c.map(|t| {
+            if self.overheat {
+                format!("{t}°!")
+            } else {
+                format!("{t}°")
+            }
+        });
+        let util = self.util_pct.map(|u| format!("{u}%"));
+
+        if self.state == GpuNodeState::Disabled {
+            let occ = self.occupant_label(max_w >= 46);
+            return format!("× {id} {mem} {occ}");
+        }
+        if !self.online && self.state == GpuNodeState::Attention {
+            let err = self
+                .probe_error
+                .as_deref()
+                .map(|e| format!(" ({})", truncate(e, 14)))
+                .unwrap_or_default();
+            if max_w >= 42 {
+                return format!("⚠ {id} 离线{err}");
+            }
+            return format!("⚠ {id} 离线");
+        }
+
+        if max_w >= 54 {
+            let mut parts = vec![format!("{} {:<14}", self.state.icon(), truncate(id, 14))];
+            parts.push(format!("{mem:<6}"));
+            if let Some(ref u) = util {
+                parts.push(format!("{u:>4}"));
+            }
+            if let Some(ref t) = temp_wide {
+                parts.push(format!("{t:>5}"));
+            }
+            parts.push(self.occupant_label(true));
+            return parts.join(" ");
+        }
+
+        if max_w >= 36 {
+            let mut parts = vec![format!("{} {}", self.state.icon(), truncate(id, 14))];
+            parts.push(mem);
+            if let Some(ref t) = temp_short {
+                parts.push(t.clone());
+            } else if let Some(ref u) = util {
+                parts.push(u.clone());
+            }
+            parts.push(self.occupant_label(max_w >= 44));
+            return parts.join(" ");
+        }
+
+        // Ultra-compact (< 36 cols, e.g. 120-col combined compute card left half ≈ 26 cols):
+        // Keep full node ID + VRAM + temp + concise status/occupant.
+        let mut parts = vec![truncate(id, 11)];
+        parts.push(mem);
+        if let Some(ref t) = temp_short {
+            parts.push(t.clone());
+        }
+        let tag = match self.state {
+            GpuNodeState::Ready => "空".to_string(),
+            GpuNodeState::External => "外".to_string(),
+            GpuNodeState::Draining => "排".to_string(),
+            GpuNodeState::Attention => "⚠".to_string(),
+            GpuNodeState::Disabled => "停".to_string(),
+            GpuNodeState::Active => self.occupant_label(false),
+        };
+        parts.push(tag);
+        parts.join(" ")
+    }
+
+    /// Compact legacy metrics string like `5090 · 42% · 12/32G · 180W`.
     pub fn summary_line(&self) -> String {
         let mut parts: Vec<String> = Vec::with_capacity(4);
         let model = if !self.short_name.trim().is_empty() {
@@ -61,35 +397,87 @@ impl GpuDevice {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GpuCounts {
+    pub total: usize,
+    pub enabled: usize,
+    pub ready: usize,
+    pub active: usize,
+    pub external: usize,
+    pub draining: usize,
+    pub attention: usize,
+    pub disabled: usize,
+    pub queued_runs: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct GpuState {
     pub devices: Vec<GpuDevice>,
     pub updated_at_epoch: Option<i64>,
     pub stale: bool,
     pub last_error: Option<String>,
+    pub status_file: Option<String>,
 }
 
 impl GpuState {
-    /// Primary GPU device for top-bar capsule (highest utilization, else first).
+    pub fn is_managed_table(&self) -> bool {
+        self.devices.iter().any(GpuDevice::is_managed)
+    }
+
+    pub fn counts(&self) -> GpuCounts {
+        let mut c = GpuCounts {
+            total: self.devices.len(),
+            ..GpuCounts::default()
+        };
+        for d in &self.devices {
+            c.queued_runs += d.queued_count;
+            match d.state {
+                GpuNodeState::Ready => c.ready += 1,
+                GpuNodeState::Active => c.active += 1,
+                GpuNodeState::External => c.external += 1,
+                GpuNodeState::Draining => c.draining += 1,
+                GpuNodeState::Attention => c.attention += 1,
+                GpuNodeState::Disabled => c.disabled += 1,
+            }
+        }
+        c.enabled = c.total.saturating_sub(c.disabled);
+        c
+    }
+
+    pub fn has_attention(&self) -> bool {
+        self.devices.iter().any(|d| d.state == GpuNodeState::Attention)
+    }
+
+    /// Primary GPU device for top-bar capsule (active/busy highest utilization, else first).
     pub fn primary_device(&self) -> Option<&GpuDevice> {
         self.devices
             .iter()
-            .max_by_key(|d| (d.util_pct.unwrap_or(0), d.mem_used_mib.unwrap_or(0)))
+            .filter(|d| d.state != GpuNodeState::Disabled)
+            .max_by_key(|d| {
+                let state_rank = match d.state {
+                    GpuNodeState::Active => 3u8,
+                    GpuNodeState::External => 2,
+                    GpuNodeState::Draining => 1,
+                    _ => 0,
+                };
+                (state_rank, d.util_pct.unwrap_or(0), d.mem_used_mib.unwrap_or(0))
+            })
+            .or_else(|| self.devices.first())
     }
 
-    /// True if any GPU reports active compute load (>= 15% utilization).
+    /// True if any GPU is actively running an rway task or reports >= 15% compute utilization.
     pub fn is_busy(&self) -> bool {
-        self.devices
-            .iter()
-            .any(|d| d.util_pct.is_some_and(|u| u >= 15))
+        self.devices.iter().any(|d| {
+            d.state == GpuNodeState::Active
+                || d.state == GpuNodeState::External
+                || d.active_count > 0
+                || d.util_pct.is_some_and(|u| u >= 15)
+        })
     }
 }
 
 pub enum GpuCmd {
-    Refresh {
-        manual: bool,
-        snapshot_hosts: Vec<String>,
-    },
+    Refresh { manual: bool, dedicated: bool },
     Shutdown,
 }
 
@@ -97,22 +485,115 @@ pub enum GpuEvent {
     Refreshed {
         state: Option<GpuState>,
         manual: bool,
+        dedicated: bool,
         error: Option<String>,
     },
+}
+
+/// Merge a background `rway gpu status --json` refresh into `current`.
+/// Preserves snapshot-loaded `current` (marked stale) when a probe fails before worker cache warms.
+/// Returns `(dirty, optional_toast)`.
+pub(crate) fn merge_gpu_refresh(
+    current: &mut Option<GpuState>,
+    state: Option<GpuState>,
+    error: Option<String>,
+    manual: bool,
+    dedicated: bool,
+    has_colab: bool,
+) -> (bool, Option<String>) {
+    let mut dirty = false;
+    if state.is_none() && error.is_some() {
+        if let Some(existing) = current.as_mut() {
+            if !existing.devices.is_empty() {
+                existing.stale = true;
+                existing.last_error = error.clone();
+                dirty = true;
+            }
+        }
+    } else if *current != state {
+        *current = state;
+        dirty = true;
+    } else if manual || dedicated {
+        dirty = true;
+    }
+    let toast = if dedicated || (manual && !has_colab) {
+        match (error, current.is_some()) {
+            (Some(err), true) => Some(format!("GPU 刷新失败（沿用缓存）：{err}")),
+            (None, true) => Some("GPU 状态已刷新".to_string()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    (dirty, toast)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GpuDetailKeyOutcome {
+    Close,
+    Redraw,
+    Refresh,
+    Copy(String),
+    Noop,
+}
+
+pub(crate) fn step_gpu_detail_key(
+    gpu: Option<&GpuState>,
+    selected: &mut usize,
+    scroll: &mut usize,
+    code: crossterm::event::KeyCode,
+) -> GpuDetailKeyOutcome {
+    use crossterm::event::KeyCode;
+    let count = gpu.map_or(0, |g| g.devices.len());
+    if count == 0 {
+        return GpuDetailKeyOutcome::Close;
+    }
+    if *selected >= count {
+        *selected = count - 1;
+        *scroll = 0;
+    }
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('g') => GpuDetailKeyOutcome::Close,
+        KeyCode::Down | KeyCode::Char('j') | KeyCode::Right | KeyCode::Char('l') => {
+            if count > 1 {
+                *selected = (*selected + 1) % count;
+                *scroll = 0;
+            } else {
+                *scroll = scroll.saturating_add(1);
+            }
+            GpuDetailKeyOutcome::Redraw
+        }
+        KeyCode::Up | KeyCode::Char('k') | KeyCode::Left | KeyCode::Char('h') => {
+            if count > 1 {
+                *selected = if *selected == 0 { count - 1 } else { *selected - 1 };
+                *scroll = 0;
+            } else {
+                *scroll = scroll.saturating_sub(1);
+            }
+            GpuDetailKeyOutcome::Redraw
+        }
+        KeyCode::PageDown | KeyCode::Char(' ') => {
+            *scroll = scroll.saturating_add(8);
+            GpuDetailKeyOutcome::Redraw
+        }
+        KeyCode::PageUp => {
+            *scroll = scroll.saturating_sub(8);
+            GpuDetailKeyOutcome::Redraw
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => GpuDetailKeyOutcome::Refresh,
+        KeyCode::Char('y') => gpu
+            .and_then(|g| g.devices.get(*selected))
+            .map(|d| GpuDetailKeyOutcome::Copy(d.default_inspect_cmd()))
+            .unwrap_or(GpuDetailKeyOutcome::Noop),
+        _ => GpuDetailKeyOutcome::Noop,
+    }
 }
 
 pub fn mib_to_gib_rounded(mib: u64) -> u64 {
     mib.saturating_add(512) / 1024
 }
 
-/// Condense verbose `nvidia-smi` product names into compact dashboard identifiers:
-/// - `NVIDIA GeForce RTX 5090` -> `5090`
-/// - `NVIDIA GeForce RTX 4090 D` -> `4090D`
-/// - `NVIDIA GeForce RTX 3090 Ti` -> `3090Ti`
-/// - `NVIDIA RTX A6000` -> `A6000`
-/// - `NVIDIA A100-SXM4-80GB` -> `A100`
-/// - `NVIDIA H100 80GB HBM3` -> `H100`
-/// - `Tesla T4` -> `T4`
+/// Condense verbose GPU product names into compact dashboard identifiers (fallback for v1 JSON).
 pub fn shorten_gpu_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -135,8 +616,7 @@ pub fn shorten_gpu_name(raw: &str) -> String {
     }
 
     let first_lower = rest[0].to_ascii_lowercase();
-    // Consumer / workstation RTX / GTX patterns: `RTX 5090`, `RTX 4090 Ti`, `RTX 5090 D`, `RTX A6000`
-    if matches!(first_lower.as_str(), "rtx" | "gtx") && rest.len() >= 2 {
+    if matches!(first_lower.as_str(), "rtx" | "gtx" | "cmp") && rest.len() >= 2 {
         let model = rest[1].split('-').next().unwrap_or(rest[1]);
         let starts_num_or_a_num = model.bytes().next().is_some_and(|b| b.is_ascii_digit())
             || (model.len() >= 2
@@ -159,7 +639,6 @@ pub fn shorten_gpu_name(raw: &str) -> String {
         }
     }
 
-    // Datacenter / accelerator tokens: `A100-SXM4-80GB` -> `A100`, `H100 80GB` -> `H100`, `L40S` -> `L40S`
     let head = rest[0].split('-').next().unwrap_or(rest[0]);
     let head_is_sku = head.len() <= 8
         && head.bytes().any(|b| b.is_ascii_digit())
@@ -176,11 +655,61 @@ pub fn shorten_gpu_name(raw: &str) -> String {
     }
 }
 
-/// Format ultra-compact top-bar GPU capsule (`GPU 5090 42%` or `GPU 5090 42% · 12/32G`).
+/// Format ultra-compact top-bar GPU capsule candidates from widest to narrowest.
 pub fn format_gpu_capsule_candidates(state: &GpuState) -> Vec<String> {
     let Some(dev) = state.primary_device() else {
         return Vec::new();
     };
+    let stale_suffix = if state.stale { "(旧)" } else { "" };
+
+    if state.is_managed_table() {
+        let c = state.counts();
+        let denom = c.enabled.max(c.total);
+        let mut out = Vec::new();
+        if c.attention > 0 {
+            let bad = state
+                .devices
+                .iter()
+                .find(|d| d.state == GpuNodeState::Attention)
+                .map(GpuDevice::display_id)
+                .unwrap_or("GPU");
+            out.push(format!("GPU ⚠ {bad} 异常{stale_suffix}"));
+            out.push(format!("GPU ⚠ 异常 {}/{denom}", c.attention));
+            out.push(format!("GPU ⚠ {}", c.attention));
+            return out;
+        }
+        let busy_n = c.active + c.external;
+        if busy_n > 0 {
+            let model = if !dev.short_name.trim().is_empty() {
+                dev.short_name.trim()
+            } else {
+                dev.display_id()
+            };
+            let mem_part = dev.mem_compact();
+            match (dev.util_pct, &mem_part) {
+                (Some(u), Some(mem)) => {
+                    out.push(format!(
+                        "GPU ⚡ {busy_n}/{denom} · {model} {u}% {mem}{stale_suffix}"
+                    ));
+                    out.push(format!("GPU ⚡ {busy_n}/{denom} · {model} {u}%{stale_suffix}"));
+                }
+                (Some(u), None) => {
+                    out.push(format!("GPU ⚡ {busy_n}/{denom} · {model} {u}%{stale_suffix}"));
+                }
+                (None, Some(mem)) => {
+                    out.push(format!("GPU ⚡ {busy_n}/{denom} · {model} {mem}{stale_suffix}"));
+                }
+                (None, None) => {}
+            }
+            out.push(format!("GPU ⚡ {busy_n}/{denom}{stale_suffix}"));
+            return out;
+        }
+        out.push(format!("GPU 0/{denom} 空闲{stale_suffix}"));
+        out.push(format!("GPU {}/{denom}", c.ready));
+        return out;
+    }
+
+    // Legacy v1 `gpu-status.json` format (without managed node `id`).
     let model = if !dev.short_name.trim().is_empty() {
         dev.short_name.trim()
     } else {
@@ -191,7 +720,6 @@ pub fn format_gpu_capsule_candidates(state: &GpuState) -> Vec<String> {
     } else {
         String::new()
     };
-    let stale_suffix = if state.stale { "(旧)" } else { "" };
 
     let mut out = Vec::new();
     let mem_part = match (dev.mem_used_mib, dev.mem_total_mib) {
@@ -214,6 +742,10 @@ pub fn format_gpu_capsule_candidates(state: &GpuState) -> Vec<String> {
     out
 }
 
+pub fn gpu_status_override_set() -> bool {
+    env::var_os("DELEGATE_GPU_STATUS_FILE").is_some_and(|v| !v.is_empty())
+}
+
 pub fn gpu_status_path(home: Option<&Path>) -> Option<PathBuf> {
     if let Some(raw) = env::var_os("DELEGATE_GPU_STATUS_FILE") {
         let p = PathBuf::from(raw);
@@ -221,15 +753,22 @@ pub fn gpu_status_path(home: Option<&Path>) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("delegate").join("gpu-status.json"));
+    }
     home.map(|h| h.join(".cache").join("delegate").join("gpu-status.json"))
 }
 
 /// Read-only load of `~/.cache/delegate/gpu-status.json` (or `DELEGATE_GPU_STATUS_FILE`)
-/// without spawning SSH. Used by non-interactive `--dump-html`.
+/// with zero subprocesses.
 pub fn load_gpu_state_from_file(home: Option<&Path>) -> Option<GpuState> {
     let path = gpu_status_path(home)?;
-    let raw = fs::read_to_string(path).ok()?;
-    parse_gpu_status_json(&raw)
+    let raw = fs::read_to_string(&path).ok()?;
+    let mut state = parse_gpu_status_json(&raw)?;
+    if state.status_file.is_none() {
+        state.status_file = Some(path.to_string_lossy().into_owned());
+    }
+    Some(state)
 }
 
 fn parse_optional_u32(field: &str) -> Option<u32> {
@@ -237,7 +776,7 @@ fn parse_optional_u32(field: &str) -> Option<u32> {
     if t.is_empty() || t.starts_with('[') || t.eq_ignore_ascii_case("n/a") {
         return None;
     }
-    let clean = t.trim_end_matches(['%', 'W', 'w']).trim();
+    let clean = t.trim_end_matches(['%', 'W', 'w', 'C', 'c']).trim();
     clean
         .parse::<f64>()
         .ok()
@@ -259,43 +798,6 @@ fn parse_optional_u64(field: &str) -> Option<u64> {
         .ok()
         .filter(|v| v.is_finite() && *v >= 0.0)
         .map(|v| v.round() as u64)
-}
-
-/// Parse `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,power.draw --format=csv,noheader,nounits`.
-pub fn parse_nvidia_smi_csv(host: &str, raw: &str) -> Vec<GpuDevice> {
-    let mut devices = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let cols: Vec<&str> = trimmed.split(',').map(str::trim).collect();
-        if cols.len() < 4 {
-            continue;
-        }
-        let name = cols[0];
-        if name.is_empty() || name.eq_ignore_ascii_case("name") {
-            continue;
-        }
-        let util_pct = parse_optional_u32(cols[1]);
-        let mem_used_mib = parse_optional_u64(cols[2]);
-        let mem_total_mib = parse_optional_u64(cols[3]);
-        let power_w = cols.get(4).and_then(|c| parse_optional_u32(c));
-        // Guard against stray error messages containing commas.
-        if util_pct.is_none() && mem_used_mib.is_none() && mem_total_mib.is_none() {
-            continue;
-        }
-        devices.push(GpuDevice {
-            host: host.trim().to_string(),
-            name: name.to_string(),
-            short_name: shorten_gpu_name(name),
-            util_pct,
-            mem_used_mib,
-            mem_total_mib,
-            power_w,
-        });
-    }
-    devices
 }
 
 fn json_u32(v: &Value, keys: &[&str]) -> Option<u32> {
@@ -336,9 +838,27 @@ fn json_u64(v: &Value, keys: &[&str]) -> Option<u64> {
     None
 }
 
-/// Parse `~/.cache/delegate/gpu-status.json`.
-pub fn parse_gpu_status_json(raw: &str) -> Option<GpuState> {
-    let root: Value = serde_json::from_str(raw).ok()?;
+fn json_opt_str(v: &Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = v.get(*k).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse a `Value` from `rway gpu status --json`, `rway snapshot --json` (`doc["gpus"]`),
+/// or `~/.cache/delegate/gpu-status.json` (schemaVersion 2 and legacy v1).
+pub fn parse_gpu_status_value(root: &Value) -> Option<GpuState> {
+    if !root.is_object() {
+        return None;
+    }
+    if root.get("configured").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
     let default_host = root
         .get("host")
         .and_then(Value::as_str)
@@ -353,13 +873,8 @@ pub fn parse_gpu_status_json(raw: &str) -> Option<GpuState> {
                 .or_else(|| v.as_str().and_then(parse_iso_utc_epoch))
         });
     let stale = root.get("stale").and_then(Value::as_bool).unwrap_or(false);
-    let last_error = root
-        .get("lastError")
-        .or_else(|| root.get("last_error"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let last_error = json_opt_str(root, &["lastError", "last_error"]);
+    let status_file = json_opt_str(root, &["statusFile", "status_file"]);
 
     let arr = root
         .get("gpus")
@@ -368,54 +883,207 @@ pub fn parse_gpu_status_json(raw: &str) -> Option<GpuState> {
 
     let mut devices = Vec::new();
     for item in arr {
-        let name = item
-            .get("name")
-            .or_else(|| item.get("model"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let short_override = item
-            .get("shortName")
-            .or_else(|| item.get("short_name"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if name.is_empty() && short_override.is_none() {
+        let id = json_opt_str(item, &["id"]).unwrap_or_default();
+        let name = json_opt_str(item, &["name", "model"]).unwrap_or_default();
+        let short_override = json_opt_str(item, &["shortName", "short_name"]);
+        if id.is_empty() && name.is_empty() && short_override.is_none() {
             continue;
         }
-        let host = item
-            .get("host")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| default_host.clone());
-        let short_name = short_override
-            .map(ToString::to_string)
-            .unwrap_or_else(|| shorten_gpu_name(name));
+        let host = json_opt_str(item, &["host"]).unwrap_or_else(|| default_host.clone());
+        let local = item
+            .get("local")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| host == "localhost");
+        let gpu_index = json_u32(item, &["gpuIndex", "gpu_index", "index"]);
+        let pci_bus_id = json_opt_str(item, &["pciBusId", "pci_bus_id"]);
+        let actual_pci_bus_id = json_opt_str(item, &["actualPciBusId", "actual_pci_bus_id"]);
+        let pci_mismatch = item
+            .get("pciMismatch")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let uuid = json_opt_str(item, &["uuid"]);
+        let short_name = short_override.unwrap_or_else(|| {
+            if !name.is_empty() {
+                shorten_gpu_name(&name)
+            } else {
+                id.clone()
+            }
+        });
+        let vram_gb = json_u64(item, &["vramGb", "vram_gb"]);
+        let tags: Vec<String> = item
+            .get("tags")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let max_concurrent = item
+            .get("maxConcurrent")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(1);
+        let temp_warn_c = json_u32(item, &["tempWarnC", "temp_warn_c"]);
+        let slice = json_opt_str(item, &["slice"]);
+        let memory_max = json_opt_str(item, &["memoryMax", "memory_max"]);
+        let cpu_quota = json_opt_str(item, &["cpuQuota", "cpu_quota"]);
+        let online = item.get("online").and_then(Value::as_bool).unwrap_or(true);
+        let item_stale = item.get("stale").and_then(Value::as_bool).unwrap_or(stale);
+        let overheat = item
+            .get("overheat")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let probe_error = json_opt_str(item, &["probeError", "probe_error"]);
+        let probed_at = json_opt_str(item, &["probedAt", "probed_at"]);
+        let admin_mode = json_opt_str(item, &["adminMode", "admin_mode"])
+            .unwrap_or_else(|| "enabled".to_string());
+        let admin_reason = json_opt_str(item, &["adminReason", "admin_reason"]);
+        let admin_until = json_opt_str(item, &["adminUntil", "admin_until"]);
+
         let util_pct = json_u32(item, &["utilPct", "util_pct", "utilization", "util"]);
         let mem_used_mib = json_u64(
             item,
-            &["memUsedMiB", "mem_used_mib", "memoryUsedMiB", "memUsedMb", "memory_used"],
+            &[
+                "memUsedMiB",
+                "mem_used_mib",
+                "memoryUsedMiB",
+                "memUsedMb",
+                "memory_used",
+            ],
         );
         let mem_total_mib = json_u64(
             item,
-            &["memTotalMiB", "mem_total_mib", "memoryTotalMiB", "memTotalMb", "memory_total"],
+            &[
+                "memTotalMiB",
+                "mem_total_mib",
+                "memoryTotalMiB",
+                "memTotalMb",
+                "memory_total",
+            ],
         );
+        let mem_free_mib = json_u64(item, &["memFreeMiB", "mem_free_mib"]).or_else(|| {
+            match (mem_total_mib, mem_used_mib) {
+                (Some(t), Some(u)) => Some(t.saturating_sub(u)),
+                _ => None,
+            }
+        });
+        let temp_c = json_u32(item, &["tempC", "temp_c", "temperature"]);
         let power_w = json_u32(item, &["powerW", "power_w", "powerDraw", "power_draw"]);
+        let power_limit_w = json_u32(item, &["powerLimitW", "power_limit_w"]);
+        let active_count = item
+            .get("activeCount")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
+        let queued_count = item
+            .get("queuedCount")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
+        let external_used_mib = json_u64(item, &["externalUsedMiB", "external_used_mib"]).unwrap_or(0);
+        let external_heavy = item
+            .get("externalHeavy")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut processes = Vec::new();
+        if let Some(procs) = item.get("processes").and_then(Value::as_array) {
+            for p in procs {
+                if let Some(pid) = json_u32(p, &["pid"]) {
+                    let pname = json_opt_str(p, &["name", "processName"]).unwrap_or_default();
+                    let used_mib = json_u64(p, &["usedMiB", "used_mib"]).unwrap_or(0);
+                    processes.push(GpuProcess {
+                        pid,
+                        name: pname,
+                        used_mib,
+                    });
+                }
+            }
+        }
+
+        let mut tickets = Vec::new();
+        if let Some(tks) = item.get("tickets").and_then(Value::as_array) {
+            for t in tks {
+                tickets.push(GpuTicket {
+                    pid: json_u32(t, &["pid"]),
+                    run: json_opt_str(t, &["run"]).unwrap_or_default(),
+                    work_id: json_opt_str(t, &["workId", "work_id"]).unwrap_or_default(),
+                    label: json_opt_str(t, &["label"]).unwrap_or_default(),
+                    since: json_opt_str(t, &["since"]).unwrap_or_default(),
+                    running: t.get("running").and_then(Value::as_bool).unwrap_or(false),
+                });
+            }
+        }
+
+        let state = match item.get("state").and_then(Value::as_str) {
+            Some(st) if !st.trim().is_empty() => GpuNodeState::parse(st),
+            _ => {
+                if admin_mode == "disabled" {
+                    GpuNodeState::Disabled
+                } else if !online || pci_mismatch || overheat {
+                    GpuNodeState::Attention
+                } else if admin_mode == "draining" {
+                    GpuNodeState::Draining
+                } else if active_count > 0 {
+                    GpuNodeState::Active
+                } else if external_heavy {
+                    GpuNodeState::External
+                } else {
+                    GpuNodeState::Ready
+                }
+            }
+        };
+        let state_label = json_opt_str(item, &["stateLabel", "state_label"])
+            .unwrap_or_else(|| state.label_zh().to_string());
+        let note = json_opt_str(item, &["note"]);
 
         devices.push(GpuDevice {
+            id,
             host,
+            local,
+            gpu_index,
+            pci_bus_id,
+            actual_pci_bus_id,
+            pci_mismatch,
+            uuid,
             name: if name.is_empty() {
                 short_name.clone()
             } else {
-                name.to_string()
+                name
             },
             short_name,
+            vram_gb,
+            tags,
+            max_concurrent,
+            temp_warn_c,
+            slice,
+            memory_max,
+            cpu_quota,
+            state,
+            state_label,
+            admin_mode,
+            admin_reason,
+            admin_until,
+            online,
+            stale: item_stale,
+            overheat,
+            probe_error,
+            probed_at,
             util_pct,
             mem_used_mib,
             mem_total_mib,
+            mem_free_mib,
+            temp_c,
             power_w,
+            power_limit_w,
+            active_count,
+            queued_count,
+            external_used_mib,
+            external_heavy,
+            processes,
+            tickets,
+            note,
         });
     }
 
@@ -423,88 +1091,29 @@ pub fn parse_gpu_status_json(raw: &str) -> Option<GpuState> {
         return None;
     }
 
+    let eff_updated = updated_at_epoch.or_else(|| {
+        devices
+            .iter()
+            .filter_map(|d| d.probed_at.as_deref().and_then(parse_iso_utc_epoch))
+            .max()
+    });
+
     Some(GpuState {
         devices,
-        updated_at_epoch,
+        updated_at_epoch: eff_updated,
         stale,
         last_error,
+        status_file,
     })
 }
 
-/// Parse configured remote hosts from `~/.config/delegate/config.json`.
-pub fn parse_config_remote_hosts(raw: &str) -> Vec<String> {
-    let Ok(root) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut push_unique = |s: &str| {
-        let t = s.trim();
-        if !t.is_empty() && !out.iter().any(|x| x == t) {
-            out.push(t.to_string());
-        }
-    };
-    for section_key in ["remote", "remoteExec", "remote_exec"] {
-        if let Some(sec) = root.get(section_key).and_then(Value::as_object) {
-            if let Some(h) = sec.get("host").and_then(Value::as_str) {
-                push_unique(h);
-            }
-            if let Some(arr) = sec.get("hosts").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(h) = item.as_str() {
-                        push_unique(h);
-                    }
-                }
-            }
-        }
-    }
-    out
+/// Parse JSON text from `rway gpu status --json` or `~/.cache/delegate/gpu-status.json`.
+pub fn parse_gpu_status_json(raw: &str) -> Option<GpuState> {
+    let root: Value = serde_json::from_str(raw).ok()?;
+    parse_gpu_status_value(&root)
 }
 
-/// Resolve SSH hosts to probe.
-///
-/// Precedence:
-/// 1. `DELEGATE_GPU_HOSTS` env var (empty string explicitly disables SSH probing).
-/// 2. `~/.config/delegate/config.json` (`remote.host` / `remoteExec.host`) merged with
-///    `snapshot_hosts` (`run.remote_exec.host`).
-pub fn resolve_gpu_hosts(home: Option<&Path>, snapshot_hosts: &[String]) -> Vec<String> {
-    if let Ok(raw) = env::var("DELEGATE_GPU_HOSTS") {
-        let mut out = Vec::new();
-        for tok in raw.split([',', ';', ' ', '\t', '\n']) {
-            let t = tok.trim();
-            if !t.is_empty() && !out.iter().any(|x| x == t) {
-                out.push(t.to_string());
-            }
-        }
-        return out;
-    }
-
-    let mut hosts = Vec::new();
-    if let Some(h) = home {
-        let cfg_path = h.join(".config").join("delegate").join("config.json");
-        if let Ok(raw) = fs::read_to_string(cfg_path) {
-            hosts.extend(parse_config_remote_hosts(&raw));
-        }
-    }
-    for sh in snapshot_hosts {
-        let t = sh.trim();
-        if !t.is_empty() && !hosts.iter().any(|x| x == t) {
-            hosts.push(t.to_string());
-        }
-    }
-    hosts
-}
-
-fn resolve_ssh_bin() -> Option<PathBuf> {
-    if let Some(raw) = env::var_os("DELEGATE_GPU_SSH_BIN") {
-        if raw.is_empty() {
-            return None;
-        }
-        return Some(PathBuf::from(raw));
-    }
-    Some(PathBuf::from("ssh"))
-}
-
-/// Execute a command with stdin disconnected (`/dev/null`) and a hard timeout (process-group kill).
+/// Execute `<rway> gpu status --json` with stdin disconnected (`/dev/null`) and a hard timeout.
 fn run_command_with_timeout(
     bin: &Path,
     args: &[&str],
@@ -520,7 +1129,7 @@ fn run_command_with_timeout(
     {
         use std::os::unix::process::CommandExt;
         // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the child into its own
-        // process group so timeouts can kill both ssh and any spawned descendants cleanly.
+        // process group so timeouts kill `rway gpu status` and any child probes cleanly.
         unsafe {
             cmd.pre_exec(|| {
                 libc::setpgid(0, 0);
@@ -597,137 +1206,71 @@ fn run_command_with_timeout(
     Err(msg)
 }
 
-/// Validate an SSH destination host string before passing it to `ssh`.
-/// Rejects empty strings, leading `-` (option injection), and any whitespace or control chars.
-pub fn is_valid_ssh_host(host: &str) -> bool {
-    !host.is_empty()
-        && !host.starts_with('-')
-        && !host.chars().any(|c| c.is_whitespace() || c.is_control())
-}
-
-/// Probe a single host via SSH + `nvidia-smi` with short ConnectTimeout and hard 5s timeout.
-pub fn probe_host_nvidia_smi(host: &str, timeout: Duration) -> Result<Vec<GpuDevice>, String> {
-    if !is_valid_ssh_host(host) {
-        return Err("无效 SSH 主机名".to_string());
-    }
-    let Some(ssh_bin) = resolve_ssh_bin() else {
-        return Err("ssh disabled".to_string());
-    };
-    let args = [
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=3",
-        "--",
-        host,
-        "nvidia-smi",
-        "--query-gpu=name,utilization.gpu,memory.used,memory.total,power.draw",
-        "--format=csv,noheader,nounits",
-    ];
-    let stdout = run_command_with_timeout(&ssh_bin, &args, timeout)?;
-    let devs = parse_nvidia_smi_csv(host, &stdout);
-    if devs.is_empty() {
-        Err("无可用 GPU 输出".to_string())
-    } else {
-        Ok(devs)
-    }
-}
-
-/// Merge local `gpu-status.json` devices, live SSH-probed devices, and previous cached state.
-pub fn merge_gpu_state(
-    file_state: Option<GpuState>,
-    ssh_devices: Vec<GpuDevice>,
-    ssh_error: Option<String>,
+/// Poll GPU state exclusively through `<rway> gpu status --json` (single source of truth),
+/// degrading gracefully to `~/.cache/delegate/gpu-status.json` or previous cached state on error.
+pub fn poll_gpu_via_cli(
+    rway_bin: &Path,
+    status_path: Option<&Path>,
     prev: Option<&GpuState>,
-    now_epoch: i64,
-) -> Option<GpuState> {
-    let mut merged_devices: Vec<GpuDevice> = Vec::new();
-    let mut covered_hosts: HashSet<String> = HashSet::new();
-
-    for d in ssh_devices {
-        if !d.host.is_empty() {
-            covered_hosts.insert(d.host.clone());
-        }
-        merged_devices.push(d);
-    }
-
-    if let Some(ref fs) = file_state {
-        for d in &fs.devices {
-            if !d.host.is_empty() && covered_hosts.contains(&d.host) {
-                continue;
+    timeout: Duration,
+) -> (Option<GpuState>, Option<String>) {
+    match run_command_with_timeout(rway_bin, &["gpu", "status", "--json"], timeout) {
+        Ok(stdout) => {
+            if let Ok(root) = serde_json::from_str::<Value>(&stdout) {
+                if root.get("configured").and_then(Value::as_bool) == Some(false) {
+                    if gpu_status_override_set() {
+                        let fallback = status_path
+                            .and_then(|p| fs::read_to_string(p).ok())
+                            .and_then(|raw| parse_gpu_status_json(&raw));
+                        return (fallback, None);
+                    }
+                    return (None, None);
+                }
+                if let Some(mut state) = parse_gpu_status_value(&root) {
+                    if state.status_file.is_none() {
+                        state.status_file =
+                            status_path.map(|p| p.to_string_lossy().into_owned());
+                    }
+                    let err = state.last_error.clone();
+                    return (Some(state), err);
+                }
             }
-            merged_devices.push(d.clone());
+            let err = "rway gpu status --json 返回格式无效".to_string();
+            degrade_to_cache(status_path, prev, err)
         }
+        Err(err) => degrade_to_cache(status_path, prev, err),
     }
+}
 
-    if !merged_devices.is_empty() {
-        let all_from_file = covered_hosts.is_empty() && file_state.is_some();
-        let updated_at_epoch = if all_from_file {
-            file_state
-                .as_ref()
-                .and_then(|f| f.updated_at_epoch)
-                .or(Some(now_epoch))
-        } else {
-            Some(now_epoch)
-        };
-        let stale = if all_from_file {
-            file_state.as_ref().is_some_and(|f| f.stale)
-        } else {
-            false
-        };
-        return Some(GpuState {
-            devices: merged_devices,
-            updated_at_epoch,
-            stale,
-            last_error: ssh_error,
-        });
-    }
-
-    // Silent graceful degradation: retain previous cache marked stale when probing transiently fails.
+fn degrade_to_cache(
+    status_path: Option<&Path>,
+    prev: Option<&GpuState>,
+    err: String,
+) -> (Option<GpuState>, Option<String>) {
     if let Some(p) = prev {
         if !p.devices.is_empty() {
             let mut next = p.clone();
             next.stale = true;
-            next.last_error = ssh_error;
-            return Some(next);
+            next.last_error = Some(err.clone());
+            return (Some(next), Some(err));
         }
     }
-
-    None
-}
-
-fn poll_gpu_once(
-    home: Option<&Path>,
-    status_path: Option<&Path>,
-    snapshot_hosts: &[String],
-    prev: Option<&GpuState>,
-) -> (Option<GpuState>, Option<String>) {
-    let file_state = status_path
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|raw| parse_gpu_status_json(&raw));
-
-    let hosts = resolve_gpu_hosts(home, snapshot_hosts);
-    let mut ssh_devices = Vec::new();
-    let mut last_err: Option<String> = None;
-
-    for host in &hosts {
-        match probe_host_nvidia_smi(host, GPU_CMD_TIMEOUT) {
-            Ok(devs) => ssh_devices.extend(devs),
-            Err(e) => {
-                if last_err.is_none() {
-                    last_err = Some(format!("{host}: {e}"));
-                }
-            }
+    if gpu_status_override_set() {
+        if let Some(mut fs_state) = status_path
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| parse_gpu_status_json(&raw))
+        {
+            fs_state.stale = true;
+            fs_state.last_error = Some(err.clone());
+            return (Some(fs_state), Some(err));
         }
     }
-
-    let now_epoch = current_utc_epoch();
-    let merged = merge_gpu_state(file_state, ssh_devices, last_err.clone(), prev, now_epoch);
-    (merged, last_err)
+    (None, Some(err))
 }
 
-/// Spawn background worker thread for sparse GPU sampling (never blocks UI render thread).
+/// Spawn background worker thread that refreshes GPU state solely by calling `<rway> gpu status --json`.
 pub fn spawn_gpu_worker(
+    rway_bin: PathBuf,
     home: Option<PathBuf>,
 ) -> (
     mpsc::Sender<GpuCmd>,
@@ -742,21 +1285,21 @@ pub fn spawn_gpu_worker(
 
         while let Ok(cmd) = rx_cmd.recv() {
             match cmd {
-                GpuCmd::Refresh {
-                    manual,
-                    snapshot_hosts,
-                } => {
-                    let (state, error) = poll_gpu_once(
-                        home.as_deref(),
+                GpuCmd::Refresh { manual, dedicated } => {
+                    let (state, error) = poll_gpu_via_cli(
+                        &rway_bin,
                         status_path.as_deref(),
-                        &snapshot_hosts,
                         cached.as_ref(),
+                        GPU_CMD_TIMEOUT,
                     );
-                    cached = state.clone();
+                    if state.is_some() || error.is_none() {
+                        cached = state.clone();
+                    }
                     if tx_ev
                         .send(GpuEvent::Refreshed {
                             state,
                             manual,
+                            dedicated,
                             error,
                         })
                         .is_err()
@@ -781,175 +1324,164 @@ mod tests {
         assert_eq!(shorten_gpu_name("NVIDIA GeForce RTX 5090 D"), "5090D");
         assert_eq!(shorten_gpu_name("NVIDIA GeForce RTX 4090"), "4090");
         assert_eq!(shorten_gpu_name("NVIDIA GeForce RTX 3090 Ti"), "3090Ti");
+        assert_eq!(shorten_gpu_name("NVIDIA CMP 170HX"), "170HX");
         assert_eq!(shorten_gpu_name("NVIDIA RTX A6000"), "A6000");
         assert_eq!(shorten_gpu_name("NVIDIA A100-SXM4-80GB"), "A100");
         assert_eq!(shorten_gpu_name("NVIDIA H100 80GB HBM3"), "H100");
-        assert_eq!(shorten_gpu_name("NVIDIA L40S"), "L40S");
         assert_eq!(shorten_gpu_name("Tesla T4"), "T4");
         assert_eq!(shorten_gpu_name(""), "GPU");
     }
 
     #[test]
-    fn parses_real_nvidia_smi_csv_and_formats_summary() {
-        let sample = "\
-NVIDIA GeForce RTX 5090, 42, 12288, 32607, 180.45\n\
-NVIDIA A100-SXM4-80GB, [N/A], 1024, 81920, [Not Supported]\n";
-        let devs = parse_nvidia_smi_csv("gpu-1", sample);
-        assert_eq!(devs.len(), 2);
-        assert_eq!(devs[0].host, "gpu-1");
-        assert_eq!(devs[0].short_name, "5090");
-        assert_eq!(devs[0].util_pct, Some(42));
-        assert_eq!(devs[0].mem_used_mib, Some(12288));
-        assert_eq!(devs[0].mem_total_mib, Some(32607));
-        assert_eq!(devs[0].power_w, Some(180));
-        assert_eq!(devs[0].summary_line(), "5090 · 42% · 12/32G · 180W");
-
-        assert_eq!(devs[1].short_name, "A100");
-        assert_eq!(devs[1].util_pct, None);
-        assert_eq!(devs[1].power_w, None);
-        assert_eq!(devs[1].summary_line(), "A100 · 1/80G");
-    }
-
-    #[test]
-    fn parses_gpu_status_json_and_returns_none_when_empty() {
-        let json = r#"{
-            "updatedAt": "2026-11-30T09:00:00Z",
-            "host": "gpu-1",
+    fn parses_v2_gpu_status_json_with_tickets_processes_and_admin_state() {
+        let raw = r#"{
+            "schemaVersion": 2,
+            "configured": true,
+            "updatedAt": "2026-12-04T01:00:00Z",
+            "stale": false,
             "gpus": [
                 {
-                    "name": "NVIDIA GeForce RTX 5090",
-                    "utilPct": 42,
-                    "memUsedMiB": 12288,
-                    "memTotalMiB": 32607,
-                    "powerW": 180.2
+                    "id": "gpu-box-3080-0",
+                    "host": "gpu-box",
+                    "local": false,
+                    "gpuIndex": 0,
+                    "pciBusId": "0000:01:00.0",
+                    "actualPciBusId": "0000:01:00.0",
+                    "pciMismatch": false,
+                    "name": "RTX 3080 20GB",
+                    "shortName": "3080",
+                    "vramGb": 20,
+                    "tags": ["bf16", "20gb", "remote"],
+                    "slice": "delegate-gpu.slice",
+                    "memoryMax": "48G",
+                    "cpuQuota": "1600%",
+                    "state": "active",
+                    "stateLabel": "使用中",
+                    "adminMode": "enabled",
+                    "online": true,
+                    "utilPct": 82,
+                    "memUsedMiB": 14336,
+                    "memTotalMiB": 20480,
+                    "tempC": 68,
+                    "powerW": 240,
+                    "activeCount": 1,
+                    "queuedCount": 1,
+                    "tickets": [
+                        {"pid": 1234, "run": "20261204-010000-train-rl", "workId": "W536", "label": "uv run train.py", "since": "01:00:00", "running": true}
+                    ]
+                },
+                {
+                    "id": "local-170hx",
+                    "host": "localhost",
+                    "local": true,
+                    "gpuIndex": 1,
+                    "pciBusId": "0000:c4:00.0",
+                    "actualPciBusId": "0000:c4:00.0",
+                    "name": "NVIDIA CMP 170HX",
+                    "shortName": "170HX",
+                    "vramGb": 40,
+                    "state": "external",
+                    "adminMode": "enabled",
+                    "online": true,
+                    "utilPct": 99,
+                    "memUsedMiB": 24576,
+                    "memTotalMiB": 40960,
+                    "tempC": 70,
+                    "powerW": 206,
+                    "externalUsedMiB": 24576,
+                    "externalHeavy": true,
+                    "processes": [
+                        {"pid": 9001, "name": "/usr/bin/python3", "usedMiB": 24500}
+                    ]
+                },
+                {
+                    "id": "gpu-box-3080-1",
+                    "host": "gpu-box",
+                    "local": false,
+                    "gpuIndex": 1,
+                    "name": "RTX 3080 20GB",
+                    "shortName": "3080",
+                    "vramGb": 20,
+                    "state": "draining",
+                    "adminMode": "draining",
+                    "adminReason": "维护",
+                    "online": true,
+                    "utilPct": 0,
+                    "memUsedMiB": 512,
+                    "memTotalMiB": 20480,
+                    "tempC": 34
                 }
             ]
         }"#;
-        let st = parse_gpu_status_json(json).expect("valid gpu-status.json");
-        assert_eq!(st.devices.len(), 1);
-        assert_eq!(st.devices[0].host, "gpu-1");
-        assert_eq!(st.devices[0].summary_line(), "5090 · 42% · 12/32G · 180W");
-        assert!(st.updated_at_epoch.is_some());
-        assert!(!st.stale);
 
-        // Empty devices array -> None (P7 silent hide)
-        assert!(parse_gpu_status_json(r#"{"gpus":[]}"#).is_none());
-        assert!(parse_gpu_status_json("not json").is_none());
+        let st = parse_gpu_status_json(raw).expect("parse v2 gpu status");
+        assert!(st.is_managed_table());
+        assert_eq!(st.devices.len(), 3);
+        let c = st.counts();
+        assert_eq!(c.active, 1);
+        assert_eq!(c.external, 1);
+        assert_eq!(c.draining, 1);
+        assert_eq!(c.queued_runs, 1);
+        assert!(st.is_busy());
+
+        let row0_wide = st.devices[0].format_node_row(60);
+        assert!(row0_wide.contains("gpu-box-3080-0") && row0_wide.contains("14/20G") && row0_wide.contains("68°C") && row0_wide.contains("W536/train-rl+1"), "{row0_wide}");
+
+        let row1_med = st.devices[1].format_node_row(40);
+        assert!(row1_med.contains("local-170hx") && row1_med.contains("24/40G") && row1_med.contains("70°") && row1_med.contains("外:python3"), "{row1_med}");
+
+        let row2_compact = st.devices[2].format_node_row(26);
+        assert!(row2_compact.contains("gpu-box-30") && row2_compact.contains("34°") && row2_compact.contains("排"), "{row2_compact}");
+
+        let caps = format_gpu_capsule_candidates(&st);
+        assert!(caps[0].contains("GPU ⚡ 2/3"), "{caps:?}");
     }
 
     #[test]
-    fn parses_config_remote_and_remote_exec_hosts() {
-        let cfg = r#"{
-            "remote": { "host": "gpu-1", "root": "demo-rl/delegate" },
-            "remoteExec": { "hosts": ["gpu-1", "gpu-box-2"] }
-        }"#;
-        assert_eq!(
-            parse_config_remote_hosts(cfg),
-            vec!["gpu-1".to_string(), "gpu-box-2".to_string()]
-        );
+    fn unconfigured_json_returns_none_for_p7_zero_placeholder() {
+        let raw = r#"{"configured": false, "message": "未配置 GPU 节点", "gpus": []}"#;
+        assert!(parse_gpu_status_json(raw).is_none());
     }
 
     #[test]
-    fn ssh_host_validation_rejects_option_injection_and_whitespace() {
-        assert!(is_valid_ssh_host("gpu-1"));
-        assert!(is_valid_ssh_host("dev@gpu-box-1.internal"));
-        assert!(!is_valid_ssh_host(""));
-        assert!(!is_valid_ssh_host("-oProxyCommand=id"));
-        assert!(!is_valid_ssh_host("-Jjump"));
-        assert!(!is_valid_ssh_host("gpu-1 -v"));
-        assert!(!is_valid_ssh_host("gpu-1\nid"));
-        assert!(!is_valid_ssh_host("gpu-1\0"));
-
-        let err = probe_host_nvidia_smi("-oProxyCommand=id", Duration::from_secs(1))
-            .expect_err("leading dash host must be rejected before spawning ssh");
-        assert!(err.contains("无效"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn merge_gpu_state_prefers_live_ssh_and_degrades_gracefully_to_stale_cache() {
-        let cached = GpuState {
-            devices: vec![GpuDevice {
-                host: "gpu-1".into(),
-                name: "NVIDIA GeForce RTX 5090".into(),
-                short_name: "5090".into(),
-                util_pct: Some(42),
-                mem_used_mib: Some(12288),
-                mem_total_mib: Some(32607),
-                power_w: Some(180),
-            }],
-            updated_at_epoch: Some(1_700_000_000),
-            stale: false,
-            last_error: None,
-        };
-        // Transient SSH failure retains previous cache marked stale
-        let degraded = merge_gpu_state(
-            None,
-            Vec::new(),
-            Some("gpu-1: 超时 (>5s)".into()),
-            Some(&cached),
-            1_700_000_060,
-        )
-        .expect("stale cache preserved");
-        assert!(degraded.stale);
-        assert_eq!(degraded.devices.len(), 1);
-        assert_eq!(degraded.last_error.as_deref(), Some("gpu-1: 超时 (>5s)"));
-
-        // No cache + no file + SSH failure => None (P7 silent hidden)
-        assert!(merge_gpu_state(None, Vec::new(), Some("unreachable".into()), None, 100).is_none());
-    }
-
-    #[test]
-    fn format_gpu_capsule_candidates_orders_detailed_then_compact() {
-        let st = GpuState {
-            devices: vec![GpuDevice {
-                host: "gpu-1".into(),
-                name: "NVIDIA GeForce RTX 5090".into(),
-                short_name: "5090".into(),
-                util_pct: Some(42),
-                mem_used_mib: Some(12288),
-                mem_total_mib: Some(32607),
-                power_w: Some(180),
-            }],
-            updated_at_epoch: Some(1_700_000_000),
-            stale: false,
-            last_error: None,
-        };
-        assert_eq!(
-            format_gpu_capsule_candidates(&st),
-            vec!["GPU 5090 42% · 12/32G".to_string(), "GPU 5090 42%".to_string()]
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn run_command_with_timeout_handles_success_and_hard_timeout() {
+    fn poll_gpu_via_cli_parses_rway_json_and_degrades_on_timeout() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
-            "delegate-tui-gpu-cmd-test-{}",
+            "rway-tui-gpu-cli-test-{}",
             std::process::id()
         ));
         let _ = fs::create_dir_all(&dir);
-        let ok_script = dir.join("fake-ssh-ok.sh");
+        let ok_bin = dir.join("fake-rway-ok");
         fs::write(
-            &ok_script,
-            "#!/bin/sh\necho 'NVIDIA GeForce RTX 5090, 42, 12288, 32607, 180.4'\n",
+            &ok_bin,
+            "#!/bin/sh\necho '{\"configured\":true,\"updatedAt\":\"2026-12-04T01:00:00Z\",\"gpus\":[{\"id\":\"local-170hx\",\"host\":\"localhost\",\"local\":true,\"gpuIndex\":1,\"name\":\"NVIDIA CMP 170HX\",\"shortName\":\"170HX\",\"state\":\"ready\",\"online\":true,\"utilPct\":0,\"memUsedMiB\":512,\"memTotalMiB\":40960,\"tempC\":35}]}'\n",
         )
         .unwrap();
-        fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let out = run_command_with_timeout(&ok_script, &["--", "gpu-1"], Duration::from_secs(2))
-            .expect("fake ssh should succeed");
-        let devs = parse_nvidia_smi_csv("gpu-1", &out);
-        assert_eq!(devs.len(), 1);
-        assert_eq!(devs[0].summary_line(), "5090 · 42% · 12/32G · 180W");
+        let (st, err) = poll_gpu_via_cli(&ok_bin, None, None, Duration::from_secs(2));
+        assert!(err.is_none());
+        let st = st.expect("should parse state");
+        assert_eq!(st.devices.len(), 1);
+        assert_eq!(st.devices[0].id, "local-170hx");
 
-        let slow_script = dir.join("fake-ssh-slow.sh");
-        fs::write(&slow_script, "#!/bin/sh\nsleep 10\n").unwrap();
-        fs::set_permissions(&slow_script, fs::Permissions::from_mode(0o755)).unwrap();
+        // Timeout degrades gracefully to previous state marked stale.
+        let slow_bin = dir.join("fake-rway-slow");
+        fs::write(&slow_bin, "#!/bin/sh\nsleep 5\n").unwrap();
+        fs::set_permissions(&slow_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let (degraded, derr) =
+            poll_gpu_via_cli(&slow_bin, None, Some(&st), Duration::from_millis(120));
+        assert!(derr.as_deref().is_some_and(|e| e.contains("超时")));
+        let degraded = degraded.expect("should keep stale previous state");
+        assert!(degraded.stale);
+        assert_eq!(degraded.devices[0].id, "local-170hx");
 
-        let err = run_command_with_timeout(&slow_script, &[], Duration::from_millis(120))
-            .expect_err("slow ssh should time out quickly");
-        assert!(err.contains("超时"), "unexpected error: {err}");
+        // Unconfigured returns None cleanly.
+        let empty_bin = dir.join("fake-rway-empty");
+        fs::write(&empty_bin, "#!/bin/sh\necho '{\"configured\":false,\"gpus\":[]}'\n").unwrap();
+        fs::set_permissions(&empty_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let (none_st, none_err) = poll_gpu_via_cli(&empty_bin, None, Some(&st), Duration::from_secs(2));
+        assert!(none_st.is_none() && none_err.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

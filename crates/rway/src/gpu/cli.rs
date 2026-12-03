@@ -30,6 +30,7 @@ pub fn command(args: &[String]) -> Res<i32> {
         "status" | "list" | "ls" => list_cmd(rest),
         "show" => show_cmd(rest),
         "pick" => pick_cmd(rest),
+        "exec" => crate::gpu::exec::exec_cmd(rest),
         "drain" => admin_set_cmd(rest, AdminMode::Draining, "drain"),
         "disable" => admin_set_cmd(rest, AdminMode::Disabled, "disable"),
         "enable" | "undrain" => enable_cmd(rest),

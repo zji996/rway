@@ -3,6 +3,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod exec;
 pub mod probe;
 pub mod router;
 
@@ -19,7 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const GPU_SUBCOMMANDS: &[&str] = &[
-    "status", "list", "show", "pick", "drain", "disable", "enable", "undrain", "check",
+    "status", "list", "show", "pick", "exec", "drain", "disable", "enable", "undrain", "check",
 ];
 
 pub const STATUS_FILE_NAME: &str = "gpu-status.json";
@@ -281,14 +282,22 @@ pub fn gpu_light_lane_dir(host: &str) -> PathBuf {
 }
 
 pub fn status_cache_path() -> PathBuf {
+    status_cache_path_in(&cache_dir())
+}
+
+pub fn status_cache_path_in(cache: &Path) -> PathBuf {
     if let Some(raw) = env::var_os("DELEGATE_GPU_STATUS_FILE").filter(|v| !v.is_empty()) {
         return PathBuf::from(raw);
     }
-    cache_dir().join(STATUS_FILE_NAME)
+    cache.join(STATUS_FILE_NAME)
 }
 
 pub fn load_admin_state(now: i64) -> BTreeMap<String, AdminEntry> {
-    let path = gpu_admin_path();
+    load_admin_state_in(&state_dir(), now)
+}
+
+pub fn load_admin_state_in(state: &Path, now: i64) -> BTreeMap<String, AdminEntry> {
+    let path = state.join("gpu").join("admin.json");
     let doc = json(&path);
     let Some(map) = doc.as_object() else {
         return BTreeMap::new();
@@ -369,8 +378,21 @@ pub fn set_admin_mode(
 }
 
 pub fn live_lane_tickets(node_id: &str, max_concurrent: usize) -> Vec<LaneTicketInfo> {
-    let dir = gpu_lane_dir(node_id);
-    let raw = crate::lane::tickets_in(&dir);
+    live_lane_tickets_in(&state_dir(), node_id, max_concurrent, false)
+}
+
+pub fn live_lane_tickets_in(
+    state: &Path,
+    node_id: &str,
+    max_concurrent: usize,
+    readonly: bool,
+) -> Vec<LaneTicketInfo> {
+    let dir = state.join("gpu").join("lanes").join(node_id);
+    let raw = if readonly {
+        crate::lane::tickets_in_readonly(&dir)
+    } else {
+        crate::lane::tickets_in(&dir)
+    };
     raw.into_iter()
         .enumerate()
         .map(|(i, (_, v))| {
@@ -484,8 +506,8 @@ pub fn run_active_gpu_lane(run: &Path) -> Option<Value> {
     None
 }
 
-pub fn read_status_cache() -> Option<Value> {
-    let path = status_cache_path();
+pub fn read_status_cache_in(cache: &Path) -> Option<Value> {
+    let path = status_cache_path_in(cache);
     let raw = fs::read_to_string(&path).ok()?;
     serde_json::from_str(&raw).ok()
 }
@@ -531,9 +553,24 @@ pub fn evaluate_nodes(
     cached_only: bool,
     now: i64,
 ) -> (Vec<GpuNodeView>, Option<String>) {
-    let admin_map = load_admin_state(now);
-    let cache_doc = read_status_cache();
-    let live_probes = if cached_only || nodes.is_empty() {
+    let state = state_dir();
+    let cache = cache_dir();
+    let (views, first_error, _) =
+        evaluate_nodes_core(nodes, &state, &cache, cached_only, false, now);
+    (views, first_error)
+}
+
+fn evaluate_nodes_core(
+    nodes: &[GpuNodeConfig],
+    state: &Path,
+    cache: &Path,
+    cached_only: bool,
+    readonly: bool,
+    now: i64,
+) -> (Vec<GpuNodeView>, Option<String>, Option<Value>) {
+    let admin_map = load_admin_state_in(state, now);
+    let cache_doc = read_status_cache_in(cache);
+    let live_probes = if cached_only || readonly || nodes.is_empty() {
         None
     } else {
         Some(probe::probe_hosts(nodes))
@@ -556,7 +593,7 @@ pub fn evaluate_nodes(
         };
         let admin_until = admin_entry.and_then(|e| e.until.clone());
 
-        let tickets = live_lane_tickets(&node.id, node.max_concurrent);
+        let tickets = live_lane_tickets_in(state, &node.id, node.max_concurrent, readonly);
         let active_count = tickets.iter().filter(|t| t.running).count();
         let queued_count = tickets.iter().filter(|t| !t.running).count();
 
@@ -681,6 +718,11 @@ pub fn evaluate_nodes(
                     }
                 }
             }
+        } else if readonly {
+            probe_error = Some(format!(
+                "尚无缓存快照（运行 {} gpu status 刷新）",
+                cli_name()
+            ));
         } else {
             probe_error = Some("尚无缓存快照（去掉 --cached 实测刷新）".into());
         }
@@ -769,9 +811,347 @@ pub fn evaluate_nodes(
         });
     }
 
-    if !cached_only && !nodes.is_empty() {
+    if !cached_only && !readonly && !nodes.is_empty() {
         let _ = write_status_cache(&views, &now_iso, first_error.as_deref());
     }
 
-    (views, first_error)
+    (views, first_error, cache_doc)
+}
+
+/// Strictly read-only (zero-lock, zero-subprocess, zero-write) GPU table summary for
+/// `snapshot --json`, `status`, and `board --resume`.
+#[derive(Debug, Clone)]
+pub struct GpuSnapshotSummary {
+    pub views: Vec<GpuNodeView>,
+    pub updated_at: Option<String>,
+    pub stale: bool,
+    pub last_error: Option<String>,
+    pub status_file: PathBuf,
+    pub ready: usize,
+    pub active: usize,
+    pub external: usize,
+    pub draining: usize,
+    pub attention: usize,
+    pub disabled: usize,
+    pub active_runs: usize,
+    pub queued_runs: usize,
+    pub free_vram_gb: u64,
+    pub total_vram_gb: u64,
+}
+
+impl GpuSnapshotSummary {
+    pub fn total(&self) -> usize {
+        self.views.len()
+    }
+
+    pub fn enabled_total(&self) -> usize {
+        self.views.len().saturating_sub(self.disabled)
+    }
+
+    /// Show 1-line summary in `rway status` only when there are active/queued GPU tasks
+    /// or node anomalies (attention / draining), keeping idle output noise-free.
+    pub fn should_show_in_status(&self) -> bool {
+        self.active_runs > 0 || self.queued_runs > 0 || self.attention > 0 || self.draining > 0
+    }
+
+    pub fn format_status_compact_line(&self) -> Option<String> {
+        if !self.should_show_in_status() {
+            return None;
+        }
+        let cli = cli_name();
+        let denom = self.enabled_total().max(self.total());
+        let mut parts: Vec<String> = Vec::new();
+        if self.active > 0 || self.active_runs > 0 {
+            let active_ids: Vec<&str> = self
+                .views
+                .iter()
+                .filter(|v| v.active_count > 0 || v.state == GpuNodeState::Active)
+                .map(|v| v.config.id.as_str())
+                .take(3)
+                .collect();
+            let q_note = if self.queued_runs > 0 {
+                format!("，+{} 排队", self.queued_runs)
+            } else {
+                String::new()
+            };
+            if active_ids.is_empty() {
+                parts.push(format!("使用中 {}/{denom}{q_note}", self.active));
+            } else {
+                parts.push(format!(
+                    "使用中 {}/{denom}（{}{q_note}）",
+                    self.active,
+                    active_ids.join("、")
+                ));
+            }
+        } else if self.queued_runs > 0 {
+            parts.push(format!("排队 {}", self.queued_runs));
+        }
+        if self.ready > 0 {
+            parts.push(format!("空闲 {}", self.ready));
+        }
+        if self.external > 0 {
+            parts.push(format!("外占 {}", self.external));
+        }
+        if self.draining > 0 {
+            parts.push(format!("排空 {}", self.draining));
+        }
+        if self.attention > 0 {
+            let bad_ids: Vec<&str> = self
+                .views
+                .iter()
+                .filter(|v| v.state == GpuNodeState::Attention)
+                .map(|v| v.config.id.as_str())
+                .take(2)
+                .collect();
+            parts.push(format!(
+                "⚠ 异常 {}（{}）",
+                self.attention,
+                bad_ids.join("、")
+            ));
+        }
+        Some(format!(
+            "GPU：{} · 详情 {cli} gpu status",
+            parts.join(" · ")
+        ))
+    }
+
+    /// Compact inline GPU status for `rway board --resume` header line,
+    /// e.g. `空闲 2/3（外占 1）` or `使用中 1/3 · 空闲 1（外占 1）`.
+    pub fn format_resume_brief(&self) -> String {
+        let denom = self.enabled_total().max(self.total());
+        let mut head: Vec<String> = Vec::new();
+        if self.attention > 0 {
+            head.push(format!("⚠ 异常 {}", self.attention));
+        }
+        if self.active > 0 {
+            head.push(format!("使用中 {}/{denom}", self.active));
+            if self.ready > 0 {
+                head.push(format!("空闲 {}", self.ready));
+            }
+        } else {
+            head.push(format!("空闲 {}/{denom}", self.ready));
+        }
+        let mut notes: Vec<String> = Vec::new();
+        if self.external > 0 {
+            notes.push(format!("外占 {}", self.external));
+        }
+        if self.draining > 0 {
+            notes.push(format!("排空 {}", self.draining));
+        }
+        if self.queued_runs > 0 {
+            notes.push(format!("排队 {}", self.queued_runs));
+        }
+        if self.disabled > 0 {
+            notes.push(format!("停用 {}", self.disabled));
+        }
+        let mut out = head.join(" · ");
+        if !notes.is_empty() {
+            out.push_str(&format!("（{}）", notes.join("，")));
+        }
+        out
+    }
+
+    pub fn format_resume_detail_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for v in &self.views {
+            if v.state == GpuNodeState::Disabled {
+                continue;
+            }
+            let mem = match (v.mem_used_mib, v.mem_total_mib) {
+                (Some(u), Some(t)) if t > 0 => {
+                    format!("{:.0}/{:.0}G", u as f64 / 1024.0, t as f64 / 1024.0)
+                }
+                _ => v
+                    .effective_vram_gb()
+                    .map(|g| format!("{g}G"))
+                    .unwrap_or_else(|| "—".into()),
+            };
+            let temp = v
+                .temp_c
+                .map(|t| {
+                    if v.overheat {
+                        format!(" · {t}°C!")
+                    } else {
+                        format!(" · {t}°C")
+                    }
+                })
+                .unwrap_or_default();
+            let extra = match v.state {
+                GpuNodeState::Active => {
+                    let who = v
+                        .tickets
+                        .iter()
+                        .find(|t| t.running)
+                        .or_else(|| v.tickets.first())
+                        .map(|t| {
+                            if !t.work_id.is_empty() {
+                                format!("{}/{}", t.work_id, clip(&t.run, 20))
+                            } else if !t.run.is_empty() {
+                                clip(&t.run, 24)
+                            } else {
+                                clip(&t.label, 24)
+                            }
+                        })
+                        .unwrap_or_else(|| format!("{} 个任务", v.active_count));
+                    format!(" · {who}")
+                }
+                GpuNodeState::External => {
+                    let proc = v
+                        .processes
+                        .iter()
+                        .max_by_key(|p| p.used_mib)
+                        .map(|p| {
+                            let base = Path::new(&p.name)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&p.name);
+                            format!(" · 外部 {}", clip(base, 18))
+                        })
+                        .unwrap_or_default();
+                    proc
+                }
+                GpuNodeState::Draining => v
+                    .admin_reason
+                    .as_deref()
+                    .map(|r| format!(" · {}", clip(r, 24)))
+                    .unwrap_or_default(),
+                GpuNodeState::Attention => v
+                    .probe_error
+                    .as_deref()
+                    .map(|e| format!(" · {}", clip(e, 32)))
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            lines.push(format!(
+                "{} ({}) · {} · {mem}{temp}{extra}",
+                v.config.id,
+                v.config.host_display(),
+                v.state.label_zh()
+            ));
+        }
+        lines
+    }
+
+    pub fn to_snapshot_json(&self) -> Value {
+        json!({
+            "configured": true,
+            "updatedAt": self.updated_at,
+            "stale": self.stale,
+            "lastError": self.last_error,
+            "statusFile": self.status_file,
+            "total": self.total(),
+            "counts": {
+                "ready": self.ready,
+                "active": self.active,
+                "external": self.external,
+                "draining": self.draining,
+                "attention": self.attention,
+                "disabled": self.disabled,
+            },
+            "activeRuns": self.active_runs,
+            "queuedRuns": self.queued_runs,
+            "freeVramGb": self.free_vram_gb,
+            "totalVramGb": self.total_vram_gb,
+            "gpus": self.views.iter().map(GpuNodeView::to_json).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn to_summary_json(&self) -> Value {
+        json!({
+            "configured": true,
+            "updatedAt": self.updated_at,
+            "stale": self.stale,
+            "lastError": self.last_error,
+            "total": self.total(),
+            "counts": {
+                "ready": self.ready,
+                "active": self.active,
+                "external": self.external,
+                "draining": self.draining,
+                "attention": self.attention,
+                "disabled": self.disabled,
+            },
+            "activeRuns": self.active_runs,
+            "queuedRuns": self.queued_runs,
+            "freeVramGb": self.free_vram_gb,
+            "totalVramGb": self.total_vram_gb,
+            "brief": self.format_resume_brief(),
+        })
+    }
+}
+
+pub fn inspect_readonly_with_nodes(
+    nodes: &[GpuNodeConfig],
+    state: &Path,
+    cache: &Path,
+    now: i64,
+) -> Option<GpuSnapshotSummary> {
+    if nodes.is_empty() {
+        return None;
+    }
+    let (views, _, cache_doc) = evaluate_nodes_core(nodes, state, cache, true, true, now);
+    let count_state = |st: GpuNodeState| views.iter().filter(|v| v.state == st).count();
+    let ready = count_state(GpuNodeState::Ready);
+    let active = count_state(GpuNodeState::Active);
+    let external = count_state(GpuNodeState::External);
+    let draining = count_state(GpuNodeState::Draining);
+    let attention = count_state(GpuNodeState::Attention);
+    let disabled = count_state(GpuNodeState::Disabled);
+    let active_runs: usize = views.iter().map(|v| v.active_count).sum();
+    let queued_runs: usize = views.iter().map(|v| v.queued_count).sum();
+    let total_vram_gb: u64 = views
+        .iter()
+        .filter(|v| v.state != GpuNodeState::Disabled)
+        .filter_map(|v| v.effective_vram_gb())
+        .sum();
+    let free_vram_gb: u64 = views
+        .iter()
+        .filter(|v| v.state == GpuNodeState::Ready)
+        .filter_map(|v| {
+            v.mem_free_mib
+                .map(|m| m / 1024)
+                .or_else(|| v.effective_vram_gb())
+        })
+        .sum();
+    let updated_at = cache_doc
+        .as_ref()
+        .and_then(|c| c.get("updatedAt").and_then(Value::as_str))
+        .map(str::to_string)
+        .or_else(|| views.iter().find_map(|v| v.probed_at.clone()));
+    let stale = cache_doc
+        .as_ref()
+        .and_then(|c| c.get("stale").and_then(Value::as_bool))
+        .unwrap_or_else(|| views.iter().all(|v| v.stale));
+    let last_error = cache_doc
+        .as_ref()
+        .and_then(|c| c.get("lastError").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    Some(GpuSnapshotSummary {
+        views,
+        updated_at,
+        stale,
+        last_error,
+        status_file: status_cache_path_in(cache),
+        ready,
+        active,
+        external,
+        draining,
+        attention,
+        disabled,
+        active_runs,
+        queued_runs,
+        free_vram_gb,
+        total_vram_gb,
+    })
+}
+
+/// Strictly read-only (zero-lock, zero-subprocess) GPU table inspection using user config `gpus[]`.
+/// Returns `None` when `gpus[]` is not configured (P7 zero placeholder).
+pub fn inspect_readonly_in(state: &Path, cache: &Path, now: i64) -> Option<GpuSnapshotSummary> {
+    let doc = crate::config::read_file(&crate::config::user_path()).ok()??;
+    let nodes = config::parse_nodes(&doc["gpus"]);
+    inspect_readonly_with_nodes(&nodes, state, cache, now)
 }

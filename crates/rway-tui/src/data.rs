@@ -640,6 +640,7 @@ impl DelegateClient {
             alerts_from_snapshot: false,
             eta: SnapshotEta::default(),
             disk_health: None,
+            gpus: None,
             host_load,
             generated_epoch: None,
             today_ymd: local_ymd(),
@@ -838,6 +839,7 @@ pub fn parse_snapshot_json(
     let alerts = parse_alerts_value(&doc["alerts"]);
     let eta = parse_snapshot_eta_value(&doc["eta"]);
     let disk_health = parse_disk_health_value(&doc["diskHealth"]);
+    let gpus = crate::gpu::parse_gpu_status_value(&doc["gpus"]);
     let host_load = read_host_load();
     let today_ymd = doc["generatedAt"]
         .as_str()
@@ -864,6 +866,7 @@ pub fn parse_snapshot_json(
         alerts_from_snapshot,
         eta,
         disk_health,
+        gpus,
         host_load,
         generated_epoch,
         today_ymd,

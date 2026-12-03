@@ -206,7 +206,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("remote", "Check SSH remote heavy-command execution (remote check)."),
     (
         "gpu",
-        "Manage multi-machine single-GPU compute slots (`gpu status|list|show|pick|drain|disable|enable|check`): PCI Bus ID verification, per-card flock queues, localhost direct execution, and remote slice/MemoryMax/CPUQuota isolation.",
+        "Manage multi-machine single-GPU compute slots (`gpu status|list|show|pick|exec|drain|disable|enable|check`): PCI Bus ID verification, per-card flock queues, localhost direct execution, and remote slice/MemoryMax/CPUQuota isolation.",
     ),
     ("config", "Show merged effective configuration, including remote."),
     ("stop", "Terminate runs."),
@@ -571,10 +571,11 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
         ]),
         "config" => ("", "Show merged effective configuration (including the remote host).", &[]),
         "remote" => ("check", "Test SSH, rsync and remote program versions; never falls back locally.", &[]),
-        "gpu" => ("[status|list|show|pick|drain|disable|enable|check] [options]", "Machine-wide single-GPU compute node table backed by user config `gpus[]` (~/.config/delegate/config.json), `<state>/gpu/admin.json`, per-card flock lanes, and `~/.cache/delegate/gpu-status.json`. Unlisted GPUs are never exposed or routed; PCI Bus ID mismatches and systemd-run limit failures fail closed (exit 75); owned GPU exhaustion fails closed with a `colab pick` hint without silently crossing to paid cloud pools.", &[
+        "gpu" => ("[status|list|show|pick|exec|drain|disable|enable|check] [options]", "Machine-wide single-GPU compute node table backed by user config `gpus[]` (~/.config/delegate/config.json), `<state>/gpu/admin.json`, per-card flock lanes, and `~/.cache/delegate/gpu-status.json`. Unlisted GPUs are never exposed or routed; PCI Bus ID mismatches and systemd-run limit failures fail closed (exit 75); owned GPU exhaustion fails closed with a `colab pick` hint without silently crossing to paid cloud pools.", &[
             ("[status|list] [--all] [--tag T] [--min-vram GB] [--cached] [--json]", "Show L0 summary + 7-column GPU table (live concurrent probe by default, --cached reads gpu-status.json without subprocesses; folds disabled cards unless --all)."),
             ("show <id> [--cached] [--json]", "Show L2 single-GPU card with static spec, PCI check status, slice/MemoryMax/CPUQuota limits, live metrics, active/queued runs, NVML compute processes, and L3 file pointers."),
             ("pick [--gpu <id|tag|auto>] [--tag T] [--min-vram GB] [--prefer T] [--exclude a,b] [--allow-shared] [--cached] [--json]", "Deterministically select an available GPU (tie-break by config.json gpus[] order; avoids external heavy VRAM occupancy unless --allow-shared; prints KEY=VALUE env or fails closed exit 1 with per-card rejection reasons and colab pick hint)."),
+            ("exec [--gpu <id|tag|auto>] [--tag T] [--min-vram GB] [--prefer T] [--exclude a,b] [--allow-shared] [--no-remote] [--stdin-inherit] -- <cmd...>", "Borrow a single managed GPU slot directly (like `lane <cmd>`): acquires the per-card flock queue, verifies normalized PCI Bus ID, injects CUDA_DEVICE_ORDER=PCI_BUS_ID + CUDA_VISIBLE_DEVICES, and runs locally or via remote rsync + systemd-run --slice/MemoryMax/CPUQuota (fail-closed exit 75)."),
             ("drain <id> --reason TEXT [--until 4h|ISO] [--json]", "Mark a GPU draining so active runs finish while new auto/tag/pick dispatches skip it (auto-restores on --until expiry)."),
             ("disable <id> --reason TEXT [--until 4h|ISO] [--json]", "Mark a GPU disabled (blocks all new routing; warns with stop command if runs are active without killing them)."),
             ("enable|undrain <id> [--json]", "Clear draining/disabled admin state and return the GPU to service."),

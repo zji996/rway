@@ -36,6 +36,7 @@ remote 生效时，同事的 argv0 命中 programs 就转给 `_remote`；按名�
 - **本机直跑 vs 远端同步**：命中 `localhost` 卡走 `_gpu` shim，不走 SSH/rsync（保留本地 worktree 与 `.git`），持 `${XDG_STATE_HOME}/delegate/gpu/lanes/<id>/` 单卡 flock 票据与可选本地 `systemd-run --user --slice`；命中远端卡复用 `remote.rs` 双向 rsync 与 `systemd-run --user`（自动追加 `--property=MemoryMax=… --property=MemorySwapMax=0 --property=CPUQuota=…`），配置了 `slice`/`memoryMax`/`cpuQuota` 但 `systemd-run` 失败时严格退出 75、绝不降级裸跑。
 - **轻队列与同机双卡动态落槽**：命中 `light` 规则的命令强制注入 `CUDA_VISIBLE_DEVICES=""` 走 CPU 轻队列（`${XDG_STATE_HOME}/delegate/gpu/lanes-light/<host>/`），不抢显存；通过 `--gpu auto` 或标签（非硬钉单卡 ID）落到多卡远端主机且主槽忙、同机另一槽空闲时允许就地改拿空闲卡，硬钉具体卡 ID 时严格等该卡。
 - **运行态运维与边界**：`rway gpu drain|disable|enable` 仅原子写 `${XDG_STATE_HOME}/delegate/gpu/admin.json`（支持 `--until` 到期自动恢复），绝不回写用户 `config.json`；实时探测缓存写 `${XDG_CACHE_HOME}/delegate/gpu-status.json`（schemaVersion 2）。自有卡全满或显存不足时失败关闭并仅提示 `rway colab pick`，绝不静默跨池扣费；老用户单机 `remote.host` 与 `--no-remote` 100% 兼容。
+- **直接借卡与全局观测**：`rway gpu exec [--gpu <id|tag|auto>] -- <cmd...>` 类比 `rway lane`，复用单卡 flock 锁、PCI Bus ID 核验、`CUDA_*` 注入、本机直跑 / 远端 rsync 与 `systemd-run --slice` 限额；`snapshot --json`、`status`（仅活跃/排队/异常时出 1 行，空闲零噪音）与 `board --resume` 零锁零子进程直读 `gpu-status.json` + `admin.json` + 活跃票据；`rway-tui` 统一消费 `snapshot --json` / `gpu-status.json` 并仅通过后台调 `rway gpu status --json` 刷新（严禁自带第二套 SSH/`nvidia-smi` 解析器），左侧「GPU 节点表」展示单卡 ID、显存、温度、排空/停用与 `Wxx/run` 或外部进程，按 `g` 弹 L2 详情浮层，未配 `gpus[]` 零占位。
 
 ### 后台服务回收
 
