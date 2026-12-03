@@ -943,7 +943,7 @@ class Delegate638AgyAccountsTests(unittest.TestCase):
         self.assertIn("nova", res.stdout)
         self.assertIn("no***@example.test", res.stdout)
         self.assertIn("2 份凭据", res.stdout)
-        self.assertIn("其他机器跑 lan-agent-sync", res.stdout)
+        self.assertNotIn("lan-agent-sync", res.stdout + res.stderr)
         # Tokens must never leak to stdout or stderr
         self.assertNotIn("NOVA-ACC-SECRET", res.stdout + res.stderr)
         self.assertNotIn("NOVA-REF-SECRET", res.stdout + res.stderr)

@@ -761,6 +761,14 @@ pub fn complete_words_with_colab(
                             &["--overwrite", "--label", "--agy-bin", "--id", "--json"],
                             &["--label", "--agy-bin", "--login-arg"],
                         ),
+                        "import" => complete_agy_account_target(
+                            &prev[3..],
+                            cur,
+                            accounts_root,
+                            false,
+                            &["--use", "--overwrite", "--dry-run", "--label", "--agy-bin", "--id", "--json"],
+                            &["--label", "--agy-bin", "--id"],
+                        ),
                         "note" => complete_agy_account_target(
                             &prev[3..],
                             cur,

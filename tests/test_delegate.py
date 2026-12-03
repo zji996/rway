@@ -2103,7 +2103,11 @@ db.write_text(json.dumps(units))
         result = self.cli("start", "task")
         self.assertEqual(result.returncode, 2)
         self.assertIn("missing required tools: pi", result.stderr)
-        self.assertIn(f"sh {ROOT}/third_party/pi-kit/install.sh --additive", result.stderr)
+        bundled_kit = ROOT / "third_party/pi-kit/install.sh"
+        if bundled_kit.is_file():
+            self.assertIn(f"sh {bundled_kit} --additive", result.stderr)
+        else:
+            self.assertIn("pi-kit/main/install.sh", result.stderr)
         self.assertFalse((self.work / "runs").exists())
 
     def test_wait_slices_guard_writes_and_stop(self):
@@ -2674,7 +2678,10 @@ db.write_text(json.dumps(units))
         self.assertEqual(result.returncode, 0, result.stderr)
         line = json.loads(result.stdout)
         self.assertEqual((line["protocol"], line["caller"]), (1, {"id": "thread-7", "source": "CODEX_THREAD_ID"}))
-        [pi] = line["agents"]
+        by_name = {a["name"]: a for a in line["agents"]}
+        self.assertIn("pi", by_name)
+        self.assertIn("agy", by_name)
+        pi = by_name["pi"]
         self.assertEqual((pi["name"], pi["tiers"], pi["models"]),
                          ("pi", ["scout", "review", "write"], {"scout": "p/m", "review": "p/m", "write": "p/m"}))
         self.assertEqual(pi["bin"], str((self.bin / "pi").resolve()))

@@ -126,11 +126,17 @@ class ScriptTests(unittest.TestCase):
         env = {**os.environ, "HOME": str(home)}
         result = self.run_script(INSTALL, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        # rway installs into all primary skill dirs (including ~/.agents/skills & ~/.rpi/agent/skills)
-        # and prunes redundant per-agent links.
-        for primary in (".agents/skills", ".claude/skills", ".gemini/config/skills", ".rpi/agent/skills"):
+        # rway installs into primary skill dirs without polluting clean HOME with ~/.rpi.
+        for primary in (".agents/skills", ".claude/skills", ".gemini/config/skills"):
             self.assertEqual((home / primary / "rway").resolve(), ROOT / "skill")
+        self.assertFalse((home / ".rpi").exists(), "clean HOME must not create ~/.rpi when absent")
         self.assertFalse((home / ".codex/skills/rway").is_symlink())
+        # When ~/.rpi pre-exists, install.sh links into ~/.rpi/agent/skills as well.
+        home_with_rpi = self.work / "home-with-rpi"
+        (home_with_rpi / ".rpi").mkdir(parents=True)
+        res_rpi = self.run_script(INSTALL, env={**os.environ, "HOME": str(home_with_rpi)})
+        self.assertEqual(res_rpi.returncode, 0, res_rpi.stderr)
+        self.assertEqual((home_with_rpi / ".rpi/agent/skills/rway").resolve(), ROOT / "skill")
         # Pre-existing ~/.codex triggers Codex hook installation automatically.
         codex_hooks = home / ".codex/hooks.json"
         self.assertTrue(codex_hooks.is_file(), "expected ~/.codex/hooks.json when ~/.codex pre-existed")
@@ -1366,13 +1372,36 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(json.loads(fresh.read_text(encoding="utf-8")), {})
 
     def test_install_manages_agy_skills_and_hooks_when_gemini_exists(self):
-        # Without pre-existing ~/.gemini: skills are linked into ~/.gemini/config/skills, hooks.json is NOT created.
+        # Without pre-existing ~/.gemini and without `agy` on PATH: skills are linked into
+        # ~/.gemini/config/skills, hooks.json is NOT created.
         home_plain = self.work / "home-no-gemini"
-        env_plain = {**os.environ, "HOME": str(home_plain)}
+        path_without_agy = ":".join(
+            d for d in os.environ.get("PATH", "").split(":")
+            if d and not (Path(d) / "agy").is_file()
+        )
+        env_plain = {**os.environ, "HOME": str(home_plain), "PATH": path_without_agy}
         res_plain = self.run_script(INSTALL, "rway", env=env_plain)
         self.assertEqual(res_plain.returncode, 0, res_plain.stdout + res_plain.stderr)
         self.assertEqual((home_plain / ".gemini/config/skills/rway").resolve(), ROOT / "skill")
         self.assertFalse((home_plain / ".gemini/config/hooks.json").exists())
+
+        # When `agy` is installed on PATH (e.g. /usr/local/bin or Homebrew) even before ~/.gemini exists,
+        # install.sh detects it via `command -v agy` and installs agy hooks automatically.
+        home_path_agy = self.work / "home-path-agy"
+        fake_sys_bin = self.work / "fake-sys-bin"
+        fake_sys_bin.mkdir()
+        fake_agy = fake_sys_bin / "agy"
+        fake_agy.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        fake_agy.chmod(0o755)
+        env_path_agy = {
+            **os.environ,
+            "HOME": str(home_path_agy),
+            "PATH": f"{fake_sys_bin}:{path_without_agy}",
+            "RWAY_SKIP_INIT": "1",
+        }
+        res_path_agy = self.run_script(INSTALL, "rway", env=env_path_agy)
+        self.assertEqual(res_path_agy.returncode, 0, res_path_agy.stdout + res_path_agy.stderr)
+        self.assertTrue((home_path_agy / ".gemini/config/hooks.json").is_file())
 
         # With pre-existing ~/.gemini: install.sh wires hooks.json ("rway" group, cleaning legacy "delegate")
         # and --uninstall cleanly removes them.

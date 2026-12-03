@@ -48,7 +48,7 @@ Running one coding agent is easy. Running **four to eight agents in parallel acr
 | **Native Iteration Speed (`step` & `gate`)** | Built-in cross-worktree content-hash step memoization (`rway step` / `rway steps`) and gate budget/CPU regression tracking (`rway gate`, using `wait4` user+sys time and slowest-test extraction). |
 | **Worktable, DAG Queue & Owner Desk** | Machine-wide `work.jsonl` 7-state tracker with dependency prerequisites, deterministic zero-LLM DAG auto-dispatch (`rway queue`), ETA calibration, and `rway work ask` (`Qxx`) to surface only high-leverage human decisions. |
 | **Multi-Account Quota & Compute Router** | Load-balances across account pools with real usage telemetry, defers host login switches safely, serializes heavy builds via cgroup-aware jobserver `lane` queues, and offloads builds/GPU jobs over SSH or Colab. |
-| **Zero-Lock `rway-tui` Cockpit** | Separate `rway-tui` binary driven by atomic `state/index.json` snapshots and Linux `inotify` across 7 tabs (Overview, Tasks, Events, Merges, Radar, Work, Quota) — never blocks dispatch or reads. |
+| **Zero-Lock `rway-tui` Cockpit** | Separate `rway-tui` binary driven by atomic `state/index.json` snapshots and Linux `inotify` across 4 tabs (`1 Overview / 2 Work / 3 Quota / 4 Events`) with first-run account selection — never blocks dispatch or reads. |
 
 ---
 
@@ -88,6 +88,8 @@ cargo build --release --workspace
 
 ### Typical 4-Command Workflow
 
+> **Zero-guesswork first-run setup**: `install.sh` automatically runs `rway init --auto` (imports existing host `agy` credentials or enables keyring `mode="host"` passthrough and writes the recommended strategy preset without overwriting existing config). If `agy` is not signed in yet, run `rway init` once to sign in and activate in one step.
+
 ```bash
 # 1. Dispatch a verifiable task in an isolated worktree (returns in <50ms)
 rway start --tier write --name fix-parser \
@@ -107,7 +109,8 @@ rway land <run-id>
 ### Everyday Companion Commands
 
 ```bash
-rway tui                         # Launch the 7-tab zero-lock terminal cockpit
+rway init                        # First-run agy login/import & recommended preset (never overwrites user config)
+rway tui                         # Launch the 4-tab zero-lock terminal cockpit (1 Overview / 2 Work / 3 Quota / 4 Events)
 rway status                      # Cross-repo active tasks, pending landings, owner Qxx
 rway work                        # Machine-wide worktable & dependency chains
 rway lines --by repo             # Production lines, checkup milestones, monoliths & hotspots
@@ -124,7 +127,7 @@ rway/
 ├── Cargo.toml                   # Unified Cargo workspace (rway + rway-tui)
 ├── crates/
 │   ├── rway/                    # Core CLI, worktree pool, review cards, step/gate, quota router
-│   └── rway-tui/                # Zero-lock ratatui 7-tab cockpit
+│   └── rway-tui/                # Zero-lock ratatui 4-tab cockpit
 ├── skill/                       # Agent skill package (SKILL.md, hooks, references)
 ├── scripts/                     # bootstrap, install, release-binary, verify, check
 ├── tests/                       # End-to-end Python & CLI integration suites

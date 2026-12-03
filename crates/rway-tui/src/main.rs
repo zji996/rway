@@ -239,6 +239,7 @@ enum WorkerCmd {
     SwitchAgyAccount {
         id: String,
     },
+    ImportHostAgyAccount,
     SwitchAgyHostLogin {
         id: String,
         force: bool,
@@ -270,6 +271,9 @@ enum WorkerEvent {
     },
     AgyAccountSwitched {
         id: String,
+        result: Result<String, String>,
+    },
+    HostAgyAccountImported {
         result: Result<String, String>,
     },
     AgyHostLoginSwitched {
@@ -833,6 +837,15 @@ fn spawn_worker(
                         break;
                     }
                 }
+                WorkerCmd::ImportHostAgyAccount => {
+                    let result = client.import_host_agy_account();
+                    if tx_ev
+                        .send(WorkerEvent::HostAgyAccountImported { result })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 WorkerCmd::SwitchAgyHostLogin { id, force } => {
                     let result = client.switch_agy_host_login(&id, force);
                     if tx_ev
@@ -1196,6 +1209,7 @@ fn main() {
         snapshot_hosts: Vec::new(),
     });
     let mut was_on_overview = false;
+    let mut initial_snapshot_seen = false;
     let mut terminal_focused = true;
     let mut print_on_exit: Option<String> = None;
     let mut inflight_results: HashSet<String> = HashSet::new();
@@ -1446,7 +1460,16 @@ fn main() {
                 WorkerEvent::Snapshot { snapshot, force } => {
                     refresh_in_flight = false;
                     last_refresh = Instant::now();
+                    let is_first = !initial_snapshot_seen;
+                    initial_snapshot_seen = true;
                     if app.apply_snapshot(*snapshot, force) {
+                        if is_first && cli.tab.is_none() && App::should_auto_focus_quota(&app.snapshot) {
+                            app.tab = ViewTab::Quota;
+                            if !app.filtered_accounts.is_empty() {
+                                app.selected_account = Some(0);
+                            }
+                            app.dirty = true;
+                        }
                         request_selected_result(&app, &tx_worker, &mut inflight_results, false);
                     }
                 }
@@ -1495,6 +1518,28 @@ fn main() {
                             let first_line = err.lines().next().unwrap_or("切换失败").to_string();
                             app.account_switch_error = Some(err);
                             app.set_toast(format!("切换 {id} 失败：{first_line}"));
+                        }
+                    }
+                    if !refresh_in_flight {
+                        refresh_in_flight = true;
+                        let _ = tx_worker.send(WorkerCmd::Refresh {
+                            force: true,
+                            has_active_runs: current_has_active_runs,
+                        });
+                        last_refresh = Instant::now();
+                    }
+                }
+                WorkerEvent::HostAgyAccountImported { result } => {
+                    app.switching_account = None;
+                    match result {
+                        Ok(msg) => {
+                            app.account_switch_error = None;
+                            app.set_toast(msg);
+                        }
+                        Err(err) => {
+                            let first_line = err.lines().next().unwrap_or("导入失败").to_string();
+                            app.account_switch_error = Some(err);
+                            app.set_toast(format!("导入本机账号失败：{first_line}"));
                         }
                     }
                     if !refresh_in_flight {
@@ -1700,6 +1745,10 @@ fn main() {
                             AppAction::SwitchAgyAccount(id) => {
                                 app.set_toast(format!("正在切换委派账号至 {id}…"));
                                 let _ = tx_worker.send(WorkerCmd::SwitchAgyAccount { id });
+                            }
+                            AppAction::ImportHostAgyAccount => {
+                                app.set_toast("正在导入并启用本机 agy 账号…");
+                                let _ = tx_worker.send(WorkerCmd::ImportHostAgyAccount);
                             }
                             AppAction::SwitchAgyHostLogin { id, force } => {
                                 if force {

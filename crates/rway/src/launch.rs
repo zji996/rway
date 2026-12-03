@@ -1875,8 +1875,9 @@ fn launch_scout_for_write(
     scout_o.share = write_o.share.clone();
     scout_o.name = Some(scout_name_for_write(write_o.name.as_deref(), raw_brief));
     choose_tier(&mut scout_o)?;
-    missing_tools(&scout_o.agent)?;
     let tier_models = apply_tier_model(&mut scout_o, &config.value)?;
+    scout_o.agent = crate::agy::colleague(scout_o.model.as_deref().unwrap_or("")).into();
+    missing_tools(&scout_o.agent)?;
     let defaults = effective_defaults(&mut scout_o, config);
     let capacities = crate::config::capacities(&config.value)?;
     let cfg = worktree::work_config(&config.value, &crate::config::repo_config_path(repo))?;
@@ -2210,7 +2211,6 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
     } else {
         None
     };
-    missing_tools(&o.agent)?;
     if o.in_place && o.worktree {
         return Err("--in-place and --worktree contradict each other".into());
     }
@@ -2249,6 +2249,8 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
         }
     }
     let tier_models = apply_tier_model(&mut o, &config.value)?;
+    o.agent = crate::agy::colleague(o.model.as_deref().unwrap_or("")).into();
+    missing_tools(&o.agent)?;
     let defaults = effective_defaults(&mut o, &config);
     let mut defaults = defaults;
     if let Some(value) = config.value["defaults"].get("keepCommits") {
@@ -3004,7 +3006,6 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
         return Err(e);
     }
     o.agent = agents::AGENT.into();
-    missing_tools(&o.agent)?;
     let switching = requested_tier.is_some() || requested_model.is_some();
     o.agent_pinned = requested_model.is_some() || (!switching && runs::agent_pinned(&meta));
     if requested_model.is_none() {
@@ -3140,6 +3141,8 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
         };
         require_models(&config.value, &listed)?
     };
+    o.agent = crate::agy::colleague(o.model.as_deref().unwrap_or("")).into();
+    missing_tools(&o.agent)?;
     if !switching {
         // Ordinary reply keeps the captured level; only env/CLI/--class may override it.
         let env = setting("THINKING", "");

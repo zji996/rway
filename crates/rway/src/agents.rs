@@ -1113,11 +1113,15 @@ pub fn pi_models_for(bin: &Path) -> Vec<crate::models::PiModel> {
         }
     }
     crate::locks::assert_not_holding_state_lock("pi_models");
-    let out = std::process::Command::new(bin)
-        .args(["--offline", "--list-models"])
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["--offline", "--list-models"])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
+        .stderr(Stdio::null());
+    // Run metadata probe outside the caller's git repository so `rpi` never creates `<repo>/.rpi/.resource-lease`.
+    if std::env::temp_dir().is_dir() {
+        cmd.current_dir(std::env::temp_dir());
+    }
+    let out = cmd.output();
     let Ok(out) = out else { return vec![] };
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let parsed = crate::models::parse_pi_models(&stdout);
@@ -1132,6 +1136,8 @@ pub fn pi_models_for(bin: &Path) -> Vec<crate::models::PiModel> {
 /// What a caller needs to configure the tiers itself in one step.
 pub fn tiers_guide(config: &Value) -> String {
     let models = pi_models();
+    let has_agy = agent_available(crate::agy::BIN);
+    let has_pi = agent_available(AGENT) || !models.is_empty();
     let list = config["models"]
         .as_object()
         .into_iter()
@@ -1143,6 +1149,8 @@ pub fn tiers_guide(config: &Value) -> String {
                     "  {alias} → {id}  context {}  images {}  thinking {}",
                     m.context, m.images, m.thinking
                 )
+            } else if crate::agy::is_agy(id) {
+                format!("  {alias} → {id}  backend agy  images true  thinking true")
             } else {
                 format!("  {alias} → {id}  capabilities unknown")
             }
@@ -1150,15 +1158,31 @@ pub fn tiers_guide(config: &Value) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     let unregistered = crate::models::unregistered_count(config, &models);
-    format!(
+    let mut out = String::new();
+    if has_agy {
+        out.push_str(&format!(
+            "一键应用推荐策略并关联本机账号：{} init\n",
+            script().display()
+        ));
+    }
+    out.push_str(
         "三个用途档都要配置：scout 只读侦察/摘要/文案，review 只读严密审查/根因/第二意见，write 改代码带验收。\n\
          配置 models 别名表，tiers 里用别名或 provider/id，thinking 是独立字段（旧配置不兼容，请迁移旧档到三个用途档并拆出 thinking）。\n\
-         Registered models / 已登记模型:\n{list}\nPi 里还有 {unregistered} 个模型未登记。\n\
-         配置 / configure: {} tiers --alias fast=provider/fast --alias coder=provider/coder --scout fast --review coder --write coder --thinking high\n\
+         Registered models / 已登记模型:\n",
+    );
+    out.push_str(&list);
+    out.push('\n');
+    if has_pi {
+        out.push_str(&format!("Pi 里还有 {unregistered} 个模型未登记。\n"));
+    }
+    out.push_str(&format!(
+        "配置 / configure: {} tiers --preset agy  或  {} tiers --alias fast=provider/fast --alias coder=provider/coder --scout fast --review coder --write coder --thinking high\n\
          thinking: {}",
         script().display(),
+        script().display(),
         THINKING.join("|")
-    )
+    ));
+    out
 }
 
 pub fn nesting_error() -> Option<String> {
@@ -1199,6 +1223,9 @@ fn bin_name(agent: &str) -> String {
     }
 }
 pub fn agent_bin(agent: &str) -> Option<PathBuf> {
+    if agent == crate::agy::BIN {
+        return crate::agy_accounts::resolve_agy_bin(None).ok();
+    }
     agent_bins(agent).into_iter().next().map(|(_, real)| real)
 }
 /// Every distinct executable named `agent` on PATH, in PATH order, as (PATH entry, real
@@ -1206,6 +1233,15 @@ pub fn agent_bin(agent: &str) -> Option<PathBuf> {
 /// since launchers such as snap resolve to one shared binary. A configured path is the
 /// only candidate.
 fn agent_bins(agent: &str) -> Vec<(PathBuf, PathBuf)> {
+    if agent == crate::agy::BIN {
+        return crate::agy_accounts::resolve_agy_bin(None)
+            .ok()
+            .map(|p| {
+                let real = p.canonicalize().unwrap_or_else(|_| p.clone());
+                vec![(p, real)]
+            })
+            .unwrap_or_default();
+    }
     let name = bin_name(agent);
     if name.contains('/') {
         let path = match name.strip_prefix("~/") {
@@ -1242,6 +1278,8 @@ pub fn protocol() -> Value {
         .unwrap_or_else(|_| json!({}));
     let bins = agent_bins(AGENT);
     let version = agent_identity(AGENT).ok().and_then(|(_, v)| v);
+    let agy_bins = agent_bins(crate::agy::BIN);
+    let agy_version = agent_identity(crate::agy::BIN).ok().and_then(|(_, v)| v);
     let models: serde_json::Map<String, Value> = ALL_TIERS
         .iter()
         .map(|tier| (tier.to_string(), json!(tier_model(&config, tier))))
@@ -1251,15 +1289,26 @@ pub fn protocol() -> Value {
         "protocol": PROTOCOL,
         "version": env!("CARGO_PKG_VERSION"),
         "caller": caller,
-        "agents": [{
-            "name": AGENT,
-            "tiers": TIERS,
-            "models": models,
-            "available": !bins.is_empty(),
-            "bin": bins.first().map(|(_, real)| real),
-            "version": version,
-            "shadowed": bins.iter().skip(1).map(|(path, _)| path).collect::<Vec<_>>(),
-        }],
+        "agents": [
+            {
+                "name": AGENT,
+                "tiers": TIERS,
+                "models": models,
+                "available": !bins.is_empty(),
+                "bin": bins.first().map(|(_, real)| real),
+                "version": version,
+                "shadowed": bins.iter().skip(1).map(|(path, _)| path).collect::<Vec<_>>(),
+            },
+            {
+                "name": crate::agy::BIN,
+                "tiers": TIERS,
+                "models": models,
+                "available": !agy_bins.is_empty(),
+                "bin": agy_bins.first().map(|(_, real)| real),
+                "version": agy_version,
+                "shadowed": agy_bins.iter().skip(1).map(|(path, _)| path).collect::<Vec<_>>(),
+            }
+        ],
         "capacityDefaults": {"maxActive": 32, "maxHeavy": crate::lane::default_local_max_heavy(), "repoMaxActive": 0},
     })
 }
@@ -1280,6 +1329,9 @@ pub fn agent_identity(agent: &str) -> Res<(PathBuf, Option<String>)> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if std::env::temp_dir().is_dir() {
+        command.current_dir(std::env::temp_dir());
+    }
     group(&mut command);
     let version = command.spawn().ok().and_then(|mut child| {
         let started = Instant::now();
@@ -1328,17 +1380,25 @@ fn pi_install_hint() -> String {
     let mut kit = None;
     while let Some(parent) = here.parent() {
         let p = parent.join("third_party/pi-kit/install.sh");
-        if p.is_file()
-            || parent.join("crates/rway/Cargo.toml").is_file()
-            || parent.join("crates/delegate/Cargo.toml").is_file()
-        {
+        if p.is_file() {
             kit = Some(p);
             break;
         }
         here = parent.to_path_buf();
     }
-    let hint=kit.map(|p|format!("sh {} --additive",p.display())).unwrap_or_else(||"curl -fsSL https://raw.githubusercontent.com/zji996/pi-kit/main/install.sh | sh -s -- --additive".into());
-    hint
+    let pi_cmd = kit
+        .map(|p| format!("sh {} --additive", p.display()))
+        .unwrap_or_else(|| {
+            "curl -fsSL https://raw.githubusercontent.com/zji996/pi-kit/main/install.sh | sh -s -- --additive".into()
+        });
+    if agent_available(crate::agy::BIN) {
+        format!(
+            "已检测到 agy，可直接切用 agy 预设：`{} init --preset agy`（如确需 Pi 后端：{pi_cmd}）",
+            crate::common::cli_name()
+        )
+    } else {
+        pi_cmd
+    }
 }
 fn usage(v: &Value, k: &str) -> Value {
     v.get(k).cloned().unwrap_or(Value::Null)

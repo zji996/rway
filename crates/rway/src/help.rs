@@ -97,6 +97,7 @@ const REPLY: &[(&str, &str)] = &[
 ];
 
 pub(crate) const COMMANDS: &[(&str, &str)] = &[
+    ("init", "First-run setup: detect/import host agy login and write recommended strategy preset (config.json + fit.json) without overwriting existing user config."),
     ("start", "Create a background run and return at once; capacity shortages queue automatically."),
     ("run", "Start, then wait for the outcome and answer."),
     (
@@ -604,7 +605,8 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--rescan-archive", "Rescan cache/archive on disk, rewrite stale manifest.json/record/archive.json to match remaining files, and refresh .usage.json (can be run alone or with runs/--finished)."),
             ("--json", "Print deletion counts, orphan container cleanup, and archive rescan results as JSON lines."),
         ]),
-        "tiers" => ("[--scout ALIAS] [--review ALIAS] [--write ALIAS] [--alias NAME=provider/id] [--thinking LEVEL] [--json]", "Print each purpose's rules (alias, full id, thinking), registered aliases with cost tier (low|main|high|—) and Pi context/images/thinking capabilities, unregistered Pi model count, and advisory hints when review/scout costs more than write or write lacks a build fit record. Pass --json for structured output including hints. Settings validate and atomically update user config; --alias is repeatable. All three tiers must resolve for start/run/reply. Old tiers and model :thinking suffixes are unsupported: register aliases, configure the three purposes and move suffixes into thinking.", &[]),
+        "init" => ("[--auto] [--yes] [--preset agy] [--reset-preset] [--no-probe] [--dry-run] [--import-agy-swap] [--agy-bin PATH] [--json]", "Initialize rway on a fresh machine: detect/import host agy credentials (disk ~/.gemini or desktop Keyring/Keychain/ADC), write the recommended agy strategy preset (config.json + fit.json) without overwriting existing user files, and optionally verify the write tier.", &[]),
+        "tiers" => ("[--preset agy] [--scout ALIAS] [--review ALIAS] [--write ALIAS] [--alias NAME=provider/id[,cost=low|main|high][,thinking=LEVEL]] [--thinking LEVEL] [--json]", "Print each purpose's rules (alias, full id, thinking), registered aliases with cost tier (low|main|high|—) and backend capabilities, and advisory hints when review/scout costs more than write or write lacks a build fit record. Pass --preset agy to apply the recommended agy preset, or --json for structured output including hints. Settings validate and atomically update user config; --alias is repeatable.", &[]),
         "fit" => ("[--json] | set CLASS ALIAS first|ok|avoid NOTE [--sample FILE] | bench review ALIAS [--since 30d] [-n 10] [--estimate] [--yes] [--json]", "Four fixed classes (build/hard/review/design) plus each alias's configured cost tier (low|main|high|—); user-local fit.json stores only the latest verdict per alias/class, with an 80-character one-line note. Setting first demotes the previous first to ok. Missing evaluations are listed; --json shows full notes, samples, and cost. `fit bench review` replays historical runs with known review outcomes (missed/caught) on a candidate alias using archived snapshots, estimates cost first (--estimate or requires --yes), and records a summary note in fit.json.", &[
             ("bench review ALIAS", "Replay historical write runs with known review outcomes against candidate ALIAS."),
             ("--since DURATION|all", "History window for bench sampling (default: 30d)."),
@@ -618,13 +620,14 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--model ALIAS", "Probe one registered model instead; exclusive with --tier."),
             ("--timeout SECONDS", "Limit per model (default: 60)."),
         ]),
-        "agy" => ("login [<id>] [options] | account <list|status|pick|add|use|note|remove|import-agy-swap|restore-entry> [options] | quota-rate ack [<id>|--all] [--json]", "Manage local Antigravity CLI (agy) credential slots under ~/.config/delegate/agy-accounts/ (0700 dirs, 0600 files). Local ~/.gemini login (`agy login`) and delegate selection (`agy account use`) are completely decoupled.", &[
+        "agy" => ("login [<id>] [options] | account <list|status|pick|add|import|use|note|remove|import-agy-swap|restore-entry> [options] | quota-rate ack [<id>|--all] [--json]", "Manage local Antigravity CLI (agy) credential slots under ~/.config/delegate/agy-accounts/ (0700 dirs, 0600 files). Local ~/.gemini login (`agy login`) and delegate selection (`agy account use`) are completely decoupled.", &[
             ("login [<id>] [--reauth] [--force] [--cancel-pending] [--apply-pending] [--label TEXT] [--agy-bin PATH]", "Switch local ~/.gemini login only (no <id>: list slots with masked emails and highlight local/delegate). While bare agy runs without --force, schedules a pending switch applied on next agy launch; use --cancel-pending to cancel or --force to switch immediately."),
             ("quota-rate ack [<id>|--all] [--json]", "Acknowledge current quota rate drift(s) so the quota tab folds them; automatically re-surfaces if 24h rate changes >1.5x again."),
             ("account list [--json]", "List saved slots, delegate selection, local login, email, last used time, and 5h/7d local usage."),
             ("account status [--json]", "Show delegate selection, local login, local usage, running agy processes, and local token expiry."),
-            ("account add [<id>] [--label TEXT] [--overwrite] [--agy-bin PATH]", "Run interactive agy login in an isolated temporary HOME and add to pool without changing local ~/.gemini or delegate selection."),
-            ("account use <id|auto> [--force] [--json]", "Change delegate selection only (accounts.json active/mode); never modifies local ~/.gemini."),
+            ("account add [<id>] [--label TEXT] [--overwrite] [--agy-bin PATH]", "Run interactive agy login in an isolated temporary HOME and add to pool (auto-activates the first slot)."),
+            ("account import [<id>] [--label TEXT] [--use] [--overwrite] [--dry-run] [--agy-bin PATH] [--json]", "Import existing host ~/.gemini credentials into a slot (or enable mode=host for keyring/ADC)."),
+            ("account use [<id|auto|host>] [--force] [--json]", "Change delegate selection only (interactive selector on TTY when omitted); never modifies local ~/.gemini."),
             ("account note <id> [--weekly PCT] [--five-hour PCT] [--clear] [--json]", "Record manual remaining-% snapshot on a slot (advisory only)."),
             ("account remove <id> [--force] [--json]", "Delete a saved account slot without touching live ~/.gemini files."),
             ("account import-agy-swap [--dry-run] [--source DIR] [--overwrite] [--json]", "Import accounts from ~/.gemini/agy-swap/vault.json and accounts.json without printing tokens."),

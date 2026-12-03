@@ -267,6 +267,8 @@ fn format_delegation_title_label(app: &App) -> String {
     let agy = &app.snapshot.agy_accounts;
     if agy.auto_switch.enabled {
         "auto".to_string()
+    } else if agy.is_host_mode() {
+        "直通host".to_string()
     } else if let Some(active) = agy.active.as_deref().filter(|s| !s.is_empty()) {
         let disp = if app.is_account_revealed(active) {
             active.to_string()
@@ -311,11 +313,36 @@ fn render_quota_accounts_pane(
     let iw = inner.width as usize;
     if app.filtered_accounts.is_empty() {
         let an = &app.snapshot.analytics;
+        if app.filter.is_empty() && app.snapshot.agy_accounts.is_host_mode() {
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        " ★ 直通 ",
+                        Style::default()
+                            .fg(STATUS_RUNNING)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("host [本机默认凭据]", bold_primary()),
+                ]),
+                Line::from(Span::styled(
+                    truncate(
+                        &format!(
+                            " 本地近7d账本 {} · 多账号隔离可运行 rway agy account add <id>",
+                            format_tokens_short(an.by_purpose.total())
+                        ),
+                        iw,
+                    ),
+                    muted(),
+                )),
+            ];
+            frame.render_widget(Paragraph::new(lines), inner);
+            return;
+        }
         let msg = if !app.filter.is_empty() {
             format!("无匹配“{}”的 agy 账号", app.filter)
         } else {
             format!(
-                "未配置多账号 · 本地近7d账本 {} · 运行 rway agy account add 接入",
+                "未配置 agy 账号 · 本地近7d账本 {} · 按 n 运行 rway init 登录并启用（或 rway agy account add）",
                 format_tokens_short(an.by_purpose.total())
             )
         };
@@ -424,6 +451,29 @@ fn render_quota_accounts_pane(
             Span::raw("  ")
         };
         let acct_idx = match row_kind {
+            AccountRow::UntrackedHost => {
+                let badge_txt = pad_right("[待启用]", status_w.max(8));
+                let badge_style = Style::default()
+                    .fg(STATUS_PENDING)
+                    .add_modifier(Modifier::BOLD);
+                let host_disp = app.snapshot.agy_accounts.host_login_display();
+                let rest_w = iw.saturating_sub(2 + display_width(&badge_txt) + 1);
+                let row_text = if rest_w >= 34 {
+                    format!("本机已登录 ({host_disp}) · Enter 导入并启用")
+                } else {
+                    format!("{host_disp} · Enter启用")
+                };
+                lines.push(Line::from(vec![
+                    stripe,
+                    Span::styled(badge_txt, badge_style),
+                    Span::raw(" "),
+                    Span::styled(
+                        truncate(&row_text, rest_w),
+                        if selected { bold_primary() } else { primary() },
+                    ),
+                ]));
+                continue;
+            }
             AccountRow::Auto => {
                 let (badge_txt, badge_style) = if is_auto_mode {
                     (
@@ -1048,6 +1098,51 @@ fn render_quota_auto_detail_pane(frame: &mut Frame, app: &App, area: Rect, focus
 
 fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == FocusPane::Detail && matches!(app.overlay, Overlay::None);
+    if matches!(app.selected_account_row(), Some(AccountRow::UntrackedHost)) {
+        let block = rounded_block(
+            Line::from(Span::styled(
+                " [待启用] 本机已登录 agy 账号 ",
+                Style::default()
+                    .fg(STATUS_PENDING)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            focused,
+        );
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let iw = inner.width as usize;
+        let host_disp = app.snapshot.agy_accounts.host_login_display();
+        let mut lines: Vec<Line> = Vec::new();
+        push_wrapped(
+            &mut lines,
+            &format!("检测到本机 ~/.gemini 已登录：{host_disp}（尚未纳入委派槽位）。"),
+            iw,
+            bold_primary(),
+        );
+        lines.push(Line::raw(""));
+        push_wrapped(
+            &mut lines,
+            "按 Enter 一键执行 `rway agy account import --use`：",
+            iw,
+            Style::default()
+                .fg(STATUS_RUNNING)
+                .add_modifier(Modifier::BOLD),
+        );
+        push_wrapped(
+            &mut lines,
+            "• 自动复制到 ~/.config/delegate/agy-accounts/（0700/0600 隔离权限）",
+            iw,
+            primary(),
+        );
+        push_wrapped(
+            &mut lines,
+            "• 立即激活为当前委派账号，无需重新登录，也不修改本机 ~/.gemini",
+            iw,
+            primary(),
+        );
+        frame.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
     if matches!(app.selected_account_row(), Some(AccountRow::Auto)) {
         render_quota_auto_detail_pane(frame, app, area, focused);
         return;
@@ -1573,7 +1668,23 @@ fn render_quota_narrow_detail(
     }
     let agy = &app.snapshot.agy_accounts;
     let is_auto_mode = agy.auto_switch.enabled;
-    if matches!(app.selected_account_row(), Some(AccountRow::Auto)) {
+    if matches!(app.selected_account_row(), Some(AccountRow::UntrackedHost)) {
+        let host_disp = agy.host_login_display();
+        push_wrapped(
+            &mut out,
+            &format!("[待启用] 本机已登录 ({host_disp}) · 按 Enter 一键导入并设为委派账号"),
+            inner_w,
+            Style::default()
+                .fg(STATUS_PENDING)
+                .add_modifier(Modifier::BOLD),
+        );
+        push_wrapped(
+            &mut out,
+            "执行 `rway agy account import --use`，隔离复制到 0700/0600 槽位并立即生效。",
+            inner_w,
+            muted(),
+        );
+    } else if matches!(app.selected_account_row(), Some(AccountRow::Auto)) {
         let asw = &agy.auto_switch;
         let badge = if asw.enabled { " ★ auto 负载均衡 " } else { " · auto 未启用 " };
         out.push(Line::from(vec![

@@ -24,8 +24,9 @@
 | `rway agy account list [--quota\|--quota-if-stale] [--json]` | 列出全部实号槽位与 `auto` 档、委派选号与本机登录两行（不一致属正常，不告警）、邮箱、文件数、近 5h/7d 用量与真实额度（`--quota` 强制刷新；`--quota-if-stale` 按 ≥15 分钟单飞节流刷新） |
 | `rway agy account status [--quota\|--quota-if-stale] [--json]` | 显示「委派选号」与「本机登录」两行、各池当前指针与档位、近 1h/5h/7d 用量、真实额度与年龄、手动快照、在跑 `agy` 进程与本地令牌到期时间 |
 | `rway agy account pick [--model <别名>] [--json]` | 只读干跑（`auto` 与固定号模式均可用）：不建任务、不查询额度（只读缓存），打印此刻新会话会选哪个号、各号各池档位与有效 5h/7d、缓存时刻与理由（固定号模式直接报固定号） |
-| `rway agy account add [<id>] [--label TEXT] [--overwrite]` | 只往号池加号（不改本机登录、不改委派选号）：在临时 `0700` HOME 中交互启动 `agy` 登录，检测到令牌落盘后提示一次「已登录，按两次 Ctrl+D 退出 agy 即保存」，退出后收进槽位并销毁临时 HOME（`auto` 为保留名不可用作槽位 ID） |
-| `rway agy account use <id\|auto> [--force] [--json]` | 只改委派选号（`accounts.json` 的 `active`/`mode` 与池指针），绝不改动本机 `~/.gemini` 登录（输出提示本机登录未改动及 `rway agy login <id>`）；有在跑 `agy` 时也允许切换（在跑进程与已开始会话继续用原账号，新 run 与 `--fresh` 生效新选择） |
+| `rway agy account add [<id>] [--label TEXT] [--overwrite]` | 往号池加号（不改本机登录；首个槽位自动激活为当前委派账号）：在临时 `0700` HOME 中预置 keyring marker 并剥离 `DBUS_SESSION_BUS_ADDRESS` 后交互启动 `agy` 登录，检测到令牌落盘后提示一次「已登录，按两次 Ctrl+D 退出 agy 即保存」，退出后收进槽位并销毁临时 HOME（`auto` 为保留名不可用作槽位 ID） |
+| `rway agy account import [<id>] [--label TEXT] [--use] [--overwrite] [--dry-run]` | 从本机 `~/.gemini` 无损导入已有凭据至槽位（无磁盘令牌但宿主系统钥匙串/ADC 已登录时自动启用 `mode="host"` 直通模式），`--use` 或当前无激活号时自动激活 |
+| `rway agy account use [<id\|auto\|host>] [--force] [--json]` | 只改委派选号（`accounts.json` 的 `active`/`mode` 与池指针），TTY 下无参打开编号交互选择菜单，绝不改动本机 `~/.gemini` 登录（有在跑 `agy` 时也允许切换） |
 | `rway agy account note <id> [--weekly PCT] [--five-hour PCT] [--clear] [--json]` | 手动登记「周剩余 %」「五小时剩余 %」备注快照（仅作展示记录，不参与额度耗尽预测） |
 | `rway agy account remove <id> [--force]` | 删除槽位（不碰实盘 `~/.gemini`；删除活跃槽位需 `--force`） |
 | `rway agy account import-agy-swap [--dry-run] [--source DIR] [--overwrite]` | 从 `~/.gemini/agy-swap/vault.json` 与 `accounts.json` 导入槽位（支持 `go-keyring-base64:` 与纯 JSON），绝不打印令牌，不改原目录 |
@@ -36,8 +37,8 @@
 **真实额度、用量与 TUI**：
 - **真实额度**：仅调用 `agy -p /usage </dev/null`（解析「额度池 × 窗口 → 剩余 % + 重置时刻」，未知行原样保留）。全部槽位均在独立临时 `0700` HOME 装载各自槽位凭据运行（不再在真实 `HOME` 跑，避免被常驻交互 `agy` 每小时刷新令牌写回实盘串号），校验实际身份匹配目标槽位后才落盘并写回刷新凭据（不符则拒存并标「身份不符，未更新」；两槽位条目含 `resetAt` 完全相同时在 `list`/`status` 警告）。缓存于 `<state>/agy-quota.json` 并显数据年龄；CLI 新会话与 TUI 定时刷新共用基于 `fetchedEpoch` ≥15 分钟与跨进程单飞锁（`<state>/agy-quota-refresh.lock`）的入口，仅手动 `--quota` 或 TUI 按 `Q` 强制穿透刷新。
 - **用量与耗尽预测**：作者/审查员/返工每轮记录增量 tokens 与活跃槽位 ID（不记邮箱），落 `summary.json` 与 `<state>/agy-usage.jsonl` 仅用于 Token 统计与图表。耗尽预测与 `auto` 选号共用 `PoolQuotaState`，只用 `<state>/agy-quota.json` 同一 `resetAt` 周期内 `/usage` 剩余 `%` 历史（`history` 附 `fiveHourResetEp`/`weeklyResetEp`，上限 700）做近窗斜率区间与数据不足/空闲门控，结果不超过 `resetAt` 且仅对当前选用账号与池告警（`auto` 同池有绿档可接管时静默）。
-- **费率变化提示**：近 24h 相对 7 天基线的加权 token/1% 费率变化属只读事实提示，**不进顶部告警栏、不点亮 `4 额度(!)` 徽标、不进 Stop hook**；仅在 TUI `4 额度` 页以次要文字色显示一行（无 `⚠`，多账号同行加「等 N 号」），可用 `rway agy quota-rate ack [<账号>|--all]` 或在额度页选中对应行按 `a` 确认（确认后折叠为「已确认 N 条」，按 `e` 展收；同账号同池再变化超 1.5 倍自动重显），详细每日费率表仍看 `rway usage --by quota-rate`。
-- **TUI**：`0`/`O` 总览页看额度 `Gauge`、按账号 24h `Sparkline`、用途/模型 `BarChart`（`v` 切换）与近 7 天合入耗时/一轮通过率（80 列降级纯文本）；额度/账号页列出全部实号槽位及 `auto` 行（展示各池当前指针、档位与理由）与在跑进程，按 `u` 切号或选中 `auto`、`Enter` 聚焦详情、`Q` 强制刷新、选中含费率变化的行时按 `a` 确认 / `e` 展收已确认项。
+- **费率变化提示**：近 24h 相对 7 天基线的加权 token/1% 费率变化属只读事实提示，**不进顶部告警栏、不点亮 `3 额度(!)` 徽标、不进 Stop hook**；仅在 TUI `3 额度` 页以次要文字色显示一行（无 `⚠`，多账号同行加「等 N 号」），可用 `rway agy quota-rate ack [<账号>|--all]` 或在额度页选中对应行按 `c` 确认（确认后折叠为「已确认 N 条」，按 `e` 展收；同账号同池再变化超 1.5 倍自动重显），详细每日费率表仍看 `rway usage --by quota-rate`。
+- **TUI**：4 标签页（`1 总览 / 2 工作 / 3 额度 / 4 事件`）；首次进入且无激活委派号时自动定位 `3 额度` 页，未收编的本机登录首行显示 `[待启用]`，按 `Enter` 可一键导入并启用或确认切号（`Tab` 切详情栏，`a` 切 `auto`、`u` 切固定、`m` 切主控、`Q` 强制刷新、`c` 确认费率变化）。
 
 ## 设计取舍：运行中可切换、会话粘滞与按进程凭据覆盖层
 

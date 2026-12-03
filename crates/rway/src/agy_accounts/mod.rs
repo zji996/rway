@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 
 pub const SCHEMA_VERSION: u64 = 1;
 pub const AUTO_ACCOUNT_ID: &str = "auto";
+pub const HOST_ACCOUNT_ID: &str = "host";
 pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 1;
 
 pub(crate) struct SubcommandEntry {
@@ -71,6 +72,7 @@ pub(crate) const AGY_ACCOUNT_DISPATCH: &[SubcommandEntry] = &[
     SubcommandEntry { name: "status", aliases: &[], handler: cmd_status },
     SubcommandEntry { name: "pick", aliases: &[], handler: cmd_pick },
     SubcommandEntry { name: "add", aliases: &[], handler: cmd_add },
+    SubcommandEntry { name: "import", aliases: &[], handler: cmd_import },
     SubcommandEntry { name: "use", aliases: &[], handler: cmd_use },
     SubcommandEntry { name: "note", aliases: &[], handler: cmd_note },
     SubcommandEntry { name: "remove", aliases: &["rm"], handler: cmd_remove },
@@ -211,8 +213,8 @@ mod tests;
 pub use store::{
     AgyHomeCleanupReport, accounts_root, active_account_id, cleanup_orphan_agy_homes,
     cleanup_orphan_agy_homes_in, cleanup_run_agy_home, config_dir, derive_id,
-    detect_running_agy_for_home, detect_running_agy_from_known_runs, list_slot_ids_for_completion,
-    validate_id,
+    detect_running_agy_for_home, detect_running_agy_from_known_runs, is_host_mode_state,
+    list_slot_ids_for_completion, validate_id,
 };
 #[allow(unused_imports)]
 pub use quota::{
@@ -283,7 +285,12 @@ pub(crate) use model_catalog::{
 };
 pub(crate) use auto_switch::check_pinned_slot_unavailability;
 pub(crate) use cli::resolve_agy_bin;
-use store::{accounts_meta_path, pending_host_login_path, slot_dir, ensure_dir_mode, write_secret_0600, write_executable_0755, acquire_accounts_lock, load_state, save_state, load_pending_host_login, effective_pending_host_login, save_pending_host_login, clear_pending_host_login, collect_home_cred_emails, live_email, slot_email, slot_token_expiry, slot_present_files, slot_has_core_token, home_has_any_live_creds, path_basename, RunningAgyScanMode, find_slot_by_email, running_agy_to_json, cred_file_valid_for_email, prepare_slot_file_writeback, save_live_to_slot, cred_file_carries_email, save_live_to_slot_checked, install_slot_to_home, format_running_proc_line, TempHome, symlink_dir_entries_except};
+#[allow(unused_imports)]
+pub(crate) use cli_import::{HostImportOutcome, enable_host_mode_in, import_host_account_in};
+pub(crate) use host_login::run_isolated_agy_oauth_to_slot;
+pub(crate) use quota::probe_host_agy_auth;
+pub(crate) use store::{home_has_core_token, live_email};
+use store::{accounts_meta_path, pending_host_login_path, slot_dir, ensure_dir_mode, write_secret_0600, write_executable_0755, acquire_accounts_lock, load_state, save_state, load_pending_host_login, effective_pending_host_login, save_pending_host_login, clear_pending_host_login, collect_home_cred_emails, slot_email, slot_token_expiry, slot_present_files, slot_has_core_token, home_has_any_live_creds, path_basename, RunningAgyScanMode, find_slot_by_email, running_agy_to_json, cred_file_valid_for_email, prepare_slot_file_writeback, save_live_to_slot, cred_file_carries_email, save_live_to_slot_checked, install_slot_to_home, format_running_proc_line, should_strip_dbus, TempHome, symlink_dir_entries_except};
 use quota::{strip_ansi, save_quota_cache_in, models_timeout_secs, preserve_real_toolchain_envs, run_agy_models_cmd, IDENTITY_MISMATCH_MSG, push_unique_email_ci, extract_identity_emails_from_output, extract_identity_emails_from_agy_logs, verify_slot_identity, seed_keyring_markers, slot_needs_refresh, find_duplicate_quota_slot_groups};
 use quota_alerts::{find_acct_pool_window_entry, find_acct_pool_window_entry_meta, acct_pool_tier, format_cli_quota_estimate_line, snapshot_json_opts};
 use pool_eval::{slot_is_auth_failed, aggregate_running_totals};
@@ -291,7 +298,7 @@ use model_catalog::{copy_preserved_model_catalog};
 use auto_switch::{resolve_pick_model_alias, format_pick_pool_eval_cell, format_pick_header_line};
 use cli::{is_executable_file, format_bare_agy_running_error, detect_bare_running_agy_for_home, current_process_shell_wrapper_ancestors, cmd_list, cmd_status, cmd_use, cmd_remove, cmd_note, cmd_pick, cmd_login_dispatch, cmd_account_dispatch};
 use host_login::{cmd_add, cmd_login};
-use cli_import::{cmd_import_agy_swap, cmd_restore_entry};
+use cli_import::{cmd_import, cmd_import_agy_swap, cmd_restore_entry};
 #[cfg(test)]
 pub use pool_eval::{model_matches_pool};
 #[cfg(test)]

@@ -1439,7 +1439,7 @@ pub fn preflight_agy_model_for_dispatch(
         return Ok(());
     }
     let state = load_state(&root);
-    if state["accounts"].as_object().is_none_or(Map::is_empty) {
+    if is_host_mode_state(&state) || state["accounts"].as_object().is_none_or(Map::is_empty) {
         return Ok(());
     }
     let cache = ensure_model_catalogs_ready();

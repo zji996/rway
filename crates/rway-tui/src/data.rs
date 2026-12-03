@@ -262,6 +262,38 @@ impl DelegateClient {
         parse_switch_agy_account_output(id, &stdout, &stderr, output.status.success(), output.status.code())
     }
 
+    pub fn import_host_agy_account(&self) -> Result<String, String> {
+        let output = Command::new(&self.bin)
+            .args(["agy", "account", "import", "--use", "--json"])
+            .output()
+            .map_err(|e| format!("无法执行 agy account import: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) {
+            if v.get("ok").and_then(Value::as_bool) == Some(true) {
+                if v.get("mode").and_then(Value::as_str) == Some("host") {
+                    return Ok("已启用本机 agy host 直通模式".to_string());
+                }
+                let id = v.get("id").and_then(Value::as_str).unwrap_or("default");
+                return Ok(format!("已导入并启用本机账号 {id}"));
+            }
+            if let Some(msg) = v.get("message").and_then(Value::as_str) {
+                return Err(msg.to_string());
+            }
+        }
+        if output.status.success() {
+            Ok("已导入并启用本机 agy 账号".to_string())
+        } else {
+            let detail = stderr
+                .trim()
+                .lines()
+                .next()
+                .or_else(|| stdout.trim().lines().next())
+                .unwrap_or("导入失败");
+            Err(detail.to_string())
+        }
+    }
+
     pub fn switch_agy_host_login(&self, id: &str, force: bool) -> Result<String, String> {
         let mut args: Vec<&str> = vec!["agy", "login", id];
         if force {
@@ -4829,6 +4861,10 @@ pub fn parse_agy_accounts_value(v: &Value) -> AgyAccountsState {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let live_has_core_token = v
+        .get("liveHasCoreToken")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let live_drifted = v
         .get("liveDrifted")
         .and_then(Value::as_bool)
@@ -4943,13 +4979,27 @@ pub fn parse_agy_accounts_value(v: &Value) -> AgyAccountsState {
         .to_string();
     let quota_age_seconds = v.get("quotaAgeSeconds").and_then(Value::as_u64);
     let auto_switch = parse_agy_auto_switch(v.get("autoSwitch"));
+    let mode = v
+        .get("mode")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if auto_switch.enabled {
+                "auto".to_string()
+            } else {
+                "fixed".to_string()
+            }
+        });
     let rate_shifts = parse_quota_rate_shifts(v.get("rateShifts"));
     AgyAccountsState {
         root,
+        mode,
         active,
         live_slot,
         pending_host_login,
         live_email,
+        live_has_core_token,
         live_drifted,
         running_agy,
         accounts,

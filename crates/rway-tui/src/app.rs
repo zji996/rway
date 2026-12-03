@@ -274,6 +274,7 @@ pub enum AppAction {
     CopyClipboard(String),
     OpenPager(String),
     SwitchAgyAccount(String),
+    ImportHostAgyAccount,
     SwitchAgyHostLogin { id: String, force: bool },
     AckQuotaRateShift(Option<String>),
     RefreshQuota,
@@ -449,7 +450,21 @@ impl App {
             dirty: true,
         };
         app.rebuild_rows(None);
+        if Self::should_auto_focus_quota(&app.snapshot) {
+            app.tab = ViewTab::Quota;
+            if !app.filtered_accounts.is_empty() {
+                app.selected_account = Some(0);
+            }
+        }
         app
+    }
+
+    /// True when the snapshot has no runs or work items AND `agy` accounts need first-run selection
+    /// (either an untracked host login awaits import or saved slots have no active selection yet).
+    pub fn should_auto_focus_quota(snapshot: &AppSnapshot) -> bool {
+        let no_runs = snapshot.repos.iter().all(|g| g.runs.is_empty());
+        let no_work = snapshot.work.is_empty();
+        no_runs && no_work && snapshot.agy_accounts.needs_first_account_selection()
     }
 
     /// Apply a newly collected snapshot; returns true if anything changed and a redraw is needed.
@@ -577,8 +592,9 @@ impl App {
             self.selected_candidate = Some(0);
         }
 
-        // Rebuild filtered agy accounts list preserving selection by account id (or `"auto"`).
+        // Rebuild filtered agy accounts list preserving selection by account id (or `"auto"` / `"__untracked_host__"`).
         let prev_acct_id: Option<String> = match self.selected_account_row() {
+            Some(AccountRow::UntrackedHost) => Some("__untracked_host__".to_string()),
             Some(AccountRow::Auto) => Some("auto".to_string()),
             Some(AccountRow::Slot(idx)) => self
                 .snapshot
@@ -588,15 +604,28 @@ impl App {
                 .map(|a| a.id.clone()),
             None => None,
         };
-        let mut acct_rows: Vec<AccountRow> = self
-            .snapshot
-            .agy_accounts
-            .accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.matches_filter(&query))
-            .map(|(i, _)| AccountRow::Slot(i))
-            .collect();
+        let mut acct_rows: Vec<AccountRow> = Vec::new();
+        if self.snapshot.agy_accounts.has_untracked_host_login()
+            && (query.is_empty()
+                || "待启用 本机 导入 host".contains(&query)
+                || self
+                    .snapshot
+                    .agy_accounts
+                    .live_email
+                    .to_ascii_lowercase()
+                    .contains(&query))
+        {
+            acct_rows.push(AccountRow::UntrackedHost);
+        }
+        acct_rows.extend(
+            self.snapshot
+                .agy_accounts
+                .accounts
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.matches_filter(&query))
+                .map(|(i, _)| AccountRow::Slot(i)),
+        );
         if !self.snapshot.agy_accounts.accounts.is_empty()
             && (query.is_empty()
                 || "auto 自动选号".contains(&query)
@@ -619,6 +648,7 @@ impl App {
                 .filtered_accounts
                 .iter()
                 .position(|row| match row {
+                    AccountRow::UntrackedHost => aid == "__untracked_host__",
                     AccountRow::Auto => aid == "auto",
                     AccountRow::Slot(idx) => self.snapshot.agy_accounts.accounts[*idx].id == *aid,
                 })
@@ -630,13 +660,13 @@ impl App {
                 .position(|row| matches!(row, AccountRow::Auto))
                 .or(Some(0));
         } else {
-            // Default select active account if present, else first
+            // Default select active account if present, else first (e.g. UntrackedHost)
             self.selected_account = self
                 .filtered_accounts
                 .iter()
                 .position(|row| match row {
                     AccountRow::Slot(idx) => self.snapshot.agy_accounts.accounts[*idx].active,
-                    AccountRow::Auto => false,
+                    AccountRow::Auto | AccountRow::UntrackedHost => false,
                 })
                 .or(Some(0));
         }
@@ -2614,7 +2644,7 @@ impl App {
     pub fn selected_account_item(&self) -> Option<&AgyAccountItem> {
         match self.selected_account_row()? {
             AccountRow::Slot(idx) => self.snapshot.agy_accounts.accounts.get(idx),
-            AccountRow::Auto => None,
+            AccountRow::Auto | AccountRow::UntrackedHost => None,
         }
     }
 
@@ -2642,7 +2672,7 @@ impl App {
                     .count();
                 (unacked, acked)
             }
-            None => (0, 0),
+            Some(AccountRow::UntrackedHost) | None => (0, 0),
         }
     }
 
@@ -2715,6 +2745,10 @@ impl App {
             self.snapshot.agy_accounts.active.clone()
         };
         match self.selected_account_row() {
+            Some(AccountRow::UntrackedHost) => {
+                self.set_toast("按 Enter 一键导入并启用该本机已登录账号");
+                false
+            }
             Some(AccountRow::Auto) => self.open_auto_switch_confirm(),
             Some(AccountRow::Slot(idx)) => {
                 let Some(acct) = self.snapshot.agy_accounts.accounts.get(idx).cloned() else {
@@ -2744,6 +2778,10 @@ impl App {
             return AppAction::Redraw;
         }
         match self.selected_account_row() {
+            Some(AccountRow::UntrackedHost) => {
+                self.set_toast("该账号已在主控登录，按 Enter 导入并设为委派账号");
+                AppAction::Redraw
+            }
             Some(AccountRow::Auto) => {
                 self.set_toast("主控登录不支持 auto，请先选中具体账号再按 m");
                 AppAction::Redraw
@@ -3490,24 +3528,77 @@ impl App {
                         AppAction::Redraw
                     }
                 },
-                // Enter is pure read-only focus shift to detail; NEVER triggers account switch.
-                KeyCode::Enter => {
-                    self.focus = match self.focus {
-                        FocusPane::List => FocusPane::Detail,
-                        FocusPane::Detail => FocusPane::List,
-                    };
-                    self.dirty = true;
-                    AppAction::Redraw
+                // On list pane, Enter directly imports an untracked host login or opens the
+                // account-selection confirm modal for Slot / Auto (Tab or → moves focus to detail).
+                KeyCode::Enter => match self.focus {
+                    FocusPane::List => match self.selected_account_row() {
+                        Some(AccountRow::UntrackedHost) => {
+                            if self.switching_account.is_some() {
+                                self.set_toast("正在处理账号操作，请稍候…");
+                                AppAction::Redraw
+                            } else {
+                                self.switching_account = Some("host".to_string());
+                                self.account_switch_error = None;
+                                self.dirty = true;
+                                AppAction::ImportHostAgyAccount
+                            }
+                        }
+                        Some(AccountRow::Slot(_)) | Some(AccountRow::Auto) => {
+                            self.open_account_switch_confirm();
+                            AppAction::Redraw
+                        }
+                        None => {
+                            self.focus = FocusPane::Detail;
+                            self.dirty = true;
+                            AppAction::Redraw
+                        }
+                    },
+                    FocusPane::Detail => {
+                        self.focus = FocusPane::List;
+                        self.dirty = true;
+                        AppAction::Redraw
+                    }
+                },
+                // `n` opens `rway init` command modal when no slots are configured yet.
+                KeyCode::Char('n') => {
+                    if self.filtered_accounts.is_empty() && !self.snapshot.agy_accounts.is_host_mode() {
+                        let cmd = format!(
+                            "{} init",
+                            shell_quote(&self.delegate_bin.to_string_lossy()),
+                        );
+                        self.overlay = Overlay::CommandModal {
+                            action_label: "初始化 agy 账号与推荐预设".to_string(),
+                            command: cmd,
+                            note: "按 o 退出并在终端运行初始化（1 步完成首次登录与默认策略）".to_string(),
+                        };
+                        self.dirty = true;
+                        AppAction::Redraw
+                    } else {
+                        AppAction::None
+                    }
                 }
                 // `a` switches delegation mode to `auto` load balancing from any row.
                 KeyCode::Char('a') => {
                     self.open_auto_switch_confirm();
                     AppAction::Redraw
                 }
-                // `u` switches delegation account (fixes selected slot; on `auto` row behaves like `a`).
+                // `u` switches delegation account (fixes selected slot; on `auto` row behaves like `a`;
+                // on `UntrackedHost` triggers one-key import & activate).
                 KeyCode::Char('u') => {
-                    self.open_account_switch_confirm();
-                    AppAction::Redraw
+                    if matches!(self.selected_account_row(), Some(AccountRow::UntrackedHost)) {
+                        if self.switching_account.is_some() {
+                            self.set_toast("正在处理账号操作，请稍候…");
+                            AppAction::Redraw
+                        } else {
+                            self.switching_account = Some("host".to_string());
+                            self.account_switch_error = None;
+                            self.dirty = true;
+                            AppAction::ImportHostAgyAccount
+                        }
+                    } else {
+                        self.open_account_switch_confirm();
+                        AppAction::Redraw
+                    }
                 }
                 // `m` switches host interactive `~/.gemini` login (`delegate agy login <id>`),
                 // or cancels a pending host switch when pressed on the current host slot.
@@ -3549,7 +3640,7 @@ impl App {
                             AppAction::None
                         }
                     }
-                    None => AppAction::None,
+                    Some(AccountRow::UntrackedHost) | None => AppAction::None,
                 },
                 KeyCode::Char('e') => {
                     let (_, acked_cnt) = self.selected_quota_shift_counts();
@@ -3578,6 +3669,13 @@ impl App {
                     }
                 }
                 KeyCode::Char('y') => match self.selected_account_row() {
+                    Some(AccountRow::UntrackedHost) => {
+                        let cmd = format!(
+                            "{} agy account import --use",
+                            shell_quote(&self.delegate_bin.to_string_lossy()),
+                        );
+                        AppAction::CopyClipboard(cmd)
+                    }
                     Some(AccountRow::Auto) => {
                         let cmd = format!(
                             "{} agy account use auto",

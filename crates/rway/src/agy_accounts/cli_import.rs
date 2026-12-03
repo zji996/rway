@@ -91,6 +91,362 @@ fn synthesize_oauth_creds(vault_obj: &Value) -> Value {
     })
 }
 
+#[derive(Debug)]
+pub(crate) enum HostImportOutcome {
+    ImportedSlot {
+        id: String,
+        email: String,
+        files: Vec<&'static str>,
+        activated: bool,
+        reused: bool,
+    },
+    EnabledHostMode {
+        model_count: usize,
+    },
+    DryRunSlot {
+        id: String,
+        email: String,
+        files: Vec<&'static str>,
+        would_activate: bool,
+        action: &'static str,
+    },
+    DryRunHostMode {
+        model_count: usize,
+    },
+}
+
+pub(crate) fn enable_host_mode_in(root: &Path) -> Res<()> {
+    let _lock = acquire_accounts_lock(root)?;
+    let mut state = load_state(root);
+    if !state["accounts"].is_object() {
+        state["accounts"] = json!({});
+    }
+    state["schemaVersion"] = json!(SCHEMA_VERSION);
+    state["mode"] = json!(HOST_ACCOUNT_ID);
+    save_state(root, &state)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn import_host_account_in(
+    root: &Path,
+    home_dir: &Path,
+    explicit_id: Option<&str>,
+    label_opt: Option<&str>,
+    use_flag: bool,
+    overwrite: bool,
+    dry_run: bool,
+    agy_bin_override: Option<&str>,
+) -> Res<HostImportOutcome> {
+    if let Some(id) = explicit_id {
+        if id.eq_ignore_ascii_case(AUTO_ACCOUNT_ID) || id.eq_ignore_ascii_case(HOST_ACCOUNT_ID) {
+            return Err(format!("account slot id {id:?} is reserved"));
+        }
+        validate_id(id)?;
+    }
+
+    if home_has_core_token(home_dir) {
+        let captured_email = live_email(home_dir).unwrap_or_default();
+        let _lock = if dry_run {
+            None
+        } else {
+            Some(acquire_accounts_lock(root)?)
+        };
+        let mut state = load_state(root);
+        if !state["accounts"].is_object() {
+            state["accounts"] = json!({});
+        }
+        let existing_map = state["accounts"].as_object().cloned().unwrap_or_default();
+
+        let mut reused = false;
+        let (id, action): (String, &'static str) = match explicit_id {
+            Some(eid) => {
+                if existing_map.contains_key(eid) {
+                    if overwrite {
+                        (eid.to_string(), "overwrite")
+                    } else {
+                        return Err(format!(
+                            "account slot {eid:?} already exists (pass --overwrite to replace)"
+                        ));
+                    }
+                } else {
+                    (eid.to_string(), "create")
+                }
+            }
+            None => {
+                if !captured_email.is_empty() {
+                    if let Some(eid) = find_slot_by_email(&state, &captured_email) {
+                        if overwrite || !slot_has_core_token(&slot_dir(root, &eid)) {
+                            (eid, "overwrite")
+                        } else {
+                            reused = true;
+                            (eid, "reuse")
+                        }
+                    } else {
+                        (derive_id(&captured_email, &existing_map), "create")
+                    }
+                } else {
+                    let base = if existing_map.contains_key("default") {
+                        derive_id("default", &existing_map)
+                    } else {
+                        "default".to_string()
+                    };
+                    (base, "create")
+                }
+            }
+        };
+
+        let present_live_files: Vec<&'static str> = CRED_FILES
+            .iter()
+            .filter(|cf| {
+                fs::metadata(home_dir.join(cf.home_rel))
+                    .is_ok_and(|m| m.is_file() && m.len() > 0)
+            })
+            .map(|cf| cf.slot_name)
+            .collect();
+        let would_activate = use_flag
+            || (!is_auto_mode_state(&state)
+                && state["active"].as_str().is_none_or(str::is_empty));
+
+        if dry_run {
+            return Ok(HostImportOutcome::DryRunSlot {
+                id,
+                email: captured_email,
+                files: present_live_files,
+                would_activate,
+                action,
+            });
+        }
+
+        let dst_slot = slot_dir(root, &id);
+        let files = if reused {
+            slot_present_files(&dst_slot)
+        } else {
+            if overwrite && dst_slot.exists() {
+                let _ = fs::remove_dir_all(&dst_slot);
+            }
+            let copied = save_live_to_slot(home_dir, &dst_slot)?;
+            if copied == 0 || !slot_has_core_token(&dst_slot) {
+                let _ = fs::remove_dir_all(&dst_slot);
+                return Err("no valid agy credential files were found in ~/.gemini".into());
+            }
+            let now = iso();
+            let next_gen = slot_login_gen(&state, &id).saturating_add(1);
+            let existing_added = state["accounts"][&id]["addedAt"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| now.clone());
+            let preserved_label = state["accounts"][&id]["label"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let label = label_opt.map(str::to_string).unwrap_or(preserved_label);
+            let last_used = state["accounts"][&id]["lastUsedAt"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            state["accounts"][&id] = json!({
+                "id": id,
+                "email": captured_email,
+                "label": label,
+                "addedAt": existing_added,
+                "lastUsedAt": last_used,
+                "lastSyncedAt": now,
+                "loginGen": next_gen,
+                "source": "import",
+            });
+            slot_present_files(&dst_slot)
+        };
+
+        let mut activated = false;
+        if would_activate {
+            state["active"] = json!(id);
+            state["mode"] = json!("fixed");
+            activated = true;
+        }
+        state["schemaVersion"] = json!(SCHEMA_VERSION);
+        save_state(root, &state)?;
+        let _ = clear_slot_auth_failed_in(&state_dir(), &id);
+
+        return Ok(HostImportOutcome::ImportedSlot {
+            id,
+            email: captured_email,
+            files,
+            activated,
+            reused,
+        });
+    }
+
+    // No disk OAuth files under ~/.gemini: probe host `agy` (system keyring / Keychain / ADC / API key).
+    if let Ok(agy_bin) = resolve_agy_bin(agy_bin_override) {
+        if let Ok(models) = probe_host_agy_auth(&agy_bin, home_dir, 5) {
+            if dry_run {
+                return Ok(HostImportOutcome::DryRunHostMode {
+                    model_count: models.len(),
+                });
+            }
+            enable_host_mode_in(root)?;
+            return Ok(HostImportOutcome::EnabledHostMode {
+                model_count: models.len(),
+            });
+        }
+    }
+
+    Err(format!(
+        "未检测到本机 agy 登录凭据（~/.gemini 无核心 OAuth 令牌且宿主 agy 未通过认证探测）；请先运行 `{cli} init` 或 `{cli} agy account add <id>` 完成登录。",
+        cli = crate::common::cli_name()
+    ))
+}
+
+pub(super) fn cmd_import(args: &[String]) -> Res<i32> {
+    let usage = "delegate agy account import [<id>] [--label TEXT] [--use] [--overwrite] [--dry-run] [--agy-bin PATH] [--json]";
+    let (pos, flags, kv) = parse_simple(
+        usage,
+        args,
+        &["--use", "--overwrite", "--dry-run", "--json"],
+        &["--id", "--label", "--agy-bin"],
+    )?;
+    if pos.len() > 1 {
+        return Err("import accepts at most one positional <id>".into());
+    }
+    let explicit_id = value(&kv, "--id")
+        .or_else(|| pos.first().map(String::as_str))
+        .map(str::to_string);
+    let label_opt = value(&kv, "--label");
+    let use_flag = has(&flags, "--use");
+    let overwrite = has(&flags, "--overwrite");
+    let dry_run = has(&flags, "--dry-run");
+    let json_out = has(&flags, "--json");
+    let agy_bin_override = value(&kv, "--agy-bin");
+
+    let root = accounts_root();
+    let home_dir = home();
+    let outcome = import_host_account_in(
+        &root,
+        &home_dir,
+        explicit_id.as_deref(),
+        label_opt,
+        use_flag,
+        overwrite,
+        dry_run,
+        agy_bin_override,
+    )?;
+
+    let cli = crate::common::cli_name();
+    match outcome {
+        HostImportOutcome::DryRunSlot {
+            id,
+            email,
+            files,
+            would_activate,
+            action,
+        } => {
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "dryRun": true,
+                        "mode": "fixed",
+                        "action": action,
+                        "id": id,
+                        "email": email,
+                        "emailMasked": mask_email(&email),
+                        "files": files,
+                        "fileCount": files.len(),
+                        "wouldActivate": would_activate,
+                    })
+                );
+            } else {
+                let disp = if email.is_empty() {
+                    "email unknown".to_string()
+                } else {
+                    mask_email(&email)
+                };
+                println!(
+                    "dry-run: would {action} slot {id} ({disp}, {} files, activate={would_activate}).",
+                    files.len()
+                );
+                println!("Next: {cli} agy account import --use");
+            }
+        }
+        HostImportOutcome::DryRunHostMode { model_count } => {
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "dryRun": true,
+                        "mode": HOST_ACCOUNT_ID,
+                        "modelCount": model_count,
+                    })
+                );
+            } else {
+                println!(
+                    "dry-run: host agy authenticated via system keyring/ADC ({model_count} models); would enable mode=\"host\"."
+                );
+                println!("Next: {cli} agy account import --use");
+            }
+        }
+        HostImportOutcome::ImportedSlot {
+            id,
+            email,
+            files,
+            activated,
+            reused,
+        } => {
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "mode": "fixed",
+                        "id": id,
+                        "email": email,
+                        "emailMasked": mask_email(&email),
+                        "files": files,
+                        "fileCount": files.len(),
+                        "activated": activated,
+                        "reused": reused,
+                        "active": load_state(&root)["active"],
+                    })
+                );
+            } else {
+                let disp = if email.is_empty() {
+                    "email unknown".to_string()
+                } else {
+                    mask_email(&email)
+                };
+                let verb = if reused { "已存在槽位" } else { "已导入本机账号槽位" };
+                let act_part = if activated { "并设为当前委派账号" } else { "" };
+                println!("{verb} {id}（{disp}，{} 份凭据）{act_part}。", files.len());
+                if !activated {
+                    println!("Next: {cli} agy account use {id}");
+                }
+            }
+        }
+        HostImportOutcome::EnabledHostMode { model_count } => {
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "mode": HOST_ACCOUNT_ID,
+                        "selected": HOST_ACCOUNT_ID,
+                        "modelCount": model_count,
+                    })
+                );
+            } else {
+                println!(
+                    "检测到本机 agy 已通过系统钥匙串/ADC 登录（{model_count} 个可用模型），已启用 host 直通模式。"
+                );
+                println!("如需多账号隔离，可随时运行 `{cli} agy account add <id>` 添加独立文件槽位。");
+            }
+        }
+    }
+    Ok(0)
+}
+
 pub(super) fn cmd_import_agy_swap(args: &[String]) -> Res<i32> {
     let usage = "delegate agy account import-agy-swap [--dry-run] [--source DIR] [--overwrite] [--json]";
     let (pos, flags, kv) = parse_simple(
@@ -190,6 +546,7 @@ pub(super) fn cmd_import_agy_swap(args: &[String]) -> Res<i32> {
     let mut skipped_count = 0usize;
     let now = iso();
 
+    let mut first_imported_id: Option<String> = None;
     for (email, (decoded_tok, label)) in &parsed_entries {
         let existing_id = find_slot_by_email(&state, email);
         let (slot_id, action) = match existing_id {
@@ -294,6 +651,9 @@ pub(super) fn cmd_import_agy_swap(args: &[String]) -> Res<i32> {
                     "loginGen": next_gen,
                     "source": "import-agy-swap",
                 });
+                if first_imported_id.is_none() {
+                    first_imported_id = Some(slot_id.clone());
+                }
                 if matches_live && state["active"].as_str().is_none_or(str::is_empty) {
                     state["active"] = json!(slot_id);
                 }
@@ -313,6 +673,11 @@ pub(super) fn cmd_import_agy_swap(args: &[String]) -> Res<i32> {
     }
 
     if !dry_run {
+        if state["active"].as_str().is_none_or(str::is_empty) {
+            if let Some(ref fid) = first_imported_id {
+                state["active"] = json!(fid);
+            }
+        }
         state["schemaVersion"] = json!(SCHEMA_VERSION);
         save_state(&root, &state)?;
     }

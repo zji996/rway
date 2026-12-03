@@ -2158,6 +2158,7 @@ impl AgyAccountItem {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AccountRow {
+    UntrackedHost,
     Slot(usize),
     Auto,
 }
@@ -2255,10 +2256,12 @@ impl QuotaRateShiftItem {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct AgyAccountsState {
     pub root: String,
+    pub mode: String,
     pub active: Option<String>,
     pub live_slot: Option<String>,
     pub pending_host_login: Option<String>,
     pub live_email: String,
+    pub live_has_core_token: bool,
     pub live_drifted: bool,
     pub running_agy: Vec<RunningAgyProc>,
     pub accounts: Vec<AgyAccountItem>,
@@ -2270,6 +2273,26 @@ pub struct AgyAccountsState {
 }
 
 impl AgyAccountsState {
+    pub fn is_host_mode(&self) -> bool {
+        self.mode == "host"
+    }
+
+    pub fn has_untracked_host_login(&self) -> bool {
+        self.host_login_slot().is_none()
+            && (!self.live_email.trim().is_empty() || self.live_has_core_token)
+    }
+
+    pub fn needs_first_account_selection(&self) -> bool {
+        !self.auto_switch.enabled
+            && !self.is_host_mode()
+            && self
+                .active
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            && (self.has_untracked_host_login() || !self.accounts.is_empty())
+    }
     pub fn running_count_for(&self, account_id: &str) -> usize {
         self.running_agy
             .iter()
@@ -2307,6 +2330,9 @@ impl AgyAccountsState {
         if !email.is_empty() {
             return mask_email(email);
         }
+        if self.live_has_core_token {
+            return "本机已登录".to_string();
+        }
         "未登录".to_string()
     }
 
@@ -2322,6 +2348,9 @@ impl AgyAccountsState {
         let email = self.live_email.trim();
         if !email.is_empty() {
             return mask_email(email);
+        }
+        if self.live_has_core_token {
+            return "本机已登录".to_string();
         }
         "未登录".to_string()
     }

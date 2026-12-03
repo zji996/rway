@@ -236,3 +236,55 @@ fn build_work_next_command_accepts_both_rway_and_delegate_prefixes() {
         "/usr/local/bin/rway work close W011 --evidence \"ok\""
     );
 }
+
+#[test]
+fn first_run_untracked_host_auto_focuses_quota_and_enter_imports() {
+    let snap = AppSnapshot {
+        agy_accounts: AgyAccountsState {
+            mode: "fixed".to_string(),
+            active: None,
+            live_email: "alice@example.test".to_string(),
+            live_has_core_token: true,
+            accounts: vec![],
+            ..AgyAccountsState::default()
+        },
+        ..AppSnapshot::default()
+    };
+    let mut app = App::new(snap, PathBuf::from("rway"), PathBuf::from("."), 5);
+    assert_eq!(app.tab, ViewTab::Quota);
+    assert_eq!(app.selected_account_row(), Some(AccountRow::UntrackedHost));
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::ImportHostAgyAccount
+    );
+}
+
+#[test]
+fn first_run_inactive_slots_auto_focus_quota_and_double_enter_switches() {
+    let snap = AppSnapshot {
+        agy_accounts: AgyAccountsState {
+            mode: "fixed".to_string(),
+            active: None,
+            accounts: vec![
+                mk_account("alpha", "alpha@example.test", false, false),
+                mk_account("beta", "beta@example.test", false, false),
+            ],
+            ..AgyAccountsState::default()
+        },
+        ..AppSnapshot::default()
+    };
+    let mut app = App::new(snap, PathBuf::from("rway"), PathBuf::from("."), 5);
+    assert_eq!(app.tab, ViewTab::Quota);
+    assert_eq!(app.selected_account_row(), Some(AccountRow::Slot(0)));
+    // First Enter opens confirm modal for alpha
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.overlay,
+        Overlay::ConfirmAccountSwitch { ref id, .. } if id == "alpha"
+    ));
+    // Second Enter confirms and emits SwitchAgyAccount("alpha")
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::SwitchAgyAccount("alpha".to_string())
+    );
+}

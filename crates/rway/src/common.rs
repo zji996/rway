@@ -1200,6 +1200,9 @@ where
 {
     for k in host_keys {
         let ks = k.as_ref().to_string_lossy();
+        if ks == "ANTIGRAVITY_CREDENTIAL_SCOPE" {
+            continue;
+        }
         if crate::hosts::CONTROLLER_STRIP_PREFIXES
             .iter()
             .any(|p| ks.starts_with(p))

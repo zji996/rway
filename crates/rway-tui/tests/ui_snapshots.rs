@@ -732,11 +732,17 @@ fn snapshot_accounts_tab_active_marker_and_inplace_confirm_modal() {
     assert!(!screen.contains("pid=4242"), "old pid= format should be replaced:\n{screen}");
     assert!(screen.contains("i 显隐全称") || screen.contains("i 全称"), "bottom bar should advertise `i`:\n{screen}");
 
-    // Move selection down to 'bob': Enter MUST NOT open switch modal (advisory-only design; only 'u' opens it)
+    // Move selection down to 'bob': Enter opens switch confirmation modal directly (W534);
+    // cancel with Esc, then verify 'u' opens the same confirmation modal.
     app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
     assert_eq!(app.selected_account_item().map(|a| a.id.as_str()), Some("bob"));
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(app.overlay, Overlay::None, "Enter on 4 额度 must NOT trigger account switch modal");
+    assert!(
+        matches!(app.overlay, Overlay::ConfirmAccountSwitch { ref id, .. } if id == "bob"),
+        "Enter on 3 额度 list must open ConfirmAccountSwitch for bob"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::None);
 
     // Press 'u' to open in-place confirmation modal
     app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
@@ -7837,5 +7843,81 @@ fn pending_host_login_renders_badges_headers_details_and_no_bare_modal() {
             id: "nova".to_string(),
             force: false,
         }
+    );
+}
+
+#[test]
+fn snapshot_first_run_untracked_host_and_inactive_slots_render_cleanly_at_80_120_160() {
+    use rway_tui::app::{AppAction, Overlay, ViewTab};
+    use rway_tui::data::parse_agy_accounts_json;
+    use rway_tui::model::AppSnapshot;
+
+    // Case 1: Empty pool with untracked live ~/.gemini login -> auto-focuses 3 额度 and shows [待启用] row.
+    let raw_untracked = serde_json::json!({
+        "root": "/tmp/agy-accounts",
+        "mode": "fixed",
+        "active": null,
+        "liveEmail": "alice@example.test",
+        "liveHasCoreToken": true,
+        "accounts": [],
+        "runningAgy": []
+    })
+    .to_string();
+    let snap1 = AppSnapshot {
+        agy_accounts: parse_agy_accounts_json(&raw_untracked),
+        ..AppSnapshot::default()
+    };
+    let mut app1 = App::new(snap1, PathBuf::from("rway"), PathBuf::from("."), 5);
+    assert_eq!(app1.tab, ViewTab::Quota, "untracked host login must auto-focus 3 额度");
+    for (w, h) in [(80, 24), (120, 38), (160, 45)] {
+        let screen = render_to_string(&mut app1, w, h);
+        assert!(
+            screen.contains("[待启用]"),
+            "{w}x{h} missing [待启用] row:\n{screen}"
+        );
+        assert!(
+            screen.contains("al***@example.test"),
+            "{w}x{h} missing masked host email:\n{screen}"
+        );
+        assert!(
+            !screen.contains("alice@example.test"),
+            "{w}x{h} leaked unmasked email:\n{screen}"
+        );
+    }
+    assert_eq!(
+        app1.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::ImportHostAgyAccount
+    );
+
+    // Case 2: Two slots with active=null -> auto-focuses 3 额度, double Enter switches account.
+    let raw_inactive = serde_json::json!({
+        "root": "/tmp/agy-accounts",
+        "mode": "fixed",
+        "active": null,
+        "accounts": [
+            {"id": "alpha", "email": "alpha@example.test", "active": false, "fileCount": 2},
+            {"id": "beta", "email": "beta@example.test", "active": false, "fileCount": 2}
+        ],
+        "runningAgy": []
+    })
+    .to_string();
+    let snap2 = AppSnapshot {
+        agy_accounts: parse_agy_accounts_json(&raw_inactive),
+        ..AppSnapshot::default()
+    };
+    let mut app2 = App::new(snap2, PathBuf::from("rway"), PathBuf::from("."), 5);
+    assert_eq!(app2.tab, ViewTab::Quota, "inactive slots must auto-focus 3 额度");
+    for (w, h) in [(80, 24), (120, 38), (160, 45)] {
+        let screen = render_to_string(&mut app2, w, h);
+        assert!(screen.contains("Enter"), "{w}x{h} missing Enter hint:\n{screen}");
+    }
+    app2.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app2.overlay,
+        Overlay::ConfirmAccountSwitch { ref id, .. } if id == "alpha"
+    ));
+    assert_eq!(
+        app2.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::SwitchAgyAccount("alpha".to_string())
     );
 }

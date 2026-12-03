@@ -17,17 +17,24 @@ LEGACY_MARKER=".aia-skills-install"
 HAD_CLAUDE=0
 [ -d "$HOME/.claude" ] && HAD_CLAUDE=1
 HAD_GEMINI=0
-[ -d "$HOME/.gemini" ] && HAD_GEMINI=1
+if [ -d "$HOME/.gemini" ] || command -v agy >/dev/null 2>&1 || [ -x "$HOME/.local/bin/agy" ] || [ -x "$HOME/.local/libexec/agy" ]; then
+  HAD_GEMINI=1
+fi
 HAD_CODEX=0
 [ -d "$HOME/.codex" ] && HAD_CODEX=1
+HAD_RPI=0
+[ -d "$HOME/.rpi" ] && HAD_RPI=1
 
 # Shared directories and the agents that scan each of them.
+# Only install into ~/.rpi/agent/skills when ~/.rpi already exists (do not pollute clean HOME).
 PRIMARY_DIRS=(
   "$HOME/.agents/skills"
   "$HOME/.claude/skills"
   "$HOME/.gemini/config/skills"
-  "$HOME/.rpi/agent/skills"
 )
+if [ "$HAD_RPI" -eq 1 ]; then
+  PRIMARY_DIRS+=("$HOME/.rpi/agent/skills")
+fi
 declare -A READERS=(
   ["$HOME/.agents/skills"]="pi codex cursor kilo"
   ["$HOME/.claude/skills"]="claude"
@@ -40,7 +47,15 @@ declare -A OWN_DIR=(
   [cursor]="$HOME/.cursor/skills"
   [kilo]="$HOME/.kilo/skills"
 )
-MANAGED_DIRS=("${PRIMARY_DIRS[@]}" "$HOME/.codex/skills" "$HOME/.cursor/skills" "$HOME/.kilo/skills")
+MANAGED_DIRS=(
+  "$HOME/.agents/skills"
+  "$HOME/.claude/skills"
+  "$HOME/.gemini/config/skills"
+  "$HOME/.rpi/agent/skills"
+  "$HOME/.codex/skills"
+  "$HOME/.cursor/skills"
+  "$HOME/.kilo/skills"
+)
 
 find_rway_bin() {
   local cand
@@ -546,6 +561,9 @@ for skill in "${SELECTED_SKILLS[@]}"; do
       [ "$HAD_CLAUDE" -eq 1 ] && "$rway_bin" install-hooks --host claude
       [ "$HAD_GEMINI" -eq 1 ] && "$rway_bin" install-hooks --host agy
       [ "$HAD_CODEX" -eq 1 ] && "$rway_bin" install-hooks --host codex
+      if [ -z "${RWAY_SKIP_INIT:-}" ] && [ -x "$rway_bin" ]; then
+        "$rway_bin" init --auto || true
+      fi
     fi
     break
   fi

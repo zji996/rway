@@ -62,7 +62,17 @@ pub(super) fn resolve_agy_bin_in(
     if is_executable_file(&libexec) {
         return Ok(libexec);
     }
-    Err("could not locate executable `agy` (checked ~/.local/libexec/agy and PATH; override with --agy-bin)".into())
+    for rel in [
+        ".local/bin/agy",
+        ".gemini/antigravity-cli/bin/agy",
+        ".antigravity/bin/agy",
+    ] {
+        let cand = home_dir.join(rel);
+        if is_executable_file(&cand) {
+            return Ok(cand);
+        }
+    }
+    Err("could not locate executable `agy` (checked DELEGATE_AGY_BIN, PATH, ~/.local/libexec/agy, ~/.local/bin/agy; override with --agy-bin)".into())
 }
 
 pub(crate) fn resolve_agy_bin(explicit: Option<&str>) -> Res<PathBuf> {
@@ -180,12 +190,14 @@ fn pool_selected_id(snap: &Value, pool: QuotaPool) -> String {
 }
 
 pub(super) fn format_delegation_selection_line(snap: &Value) -> String {
-    let is_auto = s(snap, "mode") == AUTO_ACCOUNT_ID;
+    let mode = s(snap, "mode");
     let running_desc = format_running_agy_breakdown(snap);
-    if is_auto {
+    if mode == AUTO_ACCOUNT_ID {
         let gem = pool_selected_id(snap, QuotaPool::Gemini);
         let cg = pool_selected_id(snap, QuotaPool::ClaudeGpt);
         format!("委派选号：auto · Gemini → {gem} · Claude/GPT → {cg}（{running_desc}）")
+    } else if mode == HOST_ACCOUNT_ID {
+        format!("委派选号：host（本机默认凭据直通） · {running_desc}")
     } else {
         let active = snap["active"].as_str().unwrap_or("");
         let slot = if active.is_empty() { "无" } else { active };
@@ -205,6 +217,8 @@ pub(super) fn format_live_login_line(snap: &Value) -> String {
             let live = s(snap, "liveEmail");
             if !live.is_empty() {
                 mask_email(live)
+            } else if b(snap, "liveHasCoreToken") {
+                "本机已登录（未含邮箱）".to_string()
             } else {
                 "无".to_string()
             }
@@ -223,7 +237,11 @@ pub(super) fn format_live_login_line(snap: &Value) -> String {
 fn format_live_login_label(state: &Value, home_dir: &Path) -> String {
     let live = live_email(home_dir).unwrap_or_default();
     if live.is_empty() {
-        return "无".to_string();
+        return if home_has_core_token(home_dir) {
+            "本机已登录（未含邮箱）".to_string()
+        } else {
+            "无".to_string()
+        };
     }
     if let Some(slot_id) = find_slot_by_email(state, &live) {
         return slot_id;
@@ -417,9 +435,26 @@ pub(super) fn cmd_list(args: &[String]) -> Res<i32> {
     let running = snap["runningAgy"].as_array().map_or(0, Vec::len);
     let live_slot = snap["liveSlot"].as_str().unwrap_or("");
     let is_auto = s(&snap, "mode") == AUTO_ACCOUNT_ID;
+    let is_host = s(&snap, "mode") == HOST_ACCOUNT_ID;
     if accounts.is_empty() {
-        println!("No agy accounts configured ({}).", s(&snap, "root"));
-        println!("Next: {cli} agy account add [<id>] | {cli} agy login <id> | {cli} agy account import-agy-swap --dry-run", cli = crate::common::cli_name());
+        println!("{}", format_delegation_selection_line(&snap));
+        println!("{}", format_live_login_line(&snap));
+        let cli = crate::common::cli_name();
+        let has_untracked_live = !s(&snap, "liveEmail").is_empty() || b(&snap, "liveHasCoreToken");
+        if is_host {
+            println!("当前处于 host 直通模式（直接使用本机 agy 登录凭据）。");
+            println!("Next: {cli} agy account add [<id>] | {cli} agy account import --use");
+        } else {
+            println!("No agy accounts configured ({}).", s(&snap, "root"));
+            if has_untracked_live {
+                println!(
+                    "检测到本机 ~/.gemini 已登录；一键导入并启用：{cli} agy account import --use"
+                );
+            }
+            println!(
+                "Next: {cli} init | {cli} agy account import --use | {cli} agy account add [<id>]"
+            );
+        }
         return Ok(0);
     }
     let age_hdr = snap["quotaAgeSeconds"]
@@ -683,19 +718,158 @@ pub(super) fn cmd_status(args: &[String]) -> Res<i32> {
     Ok(0)
 }
 
+enum UseMenuChoice {
+    ImportHost,
+    Slot(String),
+    Auto,
+}
+
+fn cmd_use_interactive() -> Res<i32> {
+    let snap = snapshot_json();
+    let accounts = snap["accounts"].as_array().cloned().unwrap_or_default();
+    let mode = s(&snap, "mode");
+    let active = snap["active"].as_str().unwrap_or("");
+    let live_slot = snap["liveSlot"].as_str().unwrap_or("");
+    let live_email_str = s(&snap, "liveEmail");
+    let live_has_core = b(&snap, "liveHasCoreToken");
+    let has_untracked_live =
+        live_slot.is_empty() && (!live_email_str.is_empty() || live_has_core);
+
+    let mut choices: Vec<(String, UseMenuChoice)> = Vec::new();
+    let mut default_idx: usize = 0;
+
+    if has_untracked_live {
+        let disp = if !live_email_str.is_empty() {
+            mask_email(live_email_str)
+        } else {
+            "本机已登录（未含邮箱）".to_string()
+        };
+        choices.push((
+            format!("[待启用] 导入并启用本机已登录账号 ({disp})"),
+            UseMenuChoice::ImportHost,
+        ));
+    }
+
+    for item in &accounts {
+        let id = s(item, "id").to_string();
+        let email = s(item, "email");
+        let email_part = if email.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", mask_email(email))
+        };
+        let mark = if mode != AUTO_ACCOUNT_ID && id == active {
+            " [当前]"
+        } else {
+            ""
+        };
+        choices.push((format!("{id}{email_part}{mark}"), UseMenuChoice::Slot(id)));
+    }
+
+    if !accounts.is_empty() {
+        let mark = if mode == AUTO_ACCOUNT_ID { " [当前]" } else { "" };
+        if accounts.len() >= 2 && !has_untracked_live {
+            default_idx = choices.len();
+        }
+        choices.push((
+            format!("auto — 按额度池自动选号与多号并发均衡{mark}"),
+            UseMenuChoice::Auto,
+        ));
+    }
+
+    if choices.is_empty() {
+        let cli = crate::common::cli_name();
+        return Err(format!(
+            "当前没有可切换的 agy 账号；请先运行 `{cli} init` 或 `{cli} agy account add <id>`。"
+        ));
+    }
+
+    println!("请选择要启用的 agy 委派账号：");
+    for (idx, (label, _)) in choices.iter().enumerate() {
+        let rec = if idx == default_idx { " [推荐]" } else { "" };
+        println!("  {}) {label}{rec}", idx + 1);
+    }
+    print!("输入编号 [1-{}，直接回车选 {}]：", choices.len(), default_idx + 1);
+    let _ = std::io::stdout().flush();
+
+    let mut input = String::new();
+    std::io::stdin()
+        .read_line(&mut input)
+        .map_err(|e| format!("read stdin: {e}"))?;
+    let trimmed = input.trim();
+    let chosen_idx = if trimmed.is_empty() {
+        default_idx
+    } else if let Ok(n) = trimmed.parse::<usize>() {
+        if n >= 1 && n <= choices.len() {
+            n - 1
+        } else {
+            return Err(format!("无效编号 {n:?}（应为 1..={}）", choices.len()));
+        }
+    } else if trimmed == AUTO_ACCOUNT_ID {
+        choices
+            .iter()
+            .position(|(_, c)| matches!(c, UseMenuChoice::Auto))
+            .ok_or_else(|| "auto mode requires at least one saved account slot".to_string())?
+    } else {
+        choices
+            .iter()
+            .position(|(_, c)| matches!(c, UseMenuChoice::Slot(id) if id == trimmed))
+            .ok_or_else(|| format!("未匹配到选项 {trimmed:?}"))?
+    };
+
+    match &choices[chosen_idx].1 {
+        UseMenuChoice::ImportHost => cmd_import(&["--use".to_string()]),
+        UseMenuChoice::Auto => cmd_use(&[AUTO_ACCOUNT_ID.to_string()]),
+        UseMenuChoice::Slot(id) => cmd_use(std::slice::from_ref(id)),
+    }
+}
+
 
 pub(super) fn cmd_use(args: &[String]) -> Res<i32> {
     let (pos, flags, _) = parse_simple(
-        "delegate agy account use <id|auto> [--force] [--json]",
+        "delegate agy account use [<id|auto|host>] [--force] [--json]",
         args,
         &["--force", "--json"],
         &[],
     )?;
+    let json_out = has(&flags, "--json");
+    if pos.is_empty() {
+        if !json_out && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            return cmd_use_interactive();
+        }
+        return Err(format!(
+            "usage: {} agy account use <id|auto> [--force] [--json]",
+            crate::common::cli_name()
+        ));
+    }
     if pos.len() != 1 {
-        return Err(format!("usage: {} agy account use <id|auto> [--force] [--json]", crate::common::cli_name()));
+        return Err(format!(
+            "usage: {} agy account use <id|auto> [--force] [--json]",
+            crate::common::cli_name()
+        ));
     }
     let target_id = &pos[0];
-    let json_out = has(&flags, "--json");
+
+    if target_id == HOST_ACCOUNT_ID {
+        let root = accounts_root();
+        let state_check = load_state(&root);
+        if state_check["accounts"].get(HOST_ACCOUNT_ID).is_none() {
+            enable_host_mode_in(&root)?;
+            if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "mode": HOST_ACCOUNT_ID,
+                        "selected": HOST_ACCOUNT_ID,
+                    })
+                );
+            } else {
+                println!("委派选号已切换为 host（本机默认凭据直通模式）。");
+            }
+            return Ok(0);
+        }
+    }
 
     if target_id == AUTO_ACCOUNT_ID {
         let root = accounts_root();
@@ -1197,9 +1371,11 @@ fn print_account_help() {
          \x20 account pick [--model ALIAS] [--thinking LEVEL] [--json]\n\
          \x20                                      Read-only dry-run: show which account a new session would pick from cache\n\
          \x20 account add [<id>] [--label TEXT] [--overwrite] [--agy-bin PATH] [-- <agy-args>...]\n\
-         \x20                                      Run interactive agy login in a temp HOME and add to pool (touches neither ~/.gemini nor delegate selection)\n\
-         \x20 account use <id|auto> [--force] [--json]\n\
-         \x20                                      Change delegate selection only (accounts.json active/mode); never modifies ~/.gemini\n\
+         \x20                                      Run interactive agy login in a temp HOME and add to pool (auto-activates first slot)\n\
+         \x20 account import [<id>] [--label TEXT] [--use] [--overwrite] [--dry-run] [--agy-bin PATH] [--json]\n\
+         \x20                                      Import current host ~/.gemini credentials into a slot (or enable mode=host for keyring/ADC)\n\
+         \x20 account use [<id|auto|host>] [--force] [--json]\n\
+         \x20                                      Change delegate selection only (interactive selector on TTY when omitted); never modifies ~/.gemini\n\
          \x20 account note <id> [--weekly PCT] [--five-hour PCT] [--clear] [--json]\n\
          \x20                                      Record manual remaining-% snapshot (fallback when real quota absent)\n\
          \x20 account remove <id> [--force] [--json]\n\

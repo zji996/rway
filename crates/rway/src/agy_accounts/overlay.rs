@@ -72,7 +72,7 @@ impl AgyCredOverlay {
         let root = accounts_root();
         if !accounts_meta_path(&root).is_file() {
             return Err(format!(
-                "未配置 agy 账号槽位（{} 不存在）；委派不再使用本机 ~/.gemini 凭据。请先运行 `{cli} agy account add <id>` 添加账号，再运行 `{cli} agy account use <id|auto>`。",
+                "未配置 agy 账号槽位（{} 不存在）；请先运行 `{cli} init`（或 `{cli} agy account import --use` / `{cli} agy account add <id>`）激活账号。",
                 accounts_meta_path(&root).display(), cli = crate::common::cli_name()
             ));
         }
@@ -336,6 +336,22 @@ impl AgyCredOverlay {
         let preferred = preferred_account.map(str::trim).filter(|s| !s.is_empty());
         let mut pointer_update: Option<(QuotaPool, String)> = None;
 
+        // Single-account host passthrough mode (desktop Linux Keyring / macOS Keychain / ADC / API key):
+        // do not create an isolated file overlay so `agy` can read the host's native credential store.
+        if is_host_mode_state(&state)
+            && preferred.is_none()
+            && (pinned.is_none() || pinned == Some(HOST_ACCOUNT_ID))
+        {
+            return Ok((
+                PreparedAgyAccount {
+                    account_id: Some(HOST_ACCOUNT_ID.to_string()),
+                    overlay: None,
+                    switched: None,
+                },
+                None,
+            ));
+        }
+
         let (selected_id, switched) = if let Some(pin) = pinned {
             if let Some(reason) =
                 check_pinned_slot_unavailability(root, &state, quota_cache, pin, model, now_ep)
@@ -479,10 +495,25 @@ impl AgyCredOverlay {
                 "jetski-standalone-oauth-token",
                 "antigravity-cli",
                 "antigravity",
+                "cache",
             ],
         )?;
-        symlink_dir_entries_except(&real_cli, &ov_cli, &["antigravity-oauth-token"])?;
-        symlink_dir_entries_except(&real_ag, &ov_ag, &["antigravity-oauth-token"])?;
+        symlink_dir_entries_except(&real_cli, &ov_cli, &["antigravity-oauth-token", "cache"])?;
+        symlink_dir_entries_except(&real_ag, &ov_ag, &["antigravity-oauth-token", "cache"])?;
+        // Ensure keyring-unavailable markers exist inside the overlay without mutating real HOME,
+        // while still symlinking all other entries inside each `cache/` directory.
+        for (real_dir, ov_dir) in [(&real_gem, &ov_gem), (&real_cli, &ov_cli), (&real_ag, &ov_ag)] {
+            let real_cache = real_dir.join("cache");
+            let ov_cache = ov_dir.join("cache");
+            fs::create_dir_all(&ov_cache)
+                .map_err(|e| format!("create {}: {e}", ov_cache.display()))?;
+            symlink_dir_entries_except(
+                &real_cache,
+                &ov_cache,
+                &["antigravity-keyring-unavailable"],
+            )?;
+        }
+        seed_keyring_markers(real_home, ov);
 
         // 4. Copy private 0600 credentials from the selected slot into the overlay.
         install_slot_to_home(&sdir, ov)?;
@@ -530,6 +561,9 @@ impl AgyCredOverlay {
             .env("XDG_CONFIG_HOME", self.temp_home.path.join(".config"))
             .env("DELEGATE_AGY_REAL_HOME", &self.real_home)
             .env("DELEGATE_AGY_ACCOUNT", &self.account_id);
+        if get_env("DELEGATE_AGY_KEEP_DBUS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        }
         // Keep non-credential XDG paths and Rust toolchain homes anchored to real_home
         // so long-lived daemons (e.g. sccache) spawned by child runs never cache paths
         // under the ephemeral overlay HOME that TempHome::drop removes on exit.

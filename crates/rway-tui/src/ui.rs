@@ -1199,7 +1199,7 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
             ViewTab::Quota => {
                 let (unacked_cnt, acked_cnt) = app.selected_quota_shift_counts();
                 if area.width >= 136 {
-                    let mut s = " 1-4 切页  jk 选  a 委派auto  u 委派固定  m 切主控  i 全称  Space 模型  Q 刷额度".to_string();
+                    let mut s = " Enter 启用/切换  jk 选  a 委派auto  u 委派固定  m 切主控  i 全称  Space 模型  Q 刷额度".to_string();
                     if unacked_cnt > 0 {
                         s.push_str("  c 确认费率");
                     }
@@ -1210,20 +1210,20 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                             s.push_str("  e 展开已确认");
                         }
                     }
-                    s.push_str("  L/. 切仓  y 复制  Tab 切栏  ? 帮助  q 退出");
+                    s.push_str("  1-4 切页  L/. 切仓  y 复制  Tab 切栏  ? 帮助  q 退出");
                     s
                 } else if area.width >= NARROW_BREAKPOINT {
-                    let mut s = " 1-4切页 jk选 a 委派auto u 委派固定 m 切主控 i 全称 Space模型 Q刷额度".to_string();
+                    let mut s = " Enter启用/切换 jk选 a 委派auto u 委派固定 m 切主控 i 全称 Space模型 Q刷额度".to_string();
                     if unacked_cnt > 0 {
                         s.push_str(" c 确认费率");
                     }
                     if acked_cnt > 0 || app.quota_acked_shifts_expanded {
                         s.push_str(" e已确认");
                     }
-                    s.push_str(" L/.仓 y复制 ?帮助 q退出");
+                    s.push_str(" ?帮助 q退出");
                     s
                 } else {
-                    let mut s = " 1-4页 jk选 a委派auto u委派固定 m切主控 i全称 Q刷额度".to_string();
+                    let mut s = " Enter启用 jk选 a委派auto u委派固定 m切主控 i全称 Q刷额度".to_string();
                     if unacked_cnt > 0 {
                         s.push_str(" c确认费率");
                     }

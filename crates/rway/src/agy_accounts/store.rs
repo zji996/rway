@@ -280,6 +280,32 @@ pub(super) fn clear_pending_host_login(root: &Path) -> Res<bool> {
     }
 }
 
+pub fn is_host_mode_state(state: &Value) -> bool {
+    s(state, "mode") == HOST_ACCOUNT_ID
+}
+
+pub(super) fn should_strip_dbus() -> bool {
+    env::var("DELEGATE_AGY_KEEP_DBUS").ok().as_deref() != Some("1")
+}
+
+fn decode_jwt_email(jwt: &str) -> Option<String> {
+    let mut parts = jwt.trim().split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    if payload_b64.is_empty() {
+        return None;
+    }
+    let bytes = decode_base64(payload_b64).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let claims: Value = serde_json::from_str(&text).ok()?;
+    claims
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && e.contains('@'))
+        .map(str::to_string)
+}
+
 fn read_email_from_json_file(path: &Path, keys: &[&str]) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
@@ -289,6 +315,22 @@ fn read_email_from_json_file(path: &Path, keys: &[&str]) -> Option<String> {
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
             }
+        }
+    }
+    if let Some(val) = v.get("email").and_then(Value::as_str) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && trimmed.contains('@') {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(jwt) = v.get("id_token").and_then(Value::as_str) {
+        if let Some(email) = decode_jwt_email(jwt) {
+            return Some(email);
+        }
+    }
+    if let Some(jwt) = v.get("token").and_then(|t| t.get("id_token")).and_then(Value::as_str) {
+        if let Some(email) = decode_jwt_email(jwt) {
+            return Some(email);
         }
     }
     None
@@ -302,6 +344,7 @@ pub(super) fn collect_home_cred_emails(home_dir: &Path) -> Vec<(&'static str, St
         (".gemini/antigravity-cli/antigravity-oauth-token", "id_token_email"),
         (".gemini/antigravity/antigravity-oauth-token", "id_token_email"),
         (".gemini/jetski-standalone-oauth-token", "id_token_email"),
+        (".gemini/oauth_creds.json", "id_token_email"),
         (".gemini/google_accounts.json", "active"),
     ];
     let mut out = Vec::new();
@@ -313,7 +356,7 @@ pub(super) fn collect_home_cred_emails(home_dir: &Path) -> Vec<(&'static str, St
     out
 }
 
-pub(super) fn live_email(home_dir: &Path) -> Option<String> {
+pub(crate) fn live_email(home_dir: &Path) -> Option<String> {
     collect_home_cred_emails(home_dir)
         .into_iter()
         .next()
@@ -328,6 +371,7 @@ pub(super) fn slot_email(dir: &Path) -> Option<String> {
         .or_else(|| {
             read_email_from_json_file(&dir.join("jetski-standalone-oauth-token"), &["id_token_email"])
         })
+        .or_else(|| read_email_from_json_file(&dir.join("oauth_creds.json"), &["id_token_email"]))
         .or_else(|| read_email_from_json_file(&dir.join("google_accounts.json"), &["active"]))
 }
 
@@ -362,6 +406,13 @@ pub(super) fn slot_has_core_token(dir: &Path) -> bool {
     CRED_FILES.iter().any(|cf| {
         cf.is_core_token
             && fs::metadata(dir.join(cf.slot_name)).is_ok_and(|m| m.is_file() && m.len() > 0)
+    })
+}
+
+pub(crate) fn home_has_core_token(home_dir: &Path) -> bool {
+    CRED_FILES.iter().any(|cf| {
+        cf.is_core_token
+            && fs::metadata(home_dir.join(cf.home_rel)).is_ok_and(|m| m.is_file() && m.len() > 0)
     })
 }
 

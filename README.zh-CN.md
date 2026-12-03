@@ -48,7 +48,7 @@
 | **原生迭代加速（`step` 与 `gate`）** | 原生 Rust 实现跨 worktree 内容哈希步骤缓存（`rway step` / `rway steps`）与门禁预算/CPU 回退检测（`rway gate`，基于 `wait4` user+sys 时间并自动提取最慢测试）。 |
 | **全机工作表、DAG 队列与所有者案头** | `work.jsonl` 七态全机工作表与前置依赖；确定性零模型调用 DAG 续派队列（`rway queue`）；工期校准与 `rway work ask`（`Qxx`）只把高杠杆拍板呈上案头。 |
 | **多账号额度池与算力路由** | 多账号真实额度均衡选号、主控登录安全预约切换；本机 cgroup 感知 jobserver `lane` 限流；支持 SSH 远端构建机与 Colab GPU 路由。 |
-| **零锁 `rway-tui` 驾驶舱** | 独立 `rway-tui` 二进制，基于原子 `state/index.json` 与 Linux `inotify` 驱动 7 标签页实时看板（总览 / 任务 / 事件 / 合入 / 候选 / 工作 / 账号），绝不阻塞派发与查询。 |
+| **零锁 `rway-tui` 驾驶舱** | 独立 `rway-tui` 二进制，基于原子 `state/index.json` 与 Linux `inotify` 驱动 4 标签页实时看板（`1 总览 / 2 工作 / 3 额度 / 4 事件`），首次无激活号自动定位 `3 额度` 页一键选号，绝不阻塞派发与查询。 |
 
 ---
 
@@ -88,6 +88,8 @@ cargo build --release --workspace
 
 ### 4 条命令走完完整闭环
 
+> **首次零配置初始化**：安装脚本末尾会自动执行 `rway init --auto`（导入本机已登录 `agy` 凭据或启用系统钥匙串 `host` 直通模式，并写入推荐策略预设）；尚未登录时只需运行一次 `rway init` 即可 1 步完成登录与激活。
+
 ```bash
 # 1. 在隔离 worktree 后台派发可验收任务（<50ms 返回）
 rway start --tier write --name fix-parser \
@@ -107,7 +109,8 @@ rway land <run-id>
 ### 日常高频命令
 
 ```bash
-rway tui                         # 打开 7 标签页零锁终端驾驶舱
+rway init                        # 一键初始化 agy 账号与推荐路由预设（不覆盖已有配置）
+rway tui                         # 打开 4 标签页零锁终端驾驶舱（1 总览 / 2 工作 / 3 额度 / 4 事件）
 rway status                      # 跨仓在途任务、待合入与待拍板汇总
 rway work                        # 全机工作表与前置依赖链
 rway lines --by repo             # 生产代码量、体检线、巨石与改动热点
@@ -124,7 +127,7 @@ rway/
 ├── Cargo.toml                   # 统一 Cargo workspace（rway + rway-tui）
 ├── crates/
 │   ├── rway/                    # 核心 CLI、worktree 池、审查卡、step/gate、额度路由
-│   └── rway-tui/                # 零锁 ratatui 7 标签页驾驶舱
+│   └── rway-tui/                # 零锁 ratatui 4 标签页驾驶舱
 ├── skill/                       # Agent 技能包（SKILL.md、hooks、references）
 ├── scripts/                     # bootstrap、install、release-binary、verify、check
 ├── tests/                       # 端到端 Python 与 CLI 集成测试集

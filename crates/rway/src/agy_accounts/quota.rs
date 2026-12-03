@@ -518,6 +518,9 @@ fn run_agy_isolated_cmd(
             .env("XDG_CONFIG_HOME", target_home.join(".config"))
             .env("XDG_CACHE_HOME", target_home.join(".cache"))
             .env("XDG_STATE_HOME", target_home.join(".local/state"));
+        if should_strip_dbus() {
+            cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        }
         preserve_real_toolchain_envs(&mut cmd, real_home);
     }
     let mut child = cmd
@@ -817,14 +820,37 @@ impl SlotQuotaFetch {
 pub(super) fn seed_keyring_markers(real_home: &Path, temp_home: &Path) {
     for marker in KEYRING_MARKERS {
         let src = real_home.join(marker);
-        if src.is_file() {
-            let dst = temp_home.join(marker);
-            if let Some(parent) = dst.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::copy(&src, &dst);
+        let dst = temp_home.join(marker);
+        if let Some(parent) = dst.parent() {
+            let _ = fs::create_dir_all(parent);
         }
+        let bytes = fs::read(&src).unwrap_or_else(|_| b"file-session\n".to_vec());
+        let _ = write_secret_0600(&dst, &bytes, false);
     }
+}
+
+/// Probe whether the host `agy` binary is already authenticated via non-disk mechanisms
+/// (desktop SecretService/Keyring, macOS Keychain, ADC, or API key) by running `agy models`
+/// in the real host environment with a tight timeout. Never called on lock-free snapshot paths.
+pub(crate) fn probe_host_agy_auth(
+    agy_bin: &Path,
+    real_home: &Path,
+    timeout_secs: u64,
+) -> Result<Vec<AgyModelEntry>, String> {
+    let (stdout, _stderr) = run_agy_isolated_cmd(
+        agy_bin,
+        &["models"],
+        "agy models (host auth probe)",
+        real_home,
+        real_home,
+        false,
+        timeout_secs.max(1),
+    )?;
+    let models = parse_agy_models_output(&stdout);
+    if models.is_empty() {
+        return Err("agy models returned no recognizable models".into());
+    }
+    Ok(models)
 }
 
 /// Run `agy -p /usage </dev/null` for a single account slot in an isolated `0700` temp HOME.

@@ -17,7 +17,7 @@ usage: bootstrap.sh [--dir <path>] [--ref <branch|tag>] [--github | --source <gi
   --github        clone from GitHub instead of the primary repository
   --source        clone from a specific git URL
   --with-pi       also install or update Pi via the bundled pi-kit, keeping existing
-                  Pi settings and packages (pi-kit --additive); needed by rway
+                  Pi settings and packages (pi-kit --additive; optional Pi backend)
   --with-pi-sync  same, but apply pi-kit's full declarative setup (pi-kit --sync)
 Remaining arguments go to scripts/install.sh, e.g. --copy, --force, --no-compat-delegate.
 Set PI_KIT_MIRROR=cn to force npm mirrors (npmmirror).

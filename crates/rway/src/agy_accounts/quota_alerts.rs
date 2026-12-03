@@ -849,6 +849,15 @@ pub(super) fn snapshot_json_opts(
 
     let auto_cfg = load_agy_auto_switch_config();
     let auto_mode = is_auto_mode_state(&state);
+    let host_mode = is_host_mode_state(&state);
+    let mode_str = if auto_mode {
+        AUTO_ACCOUNT_ID
+    } else if host_mode {
+        HOST_ACCOUNT_ID
+    } else {
+        "fixed"
+    };
+    let live_has_core = home_has_core_token(&home_dir);
     let pool_cur = load_pool_current_in(&state_root);
     let active_runs = crate::launch::machine_runs(&state_root);
     let running_tasks = count_running_pool_tasks_in(&active_runs, None);
@@ -1029,12 +1038,14 @@ pub(super) fn snapshot_json_opts(
 
     let mut auto_switch_json = auto_cfg.to_json();
     auto_switch_json["enabled"] = json!(auto_mode);
-    auto_switch_json["mode"] = json!(if auto_mode { "auto" } else { "fixed" });
+    auto_switch_json["mode"] = json!(mode_str);
     auto_switch_json["loadBalanceFiveHourGapPct"] = json!(LOAD_BALANCE_FIVE_HOUR_GAP_PCT);
     auto_switch_json["poolCurrent"] = Value::Object(pool_cur_json);
     auto_switch_json["poolSummary"] = Value::Object(pool_summary_json);
     let selected_str: Option<String> = if auto_mode {
         Some(AUTO_ACCOUNT_ID.to_string())
+    } else if host_mode {
+        Some(HOST_ACCOUNT_ID.to_string())
     } else {
         active_id.clone()
     };
@@ -1042,12 +1053,13 @@ pub(super) fn snapshot_json_opts(
     let mut out = json!({
         "root": root.to_string_lossy(),
         "active": active_id,
-        "mode": if auto_mode { "auto" } else { "fixed" },
+        "mode": mode_str,
         "selected": selected_str,
         "liveSlot": live_slot_id,
         "pendingHostLogin": pending_host_login,
         "liveEmail": live,
         "liveEmailMasked": live_email_masked,
+        "liveHasCoreToken": live_has_core,
         "liveDrifted": live_drifted,
         "runningAgy": running_json,
         "accounts": items,

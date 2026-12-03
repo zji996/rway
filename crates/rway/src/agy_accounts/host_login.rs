@@ -8,22 +8,24 @@ pub(super) fn temp_home_has_core_token(temp_home: &Path) -> bool {
     })
 }
 
-pub(super) struct OAuthSlotCapture {
-    pub(super) id: String,
-    pub(super) email: String,
-    pub(super) label: String,
-    pub(super) files: Vec<&'static str>,
-    pub(super) active_after: Value,
+pub(crate) struct OAuthSlotCapture {
+    pub(crate) id: String,
+    pub(crate) email: String,
+    pub(crate) label: String,
+    pub(crate) files: Vec<&'static str>,
+    pub(crate) active_after: Value,
+    pub(crate) activated: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_isolated_agy_oauth_to_slot(
+pub(crate) fn run_isolated_agy_oauth_to_slot(
     agy_bin: &Path,
     real_home: &Path,
     root: &Path,
     explicit_id: Option<&str>,
     label_opt: Option<&str>,
     overwrite: bool,
+    auto_activate_if_empty: bool,
     login_args: &[String],
     json_out: bool,
     cmd_label: &str,
@@ -38,16 +40,7 @@ fn run_isolated_agy_oauth_to_slot(
     }
 
     let temp_home = TempHome::create()?;
-    for marker in KEYRING_MARKERS {
-        let src = real_home.join(marker);
-        if src.is_file() {
-            let dst = temp_home.path.join(marker);
-            if let Some(parent) = dst.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::copy(&src, &dst);
-        }
-    }
+    seed_keyring_markers(real_home, &temp_home.path);
 
     if !json_out {
         eprintln!(
@@ -59,6 +52,9 @@ fn run_isolated_agy_oauth_to_slot(
 
     let mut cmd = Command::new(agy_bin);
     crate::common::strip_antigravity_env(&mut cmd);
+    if should_strip_dbus() {
+        cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+    }
     cmd.args(login_args)
         .env("HOME", &temp_home.path)
         .env("XDG_CONFIG_HOME", temp_home.path.join(".config"))
@@ -164,6 +160,15 @@ fn run_isolated_agy_oauth_to_slot(
         "loginGen": next_gen,
         "source": "login",
     });
+    let mut activated = false;
+    if auto_activate_if_empty
+        && !is_auto_mode_state(&state)
+        && state["active"].as_str().is_none_or(str::is_empty)
+    {
+        state["active"] = json!(id);
+        state["mode"] = json!("fixed");
+        activated = true;
+    }
     save_state(root, &state)?;
 
     let files = slot_present_files(&dst_slot);
@@ -173,6 +178,7 @@ fn run_isolated_agy_oauth_to_slot(
         label,
         files,
         active_after: state["active"].clone(),
+        activated,
     })
 }
 
@@ -235,6 +241,7 @@ pub(super) fn cmd_add(args: &[String]) -> Res<i32> {
         explicit_id.as_deref(),
         label_opt,
         overwrite,
+        true,
         &login_args,
         json_out,
         "delegate agy account add",
@@ -252,21 +259,29 @@ pub(super) fn cmd_add(args: &[String]) -> Res<i32> {
                 "files": cap.files,
                 "fileCount": cap.files.len(),
                 "active": cap.active_after,
+                "activated": cap.activated,
             })
         );
     } else {
-        println!(
-            "saved agy account slot {} ({}, {} files); active account unchanged ({}).",
-            cap.id,
-            if cap.email.is_empty() {
-                "email unknown"
-            } else {
-                &cap.email
-            },
-            cap.files.len(),
-            cap.active_after.as_str().unwrap_or("none")
-        );
-        println!("其他机器跑 lan-agent-sync 同步新槽位。");
+        let email_disp = if cap.email.is_empty() {
+            "email unknown"
+        } else {
+            &cap.email
+        };
+        if cap.activated {
+            println!(
+                "saved and activated agy account slot {} ({email_disp}, {} files).",
+                cap.id,
+                cap.files.len()
+            );
+        } else {
+            println!(
+                "saved agy account slot {} ({email_disp}, {} files); active account unchanged ({}).",
+                cap.id,
+                cap.files.len(),
+                cap.active_after.as_str().unwrap_or("none")
+            );
+        }
         println!("Next: {cli} agy account use {} | {cli} agy login {}", cap.id, cap.id, cli = crate::common::cli_name());
     }
     Ok(0)
@@ -909,6 +924,7 @@ pub(super) fn cmd_login(args: &[String]) -> Res<i32> {
             Some(target_id),
             label_opt,
             slot_exists, // overwrite when reauth on existing slot
+            false,
             &login_args,
             json_out,
             "delegate agy login",
@@ -1059,9 +1075,6 @@ pub(super) fn cmd_login(args: &[String]) -> Res<i32> {
                 .unwrap_or_else(|| "无".to_string())
         };
         println!("委派选号未改动：{del_desc}；要改用 `{cli} agy account use <id|auto>`。", cli = crate::common::cli_name());
-        if did_oauth {
-            println!("其他机器跑 lan-agent-sync 同步新槽位。");
-        }
     }
     Ok(0)
 }

@@ -232,7 +232,7 @@ pub fn thinking_source(cli: Option<&str>, rule: &Value, config: &Value) -> &'sta
     } else if config["thinking"].is_string() {
         "配置"
     } else {
-        "Pi 默认"
+        "后端默认"
     }
 }
 
@@ -329,7 +329,7 @@ pub fn infer(read_only: bool) -> &'static str {
 }
 pub fn inference_notice(tier: &str, name: &str, model: &str, thinking: Option<&str>) -> String {
     format!("{cli}: 未指定 --tier，按{}推断为 {tier} 档 → {name}（{model}，thinking {}）；明确用途请写 --tier scout|review|write 或 --model <别名>",
-        if tier == "write" { "写入" } else { "只读" }, thinking.unwrap_or("Pi 默认"), cli = crate::common::cli_name())
+        if tier == "write" { "写入" } else { "只读" }, thinking.unwrap_or("后端默认"), cli = crate::common::cli_name())
 }
 
 /// Escalation advances within the captured tier list, never to another purpose.

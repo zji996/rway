@@ -32,6 +32,7 @@ mod hook;
 mod hook_check;
 mod hosts;
 mod index;
+mod init;
 mod inotify;
 mod jobserver;
 mod lane;
@@ -4745,6 +4746,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
         "disk" => disk::command(rest),
         "colab" => colab::command(rest),
         "table" => tables::command(rest),
+        "init" => init::command(rest),
         "tiers" => tiers(rest),
         "fit" => fit::command(rest),
         "handoff" => handoff::command(rest),
@@ -4822,7 +4824,7 @@ fn tiers(args: &[String]) -> Res<i32> {
             .map_or((args[i].as_str(), None), |(k, v)| (k, Some(v.to_string())));
         let name = key
             .strip_prefix("--")
-            .filter(|n| models::TIERS.contains(n) || ["alias", "thinking"].contains(n))
+            .filter(|n| models::TIERS.contains(n) || ["alias", "thinking", "preset"].contains(n))
             .ok_or_else(|| {
                 unrecognized_arg(
                     &args[i],
@@ -4832,6 +4834,7 @@ fn tiers(args: &[String]) -> Res<i32> {
                         "--write",
                         "--alias",
                         "--thinking",
+                        "--preset",
                         "--json",
                     ],
                     "tiers",
@@ -4847,14 +4850,69 @@ fn tiers(args: &[String]) -> Res<i32> {
             }
         };
         match name {
+            "preset" => {
+                if value != "agy" {
+                    return Err(format!("unknown preset {value:?} (supported: agy)"));
+                }
+                init::write_agy_preset(true, None, false)?;
+                user = config::read_file(&path)?.unwrap_or_else(|| json!({}));
+                // Already validated and written atomically by `write_agy_preset`.
+                i += 1;
+                continue;
+            }
             "alias" => {
-                let (alias, id) = value
+                let (alias, rhs) = value
                     .split_once('=')
-                    .ok_or("--alias expects name=provider/id")?;
+                    .ok_or("--alias expects name=provider/id[,cost=low|main|high][,thinking=LEVEL]")?;
+                let mut parts = rhs.split(',');
+                let id = parts.next().unwrap_or("").trim();
+                if id.is_empty() {
+                    return Err("--alias expects name=provider/id[,cost=low|main|high][,thinking=LEVEL]".into());
+                }
+                let mut alias_cost: Option<String> = None;
+                let mut alias_thinking: Option<String> = None;
+                for kv_part in parts {
+                    let trimmed = kv_part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let (k, v) = trimmed
+                        .split_once('=')
+                        .ok_or_else(|| format!("--alias option {trimmed:?} must be key=value (cost=... or thinking=...)"))?;
+                    match k.trim() {
+                        "cost" => {
+                            let c = v.trim();
+                            if !["low", "main", "high"].contains(&c) {
+                                return Err(format!("--alias cost must be low|main|high, got {c:?}"));
+                            }
+                            alias_cost = Some(c.to_string());
+                        }
+                        "thinking" => {
+                            let t = v.trim();
+                            models::validate_thinking(t)?;
+                            alias_thinking = Some(t.to_string());
+                        }
+                        other => {
+                            return Err(format!("--alias unknown option {other:?} (supported: cost, thinking)"));
+                        }
+                    }
+                }
                 if !user["models"].is_object() {
                     user["models"] = json!({});
                 }
-                user["models"][alias] = json!(id);
+                if alias_cost.is_none() && alias_thinking.is_none() {
+                    user["models"][alias] = json!(id);
+                } else {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("model".into(), json!(id));
+                    if let Some(t) = alias_thinking {
+                        obj.insert("thinking".into(), json!(t));
+                    }
+                    if let Some(c) = alias_cost {
+                        obj.insert("cost".into(), json!(c));
+                    }
+                    user["models"][alias] = Value::Object(obj);
+                }
             }
             "thinking" => {
                 models::validate_thinking(&value)?;
@@ -4919,11 +4977,16 @@ fn tiers(args: &[String]) -> Res<i32> {
         for rule in rules {
             let pick = models::candidate(&rule, &config.value, None, &listed)?;
             let conditions = agents::describe_tier(&json!([rule.clone()])).unwrap_or_default();
+            let default_thinking = if crate::agy::is_agy(&pick.model) {
+                "agy default"
+            } else {
+                "backend default"
+            };
             descriptions.push(format!(
                 "{} → {} (thinking {}; {})",
                 pick.name,
                 pick.model,
-                pick.thinking.as_deref().unwrap_or("Pi default"),
+                pick.thinking.as_deref().unwrap_or(default_thinking),
                 conditions
             ));
             rule_items.push(json!({
@@ -4956,6 +5019,21 @@ fn tiers(args: &[String]) -> Res<i32> {
                         "context": model.context,
                         "images": model.images,
                         "thinking": model.thinking,
+                    }),
+                );
+            } else if crate::agy::is_agy(id) {
+                alias_lines.push(format!(
+                    "  {name} → {id} | {cost_display} | agy | true | true"
+                ));
+                aliases_json.insert(
+                    name.clone(),
+                    json!({
+                        "model": id,
+                        "cost": cost,
+                        "backend": "agy",
+                        "context": "agy",
+                        "images": true,
+                        "thinking": true,
                     }),
                 );
             } else {
@@ -5001,8 +5079,11 @@ fn tiers(args: &[String]) -> Res<i32> {
     for line in &alias_lines {
         println!("{line}");
     }
+    let show_pi_unregistered = !listed.is_empty() || agents::agent_available(agents::AGENT);
     if missing {
-        println!("Pi 里还有 {unregistered} 个模型未登记");
+        if show_pi_unregistered {
+            println!("Pi 里还有 {unregistered} 个模型未登记");
+        }
         for hint in &hints {
             println!("{hint}");
         }
@@ -5010,7 +5091,9 @@ fn tiers(args: &[String]) -> Res<i32> {
         return Ok(1);
     }
     println!("config: {}", path.display());
-    println!("Pi 里还有 {unregistered} 个模型未登记");
+    if show_pi_unregistered {
+        println!("Pi 里还有 {unregistered} 个模型未登记");
+    }
     for hint in &hints {
         println!("{hint}");
     }
