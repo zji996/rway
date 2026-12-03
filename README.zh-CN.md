@@ -72,10 +72,6 @@
 ### 一键安装（Linux x86_64 / aarch64）
 
 ```bash
-# 主仓库（Forgejo）
-curl -fsSL https://git.aiatechco.com:31443/zji996/rway/raw/branch/main/scripts/bootstrap.sh | bash
-
-# GitHub 镜像
 curl -fsSL https://raw.githubusercontent.com/zji996/rway/main/scripts/bootstrap.sh | bash
 ```
 

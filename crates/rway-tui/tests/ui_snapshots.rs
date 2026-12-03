@@ -4513,13 +4513,14 @@ fn colab_idle_capsule_fits_110_115_120_and_160_cols_with_account_and_merged_toda
         "160-col top bar must keep full Colab idle capsule and merged count:\n{top160}"
     );
 
-    // 120 cols: compact Colab 2.5k capsule visible (prioritized above 今日合入)
+    // 120 cols: Colab capsule (full or compact) visible alongside account summary
     let s120 = render_to_string(&mut app, 120, 28);
     assert_lines_fit_width(&s120, 120);
     let top120 = s120.lines().next().unwrap_or("");
     assert!(
-        top120.contains("Colab 2.5k") && top120.contains("周73%"),
-        "120-col top bar must show compact Colab 2.5k alongside account summary:\n{top120}"
+        (top120.contains("Colab 2499.8 CU") || top120.contains("Colab 2.5k"))
+            && top120.contains("周73%"),
+        "120-col top bar must show Colab capsule alongside account summary:\n{top120}"
     );
 
     // 115 cols: compact Colab 2.5k + account summary both visible

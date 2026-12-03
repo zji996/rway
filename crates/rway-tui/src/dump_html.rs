@@ -253,7 +253,7 @@ pub fn buffer_to_html(buf: &Buffer, cols: u16, rows: u16) -> String {
 <head>\n\
 <meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-<title>delegate-tui {cols}x{rows}</title>\n\
+<title>rway-tui {cols}x{rows}</title>\n\
 <style>\n\
 :root {{ color-scheme: dark; }}\n\
 * {{ box-sizing: border-box; }}\n\

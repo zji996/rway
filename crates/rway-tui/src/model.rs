@@ -3935,9 +3935,9 @@ pub fn shorten_running_cmd(raw: &str) -> String {
     if idx >= tokens.len() {
         return String::new();
     }
-    // Skip `delegate lane [flags] [--]` wrapper
+    // Skip `rway lane [flags] [--]` / `delegate lane [flags] [--]` wrapper
     let exe_base = tokens[idx].rsplit('/').next().unwrap_or(tokens[idx]);
-    if exe_base == "delegate" && tokens.get(idx + 1).copied() == Some("lane") {
+    if matches!(exe_base, "rway" | "delegate") && tokens.get(idx + 1).copied() == Some("lane") {
         idx += 2;
         while idx < tokens.len() {
             let tok = tokens[idx];

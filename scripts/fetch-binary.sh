@@ -9,9 +9,9 @@ set -euo pipefail
 
 # Test fixtures may override the checkout; normal installs use this script's repository.
 REPO_ROOT="${RWAY_REPO_ROOT:-${AIA_SKILLS_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}}"
-# GitHub releases are the primary source; the Forgejo instance is tried second when it has them too.
+# GitHub releases are the default source; an optional private mirror can be set via RWAY_MIRROR_RELEASES.
 PRIMARY_RELEASES="${RWAY_RELEASES:-${AIA_SKILLS_RELEASES:-https://github.com/zji996/rway/releases/download}}"
-MIRROR_RELEASES="${RWAY_MIRROR_RELEASES:-${AIA_SKILLS_MIRROR_RELEASES:-https://git.aiatechco.com:31443/zji996/rway/releases/download}}"
+MIRROR_RELEASES="${RWAY_MIRROR_RELEASES:-${AIA_SKILLS_MIRROR_RELEASES:-}}"
 
 usage() {
   echo "usage: fetch-binary.sh [--build] [<skill>...]   download (or build) the binaries these skills declare" >&2
@@ -117,7 +117,9 @@ fetch_one_binary() {
   fi
   if [ -n "$expected" ]; then
     tmp="$(mktemp "$dir/bin/.$name.XXXXXX")"
-    for url in "$PRIMARY_RELEASES/$primary-v$version/$asset" "$MIRROR_RELEASES/$primary-v$version/$asset"; do
+    local urls=("$PRIMARY_RELEASES/$primary-v$version/$asset")
+    [ -n "$MIRROR_RELEASES" ] && urls+=("$MIRROR_RELEASES/$primary-v$version/$asset")
+    for url in "${urls[@]}"; do
       if download "$url" "$tmp" 2>/dev/null; then
         if [ "$(sha256_of "$tmp")" = "$expected" ]; then
           chmod 755 "$tmp"

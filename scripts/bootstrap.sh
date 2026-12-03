@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # One-line installer: clone (or update) rway, then run scripts/install.sh.
-#   curl -fsSL https://git.aiatechco.com:31443/zji996/rway/raw/branch/main/scripts/bootstrap.sh | bash
 #   curl -fsSL https://raw.githubusercontent.com/zji996/rway/main/scripts/bootstrap.sh | bash
 set -euo pipefail
 
-PRIMARY_URL="${RWAY_PRIMARY:-${AIA_SKILLS_PRIMARY:-https://git.aiatechco.com:31443/zji996/rway.git}}"
-MIRROR_URL="${RWAY_MIRROR:-${AIA_SKILLS_MIRROR:-https://github.com/zji996/rway.git}}"
+GITHUB_URL="https://github.com/zji996/rway.git"
+PRIMARY_URL="${RWAY_PRIMARY:-${AIA_SKILLS_PRIMARY:-$GITHUB_URL}}"
+MIRROR_URL="${RWAY_MIRROR:-${AIA_SKILLS_MIRROR:-}}"
 
 usage() {
   cat >&2 <<'EOF'
@@ -47,7 +47,7 @@ main() {
     case "$1" in
       --dir) [[ $# -ge 2 ]] || usage; dir=$2; shift 2 ;;
       --ref) [[ $# -ge 2 ]] || usage; ref=$2; shift 2 ;;
-      --github) source=$MIRROR_URL; shift ;;
+      --github) source=$GITHUB_URL; shift ;;
       --source) [[ $# -ge 2 ]] || usage; source=$2; shift 2 ;;
       --with-pi) pi_mode=additive; shift ;;
       --with-pi-sync) pi_mode=sync; shift ;;
@@ -71,7 +71,8 @@ main() {
     die "$dir exists and is not a git checkout; pass --dir or remove it"
   else
     mkdir -p "$(dirname "$dir")"
-    local urls=("$PRIMARY_URL" "$MIRROR_URL") url cloned=0
+    local urls=("$PRIMARY_URL") url cloned=0
+    [[ -n "$MIRROR_URL" && "$MIRROR_URL" != "$PRIMARY_URL" ]] && urls+=("$MIRROR_URL")
     [[ -n "$source" ]] && urls=("$source")
     for url in "${urls[@]}"; do
       log "Cloning $url ($ref)"

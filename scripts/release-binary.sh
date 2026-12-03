@@ -25,7 +25,11 @@ set -euo pipefail
 # Test fixtures may override the checkout; normal releases use this script's repository.
 REPO_ROOT="${RWAY_REPO_ROOT:-${AIA_SKILLS_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}}"
 TARGETS=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
-FORGEJO_API="${FORGEJO_API:-https://git.aiatechco.com:31443/api/v1/repos/zji996/rway}"
+FORGEJO_API_FILE="$HOME/.config/rway/forgejo-api"
+if [ -z "${FORGEJO_API:-}" ] && [ -r "$FORGEJO_API_FILE" ]; then
+  FORGEJO_API="$(tr -d '\r\n' < "$FORGEJO_API_FILE")"
+fi
+FORGEJO_API="${FORGEJO_API:-}"
 GITHUB_REPO="${GITHUB_REPO:-zji996/rway}"
 FORGEJO_TOKEN_FILE="${FORGEJO_TOKEN_FILE:-$HOME/.config/edge-gateway/forgejo-repoctl-token}"
 if [ -z "${FORGEJO_TOKEN:-}" ] && [ -r "$FORGEJO_TOKEN_FILE" ]; then
@@ -445,7 +449,7 @@ publish() {
   # Forgejo's push mirror runs on branch pushes only; a tag pushed afterwards waits for the periodic
   # sync, so the GitHub wait below would time out. Ask Forgejo to mirror now.
   forgejo_token_over_ssh
-  if [ -n "${FORGEJO_TOKEN:-}" ]; then
+  if [ -n "${FORGEJO_API:-}" ] && [ -n "${FORGEJO_TOKEN:-}" ]; then
     curl -fsS -o /dev/null -X POST -H "Authorization: token $FORGEJO_TOKEN" "$FORGEJO_API/push_mirrors-sync" \
       || echo "  [Forgejo] push mirror sync request failed; waiting for the periodic sync" >&2
   fi
@@ -466,7 +470,7 @@ publish() {
     echo "  [GitHub] skipped: gh is not logged in"
   fi
   forgejo_token_over_ssh
-  if [ -n "${FORGEJO_TOKEN:-}" ]; then
+  if [ -n "${FORGEJO_API:-}" ] && [ -n "${FORGEJO_TOKEN:-}" ]; then
     local auth=(-H "Authorization: token $FORGEJO_TOKEN") id
     id="$(curl -fsS "${auth[@]}" "$FORGEJO_API/releases/tags/$TAG" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])' 2>/dev/null)" || true
     if [ -z "$id" ]; then

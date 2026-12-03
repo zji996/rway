@@ -1337,7 +1337,7 @@ fn pi_install_hint() -> String {
         }
         here = parent.to_path_buf();
     }
-    let hint=kit.map(|p|format!("sh {} --additive",p.display())).unwrap_or_else(||"curl -fsSL https://git.aiatechco.com:31443/zji996/pi-kit/raw/branch/main/install.sh | sh -s -- --additive\n    (GitHub: https://raw.githubusercontent.com/zji996/pi-kit/main/install.sh)".into());
+    let hint=kit.map(|p|format!("sh {} --additive",p.display())).unwrap_or_else(||"curl -fsSL https://raw.githubusercontent.com/zji996/pi-kit/main/install.sh | sh -s -- --additive".into());
     hint
 }
 fn usage(v: &Value, k: &str) -> Value {

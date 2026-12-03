@@ -52,10 +52,10 @@ struct CliArgs {
 
 fn print_help() {
     println!(
-        "delegate-tui {}\n\n\
-         Interactive read-only TUI dashboard for delegate runs.\n\n\
+        "rway-tui {}\n\n\
+         Interactive TUI dashboard for rway runs.\n\n\
          Usage:\n\
-         \x20 delegate-tui [OPTIONS]\n\n\
+         \x20 rway-tui [OPTIONS]\n\n\
          Options:\n\
          \x20 --repo <PATH>           Monitor specific repository (repeatable)\n\
          \x20 --root <DIR>            Scan root directory for repos (default: $HOME)\n\
@@ -103,7 +103,7 @@ fn parse_args_from(args: &[String]) -> Result<Option<CliArgs>, String> {
                 return Ok(None);
             }
             "--version" => {
-                println!("delegate-tui {}", env!("CARGO_PKG_VERSION"));
+                println!("rway-tui {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
             "--all" => {

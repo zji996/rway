@@ -72,10 +72,6 @@ Running one coding agent is easy. Running **four to eight agents in parallel acr
 ### Install (Linux x86_64 / aarch64)
 
 ```bash
-# Primary (Forgejo)
-curl -fsSL https://git.aiatechco.com:31443/zji996/rway/raw/branch/main/scripts/bootstrap.sh | bash
-
-# GitHub Mirror
 curl -fsSL https://raw.githubusercontent.com/zji996/rway/main/scripts/bootstrap.sh | bash
 ```
 

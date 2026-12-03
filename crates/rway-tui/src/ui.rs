@@ -444,7 +444,7 @@ fn build_top_bar_tabs(app: &App, pulse: &SnapshotPulse, width: u16) -> Vec<Span<
 
     let mut spans = Vec::with_capacity(9);
     if wide {
-        spans.push(Span::styled(" delegate ", active_style));
+        spans.push(Span::styled(" rway ", active_style));
         spans.push(Span::raw(" "));
     }
     spans.push(Span::styled(overview_label, overview_style));
