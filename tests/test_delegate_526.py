@@ -126,7 +126,10 @@ class Delegate526Tests(unittest.TestCase):
 
     def test_hook_mixed_command_and_pure_wait(self):
         hook = ROOT / "skill/hooks/claude-code-background.py"
-        hook_env = {k: v for k, v in os.environ.items() if k not in ("PI_DELEGATE_ACTIVE", "DELEGATE_AGENT")}
+        hook_env = {
+            k: v for k, v in os.environ.items() if k not in ("PI_DELEGATE_ACTIVE", "DELEGATE_AGENT")
+        }
+        hook_env["DELEGATE_BIN"] = str(fixtures.DELEGATE)
         def check(command):
             out = subprocess.check_output([sys.executable, str(hook)], input=json.dumps({
                 "tool_name": "Bash", "tool_input": {"command": command}}), env=hook_env, text=True)

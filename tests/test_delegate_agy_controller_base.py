@@ -420,6 +420,7 @@ class DelegateAgyControllerBaseTests(unittest.TestCase):
             for k, v in os.environ.items()
             if k not in ("PI_DELEGATE_ACTIVE", "DELEGATE_AGENT")
         }
+        ctrl_env["DELEGATE_BIN"] = str(fixtures.DELEGATE)
 
         def run_agy(cmd: str, wait_ms=5000, is_daemon=False, tool_name="run_command", env=None, cli_args=None):
             args = {"CommandLine": cmd}
@@ -432,7 +433,7 @@ class DelegateAgyControllerBaseTests(unittest.TestCase):
                 "toolCall": {"id": "tc1", "name": tool_name, "args": args},
             })
             res = subprocess.run(
-                [sys.executable, str(BACKGROUND_HOOK), *(cli_args or [])],
+                [str(fixtures.DELEGATE), "hook", "pre-tool-use", *(cli_args or [])],
                 input=payload,
                 cwd=str(repo),
                 env=ctrl_env if env is None else env,
@@ -488,7 +489,7 @@ class DelegateAgyControllerBaseTests(unittest.TestCase):
         self.assertIn("refs/delegate/", pr["reason"])
 
         # Colleague process (PI_DELEGATE_ACTIVE=1 or DELEGATE_AGENT=agy):
-        # bypasses background wait rule, but STILL denies git prune!
+        # immediately fails open (`allow`) to prevent controller hooks from ever blocking colleagues.
         for marker in ({"PI_DELEGATE_ACTIVE": "1"}, {"DELEGATE_AGENT": "agy"}):
             col_env = {**ctrl_env, **marker}
             self.assertEqual(
@@ -498,12 +499,12 @@ class DelegateAgyControllerBaseTests(unittest.TestCase):
             )
             self.assertEqual(
                 run_agy("git prune", wait_ms=5000, env=col_env)["decision"],
-                "deny",
+                "allow",
                 marker,
             )
             self.assertEqual(
                 run_agy("git gc --prune=now", wait_ms=5000, env=col_env)["decision"],
-                "deny",
+                "allow",
                 marker,
             )
 

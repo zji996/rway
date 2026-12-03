@@ -5961,9 +5961,17 @@ pub fn check_cmd(args: &[String]) -> Res<i32> {
         i += 1;
     }
 
-    // Read stdin payload (empty stdin treated as `{}`; malformed non-empty JSON fails open)
-    let mut stdin_raw = String::new();
-    let _ = io::stdin().read_to_string(&mut stdin_raw);
+    // Read stdin payload as raw bytes (empty stdin treated as `{}`; I/O error, non-UTF8,
+    // or malformed non-empty JSON fails open with exit 0).
+    let mut stdin_bytes = Vec::new();
+    if io::stdin().read_to_end(&mut stdin_bytes).is_err() {
+        emit_allow(format, Some("io_error"));
+        return Ok(0);
+    }
+    let Ok(stdin_raw) = String::from_utf8(stdin_bytes) else {
+        emit_allow(format, Some("invalid_payload"));
+        return Ok(0);
+    };
     let trimmed = stdin_raw.trim();
     let payload: Value = if trimmed.is_empty() {
         json!({})

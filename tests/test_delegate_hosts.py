@@ -101,25 +101,32 @@ class DelegateHostsTests(unittest.TestCase):
             {"hasStopHook": False, "hasPreToolHook": False, "bgWakesController": False, "checkIn50m": False},
         )
 
-        # Conformance: Python PreToolUse shield mirrors the single-source host table.
-        spec = importlib.util.spec_from_file_location("bg_hook", BACKGROUND_HOOK)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        expected_ignored_env = {k for h in table["ignored"] for k in h["detect"]["env"]}
-        expected_ignored_payload = {k for h in table["ignored"] for k in h["detect"]["payload"]}
-        self.assertEqual(set(mod.IGNORED_HOST_ENV), expected_ignored_env)
-        self.assertEqual(set(mod.IGNORED_HOST_PAYLOAD), expected_ignored_payload)
+        # Conformance: native `rway hook pre-tool-use` uses crate::hosts directly as single source of truth.
+        clean = self.clean_env()
         for hid in ("claude", "agy", "codex"):
-            self.assertEqual(
-                mod.HOST_PROFILES[hid]["bg_wakes_controller"],
-                by_id[hid]["capabilities"]["bgWakesController"],
-                hid,
+            proto = by_id[hid]["preToolProtocol"]
+            if hid == "agy":
+                allow_payload = {"toolCall": {"id": "c1", "name": "read_file", "args": {}}}
+            else:
+                allow_payload = {"tool_name": "Read", "tool_input": {}}
+            res = self.run_delegate(
+                ["hook", "pre-tool-use", "--format", hid],
+                self.work,
+                clean,
+                stdin=json.dumps(allow_payload),
             )
-            self.assertEqual(
-                mod.HOST_PROFILES[hid]["tool_name"],
-                by_id[hid]["preToolProtocol"]["toolName"],
-                hid,
-            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), proto["allowOutput"], hid)
+        for ignored_host in table["ignored"]:
+            for env_key in ignored_host["detect"]["env"]:
+                res = self.run_delegate(
+                    ["hook", "pre-tool-use", "--format", "claude"],
+                    self.work,
+                    self.clean_env({env_key: "1"}),
+                    stdin=json.dumps({"tool_name": "Bash", "tool_input": {"command": "pgrep -f worker"}}),
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout.strip(), "", env_key)
 
     def test_install_hooks_command_for_all_hosts_and_cursor_rejection(self):
         # Codex install, idempotency, backup, uninstall
@@ -168,9 +175,19 @@ class DelegateHostsTests(unittest.TestCase):
         agy_doc = json.loads(agy_cfg.read_text(encoding="utf-8"))
         self.assertNotIn("delegate", agy_doc)
         self.assertEqual(len(agy_doc["rway"]["Stop"]), 1)
-        self.assertIn("skills/rway/bin/rway", agy_doc["rway"]["Stop"][0]["command"])
+        agy_stop_cmd = agy_doc["rway"]["Stop"][0]["command"]
+        self.assertIn("skills/rway/bin/rway", agy_stop_cmd)
+        self.assertIn("hook check --format agy", agy_stop_cmd)
+        self.assertIn("cat >/dev/null", agy_stop_cmd)
+        self.assertNotIn("python3", agy_stop_cmd)
         self.assertEqual(len(agy_doc["rway"]["PreToolUse"]), 1)
-        self.assertIn("skills/rway/hooks/claude-code-background.py", agy_doc["rway"]["PreToolUse"][0]["hooks"][0]["command"])
+        agy_pre_cmd = agy_doc["rway"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertIn("skills/rway/bin/rway", agy_pre_cmd)
+        self.assertIn("hook pre-tool-use --format agy", agy_pre_cmd)
+        self.assertIn("cat >/dev/null", agy_pre_cmd)
+        self.assertIn('{"decision":"allow"}', agy_pre_cmd)
+        self.assertNotIn("python3", agy_pre_cmd)
+        self.assertNotIn("claude-code-background.py", agy_pre_cmd)
         self.assertEqual(agy_doc["custom"]["Stop"][0]["command"], "echo keep")
 
         # Pi is a clean no-op
@@ -309,9 +326,9 @@ class DelegateHostsTests(unittest.TestCase):
         base_env = self.clean_env()
 
         def run_shield(payload: dict, cli_args: list[str] | None = None, extra_env: dict[str, str] | None = None):
-            env = {**base_env, **(extra_env or {})}
+            env = {**base_env, "DELEGATE_BIN": str(fixtures.DELEGATE), **(extra_env or {})}
             res = subprocess.run(
-                [sys.executable, str(BACKGROUND_HOOK), *(cli_args or [])],
+                [str(fixtures.DELEGATE), "hook", "pre-tool-use", *(cli_args or [])],
                 input=json.dumps(payload),
                 cwd=str(repo),
                 env=env,

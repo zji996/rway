@@ -471,7 +471,8 @@ impl AgyCredOverlay {
             &["credential-user-scope"],
         )?;
 
-        // 3. .gemini overlay (isolate only the 5 credential files; share sessions/settings/logs).
+        // 3. .gemini overlay (isolate the 5 credential files + controller hooks.json + rway/delegate skills;
+        //    share sessions/settings/logs/other skills).
         let real_gem = real_home.join(".gemini");
         let real_cli = real_gem.join("antigravity-cli");
         let real_ag = real_gem.join("antigravity");
@@ -496,8 +497,30 @@ impl AgyCredOverlay {
                 "antigravity-cli",
                 "antigravity",
                 "cache",
+                "config",
             ],
         )?;
+        // Shallow-expand `.gemini/config` to skip controller `hooks.json` (so delegated colleagues
+        // never run controller Stop/PreToolUse hooks) and skip `skills/rway` + `skills/delegate`
+        // (colleagues do not delegate and should not pay prompt tokens for the orchestrator skill).
+        let real_gem_cfg = real_gem.join("config");
+        if real_gem_cfg.is_dir() {
+            let ov_gem_cfg = ov_gem.join("config");
+            fs::create_dir_all(&ov_gem_cfg)
+                .map_err(|e| format!("create {}: {e}", ov_gem_cfg.display()))?;
+            symlink_dir_entries_except(&real_gem_cfg, &ov_gem_cfg, &["hooks.json", "skills"])?;
+            let real_gem_skills = real_gem_cfg.join("skills");
+            if real_gem_skills.is_dir() {
+                let ov_gem_skills = ov_gem_cfg.join("skills");
+                fs::create_dir_all(&ov_gem_skills)
+                    .map_err(|e| format!("create {}: {e}", ov_gem_skills.display()))?;
+                symlink_dir_entries_except(
+                    &real_gem_skills,
+                    &ov_gem_skills,
+                    &["rway", "delegate"],
+                )?;
+            }
+        }
         symlink_dir_entries_except(&real_cli, &ov_cli, &["antigravity-oauth-token", "cache"])?;
         symlink_dir_entries_except(&real_ag, &ov_ag, &["antigravity-oauth-token", "cache"])?;
         // Ensure keyring-unavailable markers exist inside the overlay without mutating real HOME,
@@ -564,15 +587,18 @@ impl AgyCredOverlay {
         if get_env("DELEGATE_AGY_KEEP_DBUS").as_deref() != Some(std::ffi::OsStr::new("1")) {
             cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
         }
-        // Keep non-credential XDG paths and Rust toolchain homes anchored to real_home
-        // so long-lived daemons (e.g. sccache) spawned by child runs never cache paths
-        // under the ephemeral overlay HOME that TempHome::drop removes on exit.
+        // Keep non-credential XDG paths, Rust toolchain homes, and package-manager caches
+        // anchored to real_home so long-lived daemons (e.g. sccache) and caches never write
+        // large data into the ephemeral tmpfs overlay HOME that TempHome::drop removes on exit.
         for (key, rel) in [
             ("XDG_STATE_HOME", ".local/state"),
             ("XDG_CACHE_HOME", ".cache"),
             ("XDG_DATA_HOME", ".local/share"),
             ("RUSTUP_HOME", ".rustup"),
             ("CARGO_HOME", ".cargo"),
+            ("NPM_CONFIG_CACHE", ".cache/npm"),
+            ("PIP_CACHE_DIR", ".cache/pip"),
+            ("UV_CACHE_DIR", ".cache/uv"),
         ] {
             if get_env(key).is_none_or(|v| v.is_empty()) {
                 cmd.env(key, self.real_home.join(rel));

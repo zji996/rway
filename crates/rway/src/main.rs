@@ -30,6 +30,7 @@ mod help;
 mod history;
 mod hook;
 mod hook_check;
+mod hook_pre_tool;
 mod hosts;
 mod index;
 mod init;

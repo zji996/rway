@@ -221,7 +221,7 @@ pub const CONTROLLERS: [HostSpec; 4] = [
             config_path: "~/.claude/settings.json",
             layout: HookConfigLayout::NestedHooks,
             stop_event: "Stop",
-            stop_command: "python3 \"$HOME/.claude/skills/rway/hooks/claude-code-stop.py\"",
+            stop_command: "b=\"$HOME/.local/bin/rway\"; [ -x \"$b\" ] || b=\"$HOME/.claude/skills/rway/bin/rway\"; if [ -x \"$b\" ]; then exec \"$b\" hook check --format claude; else cat >/dev/null; fi",
             stop_markers: &[
                 "delegate-unmerged.sh",
                 "delegate-waiter.sh",
@@ -229,11 +229,19 @@ pub const CONTROLLERS: [HostSpec; 4] = [
                 "delegate hook stop",
                 "rway hook stop",
                 "hook check --format claude",
+                "hook check",
+                "skills/delegate/",
+                "skills/rway/",
             ],
             pre_tool_event: "PreToolUse",
             pre_tool_matcher: "Bash",
-            pre_tool_command: "python3 \"$HOME/.claude/skills/rway/hooks/claude-code-background.py\"",
-            pre_tool_markers: &["claude-code-background.py"],
+            pre_tool_command: "b=\"$HOME/.local/bin/rway\"; [ -x \"$b\" ] || b=\"$HOME/.claude/skills/rway/bin/rway\"; if [ -x \"$b\" ]; then exec \"$b\" hook pre-tool-use --format claude; else cat >/dev/null; fi",
+            pre_tool_markers: &[
+                "claude-code-background.py",
+                "hook pre-tool",
+                "skills/delegate/",
+                "skills/rway/",
+            ],
         }),
         stop_protocol: Some(StopProtocolSpec {
             input_caller_key: Some("session_id"),
@@ -272,17 +280,25 @@ pub const CONTROLLERS: [HostSpec; 4] = [
             config_path: "~/.gemini/config/hooks.json",
             layout: HookConfigLayout::NamedGroup("rway"),
             stop_event: "Stop",
-            stop_command: "\"$HOME/.gemini/config/skills/rway/bin/rway\" hook check --format agy",
+            stop_command: "b=\"$HOME/.local/bin/rway\"; [ -x \"$b\" ] || b=\"$HOME/.gemini/config/skills/rway/bin/rway\"; if [ -x \"$b\" ]; then exec \"$b\" hook check --format agy; else cat >/dev/null; printf '{}\\n'; fi",
             stop_markers: &[
                 "hook check --format agy",
+                "hook check",
                 "claude-code-stop.py",
                 "delegate hook stop",
                 "rway hook stop",
+                "skills/delegate/",
+                "skills/rway/",
             ],
             pre_tool_event: "PreToolUse",
             pre_tool_matcher: "run_command",
-            pre_tool_command: "python3 \"$HOME/.gemini/config/skills/rway/hooks/claude-code-background.py\" --format agy",
-            pre_tool_markers: &["claude-code-background.py"],
+            pre_tool_command: "b=\"$HOME/.local/bin/rway\"; [ -x \"$b\" ] || b=\"$HOME/.gemini/config/skills/rway/bin/rway\"; if [ -x \"$b\" ]; then exec \"$b\" hook pre-tool-use --format agy; else cat >/dev/null; printf '{\"decision\":\"allow\"}\\n'; fi",
+            pre_tool_markers: &[
+                "claude-code-background.py",
+                "hook pre-tool",
+                "skills/delegate/",
+                "skills/rway/",
+            ],
         }),
         stop_protocol: Some(StopProtocolSpec {
             input_caller_key: Some("conversationId"),
@@ -321,17 +337,25 @@ pub const CONTROLLERS: [HostSpec; 4] = [
             config_path: "~/.codex/hooks.json",
             layout: HookConfigLayout::NestedHooks,
             stop_event: "Stop",
-            stop_command: "\"$HOME/.agents/skills/rway/bin/rway\" hook check --format codex",
+            stop_command: "b=\"$HOME/.local/bin/rway\"; [ -x \"$b\" ] || b=\"$HOME/.agents/skills/rway/bin/rway\"; if [ -x \"$b\" ]; then exec \"$b\" hook check --format codex; else cat >/dev/null; fi",
             stop_markers: &[
                 "hook check --format codex",
+                "hook check",
                 "claude-code-stop.py",
                 "delegate hook stop",
                 "rway hook stop",
+                "skills/delegate/",
+                "skills/rway/",
             ],
             pre_tool_event: "PreToolUse",
             pre_tool_matcher: "Bash",
-            pre_tool_command: "python3 \"$HOME/.agents/skills/rway/hooks/claude-code-background.py\" --format codex",
-            pre_tool_markers: &["claude-code-background.py"],
+            pre_tool_command: "b=\"$HOME/.local/bin/rway\"; [ -x \"$b\" ] || b=\"$HOME/.agents/skills/rway/bin/rway\"; if [ -x \"$b\" ]; then exec \"$b\" hook pre-tool-use --format codex; else cat >/dev/null; fi",
+            pre_tool_markers: &[
+                "claude-code-background.py",
+                "hook pre-tool",
+                "skills/delegate/",
+                "skills/rway/",
+            ],
         }),
         stop_protocol: Some(StopProtocolSpec {
             input_caller_key: Some("session_id"),
@@ -1481,9 +1505,21 @@ mod tests {
         let doc: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
         assert!(doc.get("delegate").is_none(), "legacy delegate group must be removed: {doc}");
         assert_eq!(doc["rway"]["Stop"].as_array().unwrap().len(), 1);
-        assert!(doc["rway"]["Stop"][0]["command"].as_str().unwrap().contains("skills/rway/bin/rway"));
+        let stop_cmd = doc["rway"]["Stop"][0]["command"].as_str().unwrap();
+        assert!(stop_cmd.contains("$HOME/.local/bin/rway"), "{stop_cmd}");
+        assert!(stop_cmd.contains("skills/rway/bin/rway"), "{stop_cmd}");
+        assert!(stop_cmd.contains("hook check --format agy"), "{stop_cmd}");
+        assert!(stop_cmd.contains("cat >/dev/null"), "{stop_cmd}");
+        assert!(!stop_cmd.contains("python3"), "{stop_cmd}");
         assert_eq!(doc["rway"]["PreToolUse"].as_array().unwrap().len(), 1);
-        assert!(doc["rway"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().contains("skills/rway/hooks/claude-code-background.py"));
+        let pre_cmd = doc["rway"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(pre_cmd.contains("$HOME/.local/bin/rway"), "{pre_cmd}");
+        assert!(pre_cmd.contains("skills/rway/bin/rway"), "{pre_cmd}");
+        assert!(pre_cmd.contains("hook pre-tool-use --format agy"), "{pre_cmd}");
+        assert!(pre_cmd.contains("cat >/dev/null"), "{pre_cmd}");
+        assert!(pre_cmd.contains(r#"{"decision":"allow"}"#), "{pre_cmd}");
+        assert!(!pre_cmd.contains("python3"), "{pre_cmd}");
+        assert!(!pre_cmd.contains("claude-code-background.py"), "{pre_cmd}");
         assert_eq!(doc["other"]["Stop"][0]["command"], "echo keep");
 
         // Second install is idempotent

@@ -530,6 +530,9 @@ fn cred_overlay_apply_env_anchors_toolchain_and_xdg_data_to_real_home() {
         ("XDG_DATA_HOME", ".local/share"),
         ("XDG_STATE_HOME", ".local/state"),
         ("XDG_CACHE_HOME", ".cache"),
+        ("NPM_CONFIG_CACHE", ".cache/npm"),
+        ("PIP_CACHE_DIR", ".cache/pip"),
+        ("UV_CACHE_DIR", ".cache/uv"),
     ] {
         let val = envs_unset
             .get(key)
@@ -561,6 +564,9 @@ fn cred_overlay_apply_env_anchors_toolchain_and_xdg_data_to_real_home() {
         "XDG_DATA_HOME",
         "XDG_STATE_HOME",
         "XDG_CACHE_HOME",
+        "NPM_CONFIG_CACHE",
+        "PIP_CACHE_DIR",
+        "UV_CACHE_DIR",
     ] {
         assert!(
             !envs_preset.contains_key(key),
@@ -593,6 +599,68 @@ fn cred_overlay_apply_env_anchors_toolchain_and_xdg_data_to_real_home() {
             assert!(!envs_live.contains_key(key));
         }
     }
+}
+
+#[test]
+fn cred_overlay_isolates_controller_hooks_and_orchestrator_skills() {
+    let base = TempHome::create().unwrap();
+    let real_home = base.path.join("home");
+    let real_cfg = real_home.join(".config");
+    let root = real_cfg.join("delegate/agy-accounts");
+    let gem_cfg = real_home.join(".gemini/config");
+    fs::create_dir_all(gem_cfg.join("skills/rway")).unwrap();
+    fs::create_dir_all(gem_cfg.join("skills/delegate")).unwrap();
+    fs::create_dir_all(gem_cfg.join("skills/repo-governance")).unwrap();
+    fs::create_dir_all(gem_cfg.join("rules")).unwrap();
+    fs::write(gem_cfg.join("hooks.json"), r#"{"rway":{"Stop":[]}}"#).unwrap();
+    fs::write(gem_cfg.join("mcp.json"), r#"{"servers":{}}"#).unwrap();
+    fs::write(gem_cfg.join("skills/rway/SKILL.md"), "rway skill").unwrap();
+    fs::write(gem_cfg.join("skills/delegate/SKILL.md"), "delegate skill").unwrap();
+    fs::write(gem_cfg.join("skills/repo-governance/SKILL.md"), "gov skill").unwrap();
+    fs::write(gem_cfg.join("rules/style.md"), "rules").unwrap();
+
+    let alpha_slot = slot_dir(&root, "alpha");
+    ensure_dir_mode(&alpha_slot, 0o700).unwrap();
+    let alpha_v1 = make_test_token_json("alpha@example.test", "ALPHA-V1", "2026-11-25T10:00:00Z");
+    write_secret_0600(&alpha_slot.join("antigravity-cli-oauth-token"), &alpha_v1, true).unwrap();
+    save_state(
+        &root,
+        &json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "active": "alpha",
+            "accounts": {
+                "alpha": {"id": "alpha", "email": "alpha@example.test"}
+            }
+        }),
+    )
+    .unwrap();
+
+    let (_, overlay_opt) =
+        AgyCredOverlay::prepare_active_for(&root, &real_home, &real_cfg).unwrap();
+    let overlay = overlay_opt.expect("overlay should be created");
+    let ov_cfg = overlay.overlay_home().join(".gemini/config");
+
+    // `.gemini/config` is a shallow real directory, NOT a symlink to real_home/.gemini/config.
+    assert!(fs::symlink_metadata(&ov_cfg).unwrap().file_type().is_dir());
+    // Controller hooks.json and orchestrator skills (rway/delegate) must NOT be present in overlay.
+    assert!(!ov_cfg.join("hooks.json").exists() && fs::symlink_metadata(ov_cfg.join("hooks.json")).is_err());
+    assert!(!ov_cfg.join("skills/rway").exists() && fs::symlink_metadata(ov_cfg.join("skills/rway")).is_err());
+    assert!(!ov_cfg.join("skills/delegate").exists() && fs::symlink_metadata(ov_cfg.join("skills/delegate")).is_err());
+
+    // Other config entries and other skills remain symlinked and readable.
+    assert!(fs::symlink_metadata(ov_cfg.join("mcp.json")).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(ov_cfg.join("mcp.json")).unwrap(), r#"{"servers":{}}"#);
+    assert!(fs::symlink_metadata(ov_cfg.join("rules")).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(ov_cfg.join("rules/style.md")).unwrap(), "rules");
+    assert!(fs::symlink_metadata(ov_cfg.join("skills/repo-governance")).unwrap().file_type().is_symlink());
+    assert_eq!(
+        fs::read_to_string(ov_cfg.join("skills/repo-governance/SKILL.md")).unwrap(),
+        "gov skill"
+    );
+
+    // Real HOME's hooks.json and skills/rway remain untouched.
+    assert!(gem_cfg.join("hooks.json").is_file());
+    assert!(gem_cfg.join("skills/rway/SKILL.md").is_file());
 }
 
 #[test]

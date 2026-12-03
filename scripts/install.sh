@@ -13,15 +13,57 @@ fi
 MARKER=".rway-install"
 LEGACY_MARKER=".aia-skills-install"
 
+# Detect whether a host config dir has real host state beyond our own `skills/` directory
+# (so a second install.sh run never mistakes our previously created `~/.claude/skills` for Claude).
+has_non_skills_entries() {
+  local dir=$1 entry base
+  [ -d "$dir" ] || return 1
+  for entry in "$dir"/* "$dir"/.[!.]*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    base="$(basename "$entry")"
+    [ "$base" = "skills" ] && continue
+    return 0
+  done
+  return 1
+}
+
+has_real_gemini_state() {
+  local entry base
+  if [ -f "$HOME/.gemini/config/hooks.json" ] || command -v agy >/dev/null 2>&1 || [ -x "$HOME/.local/bin/agy" ] || [ -x "$HOME/.local/libexec/agy" ]; then
+    return 0
+  fi
+  [ -d "$HOME/.gemini" ] || return 1
+  for entry in "$HOME/.gemini"/* "$HOME/.gemini"/.[!.]*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    base="$(basename "$entry")"
+    if [ "$base" = "config" ]; then
+      has_non_skills_entries "$HOME/.gemini/config" && return 0
+      continue
+    fi
+    return 0
+  done
+  return 1
+}
+
+host_config_has_legacy_hooks() {
+  local cfg=$1
+  [ -f "$cfg" ] || return 1
+  grep -qE 'claude-code-(background|stop)\.py|skills/delegate/|delegate-unmerged\.sh|delegate-waiter\.sh|delegate hook (stop|check)|"delegate"' "$cfg" 2>/dev/null
+}
+
 # Record which host config directories already existed before install.sh creates skill dirs.
 HAD_CLAUDE=0
-[ -d "$HOME/.claude" ] && HAD_CLAUDE=1
+if [ -f "$HOME/.claude/settings.json" ] || [ -f "$HOME/.claude.json" ] || command -v claude >/dev/null 2>&1 || has_non_skills_entries "$HOME/.claude"; then
+  HAD_CLAUDE=1
+fi
 HAD_GEMINI=0
-if [ -d "$HOME/.gemini" ] || command -v agy >/dev/null 2>&1 || [ -x "$HOME/.local/bin/agy" ] || [ -x "$HOME/.local/libexec/agy" ]; then
+if has_real_gemini_state; then
   HAD_GEMINI=1
 fi
 HAD_CODEX=0
-[ -d "$HOME/.codex" ] && HAD_CODEX=1
+if [ -d "$HOME/.codex" ] || command -v codex >/dev/null 2>&1; then
+  HAD_CODEX=1
+fi
 HAD_RPI=0
 [ -d "$HOME/.rpi" ] && HAD_RPI=1
 
@@ -265,8 +307,12 @@ install_local_bin_link() {
     if owned_local_bin_target "$cur" || [ "$FORCE" -eq 1 ]; then
       ln -sfn -- "$src" "$dest"
       echo "  [Linked] $dest -> $src"
+    else
+      echo "  [WARN] $dest already links to $cur (skipped; use --force to point it to $src)" >&2
     fi
-  elif [ ! -e "$dest" ]; then
+  elif [ -e "$dest" ]; then
+    echo "  [WARN] $dest already exists and is not a symlink managed by this repo (skipped; remove it manually or use another path to link $src)" >&2
+  else
     ln -s -- "$src" "$dest"
     echo "  [Linked] $dest -> $src"
   fi
@@ -285,8 +331,12 @@ install_local_bin_compat_link() {
       if owned_local_bin_target "$cur" || [ "$FORCE" -eq 1 ]; then
         ln -sfn -- "$target_name" "$dest"
         echo "  [Linked] $dest -> $target_name"
+      else
+        echo "  [WARN] $dest already links to $cur (skipped; use --force to point it to $target_name)" >&2
       fi
-    elif [ ! -e "$dest" ]; then
+    elif [ -e "$dest" ]; then
+      echo "  [WARN] $dest already exists and is not a symlink managed by this repo (skipped)" >&2
+    else
       ln -s -- "$target_name" "$dest"
       echo "  [Linked] $dest -> $target_name"
     fi
@@ -356,7 +406,231 @@ if [ "$ACTION" = status ]; then
   exit 0
 fi
 
+# Binary-independent fallback to strip rway/delegate hook entries from a host JSON config
+# while preserving all unrelated user hooks and writing a .bak backup before modifying.
+fallback_cleanup_one_host_hook() {
+  local host=$1 cfg=$2
+  [ -f "$cfg" ] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$host" "$cfg" <<'PY'
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+host = sys.argv[1]
+cfg_path = Path(sys.argv[2])
+try:
+    raw = cfg_path.read_text(encoding="utf-8")
+except OSError:
+    sys.exit(0)
+if not raw.strip():
+    sys.exit(0)
+try:
+    doc = json.loads(raw)
+except ValueError:
+    print(f"  [WARN] {cfg_path} is not valid JSON; skipped fallback hook cleanup", file=sys.stderr)
+    sys.exit(0)
+if not isinstance(doc, dict):
+    sys.exit(0)
+
+STOP_MARKERS = (
+    "delegate-unmerged.sh",
+    "delegate-waiter.sh",
+    "claude-code-stop.py",
+    "delegate hook stop",
+    "rway hook stop",
+    "hook check",
+    "skills/delegate/",
+    "skills/rway/",
+)
+PRE_MARKERS = (
+    "claude-code-background.py",
+    "hook pre-tool",
+    "skills/delegate/",
+    "skills/rway/",
+)
+
+def matches(cmd, markers):
+    return isinstance(cmd, str) and any(m in cmd for m in markers)
+
+def strip_flat(entries, markers):
+    out = []
+    for entry in entries:
+        if isinstance(entry, dict) and matches(entry.get("command"), markers):
+            continue
+        out.append(entry)
+    return out
+
+def strip_grouped(entries, markers):
+    out = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            out.append(entry)
+            continue
+        if matches(entry.get("command"), markers):
+            continue
+        sub = entry.get("hooks")
+        if isinstance(sub, list):
+            kept = [h for h in sub if not (isinstance(h, dict) and matches(h.get("command"), markers))]
+            if kept:
+                upd = dict(entry)
+                upd["hooks"] = kept
+                out.append(upd)
+            elif not sub:
+                out.append(entry)
+        else:
+            out.append(entry)
+    return out
+
+if host == "agy":
+    for group in ("rway", "delegate"):
+        sec = doc.get(group)
+        if not isinstance(sec, dict):
+            continue
+        if isinstance(sec.get("Stop"), list):
+            kept = strip_flat(sec["Stop"], STOP_MARKERS)
+            if kept:
+                sec["Stop"] = kept
+            else:
+                sec.pop("Stop", None)
+        if isinstance(sec.get("PreToolUse"), list):
+            kept = strip_grouped(sec["PreToolUse"], PRE_MARKERS)
+            if kept:
+                sec["PreToolUse"] = kept
+            else:
+                sec.pop("PreToolUse", None)
+        if not sec:
+            doc.pop(group, None)
+else:
+    sec = doc.get("hooks")
+    if isinstance(sec, dict):
+        if isinstance(sec.get("Stop"), list):
+            kept = strip_grouped(sec["Stop"], STOP_MARKERS)
+            if kept:
+                sec["Stop"] = kept
+            else:
+                sec.pop("Stop", None)
+        if isinstance(sec.get("PreToolUse"), list):
+            kept = strip_grouped(sec["PreToolUse"], PRE_MARKERS)
+            if kept:
+                sec["PreToolUse"] = kept
+            else:
+                sec.pop("PreToolUse", None)
+        if not sec:
+            doc.pop("hooks", None)
+
+new_raw = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+if new_raw != raw:
+    bak = cfg_path.with_name(cfg_path.name + ".bak")
+    shutil.copy2(cfg_path, bak)
+    fd, tmp_name = tempfile.mkstemp(prefix=".rway-hook-clean-", dir=str(cfg_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(new_raw)
+        os.replace(tmp_name, cfg_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    print(f"Removed rway {host} hooks from {cfg_path} (fallback cleanup).")
+PY
+  elif command -v jq >/dev/null 2>&1; then
+    local tmp
+    tmp="$(mktemp "${cfg}.rway-clean.XXXXXX")" || return 0
+    local stop_re='delegate-unmerged\.sh|delegate-waiter\.sh|claude-code-stop\.py|delegate hook stop|rway hook stop|hook check|skills/delegate/|skills/rway/'
+    local pre_re='claude-code-background\.py|hook pre-tool|skills/delegate/|skills/rway/'
+    local ok=0
+    if [ "$host" = "agy" ]; then
+      jq --arg sr "$stop_re" --arg pr "$pre_re" '
+        def clean_group:
+          (if (.Stop? | type) == "array" then
+             .Stop |= map(select(((.command? // "") | test($sr)) | not))
+             | if (.Stop | length) == 0 then del(.Stop) else . end
+           else . end)
+          | (if (.PreToolUse? | type) == "array" then
+               .PreToolUse |= map(
+                 if ((.command? // "") | test($pr)) then empty
+                 elif (.hooks? | type) == "array" then
+                   (.hooks |= map(select(((.command? // "") | test($pr)) | not)))
+                   | if (.hooks | length) == 0 then empty else . end
+                 else . end
+               )
+               | if (.PreToolUse | length) == 0 then del(.PreToolUse) else . end
+             else . end);
+        (if (.rway? | type) == "object" then .rway |= clean_group | if (.rway | length) == 0 then del(.rway) else . end else . end)
+        | (if (.delegate? | type) == "object" then .delegate |= clean_group | if (.delegate | length) == 0 then del(.delegate) else . end else . end)
+      ' "$cfg" > "$tmp" 2>/dev/null && ok=1
+    else
+      jq --arg sr "$stop_re" --arg pr "$pre_re" '
+        def clean_grouped($re):
+          map(
+            if ((.command? // "") | test($re)) then empty
+            elif (.hooks? | type) == "array" then
+              (.hooks |= map(select(((.command? // "") | test($re)) | not)))
+              | if (.hooks | length) == 0 then empty else . end
+            else . end
+          );
+        if (.hooks? | type) == "object" then
+          .hooks |= (
+            (if (.Stop? | type) == "array" then
+               .Stop |= clean_grouped($sr)
+               | if (.Stop | length) == 0 then del(.Stop) else . end
+             else . end)
+            | (if (.PreToolUse? | type) == "array" then
+                 .PreToolUse |= clean_grouped($pr)
+                 | if (.PreToolUse | length) == 0 then del(.PreToolUse) else . end
+               else . end)
+          )
+          | if (.hooks | length) == 0 then del(.hooks) else . end
+        else . end
+      ' "$cfg" > "$tmp" 2>/dev/null && ok=1
+    fi
+    if [ "$ok" -eq 1 ]; then
+      if ! cmp -s "$cfg" "$tmp"; then
+        cp -p -- "$cfg" "${cfg}.bak"
+        mv -f -- "$tmp" "$cfg"
+        echo "Removed rway $host hooks from $cfg (jq fallback cleanup)."
+      else
+        rm -f -- "$tmp"
+      fi
+    else
+      rm -f -- "$tmp"
+      echo "  [WARN] $cfg could not be cleaned via jq fallback; skipped" >&2
+    fi
+  else
+    echo "  [WARN] rway binary, python3, and jq are all unavailable; skipped hook cleanup for $cfg" >&2
+  fi
+}
+
+uninstall_host_hooks() {
+  local rway_bin
+  rway_bin="$(find_rway_bin || true)"
+  local pair host cfg
+  for pair in \
+    "claude:$HOME/.claude/settings.json" \
+    "agy:$HOME/.gemini/config/hooks.json" \
+    "codex:$HOME/.codex/hooks.json"; do
+    host="${pair%%:*}"
+    cfg="${pair#*:}"
+    [ -f "$cfg" ] || continue
+    if [ -n "$rway_bin" ] && "$rway_bin" install-hooks --host "$host" --uninstall; then
+      continue
+    fi
+    fallback_cleanup_one_host_hook "$host" "$cfg"
+  done
+}
+
 if [ "$ACTION" = uninstall ]; then
+  # Uninstall host hooks FIRST while binaries are still present (with binary-free fallback
+  # if binaries were already deleted), before removing skill dirs and ~/.local/bin links.
+  if [ ${#SELECTED_SKILLS[@]} -eq 0 ] || [[ " ${SELECTED_SKILLS[*]} " == *" rway "* ]] || [[ " ${SELECTED_SKILLS[*]} " == *" delegate "* ]]; then
+    uninstall_host_hooks
+  fi
   removed=0
   while IFS= read -r entry; do
     name="$(basename "$entry")"
@@ -369,12 +643,6 @@ if [ "$ACTION" = uninstall ]; then
   done < <(owned_entries)
   if [ ${#SELECTED_SKILLS[@]} -eq 0 ] || [[ " ${SELECTED_SKILLS[*]} " == *" rway "* ]] || [[ " ${SELECTED_SKILLS[*]} " == *" delegate "* ]]; then
     uninstall_local_bin_links
-    rway_bin="$(find_rway_bin || true)"
-    if [ -n "$rway_bin" ]; then
-      [ -f "$HOME/.claude/settings.json" ] && "$rway_bin" install-hooks --host claude --uninstall
-      [ -f "$HOME/.gemini/config/hooks.json" ] && "$rway_bin" install-hooks --host agy --uninstall
-      [ -f "$HOME/.codex/hooks.json" ] && "$rway_bin" install-hooks --host codex --uninstall
-    fi
   fi
   echo "Done! Removed $removed entries."
   exit 0
@@ -554,13 +822,20 @@ for skill in "${SELECTED_SKILLS[@]}"; do
     install_local_bin_compat_link "delegate" "rway"
     install_local_bin_compat_link "delegate-tui" "rway-tui"
 
-    # When a supported controller config dir already existed, wire its Stop/PreToolUse hooks
-    # via the single `rway install-hooks` entrypoint (which also cleans legacy "delegate" hooks).
+    # When a supported controller config dir already existed (or any host config file carries
+    # legacy delegate/claude-code-*.py hooks), wire/migrate its Stop & PreToolUse hooks
+    # atomically via `rway install-hooks` into native Fail-Open hooks.
     rway_bin="$(find_rway_bin || true)"
     if [ -n "$rway_bin" ]; then
-      [ "$HAD_CLAUDE" -eq 1 ] && "$rway_bin" install-hooks --host claude
-      [ "$HAD_GEMINI" -eq 1 ] && "$rway_bin" install-hooks --host agy
-      [ "$HAD_CODEX" -eq 1 ] && "$rway_bin" install-hooks --host codex
+      if [ "$HAD_CLAUDE" -eq 1 ] || host_config_has_legacy_hooks "$HOME/.claude/settings.json"; then
+        "$rway_bin" install-hooks --host claude
+      fi
+      if [ "$HAD_GEMINI" -eq 1 ] || host_config_has_legacy_hooks "$HOME/.gemini/config/hooks.json"; then
+        "$rway_bin" install-hooks --host agy
+      fi
+      if [ "$HAD_CODEX" -eq 1 ] || host_config_has_legacy_hooks "$HOME/.codex/hooks.json"; then
+        "$rway_bin" install-hooks --host codex
+      fi
       if [ -z "${RWAY_SKIP_INIT:-}" ] && [ -x "$rway_bin" ]; then
         "$rway_bin" init --auto || true
       fi

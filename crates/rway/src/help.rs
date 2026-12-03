@@ -119,7 +119,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "hook",
-        "Zero-lock Stop hook kernel (hook check --format claude|agy|codex|json), prioritized pending backlog (hook pending), and weekly telemetry (hook stats).",
+        "Native Stop/PreToolUse hook kernels (hook check, hook pre-tool-use), prioritized pending backlog (hook pending), and weekly telemetry (hook stats).",
     ),
     (
         "hosts",
@@ -461,12 +461,13 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--window MINS", "Override per-event lookahead window in minutes (default: event requiredMinutes clamped to 30–240m, fallback 120m)."),
             ("--json", "Print structured JSON output."),
         ]),
-        "hook" => ("<check|pending|stats> [options]", "Zero-lock, zero-git Stop hook kernel: single-item turn-end guard (hook check), full prioritized backlog (hook pending), and weekly statistics (hook stats).", &[
+        "hook" => ("<check|pre-tool-use|pending|stats> [options]", "Native Stop and PreToolUse hook kernels: single-item turn-end guard (hook check), zero-Python tool-call guard (hook pre-tool-use / pre-tool), full prioritized backlog (hook pending), and weekly statistics (hook stats).", &[
             ("check", "Evaluate Stop hook and emit at most one highest-priority item (--format claude|agy|codex|json, --cwd PATH)."),
+            ("pre-tool-use", "Evaluate PreToolUse hook natively without Python (alias: pre-tool; --format claude|agy|codex|json, --cwd PATH)."),
             ("pending", "List all actionable pending items across categories in priority order (--json, --cwd PATH)."),
             ("stats", "Aggregate weekly Stop hook triggers and outcomes (--weeks N, --json)."),
-            ("--format FORMAT", "Output format for `hook check`: claude (default), agy, codex, or json."),
-            ("--cwd PATH", "Override working directory for `hook check` / `hook pending`."),
+            ("--format FORMAT", "Output format for `hook check` / `hook pre-tool-use`: claude (default), agy, codex, or json."),
+            ("--cwd PATH", "Override working directory for `hook check` / `hook pre-tool-use` / `hook pending`."),
             ("--weeks N", "Show only the most recent N weeks for `hook stats`."),
             ("--json", "Print structured JSON output."),
         ]),

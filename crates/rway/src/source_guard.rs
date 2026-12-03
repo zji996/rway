@@ -172,6 +172,67 @@ fn refused_ln(words: &[&str], cwd: &Path, source: &Path) -> Option<PathBuf> {
     None
 }
 
+fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if matches!(
+            arg,
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--config-env"
+                | "--attr-source"
+        ) {
+            i += 2;
+            continue;
+        }
+        if matches!(
+            arg,
+            "-p" | "-P"
+                | "--paginate"
+                | "--no-pager"
+                | "--no-optional-locks"
+                | "--literal-pathspecs"
+                | "--glob-pathspecs"
+                | "--noglob-pathspecs"
+                | "--icase-pathspecs"
+                | "--bare"
+                | "--no-replace-objects"
+                | "--no-lazy-fetch"
+                | "--no-advice"
+                | "-v"
+                | "--version"
+                | "-h"
+                | "--help"
+        ) {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--git-dir=")
+            || arg.starts_with("--work-tree=")
+            || arg.starts_with("--namespace=")
+            || arg.starts_with("--super-prefix=")
+            || arg.starts_with("--exec-path=")
+            || arg.starts_with("--config-env=")
+            || arg.starts_with("--attr-source=")
+            || arg.starts_with("--list-cmds=")
+            || (arg.starts_with("-C") && arg.len() > 2)
+            || (arg.starts_with("-c") && arg.len() > 2)
+        {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return None;
+        }
+        return Some(arg);
+    }
+    None
+}
+
 pub fn refused(command: &str, cwd: &Path, source: &Path) -> Option<PathBuf> {
     // Only literal words and redirections; expansions, scripts and nested shells
     // cannot be classified reliably without executing/parsing them.
@@ -253,10 +314,25 @@ pub fn refused(command: &str, cwd: &Path, source: &Path) -> Option<PathBuf> {
                 )
             }));
     let git_read = name == "git"
-        && words.get(1).is_some_and(|w| {
+        && git_subcommand(&words[1..]).is_some_and(|sub| {
             matches!(
-                *w,
-                "status" | "diff" | "log" | "show" | "ls-files" | "rev-parse" | "grep"
+                sub,
+                "status"
+                    | "diff"
+                    | "log"
+                    | "show"
+                    | "ls-files"
+                    | "rev-parse"
+                    | "grep"
+                    | "cat-file"
+                    | "for-each-ref"
+                    | "merge-base"
+                    | "ls-tree"
+                    | "blame"
+                    | "describe"
+                    | "rev-list"
+                    | "show-ref"
+                    | "shortlog"
             )
         });
     // find -delete/-exec, sed -i and arbitrary helpers are intentionally not
@@ -292,7 +368,21 @@ pub fn refused(command: &str, cwd: &Path, source: &Path) -> Option<PathBuf> {
     }
     words
         .iter()
-        .filter(|word| word.starts_with('/'))
+        .filter_map(|word| {
+            if word.starts_with('/') {
+                Some(*word)
+            } else if name == "git" {
+                if let Some(p) = word.strip_prefix("-C").filter(|p| p.starts_with('/')) {
+                    Some(p)
+                } else {
+                    word.split_once('=')
+                        .map(|(_, v)| v)
+                        .filter(|v| v.starts_with('/'))
+                }
+            } else {
+                None
+            }
+        })
         .map(|word| absolute(cwd, word))
         .find(|path| inside(path, source))
 }
@@ -444,6 +534,59 @@ mod tests {
             ("ls > '&1'", source.join("1")),
         ] {
             assert_eq!(refused(cmd, &source, &source), Some(expected), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn git_global_options_and_readonly_subcommands_are_allowed_while_writes_refused() {
+        let root = std::env::current_dir().unwrap();
+        let source = root.join("guard-source");
+        let tree = root.join("guard-worktree");
+
+        // Read-only git commands with global options (-C, --no-optional-locks, --no-pager, -c, --git-dir, --work-tree)
+        for cmd in [
+            format!("git -C {} rev-parse HEAD", source.display()),
+            format!("git -C{} rev-parse HEAD", source.display()),
+            format!("git --no-optional-locks status"),
+            format!("git --no-pager log -n 5"),
+            format!("git --no-optional-locks -C {} status --short", source.display()),
+            format!("git -c color.ui=never -C {} log -1", source.display()),
+            format!("git --git-dir={}/.git rev-parse HEAD", source.display()),
+            format!("git --git-dir {}/.git --work-tree {} status", source.display(), source.display()),
+            format!("git --literal-pathspecs -C {} diff HEAD", source.display()),
+            format!("git -C {} cat-file -t HEAD", source.display()),
+            format!("git -C {} for-each-ref refs/heads", source.display()),
+            format!("git -C {} merge-base HEAD main", source.display()),
+            format!("git -C {} ls-tree HEAD", source.display()),
+            format!("git -C {} blame Cargo.toml", source.display()),
+            format!("git -C {} describe --always", source.display()),
+            format!("git -C {} rev-list --count HEAD", source.display()),
+            format!("git -C {} show-ref --heads", source.display()),
+            format!("git -C {} shortlog -sn", source.display()),
+        ] {
+            assert_eq!(refused(&cmd, &tree, &source), None, "expected allow from worktree: {cmd}");
+            assert_eq!(refused(&cmd, &source, &source), None, "expected allow inside source: {cmd}");
+        }
+
+        // Write git subcommands with -C / -c / --git-dir must remain strictly refused.
+        for cmd in [
+            format!("git -C {} commit -m test", source.display()),
+            format!("git -C{} commit -m test", source.display()),
+            format!("git -C {} checkout -- a.txt", source.display()),
+            format!("git -C {} reset --hard HEAD", source.display()),
+            format!("git -C {} clean -fd", source.display()),
+            format!("git -C {} add a.txt", source.display()),
+            format!("git -C {} rm a.txt", source.display()),
+            format!("git -C {} apply patch.diff", source.display()),
+            format!("git -C {} gc", source.display()),
+            format!("git -C {} prune", source.display()),
+            format!("git -c user.name=x -C {} commit -m test", source.display()),
+            format!("git --git-dir={}/.git gc", source.display()),
+            // Read-only git with file redirection into source must still be refused!
+            format!("git -C {} rev-parse HEAD > {}/head.txt", source.display(), source.display()),
+        ] {
+            assert!(refused(&cmd, &tree, &source).is_some(), "expected refuse from worktree: {cmd}");
+            assert!(refused(&cmd, &source, &source).is_some(), "expected refuse inside source: {cmd}");
         }
     }
 }

@@ -36,7 +36,7 @@ state 通常描述答复。普通只读写文件仍是 `answered`（`--shell` �
 
 - 每任务只允许一个等待者；已有活等待者时跳过，全被覆盖退出 `76`，通知给原等待者。上下文压缩后旧等待者可能仍占着，此时用 `status` 看结局、`result <name>` 读答复，不必再等。
 - 无参 `wait` 与 `wait --machine` 默认只收本会话（识别 `DELEGATE_CALLER`、`ANTIGRAVITY_CONVERSATION_ID`、`CLAUDE_CODE_SESSION_ID`、`CODEX_THREAD_ID`、`PI_SESSION_ID`），无会话标识收全部；`--all` 放开跨会话过滤并等齐（与 `--any`/`--stream` 同用仅放开过滤）；`wait`/`wait --any` 任一任务终态或提问即返回（首个全文，其余一行摘要加 `result` 命令），`--all`/`--until-all` 等齐（单次最多 50m）。
-- 后台唤醒：Claude Code 用 `run_in_background` 或 Monitor + `wait --stream`；`agy` 主控用 `run_command` 设 `WaitMsBeforeAsync: 500, IsDaemon: false` 单独放后台；无唤醒宿主用 `wait --max 4m` 轮次收取。`hooks/claude-code-background.py`（支持 Claude 与 `agy`）拦前台等待、混跑、轮询、`pgrep -f` 与 `git prune`（同事仅放行 wait 规则，保留 `git prune`）。
+- 后台唤醒：Claude Code 用 `run_in_background` 或 Monitor + `wait --stream`；`agy` 主控用 `run_command` 设 `WaitMsBeforeAsync: 500, IsDaemon: false` 单独放后台；无唤醒宿主用 `wait --max 4m` 轮次收取。原生 `rway hook pre-tool-use`（支持 Claude/`agy`/Codex，脱离 Python 且二进制缺失时排空 stdin 协议合规 Fail-Open）拦前台等待、混跑、轮询、`pgrep -f` 与 `git prune`（同事 `DELEGATE_AGENT` 非空直接放行且 `AgyCredOverlay` 隔离主控 `hooks.json`）。
 - 脚本加 `--json`：`completionTiming` 区分旧结果与等待中新完成，`sourceDrift.overlap` 提示源改动重叠。
 - 只看过截断答复的任务 `clean --finished` 会保留，读过全文（`result <name>`）或加 `--force` 才删。
 

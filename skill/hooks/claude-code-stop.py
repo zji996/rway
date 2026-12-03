@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Thin Claude Code Stop hook wrapper for delegate.
+"""Deprecated thin compatibility shim for the Stop hook.
 
-Keeps `~/.claude/settings.json` hook path stable while delegating all zero-lock,
-zero-git Stop evaluation (W058 read-state/caller liveness, W060 progressive
-single-item disclosure, stall-chain escalation, cross-repo penetration,
-per-run deferrals, verbatim source HEAD detection, and fastest-ETA clock in
-existing waiter reminders) to `delegate hook check --format claude`.
+`rway install-hooks` now wires hosts directly to the static Rust binary
+(`rway hook check --format <claude|agy|codex>`) with a POSIX Fail-Open wrapper
+(no Python required). This shim is kept for legacy hook entries and tests.
 """
 
 from __future__ import annotations
@@ -15,6 +13,18 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+
+def _requested_format(argv: list[str]) -> str | None:
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--format" and i + 1 < len(argv):
+            return argv[i + 1].strip().lower()
+        if arg.startswith("--format="):
+            return arg.split("=", 1)[1].strip().lower()
+        i += 1
+    return None
 
 
 def find_delegate_bin() -> str | None:
@@ -29,8 +39,10 @@ def find_delegate_bin() -> str | None:
             return str(local_bin)
     home = Path.home()
     for rel in (
-        Path(".claude") / "skills" / "rway" / "bin" / "rway",
-        Path(".claude") / "skills" / "delegate" / "bin" / "delegate",
+        Path(".local/bin/rway"),
+        Path(".local/bin/delegate"),
+        Path(".claude/skills/rway/bin/rway"),
+        Path(".claude/skills/delegate/bin/delegate"),
     ):
         cand = home / rel
         if cand.is_file() and os.access(cand, os.X_OK):
@@ -38,15 +50,28 @@ def find_delegate_bin() -> str | None:
     return shutil.which("rway") or shutil.which("delegate")
 
 
-def main() -> int:
+def _fail_open(argv: list[str]) -> int:
+    try:
+        sys.stdin.buffer.read()
+    except OSError:
+        pass
+    if _requested_format(argv) == "agy":
+        sys.stdout.write("{}\n")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
     bin_path = find_delegate_bin()
     if not bin_path:
-        return 0
+        return _fail_open(args)
+    has_fmt = any(a == "--format" or a.startswith("--format=") for a in args)
+    cmd = [bin_path, "hook", "check", *args] if has_fmt else [bin_path, "hook", "check", "--format", "claude", *args]
     try:
-        res = subprocess.run([bin_path, "hook", "check", "--format", "claude"], check=False)
-        return res.returncode
+        res = subprocess.run(cmd, check=False)
+        return 0 if res.returncode == 0 else _fail_open(args)
     except OSError:
-        return 0
+        return _fail_open(args)
 
 
 if __name__ == "__main__":

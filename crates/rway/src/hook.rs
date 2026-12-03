@@ -702,15 +702,16 @@ pub fn render_stats_human(doc: &Value) -> String {
 pub fn command(args: &[String]) -> Res<i32> {
     let Some((first, rest)) = args.split_first() else {
         return Err(
-            format!("usage: {} hook <check|pending|stats> [options]", crate::common::cli_name()),
+            format!("usage: {} hook <check|pre-tool-use|pending|stats> [options]", crate::common::cli_name()),
         );
     };
     match first.as_str() {
         "check" => crate::hook_check::check_cmd(rest),
+        "pre-tool-use" | "pre-tool" => crate::hook_pre_tool::pre_tool_cmd(rest),
         "pending" => crate::hook_check::pending_cmd(rest),
         "stats" => stats_cmd(rest),
         other => Err(format!(
-            "unknown hook subcommand '{other}' (expected: check, pending, stats)"
+            "unknown hook subcommand '{other}' (expected: check, pre-tool-use, pending, stats)"
         )),
     }
 }

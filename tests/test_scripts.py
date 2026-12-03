@@ -998,6 +998,7 @@ class ScriptTests(unittest.TestCase):
 
     def test_background_hook_denies_only_foreground_blocking_delegate_calls(self):
         hook_env = {k: v for k, v in os.environ.items() if k not in ("PI_DELEGATE_ACTIVE", "DELEGATE_AGENT")}
+        hook_env["DELEGATE_BIN"] = str(_delegate_bin())
         def decision(command, background=False, tool="Bash"):
             payload = json.dumps({"tool_name": tool, "tool_input": {"command": command, "run_in_background": background}})
             result = subprocess.run([sys.executable, str(BACKGROUND_HOOK)], input=payload, env=hook_env, capture_output=True, text=True)
@@ -1031,6 +1032,7 @@ class ScriptTests(unittest.TestCase):
 
     def test_background_hook_reply_message_is_not_command_or_option(self):
         hook_env = {k: v for k, v in os.environ.items() if k not in ("PI_DELEGATE_ACTIVE", "DELEGATE_AGENT")}
+        hook_env["DELEGATE_BIN"] = str(_delegate_bin())
         def denied(command):
             result = subprocess.run([sys.executable, str(BACKGROUND_HOOK)], input=json.dumps({
                 "tool_name": "Bash", "tool_input": {"command": command}}), env=hook_env, capture_output=True, text=True)
@@ -1050,6 +1052,7 @@ class ScriptTests(unittest.TestCase):
 
     def test_background_hook_denies_foreground_timeout_around_builds(self):
         hook_env = {k: v for k, v in os.environ.items() if k not in ("PI_DELEGATE_ACTIVE", "DELEGATE_AGENT")}
+        hook_env["DELEGATE_BIN"] = str(_delegate_bin())
         def decision(command, background=False):
             payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command, "run_in_background": background}})
             result = subprocess.run([sys.executable, str(BACKGROUND_HOOK)], input=payload, env=hook_env, capture_output=True, text=True)
@@ -1071,9 +1074,11 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(decision(f"{t} 900 delegate lane 'pnpm check:web'", background=True), "allow")
 
     def test_background_hook_denies_pgrep_patterns_that_match_their_own_shell(self):
+        hook_env = {k: v for k, v in os.environ.items() if k not in ("PI_DELEGATE_ACTIVE", "DELEGATE_AGENT")}
+        hook_env["DELEGATE_BIN"] = str(_delegate_bin())
         def decision(command, background=False):
             payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command, "run_in_background": background}})
-            result = subprocess.run([sys.executable, str(BACKGROUND_HOOK)], input=payload, capture_output=True, text=True)
+            result = subprocess.run([sys.executable, str(BACKGROUND_HOOK)], input=payload, env=hook_env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] if result.stdout else "allow"
 
@@ -1116,6 +1121,9 @@ class ScriptTests(unittest.TestCase):
 
         repo_plain = init_repo("repo-plain")
 
+        hook_env = {k: v for k, v in os.environ.items() if k not in ("PI_DELEGATE_ACTIVE", "DELEGATE_AGENT")}
+        hook_env["DELEGATE_BIN"] = str(_delegate_bin())
+
         def run_hook(command, cwd, background=False):
             payload = json.dumps({
                 "cwd": str(cwd),
@@ -1124,7 +1132,7 @@ class ScriptTests(unittest.TestCase):
             })
             result = subprocess.run(
                 [sys.executable, str(BACKGROUND_HOOK)],
-                input=payload, cwd=str(cwd), capture_output=True, text=True,
+                input=payload, cwd=str(cwd), env=hook_env, capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             if not result.stdout:
@@ -1199,6 +1207,7 @@ class ScriptTests(unittest.TestCase):
 
     def test_background_hook_denies_foreground_delegate_polling_and_allows_bounded_retries(self):
         hook_env = {k: v for k, v in os.environ.items() if k not in ("PI_DELEGATE_ACTIVE", "DELEGATE_AGENT")}
+        hook_env["DELEGATE_BIN"] = str(_delegate_bin())
         def run_hook(command, background=False):
             payload = json.dumps({
                 "tool_name": "Bash",
@@ -1245,7 +1254,7 @@ class ScriptTests(unittest.TestCase):
         for cmd in deny_cmds:
             dec, reason = run_hook(cmd, background=False)
             self.assertEqual(dec, "deny", cmd)
-            self.assertIn("delegate wait --any", reason)
+            self.assertRegex(reason, r"(?:rway|delegate) wait --any")
             # Same command in background is not blocked by the foreground polling rule.
             self.assertEqual(run_hook(cmd, background=True)[0], "allow", f"bg: {cmd}")
         for cmd in allow_cmds:
@@ -1280,19 +1289,21 @@ class ScriptTests(unittest.TestCase):
         stop_cmds = [h["command"] for entry in data["hooks"]["Stop"] for h in entry.get("hooks", [])]
         self.assertIn("echo unrelated-stop", stop_cmds)
         self.assertFalse(any("delegate-unmerged.sh" in c or "delegate-waiter.sh" in c for c in stop_cmds), stop_cmds)
-        self.assertEqual(sum("claude-code-stop.py" in c for c in stop_cmds), 1, stop_cmds)
+        self.assertEqual(sum("hook check --format claude" in c for c in stop_cmds), 1, stop_cmds)
+        self.assertFalse(any("python3" in c or "claude-code-stop.py" in c for c in stop_cmds), stop_cmds)
         pre_cmds = [h["command"] for entry in data["hooks"]["PreToolUse"] for h in entry.get("hooks", [])]
         self.assertIn("echo unrelated-pre", pre_cmds)
-        self.assertEqual(sum("claude-code-background.py" in c for c in pre_cmds), 1, pre_cmds)
+        self.assertEqual(sum("hook pre-tool-use --format claude" in c for c in pre_cmds), 1, pre_cmds)
+        self.assertFalse(any("python3" in c or "claude-code-background.py" in c for c in pre_cmds), pre_cmds)
 
         # Running again is idempotent (no duplicate entries).
         second = self.run_script(INSTALL_CLAUDE_HOOKS, "--settings", settings)
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         data2 = json.loads(settings.read_text())
         stop_cmds2 = [h["command"] for entry in data2["hooks"]["Stop"] for h in entry.get("hooks", [])]
-        self.assertEqual(sum("claude-code-stop.py" in c for c in stop_cmds2), 1, stop_cmds2)
+        self.assertEqual(sum("hook check --format claude" in c for c in stop_cmds2), 1, stop_cmds2)
         pre_cmds2 = [h["command"] for entry in data2["hooks"]["PreToolUse"] for h in entry.get("hooks", [])]
-        self.assertEqual(sum("claude-code-background.py" in c for c in pre_cmds2), 1, pre_cmds2)
+        self.assertEqual(sum("hook pre-tool-use --format claude" in c for c in pre_cmds2), 1, pre_cmds2)
 
         # Uninstall removes only delegate hooks and keeps unrelated hooks + other settings.
         removed = self.run_script(INSTALL_CLAUDE_HOOKS, "--settings", settings, "--uninstall")
@@ -1341,8 +1352,10 @@ class ScriptTests(unittest.TestCase):
         pre_entries = data["rway"]["PreToolUse"]
         self.assertEqual(len(pre_entries), 1)
         self.assertEqual(pre_entries[0]["matcher"], "run_command")
-        self.assertIn("claude-code-background.py", pre_entries[0]["hooks"][0]["command"])
-        self.assertIn("--format agy", pre_entries[0]["hooks"][0]["command"])
+        self.assertIn("hook pre-tool-use --format agy", pre_entries[0]["hooks"][0]["command"])
+        self.assertIn("skills/rway/bin/rway", pre_entries[0]["hooks"][0]["command"])
+        self.assertNotIn("python3", pre_entries[0]["hooks"][0]["command"])
+        self.assertNotIn("claude-code-background.py", pre_entries[0]["hooks"][0]["command"])
 
         # Running again is idempotent and does not clobber the original .bak backup.
         second = self.run_script(INSTALL_AGY_HOOKS, "--hooks", hooks)
