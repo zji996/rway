@@ -4,7 +4,6 @@ use crate::common::*;
 use crate::gpu::config::{normalize_pci_bus_id, GpuNodeConfig};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -296,22 +295,19 @@ pub fn parse_combined_probe(raw: &str) -> Vec<ProbedGpu> {
 }
 
 pub fn resolve_nvidia_smi_bin() -> PathBuf {
-    env::var_os("DELEGATE_GPU_NVIDIA_SMI_BIN")
-        .filter(|v| !v.is_empty())
+    crate::common::setting_os("GPU_NVIDIA_SMI_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("nvidia-smi"))
 }
 
 pub fn resolve_ssh_bin() -> PathBuf {
-    env::var_os("DELEGATE_GPU_SSH_BIN")
-        .filter(|v| !v.is_empty())
+    crate::common::setting_os("GPU_SSH_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("ssh"))
 }
 
 pub fn resolve_systemd_run_bin() -> PathBuf {
-    env::var_os("DELEGATE_GPU_SYSTEMD_RUN_BIN")
-        .filter(|v| !v.is_empty())
+    crate::common::setting_os("GPU_SYSTEMD_RUN_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("systemd-run"))
 }

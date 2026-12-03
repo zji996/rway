@@ -194,8 +194,7 @@ impl HistoryEntry {
 }
 
 fn explicit_runs_env() -> Option<PathBuf> {
-    env::var_os("DELEGATE_RUNS")
-        .or_else(|| env::var_os("PI_DELEGATE_RUNS"))
+    crate::common::setting_os("RUNS")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }

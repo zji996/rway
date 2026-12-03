@@ -2627,14 +2627,18 @@ impl AppSnapshot {
             return None;
         }
         let threshold_secs = match item.state.as_str() {
-            "verify" => std::env::var("DELEGATE_WORK_STALE_VERIFY_HOURS")
+            "verify" => std::env::var("RWAY_WORK_STALE_VERIFY_HOURS")
                 .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var("DELEGATE_WORK_STALE_VERIFY_HOURS").ok())
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|v| *v > 0.0)
                 .map(|h| (h * 3600.0).round() as u64)
                 .unwrap_or(WORK_STALE_VERIFY_SECS),
-            "ready" => std::env::var("DELEGATE_WORK_STALE_READY_HOURS")
+            "ready" => std::env::var("RWAY_WORK_STALE_READY_HOURS")
                 .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var("DELEGATE_WORK_STALE_READY_HOURS").ok())
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|v| *v > 0.0)
                 .map(|h| (h * 3600.0).round() as u64)

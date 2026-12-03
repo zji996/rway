@@ -1172,7 +1172,7 @@ pub fn brief_check_enabled(value: &Value) -> bool {
 }
 
 pub fn scout_first_enabled(value: &Value) -> bool {
-    if std::env::var("DELEGATE_SCOUT_FIRST").ok().as_deref() == Some("0") {
+    if setting_opt("SCOUT_FIRST").as_deref() == Some("0") {
         return false;
     }
     value
@@ -1184,7 +1184,7 @@ pub fn scout_first_enabled(value: &Value) -> bool {
 /// Explicit `autoCard` setting from `DELEGATE_AUTO_CARD`, `work.autoCard`, or top-level `autoCard`.
 /// Returns `Some(true|false)` when explicitly configured, or `None` when unset.
 pub fn auto_card_configured(value: &Value) -> Option<bool> {
-    if let Ok(raw) = std::env::var("DELEGATE_AUTO_CARD") {
+    if let Some(raw) = setting_opt("AUTO_CARD") {
         match raw.trim().to_ascii_lowercase().as_str() {
             "0" | "false" | "no" | "off" => return Some(false),
             "1" | "true" | "yes" | "on" => return Some(true),

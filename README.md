@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Parallel worktree lanes, independent review, background premerge, iteration-speed gates, and a zero-lock TUI cockpit — in a single static Rust binary.</strong>
+  <strong>Parallel worktree lanes, independent review, background premerge, iteration-speed gates, and a zero-lock 4-tab TUI cockpit — in static Rust binaries (Linux only).</strong>
 </p>
 
 <p align="center">
@@ -41,7 +41,7 @@ Running one coding agent is easy. Running **four to eight agents in parallel acr
 
 | Capability | What it does |
 | --- | --- |
-| **Isolated Worktree Pool** | Reusable worktree slots preserve `target/`, `node_modules/`, and caches across tasks. Enforces path ownership (`--protect`), pins snapshots (`refs/rway/<run>`) against `git gc`, and auto-cleans after landing. |
+| **Isolated Worktree Pool** | Reusable worktree slots preserve `target/`, `node_modules/`, and caches across tasks. Enforces path ownership (`--protect`), pins snapshots (`refs/delegate/<run>`) against `git gc`, and auto-cleans after landing. |
 | **Scout → Write → Review Pipeline** | Caches read-only codebase maps across follow-up runs, runs layered `acceptRules` (fast checks first, slow checks in parallel with an independent read-only reviewer), and loops `REWORK` verdicts back with exact file:line pointers. |
 | **Background Premerge & `rway land`** | A per-repo `_merge-worker` 3-way merges `PASS` runs onto current `HEAD` off-mainline and runs verification before you even ask. `rway land` fast-forwards verified changes in `<2s`, commits with traceability trailers, and archives all evidence. |
 | **L0–L3 Review Cards & Code Health Ratchet** | Progressive disclosure from 1-line status (L0) → 1-screen Review Card (L1) → risky hunks only (L2) → full diff (L3). Built-in zero-config monolith/hotspot tracking (`prod_lines × recent_commits`) and net-production-line ratchets that never penalize adding inline tests. |
@@ -69,7 +69,7 @@ Running one coding agent is easy. Running **four to eight agents in parallel acr
 
 ## Quick Start
 
-### Install (Linux x86_64 / aarch64)
+### Install (Linux x86_64 / aarch64 only)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/zji996/rway/main/scripts/bootstrap.sh | bash
@@ -88,7 +88,7 @@ cargo build --release --workspace
 
 ### Typical 4-Command Workflow
 
-> **Zero-guesswork first-run setup**: `install.sh` automatically runs `rway init --auto` (imports existing host `agy` credentials or enables keyring `mode="host"` passthrough and writes the recommended strategy preset without overwriting existing config). If `agy` is not signed in yet, run `rway init` once to sign in and activate in one step.
+> **Zero-guesswork first-run setup**: `install.sh` automatically runs `rway init --auto` (imports existing host `agy` credentials or enables keyring `mode="host"` passthrough and writes the recommended strategy preset without overwriting existing config). If `agy` is not signed in yet, run `rway init` once to sign in and activate in one step, or use `rway agy account use` / `rway tiers --preset agy` to pick an account and apply the recommended routing preset. Environment overrides support `RWAY_*` (with `DELEGATE_*` fallback).
 
 ```bash
 # 1. Dispatch a verifiable task in an isolated worktree (returns in <50ms)
@@ -131,8 +131,7 @@ rway/
 ├── skill/                       # Agent skill package (SKILL.md, hooks, references)
 ├── scripts/                     # bootstrap, install, release-binary, verify, check
 ├── tests/                       # End-to-end Python & CLI integration suites
-├── docs/assets/                 # Logo, hero banner, and vector architecture diagrams
-└── third_party/pi-kit/          # Optional Pi worker bootstrap submodule
+└── docs/assets/                 # Logo, hero banner, and vector architecture diagrams
 ```
 
 ---

@@ -590,6 +590,8 @@ fn dispatch_one(state: &Path, item: &Value) {
         cmd.env_remove(guard);
     }
     if !runs_dir.is_empty() {
+        cmd.env_remove("RWAY_RUNS");
+        cmd.env_remove("PI_DELEGATE_RUNS");
         cmd.env("DELEGATE_RUNS", runs_dir);
     }
 
@@ -900,8 +902,7 @@ fn add_cmd(args: &[String]) -> Res<i32> {
     let repo = git_top(&cwd_canon)
         .map(|p| fs::canonicalize(&p).unwrap_or(p).to_string_lossy().into_owned())
         .unwrap_or_else(|| cwd_canon.to_string_lossy().into_owned());
-    let runs_dir = std::env::var_os("DELEGATE_RUNS")
-        .or_else(|| std::env::var_os("PI_DELEGATE_RUNS"))
+    let runs_dir = crate::common::setting_os("RUNS")
         .filter(|v| !v.is_empty())
         .map(|v| {
             let p = PathBuf::from(v);

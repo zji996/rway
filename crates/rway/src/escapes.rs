@@ -131,7 +131,7 @@ fn resolve_run_meta(repo: &Path, run_id: &str) -> Option<RunMetaInfo> {
         (repo_runs.join(".applied").join(run_id), "applied"),
     ];
     if let Some(env_runs) =
-        env::var_os("DELEGATE_RUNS").or_else(|| env::var_os("PI_DELEGATE_RUNS"))
+        crate::common::setting_os("RUNS")
     {
         if !env_runs.is_empty() {
             let root = PathBuf::from(env_runs);

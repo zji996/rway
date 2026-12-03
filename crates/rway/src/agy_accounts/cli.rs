@@ -76,7 +76,7 @@ pub(super) fn resolve_agy_bin_in(
 }
 
 pub(crate) fn resolve_agy_bin(explicit: Option<&str>) -> Res<PathBuf> {
-    let env_bin = env::var("DELEGATE_AGY_BIN").ok();
+    let env_bin = crate::common::setting_opt("AGY_BIN");
     let path_env = env::var_os("PATH");
     resolve_agy_bin_in(explicit, env_bin.as_deref(), path_env.as_deref(), &home())
 }

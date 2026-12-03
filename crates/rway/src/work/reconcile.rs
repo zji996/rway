@@ -445,20 +445,17 @@ pub(super) fn reconcile_all_locked_full_at_opts(
     allow_subprocess: bool,
 ) -> ReconcileOutcome {
     let now_iso = format_epoch(now_epoch, false, "%Y-%m-%dT%H:%M:%SZ");
-    let verify_stale_secs = std::env::var("DELEGATE_WORK_STALE_VERIFY_HOURS")
-        .ok()
+    let verify_stale_secs = crate::common::setting_opt("WORK_STALE_VERIFY_HOURS")
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| *v > 0.0)
         .unwrap_or(DEFAULT_STALE_VERIFY_HOURS)
         * 3600.0;
-    let ready_stale_secs = std::env::var("DELEGATE_WORK_STALE_READY_HOURS")
-        .ok()
+    let ready_stale_secs = crate::common::setting_opt("WORK_STALE_READY_HOURS")
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| *v > 0.0)
         .unwrap_or(DEFAULT_STALE_READY_HOURS)
         * 3600.0;
-    let cooldown_secs = std::env::var("DELEGATE_WORK_REMIND_COOLDOWN_HOURS")
-        .ok()
+    let cooldown_secs = crate::common::setting_opt("WORK_REMIND_COOLDOWN_HOURS")
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| *v > 0.0)
         .unwrap_or(DEFAULT_REMIND_COOLDOWN_HOURS)

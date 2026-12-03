@@ -388,8 +388,7 @@ pub fn resolve_launch_gpu(
     cfg_value: &Value,
     repo_top: Option<&Path>,
 ) -> Res<Option<BoundGpu>> {
-    let env_off = env::var("DELEGATE_GPU")
-        .ok()
+    let env_off = crate::common::setting_opt("GPU")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "none" | "false"));
     if no_gpu || env_off {
         return Ok(None);
@@ -483,8 +482,7 @@ pub fn resolve_reply_gpu(
     cfg_value: &Value,
     repo_top: Option<&Path>,
 ) -> Res<ReplyGpuResolution> {
-    let env_off = env::var("DELEGATE_GPU")
-        .ok()
+    let env_off = crate::common::setting_opt("GPU")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "none" | "false"));
     if no_gpu
         || env_off
@@ -906,7 +904,7 @@ fn valid_systemd_env_key(k: &str) -> bool {
 }
 
 pub(crate) fn systemd_run_supports_no_expand(bin: &Path) -> bool {
-    if env::var_os("DELEGATE_GPU_SYSTEMD_RUN_BIN").is_some() {
+    if crate::common::setting_os("GPU_SYSTEMD_RUN_BIN").is_some() {
         return false;
     }
     static SUPPORTS: OnceLock<bool> = OnceLock::new();

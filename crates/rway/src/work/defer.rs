@@ -68,9 +68,7 @@ impl StaleDeferInfo {
 }
 
 pub(crate) fn idle_quiet_secs() -> i64 {
-    std::env::var("RWAY_IDLE_QUIET_SECS")
-        .ok()
-        .or_else(|| std::env::var("DELEGATE_IDLE_QUIET_SECS").ok())
+    crate::common::setting_opt("IDLE_QUIET_SECS")
         .and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|&v| v >= 0)
         .unwrap_or(DEFAULT_IDLE_QUIET_SECS)

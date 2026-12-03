@@ -592,7 +592,7 @@ fn infer_design_class(prompt: &str, repo: &Path, config: &Value) -> Option<(usiz
 }
 
 fn format_model_display(o: &Options, tier_config: &Value) -> String {
-    let model = o.model.as_deref().unwrap_or("（Pi 默认）");
+    let model = o.model.as_deref().unwrap_or("（后端默认）");
     let alias_input = o.model_name.as_deref().unwrap_or(model);
     let resolved_alias = models::selected_alias(alias_input, tier_config);
     let model_cost = models::model_cost(alias_input, tier_config);
@@ -1911,7 +1911,7 @@ fn launch_scout_for_write(
         "worktree": {"source": repo, "sourceWorkdir": workdir, "config": cfg},
     });
     let remote_off =
-        scout_o.no_remote || std::env::var("DELEGATE_REMOTE").ok().as_deref() == Some("0");
+        scout_o.no_remote || setting_opt("REMOTE").as_deref() == Some("0");
     extra["remoteOff"] = json!(remote_off);
     extra["remote"] = if remote_off {
         json!(false)
@@ -2329,7 +2329,7 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
         }
     }
     let remote_off =
-        o.no_remote || std::env::var("DELEGATE_REMOTE").ok().as_deref() == Some("0");
+        o.no_remote || setting_opt("REMOTE").as_deref() == Some("0");
     extra["remoteOff"] = json!(remote_off);
     extra["remote"] = if remote_off {
         json!(false)
@@ -3407,9 +3407,9 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     let remote_off = if o.no_remote {
         true
     } else {
-        match std::env::var("DELEGATE_REMOTE") {
-            Ok(value) => value == "0",
-            Err(_) => b(&meta, "remoteOff"),
+        match setting_opt("REMOTE") {
+            Some(value) => value == "0",
+            None => b(&meta, "remoteOff"),
         }
     };
     extra["remoteOff"] = json!(remote_off);
@@ -4415,7 +4415,7 @@ pub fn launch(
         extra["standingSources"],
         if inherited { "（已有会话）" } else { "" }, cli = crate::common::cli_name()
     );
-    let model = o.model.as_deref().unwrap_or("（Pi 默认）");
+    let model = o.model.as_deref().unwrap_or("（后端默认）");
     let alias_input = o.model_name.as_deref().unwrap_or(model);
     let resolved_alias = models::selected_alias(alias_input, &extra["tierConfig"]);
     let model_cost = models::model_cost(alias_input, &extra["tierConfig"]);
@@ -4457,7 +4457,7 @@ pub fn launch(
     };
     let level = format!(
         "{}〔{}〕",
-        o.thinking.as_deref().unwrap_or("Pi 默认"),
+        o.thinking.as_deref().unwrap_or("后端默认"),
         source
     );
     if o.tier_inferred && o.tier_picked {

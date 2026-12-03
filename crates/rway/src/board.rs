@@ -186,8 +186,7 @@ fn current_source_root() -> Option<PathBuf> {
         return Some(top);
     }
     // In tests or non-git cwds with explicit DELEGATE_RUNS, infer source repo from latest run.
-    if env::var_os("DELEGATE_RUNS")
-        .or_else(|| env::var_os("PI_DELEGATE_RUNS"))
+    if crate::common::setting_os("RUNS")
         .is_some_and(|v| !v.is_empty())
     {
         if let Some(last) = runs::all_runs().last() {

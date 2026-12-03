@@ -145,10 +145,10 @@ impl Drop for StateLockGuard {
     fn drop(&mut self) {
         if let Some(t0) = self.acquired_at {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            if std::env::var("DELEGATE_MEASURE_STATE_LOCK").as_deref() == Ok("1") {
+            if crate::common::setting_opt("MEASURE_STATE_LOCK").as_deref() == Some("1") {
                 eprintln!("STATE_LOCK_HOLD_MS={ms:.3}");
             }
-            if std::env::var("DELEGATE_MEASURE_START_LOCK").as_deref() == Ok("1") {
+            if crate::common::setting_opt("MEASURE_START_LOCK").as_deref() == Some("1") {
                 eprintln!("START_LOCK_HOLD_MS={ms:.3}");
             }
         }
@@ -710,7 +710,7 @@ fn flock_raw(fd: i32, exclusive: bool, nonblock: bool) -> io::Result<()> {
 
 fn trace_state_lock_attempt(kind: LockKind, mode: &str) {
     if kind == LockKind::State
-        && std::env::var("DELEGATE_MEASURE_STATE_LOCK").as_deref() == Ok("1")
+        && crate::common::setting_opt("MEASURE_STATE_LOCK").as_deref() == Some("1")
     {
         eprintln!("STATE_LOCK_ATTEMPT={mode}");
     }

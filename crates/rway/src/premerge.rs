@@ -95,7 +95,7 @@ pub fn premerge_log_path(run: &Path) -> PathBuf {
 
 pub fn disabled() -> bool {
     matches!(
-        std::env::var("DELEGATE_PREMERGE").ok().as_deref(),
+        crate::common::setting_opt("PREMERGE").as_deref(),
         Some("0" | "false" | "off")
     )
 }

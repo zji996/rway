@@ -789,46 +789,22 @@ class ScriptTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("not a git checkout", result.stderr)
 
-    def test_bootstrap_with_pi_fetches_relative_pi_kit_submodule(self):
-        git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
-                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
-                   # Local test remotes use the file transport, which Git blocks for submodules by default.
-                   "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.file.allow",
-                   "GIT_CONFIG_VALUE_0": "always"}
-
-        def git(repo, *args):
-            subprocess.run(["git", "-C", str(repo), *args], env=git_env, check=True, capture_output=True)
-
-        pi_kit = self.work / "pi-kit"
-        pi_kit.mkdir()
-        (pi_kit / "install.sh").write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$PI_KIT_LOG"\n')
-        for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "kit"]):
-            git(pi_kit, *args)
-        upstream = self.work / "upstream"
-        for part in ("scripts", "skill"):
-            shutil.copytree(ROOT / part, upstream / part, ignore=shutil.ignore_patterns("__pycache__"))
-        git(upstream, "init", "-q", "-b", "main")
-        git(upstream, "submodule", "add", "-q", str(pi_kit), "third_party/pi-kit")
-        git(upstream, "config", "-f", ".gitmodules", "submodule.third_party/pi-kit.url", "../pi-kit")
-        for args in (["add", "-A"], ["commit", "-q", "-m", "v1"]):
-            git(upstream, *args)
-
-        home = self.work / "home"
-        checkout = self.work / "checkout"
-        log = self.work / "pi-kit.log"
-        env = {**git_env, "HOME": str(home), "RWAY_PRIMARY": str(upstream),
-               "RWAY_MIRROR": str(self.work / "missing.git"), "PI_KIT_LOG": str(log)}
-        result = self.run_script(BOOTSTRAP, "--dir", checkout, "rway", env=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse((checkout / "third_party/pi-kit/install.sh").exists())
-        self.assertFalse(log.exists())
-        result = self.run_script(BOOTSTRAP, "--dir", checkout, "--with-pi", "rway", env=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((checkout / "third_party/pi-kit/install.sh").is_file())
-        result = self.run_script(BOOTSTRAP, "--dir", checkout, "--with-pi-sync", "rway", env=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(log.read_text().splitlines(), ["--additive", "--sync"])
-        self.assertEqual((home / ".agents/skills/rway").resolve(), checkout / "skill")
+    def test_bootstrap_declares_linux_only_and_has_no_pikit_submodule(self):
+        help_res = self.run_script(BOOTSTRAP, "--help")
+        self.assertEqual(help_res.returncode, 2)
+        self.assertIn("Linux-only", help_res.stderr)
+        self.assertNotIn("--with-pi", help_res.stderr)
+        self.assertNotIn("pi-kit", help_res.stderr)
+        self.assertFalse((ROOT / ".gitmodules").exists(), ".gitmodules must be removed")
+        self.assertFalse((ROOT / "third_party/pi-kit").exists(), "third_party/pi-kit must be removed")
+        self.assertFalse((ROOT / ".rpi").exists(), "repo root must not contain .rpi/")
+        release_text = (ROOT / "scripts/release-binary.sh").read_text(encoding="utf-8")
+        self.assertNotIn("edge-gateway", release_text)
+        self.assertNotIn("forgejo-repoctl", release_text)
+        self.assertIn("RWAY_RELEASE_TOKEN_FILE", release_text)
+        sync_text = (ROOT / "scripts/sync-hosts.sh").read_text(encoding="utf-8")
+        self.assertNotIn("submodule", sync_text)
+        self.assertNotIn("pi-kit", sync_text)
 
     def test_check_rejects_invalid_metadata_and_links(self):
         repository = self.work / "repository"

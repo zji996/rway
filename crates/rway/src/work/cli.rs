@@ -845,8 +845,7 @@ pub(super) fn build_auto_dispatch(
             .map(|d| fs::canonicalize(&d).unwrap_or(d))
             .unwrap_or_else(|_| PathBuf::from(repo))
     };
-    let runs_dir = std::env::var_os("DELEGATE_RUNS")
-        .or_else(|| std::env::var_os("PI_DELEGATE_RUNS"))
+    let runs_dir = crate::common::setting_os("RUNS")
         .filter(|v| !v.is_empty())
         .map(|v| {
             let p = PathBuf::from(v);

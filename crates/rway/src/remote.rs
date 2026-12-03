@@ -77,7 +77,7 @@ pub fn validate(value: Option<&Value>, repo: bool) -> Res<()> {
     Ok(())
 }
 pub fn enabled(v: &Value) -> bool {
-    std::env::var("DELEGATE_REMOTE").ok().as_deref() != Some("0")
+    crate::common::setting_opt("REMOTE").as_deref() != Some("0")
         && v["host"].as_str().is_some_and(|h| !h.is_empty())
 }
 pub fn effective(v: &Value) -> Value {
@@ -1494,7 +1494,7 @@ fn execute(run: &Path, meta: &Value, program: &str, args: &[String]) -> Res<i32>
             .map(|(p, r)| format!("{p} ({r})"))
             .collect::<Vec<_>>()
             .join("; ");
-        if std::env::var_os("DELEGATE_REMOTE_FALLBACK_ON_MISSING").is_some() {
+        if crate::common::setting_os("REMOTE_FALLBACK_ON_MISSING").is_some() {
             shell_status_missing(&paths, &reason);
             eprintln!("{cli} remote: managed path(s) unavailable on {host}: {reason}; falling back to local acceptance", cli = crate::common::cli_name());
             return Ok(75);

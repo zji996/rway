@@ -638,16 +638,14 @@ pub fn enrich_quota_for_snapshot(raw_acct: &Value, now_ep: i64) -> Option<Value>
 }
 
 fn quota_timeout_secs() -> u64 {
-    env::var("DELEGATE_AGY_QUOTA_TIMEOUT")
-        .ok()
+    crate::common::setting_opt("AGY_QUOTA_TIMEOUT")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
         .unwrap_or(DEFAULT_QUOTA_TIMEOUT_SECS)
 }
 
 pub(super) fn models_timeout_secs() -> u64 {
-    env::var("DELEGATE_AGY_MODELS_TIMEOUT")
-        .ok()
+    crate::common::setting_opt("AGY_MODELS_TIMEOUT")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
         .unwrap_or_else(quota_timeout_secs)

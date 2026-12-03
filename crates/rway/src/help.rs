@@ -20,9 +20,9 @@ const LAUNCH: &[(&str, &str)] = &[
     ("--accept-timeout DURATION", "Optional acceptance command limit (default: .delegate.json acceptTimeout, else unlimited; silent accept emits stall_warning)."),
     ("--evidence COMMAND", "Run after successful acceptance or answer; records evidence without changing state or exit code."),
     ("--no-evidence", "Disable the default evidence command."),
-    ("--no-remote", "Disable SSH remote execution for this run and its replies (same as DELEGATE_REMOTE=0)."),
+    ("--no-remote", "Disable SSH remote execution for this run and its replies (same as RWAY_REMOTE=0 / DELEGATE_REMOTE=0)."),
     ("--gpu ID|TAG|auto", "Bind this run to a managed single-GPU slot from user config gpus[] (exact id hard-pins the card; tag or auto picks by gpus[] priority and allows dynamic same-host fallback). Replies inherit the bound card; scoutFirst and automatic read-only review never occupy GPU slots."),
-    ("--no-gpu", "Disable GPU binding for this run and its replies (overrides repository gpu.default; same as DELEGATE_GPU=0)."),
+    ("--no-gpu", "Disable GPU binding for this run and its replies (overrides repository gpu.default; same as RWAY_GPU=0 / DELEGATE_GPU=0)."),
     ("--no-brief-check", "Skip the read-only static brief preflight check on backtick paths and symbols (also configurable via .delegate.json briefCheck: false)."),
     ("--no-scout", "Skip the default read-only scout-first map pass for worktree write tasks (also configurable via .delegate.json scoutFirst: false)."),
     ("--map RUN|FILE", "Reuse an existing scout/review run's result (or wait on a same-repo running/queued read-only scout/review/探路-* run to share one map across parallel writers) or a local map file as the writer's scout handoff note (implies --no-scout; fail-closed if missing, invalid, non-read-only active, cross-repo active, unreadable, empty, or if the waited-on scout fails/cancels). Records mapSource/mapBaseCommit and appends a drift warning below the map if mentioned files changed before writer start. Use when multiple writers edit the same area; avoid when writers touch unrelated areas or an earlier writer will heavily rewrite code a later writer edits (separate scouts are more accurate)."),
@@ -35,8 +35,8 @@ const LAUNCH: &[(&str, &str)] = &[
     ("--review-model ALIAS", "Override the automatic reviewer model for this run (precedence: --review-model > repo review.model > user review.model > review tier). Falls back to review tier with a card notice if unavailable."),
     ("--review-full", "Force full net diff review on every review round of this run instead of incremental review or sync-round skip."),
     ("--overflow next|queue", "At model capacity: queue for the selected model (default), or explicitly allow the next tier candidate. Overrides rule overflow for this launch; pinned --model still queues."),
-    ("--class build|hard|review|design", "Select default thinking when --thinking is omitted (build|review -> medium, hard|design -> high), pick classModels.<class> when configured (unless --model is set), and show user-local fit card advice (delegate fit)."),
-    ("--thinking LEVEL", "off|minimal|low|medium|high|xhigh. Environment > CLI > tier rule > alias thinking > config thinking > Pi default; independent of the model name."),
+    ("--class build|hard|review|design", "Select default thinking when --thinking is omitted (build|review -> medium, hard|design -> high), pick classModels.<class> when configured (unless --model is set), and show user-local fit card advice ({cli} fit)."),
+    ("--thinking LEVEL", "off|minimal|low|medium|high|xhigh. Environment > CLI > tier rule > alias thinking > config thinking > backend default; independent of the model name."),
     ("--allow-parallel-writes", "Allow concurrent write runs in one workdir."),
     ("--worktree", "Write in a detached git worktree seeded from the current tree; merge with apply."),
     ("--in RUN", "Read-only: review a separate snapshot of a finished RUN's worktree."),
@@ -73,7 +73,7 @@ const REPLY: &[(&str, &str)] = &[
     ("--accept-timeout DURATION", "Optional acceptance command limit (inherited; default: .delegate.json acceptTimeout, else unlimited)."),
     ("--evidence COMMAND", "Replace the inherited evidence command; failure never changes state or exit code."),
     ("--no-evidence", "Remove the inherited evidence command."),
-    ("--no-remote", "Disable SSH remote execution for this reply and follow-up replies (same as DELEGATE_REMOTE=0)."),
+    ("--no-remote", "Disable SSH remote execution for this reply and follow-up replies (same as RWAY_REMOTE=0 / DELEGATE_REMOTE=0)."),
     ("--gpu ID|TAG|auto", "Migrate this reply to a different managed GPU slot (default inherits the parent run's bound GPU)."),
     ("--no-gpu", "Detach GPU binding for this reply and follow-up replies."),
     ("--no-brief-check", "Skip the read-only static brief preflight check on backtick paths and symbols for this reply."),
@@ -127,7 +127,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "install-hooks",
-        "Idempotently install or uninstall delegate Stop/PreToolUse hooks for a supported controller host (--host claude|agy|codex|pi).",
+        "Idempotently install or uninstall {cli} Stop/PreToolUse hooks for a supported controller host (--host claude|agy|codex|pi).",
     ),
     (
         "events",
@@ -176,7 +176,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "tui",
-        "Launch the interactive terminal dashboard (execs delegate-tui if installed).",
+        "Launch the interactive terminal dashboard (execs {cli}-tui if installed).",
     ),
     ("result", "Print a run's full answer."),
     ("diff", "Show a run's changes as a git diff."),
@@ -192,7 +192,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "merge",
-        "Serially integrate delivered runs in an isolated integration worktree, run per-run accept + mergeAccept, and write merge-report.md (delegate apply --keep-commits <merge-run> to land).",
+        "Serially integrate delivered runs in an isolated integration worktree, run per-run accept + mergeAccept, and write merge-report.md ({cli} apply --keep-commits <merge-run> to land).",
     ),
     (
         "radar",
@@ -240,7 +240,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "completion",
-        "Print shell completion script (`delegate completion bash`; add `eval \"$(delegate completion bash)\"` to ~/.bashrc).",
+        "Print shell completion script (`{cli} completion bash`; add `eval \"$({cli} completion bash)\"` to ~/.bashrc).",
     ),
     (
         "usage",
@@ -281,24 +281,10 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
 ];
 
 fn brand_help(text: &str) -> std::borrow::Cow<'_, str> {
-    if crate::common::cli_name() == "delegate" {
+    if !text.contains("{cli}") {
         return std::borrow::Cow::Borrowed(text);
     }
-    if !text.contains("delegate") {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    let out = text
-        .replace("delegate-tui", "rway-tui")
-        .replace("`delegate`", "`rway`")
-        .replace("delegate fit", "rway fit")
-        .replace("delegate apply", "rway apply")
-        .replace("delegate completion", "rway completion")
-        .replace("delegate __complete", "rway __complete")
-        .replace("delegate start", "rway start")
-        .replace("delegate history", "rway history")
-        .replace("delegate files", "rway files")
-        .replace("delegate lines", "rway lines");
-    std::borrow::Cow::Owned(out)
+    std::borrow::Cow::Owned(text.replace("{cli}", crate::common::cli_name()))
 }
 
 fn write_line(out: &mut impl std::io::Write, line: &str) -> bool {
@@ -381,13 +367,13 @@ pub fn print(command: Option<&str>) -> bool {
         let cwd = std::env::current_dir().unwrap_or_default();
         match crate::config::load(crate::common::git_top(&cwd).as_deref()) {
             Ok(config) => {
-                if !write_line(&mut out, &format!("Remote: {} (user remote.host; --no-remote or DELEGATE_REMOTE=0 disables; remote.light routes light commands to an independent remote light lane; remote check probes)", config.value["remote"])) {
+                if !write_line(&mut out, &format!("Remote: {} (user remote.host; --no-remote or RWAY_REMOTE=0 / DELEGATE_REMOTE=0 disables; remote.light routes light commands to an independent remote light lane; remote check probes)", config.value["remote"])) {
                     return true;
                 }
             }
             Err(error) => eprintln!("{cli} config: {error}"),
         }
-        let _ = write_line(&mut out, "Runs: $DELEGATE_RUNS or <git root of cwd>/.local/run/delegate (old .local/run/pi runs remain readable).");
+        let _ = write_line(&mut out, "Runs: $RWAY_RUNS / $DELEGATE_RUNS or <git root of cwd>/.local/run/delegate (old .local/run/pi runs remain readable).");
         return true;
     };
     let Some((usage, description, rows)) = command_spec(command) else {
@@ -459,7 +445,7 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--json", "Print raw JSONL event lines."),
         ]),
         "queue" => ("<add|list|remove|cancel> [options]", "Deterministic DAG continuation queue: automatically dispatches the next step with zero LLM calls when upstream runs deliver and pass acceptance (plus review PASS when present), or pauses and emits queue_paused on failure/question/NEEDS_CONTROLLER.", &[
-            ("add <name>", "Add a queued step: --after <run|name> (repeatable/comma-separated) --prompt-file <FILE> [delegate start options...]."),
+            ("add <name>", "Add a queued step: --after <run|name> (repeatable/comma-separated) --prompt-file <FILE> [{cli} start options...]."),
             ("list [--all] [--json]", "List queued, dispatched, and paused DAG items."),
             ("remove|cancel <name>", "Cancel queued item(s)."),
         ]),
@@ -480,7 +466,7 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("pick <id> [--out PATH]", "Generate a task brief draft for candidate <id> without auto-dispatching."),
             ("schedule [--repo PATH]", "Print systemd user timer and cron installation instructions (00:30-04:30 every 2h) without installing."),
         ]),
-        "status" | "list" => ("[--all] [--json] [--files] [runs ...]", "Show a counts line plus concise one-line status for runs needing action (running/queued, questions, unapplied or unread results, unhandled rejections, and pending todos; collapsing reply chains to their latest round) and a footer pointing to delegate history. Passing run names appends indented path and todo details.", &[
+        "status" | "list" => ("[--all] [--json] [--files] [runs ...]", "Show a counts line plus concise one-line status for runs needing action (running/queued, questions, unapplied or unread results, unhandled rejections, and pending todos; collapsing reply chains to their latest round) and a footer pointing to {cli} history. Passing run names appends indented path and todo details.", &[
             ("runs", "Run ids or directories (default: actionable runs and pending todos)."),
             ("--all", "List all runs across registered repositories (human output collapses reply chains to one line; --json emits every round)."),
             ("--json", "Print JSON status without the files array (pass --files to include files)."),
@@ -528,11 +514,11 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
         "hosts" => ("[--json]", "Print the single-source controller host table: detection rules, caller env/payload keys, skill dirs, hook config paths, Stop/PreToolUse protocols, and capabilities for claude, agy, codex, pi, plus skill-only ignored hosts (cursor, kilo).", &[
             ("--json", "Print structured JSON host table."),
         ]),
-        "install-hooks" => ("--host <claude|agy|codex|pi> [--path PATH] [--stop-only] [--uninstall]", "Idempotently install or uninstall delegate Stop and PreToolUse hooks for a supported controller host, preserving unrelated user entries and writing a .bak backup before modifying an existing file.", &[
+        "install-hooks" => ("--host <claude|agy|codex|pi> [--path PATH] [--stop-only] [--uninstall]", "Idempotently install or uninstall {cli} Stop and PreToolUse hooks for a supported controller host, preserving unrelated user entries and writing a .bak backup before modifying an existing file.", &[
             ("--host NAME", "Target controller host: claude, agy, codex, or pi (skill-only no-op)."),
             ("--path PATH", "Override the host's default hook configuration file path."),
             ("--stop-only", "Only install or remove the Stop hook; leave PreToolUse untouched."),
-            ("--uninstall", "Remove delegate hook entries while keeping all other user entries."),
+            ("--uninstall", "Remove {cli} hook entries while keeping all other user entries."),
         ]),
         "note" => ("[<run> [text ... | --done [<index> ... | --all]]] [--all] [--json]", "Thin compatibility wrapper over the unified work table (<state>/work.jsonl) for attaching, listing, or completing post-merge todos on a run or reply chain.", &[
             ("run", "Run id, name, or unique fragment (works after clean while pending todos remain). Omit to list all chains with pending todos."),
@@ -560,8 +546,8 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--resume", "Print a read-only one-screen Board resume summary (active cards and phases, pending deliveries, owner decisions, and Colab status) for new or compacted sessions."),
             ("--json", "Emit structured JSON for the Board resume summary (combinable with --resume; mutually exclusive with --path)."),
         ]),
-        "tui" => ("[delegate-tui options ...]", "Launch the interactive read-only TUI dashboard by exec'ing `delegate-tui`.", &[
-            ("options", "Forwarded directly to delegate-tui (run `delegate-tui --help` for flags)."),
+        "tui" => ("[{cli}-tui options ...]", "Launch the interactive read-only TUI dashboard by exec'ing `{cli}-tui`.", &[
+            ("options", "Forwarded directly to {cli}-tui (run `{cli}-tui --help` for flags)."),
         ]),
         "result" => ("[--path] [--no-mark] [--round N|--all|--rounds] [--json] [run]", "Print a run's full answer (or inspect preserved per-round results across rework and reply chains).", &[
             ("run", "Run id or directory (default: last)."),
@@ -591,7 +577,7 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--json", "Emit JSON {\"run\", \"count\", \"files\"} instead of one path per line."),
         ]),
         "patch" => ("run [-- paths...]", "Print retained applied.patch (or delivered changes.patch before apply), optionally limited to exact paths/directory prefixes. Suitable for git apply --3way.", &[]),
-        "land" => ("[-m MSG | --message MSG | -F FILE] [--no-verify|--verify] [--merge] [--allow-dirty-overlap] [--resume-regenerate] [--dry-run] [--keep] [--keep-open] [--closes ID] [--json] [run ...]", "Apply worktree changes into the source workspace, run repository acceptance (.delegate.json mergeAccept, falling back to run accept; skips when acceptStillValid unless mergeAccept differs or --verify; ignores applyVerify: false), stage only the full-chain file set (same as `delegate files`), commit with automatic `Delegate-Run:` trailer (preserving colleague titles when -m/-F is omitted), and clean the worktree on success. Human stdout starts and ends with `LAND OK <run>` or `LAND FAILED（<stage>） <run>`; on failure written files and staged index entries are kept intact with a resume command. Value options require space-separated form (`-m MSG`, `--message MSG`, `-F FILE`; attached `-mMSG` and `--message=MSG` are not supported).", &[
+        "land" => ("[-m MSG | --message MSG | -F FILE] [--no-verify|--verify] [--merge] [--allow-dirty-overlap] [--resume-regenerate] [--dry-run] [--keep] [--keep-open] [--closes ID] [--json] [run ...]", "Apply worktree changes into the source workspace, run repository acceptance (.delegate.json mergeAccept, falling back to run accept; skips when acceptStillValid unless mergeAccept differs or --verify; ignores applyVerify: false), stage only the full-chain file set (same as `{cli} files`), commit with automatic `Delegate-Run:` trailer (preserving colleague titles when -m/-F is omitted), and clean the worktree on success. Human stdout starts and ends with `LAND OK <run>` or `LAND FAILED（<stage>） <run>`; on failure written files and staged index entries are kept intact with a resume command. Value options require space-separated form (`-m MSG`, `--message MSG`, `-F FILE`; attached `-mMSG` and `--message=MSG` are not supported).", &[
             ("run", "Run ids or directories (default: last)."),
             ("-m MSG, --message MSG", "Custom commit message (space-separated only; repeatable for paragraphs; Delegate-Run trailer is always appended; omit to reuse colleague commit title(s))."),
             ("-F FILE", "Read commit message from FILE (`-` for stdin; space-separated only; exclusive with -m/--message; Delegate-Run trailer is always appended)."),
@@ -618,7 +604,7 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--verify", "Rerun acceptance on the merged tree even when acceptStillValid is true. Without it, runs whose acceptance does not carry over rerun their own acceptance once, after the last merge (.delegate.json applyVerify: false turns this off, a command replaces it)."),
             ("--no-verify", "Skip the post-merge acceptance."),
             ("--keep-commits", "Cherry-pick the colleague's commits instead of applying the final tree; refuses uncommitted files (listed in commitsDiffer)."),
-            ("--commit", "Stage only the full-chain changed paths (same as `delegate files`) and create one squash commit using -m/--message/-F or the colleague's commit title(s) plus Delegate-Run trailer; refuses when the source index already has staged changes or a 3-way merged file had local uncommitted edits (unstages on git commit failure)."),
+            ("--commit", "Stage only the full-chain changed paths (same as `{cli} files`) and create one squash commit using -m/--message/-F or the colleague's commit title(s) plus Delegate-Run trailer; refuses when the source index already has staged changes or a 3-way merged file had local uncommitted edits (unstages on git commit failure)."),
             ("-m MSG, --message MSG", "With --commit: custom commit message (space-separated only; repeatable for paragraphs; Delegate-Run trailer is always appended)."),
             ("-F FILE", "With --commit: read commit message from FILE (`-` for stdin; space-separated only; exclusive with -m/--message)."),
             ("--closes ID", "Explicitly close work item ID (e.g. W019) with this apply's commit/run evidence."),
@@ -661,7 +647,7 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--rescan-archive", "Rescan cache/archive on disk, rewrite stale manifest.json/record/archive.json to match remaining files, and refresh .usage.json (can be run alone or with runs/--finished)."),
             ("--json", "Print deletion counts, orphan container cleanup, and archive rescan results as JSON lines."),
         ]),
-        "init" => ("[--auto] [--yes] [--preset agy] [--reset-preset] [--no-probe] [--dry-run] [--import-agy-swap] [--agy-bin PATH] [--json]", "Initialize rway on a fresh machine: detect/import host agy credentials (disk ~/.gemini or desktop Keyring/Keychain/ADC), write the recommended agy strategy preset (config.json + fit.json) without overwriting existing user files, and optionally verify the write tier.", &[]),
+        "init" => ("[--auto] [--yes] [--preset agy] [--reset-preset] [--no-probe] [--dry-run] [--import-agy-swap] [--agy-bin PATH] [--json]", "Initialize {cli} on a fresh machine: detect/import host agy credentials (disk ~/.gemini or desktop Keyring/Keychain/ADC), write the recommended agy strategy preset (config.json + fit.json) without overwriting existing user files, and optionally verify the write tier.", &[]),
         "tiers" => ("[--preset agy] [--scout ALIAS] [--review ALIAS] [--write ALIAS] [--alias NAME=provider/id[,cost=low|main|high][,thinking=LEVEL]] [--thinking LEVEL] [--json]", "Print each purpose's rules (alias, full id, thinking), registered aliases with cost tier (low|main|high|—) and backend capabilities, and advisory hints when review/scout costs more than write or write lacks a build fit record. Pass --preset agy to apply the recommended agy preset, or --json for structured output including hints. Settings validate and atomically update user config; --alias is repeatable.", &[]),
         "fit" => ("[--json] | set CLASS ALIAS first|ok|avoid NOTE [--sample FILE] | bench review ALIAS [--since 30d] [-n 10] [--estimate] [--yes] [--json]", "Four fixed classes (build/hard/review/design) plus each alias's configured cost tier (low|main|high|—); user-local fit.json stores only the latest verdict per alias/class, with an 80-character one-line note. Setting first demotes the previous first to ok. Missing evaluations are listed; --json shows full notes, samples, and cost. `fit bench review` replays historical runs with known review outcomes (missed/caught) on a candidate alias using archived snapshots, estimates cost first (--estimate or requires --yes), and records a summary note in fit.json.", &[
             ("bench review ALIAS", "Replay historical write runs with known review outcomes against candidate ALIAS."),
@@ -689,7 +675,7 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("account import-agy-swap [--dry-run] [--source DIR] [--overwrite] [--json]", "Import accounts from ~/.gemini/agy-swap/vault.json and accounts.json without printing tokens."),
             ("account restore-entry [--dry-run] [--mode wrapper|symlink] [--entry PATH] [--real-bin PATH]", "Replace the agy-swap ~/.local/bin/agy wrapper with a direct exec wrapper or symlink (backs up old file)."),
         ]),
-        "completion" => ("bash", "Print a thin bash completion script powered by `delegate __complete`. Add `eval \"$(delegate completion bash)\"` to ~/.bashrc to enable Tab completion for commands and agy account IDs.", &[
+        "completion" => ("bash", "Print a thin bash completion script powered by `{cli} __complete`. Add `eval \"$({cli} completion bash)\"` to ~/.bashrc to enable Tab completion for commands and agy account IDs.", &[
             ("bash", "Print the bash completion script to stdout."),
         ]),
         "usage" => ("[--since DURATION|all] [--by account|day|run|repo|cmd-out|scout|quota-rate] [--account ID] [--repo PATH] [--all] [--json]", "Summarize local token usage (default: agy runs over the last 24h) grouped by account slot id, local calendar day, run, repository, cmdOut A/B group, scout mode (`scout`: reused-map vs self-scout vs no-scout with rework rate and cost), or daily quota rate (`quota-rate`, weighted tokens per 1% quota drop with agyVersion, default --since 7d). Splits author and reviewer tokens, folds in live-reported agy cumulative usage, and lists running runs without live usage separately as 运行中未计.", &[
@@ -700,7 +686,7 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--all", "Include non-agy (Pi) runs in addition to agy runs."),
             ("--json", "Print structured JSON output."),
         ]),
-        "lines" => ("[baseline [--allowance N|PCT] [--repo PATH] [--json] | [--since DURATION] [--by repo] [--json]]", "Count total tracked HEAD lines, production code (`prodCode`, stripping Rust inline `#[cfg(test)]` modules, non-code data/style/config files, tests, and tooling dirs, configurable via `.delegate.json` `lineStats` or `.iteration-speed.json` `size` `prodInclude`/`prodExclude`/`prodCommand`), optional `.iteration-speed.json` size budget (`size.prodBaseline` / `size.prodAllowance`), and added/deleted lines across registered repositories' default branches. Run `delegate lines baseline` to set `size.prodBaseline` to the current HEAD `prodCode` line count (default allowance 10%).", &[
+        "lines" => ("[baseline [--allowance N|PCT] [--repo PATH] [--json] | [--since DURATION] [--by repo] [--json]]", "Count total tracked HEAD lines, production code (`prodCode`, stripping Rust inline `#[cfg(test)]` modules, non-code data/style/config files, tests, and tooling dirs, configurable via `.delegate.json` `lineStats` or `.iteration-speed.json` `size` `prodInclude`/`prodExclude`/`prodCommand`), optional `.iteration-speed.json` size budget (`size.prodBaseline` / `size.prodAllowance`), and added/deleted lines across registered repositories' default branches. Run `{cli} lines baseline` to set `size.prodBaseline` to the current HEAD `prodCode` line count (default allowance 10%).", &[
             ("baseline", "Write current HEAD `prodCode` line count to `<repo>/.iteration-speed.json` as `size.prodBaseline` and `size.prodAllowance` (preserves other fields; creates file if absent)."),
             ("--allowance N|PCT", "With `baseline`: allowance as an integer line count (e.g. 60000) or percentage of baseline (default: 10%)."),
             ("--repo PATH", "With `baseline`: target git repository path (default: current repository)."),
@@ -749,7 +735,7 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
         "adopt" => ("<run>... [--json]", "Transfer one or more runs (and every round in each run's reply/continuation chain) to the current caller session (DELEGATE_CALLER / ANTIGRAVITY_CONVERSATION_ID / CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID / CODEX_SESSION_ID / PI_SESSION_ID / RPI_SESSION_ID) and emit an `adopted` event. Useful after `/clear` in Claude Code or starting a new conversation in agy/Codex.", &[
             ("--json", "Print adopted chain metadata as JSON lines."),
         ]),
-        "mark-applied" => ("<run> [--commit <sha>] [--check-files] [--json]", "Record a run (and unapplied same-worktree ancestors) as manually applied after resolving conflicts or committing outside `delegate apply`. Verifies the commit exists in the source repository (defaulting to source HEAD).", &[
+        "mark-applied" => ("<run> [--commit <sha>] [--check-files] [--json]", "Record a run (and unapplied same-worktree ancestors) as manually applied after resolving conflicts or committing outside `{cli} apply`. Verifies the commit exists in the source repository (defaulting to source HEAD).", &[
             ("--commit <sha>", "Source repository commit SHA containing the manual merge (default: HEAD)."),
             ("--check-files", "Fail if any of the run's net changed files are missing from the target commit."),
             ("--json", "Print structured JSON summary."),
@@ -772,7 +758,7 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--force", "With `use`: override the pre-switch active-assignment safety check."),
             ("--json", "Print structured JSON output."),
         ]),
-        "table" => ("[<id> [<row_id>]] [--all] [--state <state>] [--refresh] [--json] | refresh [<id>] [--timeout SECS] [--json] | snooze <id>[:<alert_id>] --until <dur|ISO> --reason \"…\" [--json]", "Inspect repository-level read-only external tables declared under `tables` in `.delegate.json` (version 1 JSON snapshots, <=256 KiB, zero subprocess on read paths, stale snapshots auto-muted in Stop hook). Cooldown and time-bounded snooze live in `<state>/table-remind.json`; `delegate` never writes back to `snapshotPath`.", &[
+        "table" => ("[<id> [<row_id>]] [--all] [--state <state>] [--refresh] [--json] | refresh [<id>] [--timeout SECS] [--json] | snooze <id>[:<alert_id>] --until <dur|ISO> --reason \"…\" [--json]", "Inspect repository-level read-only external tables declared under `tables` in `.delegate.json` (version 1 JSON snapshots, <=256 KiB, zero subprocess on read paths, stale snapshots auto-muted in Stop hook). Cooldown and time-bounded snooze live in `<state>/table-remind.json`; `{cli}` never writes back to `snapshotPath`.", &[
             ("<id>", "Show L1 6-column compact table for `<id>` (folds blocked/deferred/done by default)."),
             ("<id> <row_id>", "Show L2 row details including `detail` (<=1000 chars) and deterministic `原文：<detailPath>` pointer."),
             ("--all", "Include folded `blocked`, `deferred`, and `done` rows."),
@@ -782,8 +768,35 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("snooze <id>[:<alert_id>] --until <4h|24h|ISO> --reason \"…\"", "Temporarily snooze a table or alert in `<state>/table-remind.json` (time-bounded only; no permanent ack)."),
             ("--json", "Print structured JSON output."),
         ]),
-        "protocol" => ("", "Print one JSON line for harness adapters: protocol version, delegate version, the caller session and its source variable, and each agent's tier, resolved binary, version and PATH entries it shadows.", &[]),
+        "protocol" => ("", "Print one JSON line for harness adapters: protocol version, {cli} version, the caller session and its source variable, and each agent's tier, resolved binary, version and PATH entries it shadows.", &[]),
         _ => return None,
     };
     Some(spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brand_help_expands_cli_placeholder_for_all_commands() {
+        let cli = crate::common::cli_name();
+        for (name, desc) in COMMANDS {
+            let rendered_name = brand_help(name);
+            let rendered_desc = brand_help(desc);
+            assert!(
+                !rendered_name.contains("{cli}") && !rendered_desc.contains("{cli}"),
+                "unexpanded {{cli}} in COMMANDS entry {name}"
+            );
+            if let Some((usage, summary, rows)) = command_spec(name) {
+                assert!(!brand_help(usage).contains("{cli}"));
+                assert!(!brand_help(summary).contains("{cli}"));
+                for (opt, opt_desc) in rows {
+                    assert!(!brand_help(opt).contains("{cli}"));
+                    assert!(!brand_help(opt_desc).contains("{cli}"));
+                }
+            }
+        }
+        assert_eq!(brand_help("run `{cli} fit` and `{cli}-tui`"), format!("run `{cli} fit` and `{cli}-tui`"));
+    }
 }

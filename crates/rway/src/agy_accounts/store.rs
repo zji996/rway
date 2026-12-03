@@ -275,7 +275,7 @@ pub fn is_host_mode_state(state: &Value) -> bool {
 }
 
 pub(super) fn should_strip_dbus() -> bool {
-    env::var("DELEGATE_AGY_KEEP_DBUS").ok().as_deref() != Some("1")
+    crate::common::setting_opt("AGY_KEEP_DBUS").as_deref() != Some("1")
 }
 
 fn decode_jwt_email(jwt: &str) -> Option<String> {

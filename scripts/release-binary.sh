@@ -16,9 +16,10 @@
 #
 # publish needs `gh` logged in for GitHub (the primary download source). FORGEJO_TOKEN (write:repository)
 # also publishes to the Forgejo instance, which fetch-binary.sh tries second; without it that is skipped.
-# Agent shells often do not inherit it from ~/.bashrc, so it is read from FORGEJO_TOKEN_FILE when unset.
+# Agent shells often do not inherit it from ~/.bashrc, so it is read from RWAY_RELEASE_TOKEN_FILE
+# (or FORGEJO_TOKEN_FILE, default ~/.config/rway/forgejo-token) when unset.
 # Keep the token on one host: elsewhere, FORGEJO_TOKEN_SSH=<user@host> (or the same text in
-# ~/.config/aia-skills/forgejo-token-ssh) reads that host's FORGEJO_TOKEN_FILE path over SSH at publish time,
+# ~/.config/rway/forgejo-token-ssh) reads that host's token file path over SSH at publish time,
 # so the token is never stored on the releasing machine.
 set -euo pipefail
 
@@ -31,7 +32,7 @@ if [ -z "${FORGEJO_API:-}" ] && [ -r "$FORGEJO_API_FILE" ]; then
 fi
 FORGEJO_API="${FORGEJO_API:-}"
 GITHUB_REPO="${GITHUB_REPO:-zji996/rway}"
-FORGEJO_TOKEN_FILE="${FORGEJO_TOKEN_FILE:-$HOME/.config/edge-gateway/forgejo-repoctl-token}"
+FORGEJO_TOKEN_FILE="${RWAY_RELEASE_TOKEN_FILE:-${FORGEJO_TOKEN_FILE:-$HOME/.config/rway/forgejo-token}}"
 if [ -z "${FORGEJO_TOKEN:-}" ] && [ -r "$FORGEJO_TOKEN_FILE" ]; then
   FORGEJO_TOKEN="$(tr -d '\r\n' < "$FORGEJO_TOKEN_FILE")"
 fi
@@ -493,7 +494,7 @@ publish() {
     done
     echo "  [Forgejo] ${FORGEJO_API%/api/v1/repos/*}/zji996/rway/releases/tag/$TAG"
   else
-    echo "  [Forgejo] skipped: set FORGEJO_TOKEN, FORGEJO_TOKEN_FILE or FORGEJO_TOKEN_SSH to publish there too (optional; GitHub is the primary source)"
+    echo "  [Forgejo] skipped: set FORGEJO_TOKEN, RWAY_RELEASE_TOKEN_FILE/FORGEJO_TOKEN_FILE or FORGEJO_TOKEN_SSH to publish there too (optional; GitHub is the primary source)"
   fi
 }
 

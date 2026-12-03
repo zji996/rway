@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>隔离 Worktree 车道、独立只读审查、后台预合并、迭代加速门禁与零锁 TUI 驾驶舱 —— 全部装进单一静态 Rust 二进制。</strong>
+  <strong>隔离 Worktree 车道、独立只读审查、后台预合并、迭代加速门禁与零锁 4 标签页 TUI 驾驶舱 —— 静态 Rust 二进制开箱即用（仅支持 Linux）。</strong>
 </p>
 
 <p align="center">
@@ -41,7 +41,7 @@
 
 | 能力模块 | 解决什么问题 |
 | --- | --- |
-| **复用 Worktree 隔离池** | 固定槽位保留 `target/` 与 `node_modules/` 构建缓存；支持 `--protect` 路径所有权隔离、`refs/rway/<run>` 防 `git gc` 误回收，合入后自动异步清理。 |
+| **复用 Worktree 隔离池** | 固定槽位保留 `target/` 与 `node_modules/` 构建缓存；支持 `--protect` 路径所有权隔离、`refs/delegate/<run>` 防 `git gc` 误回收，合入后自动异步清理。 |
 | **探路 → 写入 → 审查流水线** | 复用只读侦察地图减少重复读盘；按改动路径跑分层 `acceptRules`（快层先过、慢层与独立只读审查员并行）；`REWORK` 结论带精确文件行号自动回流返工。 |
 | **后台预合并与一站式 `rway land`** | 交付且审查通过后，后台 `_merge-worker` 离主干完成三方预合并与验收；主控确认后 `rway land` `<2s` 快进写入、带溯源 trailer 提交并完整归档提示词、补丁与日志。 |
 | **L0–L3 审查卡与代码健康棘轮** | 从一行状态（L0）→ 一屏审查卡（L1）→ 仅看风险 hunk（L2）→ 完整 diff（L3）。内置零配置跨仓生产巨石/热度榜（`生产行数 × 近期改动频次`）与净生产行数增量棘轮，绝不惩罚写内联单测。 |
@@ -69,7 +69,7 @@
 
 ## 快速开始
 
-### 一键安装（Linux x86_64 / aarch64）
+### 一键安装（仅支持 Linux x86_64 / aarch64）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/zji996/rway/main/scripts/bootstrap.sh | bash
@@ -88,7 +88,7 @@ cargo build --release --workspace
 
 ### 4 条命令走完完整闭环
 
-> **首次零配置初始化**：安装脚本末尾会自动执行 `rway init --auto`（导入本机已登录 `agy` 凭据或启用系统钥匙串 `host` 直通模式，并写入推荐策略预设）；尚未登录时只需运行一次 `rway init` 即可 1 步完成登录与激活。
+> **首次零配置初始化**：安装脚本末尾会自动执行 `rway init --auto`（导入本机已登录 `agy` 凭据或启用系统钥匙串 `host` 直通模式，并写入推荐策略预设）；尚未登录时只需运行一次 `rway init` 即可 1 步完成登录与激活，也可随时用 `rway agy account use` 选号、`rway tiers --preset agy` 应用推荐路由策略。环境变量优先支持 `RWAY_*`（向后兼容 `DELEGATE_*`）。
 
 ```bash
 # 1. 在隔离 worktree 后台派发可验收任务（<50ms 返回）
@@ -131,8 +131,7 @@ rway/
 ├── skill/                       # Agent 技能包（SKILL.md、hooks、references）
 ├── scripts/                     # bootstrap、install、release-binary、verify、check
 ├── tests/                       # 端到端 Python 与 CLI 集成测试集
-├── docs/assets/                 # Logo、Hero Banner 与矢量架构图
-└── third_party/pi-kit/          # 可选 Pi 同事引导子模块
+└── docs/assets/                 # Logo、Hero Banner 与矢量架构图
 ```
 
 ---

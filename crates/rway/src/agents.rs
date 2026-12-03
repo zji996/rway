@@ -1186,7 +1186,11 @@ pub fn tiers_guide(config: &Value) -> String {
 }
 
 pub fn nesting_error() -> Option<String> {
-    let caller = setting("AGENT", "");
+    let caller = env::var("DELEGATE_AGENT")
+        .ok()
+        .filter(|x| !x.is_empty())
+        .or_else(|| env::var("PI_DELEGATE_AGENT").ok().filter(|x| !x.is_empty()))
+        .unwrap_or_default();
     let caller = if caller.is_empty() {
         if env::var_os("PI_DELEGATE_ACTIVE").is_some() {
             AGENT
@@ -4092,5 +4096,18 @@ mod tests {
         );
         assert!(msg.contains("executable not found"), "{msg}");
         assert!(msg.contains("/no/such/bin/pi"), "{msg}");
+    }
+
+    #[test]
+    fn pi_install_hint_never_points_to_missing_local_pikit_script() {
+        let hint = pi_install_hint();
+        assert!(
+            !hint.contains("third_party/pi-kit/install.sh"),
+            "pi_install_hint must not cite a nonexistent third_party/pi-kit/install.sh: {hint}"
+        );
+        assert!(
+            hint.contains("pi-kit/main/install.sh"),
+            "pi_install_hint should fall back to generic remote install command: {hint}"
+        );
     }
 }

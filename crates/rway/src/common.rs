@@ -164,7 +164,7 @@ fn is_harness_cmdline(pid: u32, source: Option<&str>) -> bool {
 }
 
 pub(crate) fn find_session_harness_pid(source: Option<&str>) -> Option<(u32, u64, i32)> {
-    if env::var("DELEGATE_SESSION_HARNESS_PID").ok().as_deref() == Some("0") {
+    if setting_opt("SESSION_HARNESS_PID").as_deref() == Some("0") {
         return None;
     }
     let mut pid = std::os::unix::process::parent_id();
@@ -435,22 +435,36 @@ pub fn touch_caller_session_for_repo_in(
     }
     let _ = write_session_shard_in(state, id, rec);
 }
+/// Read a user configuration environment variable with brand priority:
+/// `RWAY_<NAME>` > `DELEGATE_<NAME>` > `PI_DELEGATE_<NAME>`.
+pub fn setting_os(name: &str) -> Option<std::ffi::OsString> {
+    for prefix in ["RWAY_", "DELEGATE_", "PI_DELEGATE_"] {
+        if let Some(v) = env::var_os(format!("{prefix}{name}")) {
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+pub fn setting_opt(name: &str) -> Option<String> {
+    for prefix in ["RWAY_", "DELEGATE_", "PI_DELEGATE_"] {
+        if let Ok(v) = env::var(format!("{prefix}{name}")) {
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
 pub fn setting(name: &str, default: &str) -> String {
-    env::var(format!("DELEGATE_{name}"))
-        .ok()
-        .filter(|x| !x.is_empty())
-        .or_else(|| {
-            env::var(format!("PI_DELEGATE_{name}"))
-                .ok()
-                .filter(|x| !x.is_empty())
-        })
-        .unwrap_or_else(|| default.to_string())
+    setting_opt(name).unwrap_or_else(|| default.to_string())
 }
 pub fn number(name: &str, default: u64) -> Res<u64> {
     let s = setting(name, &default.to_string());
     if !s.bytes().all(|b| b.is_ascii_digit()) || s.is_empty() {
         return Err(format!(
-            "DELEGATE_{name} must be a non-negative integer (0 = unlimited), got {s:?}"
+            "RWAY_{name}/DELEGATE_{name} must be a non-negative integer (0 = unlimited), got {s:?}"
         ));
     }
     s.parse::<u64>().map_err(|e| e.to_string())
@@ -856,10 +870,8 @@ pub fn runs_root() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        if let Some(s) = env::var_os("DELEGATE_RUNS").or_else(|| env::var_os("PI_DELEGATE_RUNS")) {
-            if !s.is_empty() {
-                return PathBuf::from(s);
-            }
+        if let Some(s) = setting_os("RUNS") {
+            return PathBuf::from(s);
         }
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         git_top_fast(&cwd).unwrap_or(cwd).join(".local/run/delegate")
@@ -1701,9 +1713,13 @@ fn run_shell_inner(
     let _ = fs::remove_file(&remote_status);
     c.env("DELEGATE_SHELL_STATUS", &remote_status);
     if !force_local && matches!(role, "accept" | "verify") {
+        c.env_remove("RWAY_REMOTE_FALLBACK_ON_MISSING");
+        c.env_remove("PI_DELEGATE_REMOTE_FALLBACK_ON_MISSING");
         c.env("DELEGATE_REMOTE_FALLBACK_ON_MISSING", "1");
     } else {
+        c.env_remove("RWAY_REMOTE_FALLBACK_ON_MISSING");
         c.env_remove("DELEGATE_REMOTE_FALLBACK_ON_MISSING");
+        c.env_remove("PI_DELEGATE_REMOTE_FALLBACK_ON_MISSING");
     }
     let held_val = if force_local {
         "1"
@@ -2763,5 +2779,50 @@ mod git_lock_tests {
         assert!(session_shard_path_in(&state, "concurrent-sess-0").is_file());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setting_prefers_rway_over_delegate_over_pi_delegate() {
+        const KEY: &str = "W542_SETTING_PRIORITY_TEST";
+        let rway_k = format!("RWAY_{KEY}");
+        let del_k = format!("DELEGATE_{KEY}");
+        let pi_k = format!("PI_DELEGATE_{KEY}");
+
+        env::remove_var(&rway_k);
+        env::remove_var(&del_k);
+        env::remove_var(&pi_k);
+        assert_eq!(setting(KEY, "fallback"), "fallback");
+        assert_eq!(setting_opt(KEY), None);
+        assert_eq!(setting_os(KEY), None);
+
+        env::set_var(&pi_k, "from-pi");
+        assert_eq!(setting(KEY, "fallback"), "from-pi");
+        assert_eq!(setting_os(KEY).as_deref(), Some(std::ffi::OsStr::new("from-pi")));
+
+        env::set_var(&del_k, "from-delegate");
+        assert_eq!(setting(KEY, "fallback"), "from-delegate");
+        assert_eq!(
+            setting_os(KEY).as_deref(),
+            Some(std::ffi::OsStr::new("from-delegate"))
+        );
+
+        env::set_var(&rway_k, "from-rway");
+        assert_eq!(setting(KEY, "fallback"), "from-rway");
+        assert_eq!(
+            setting_os(KEY).as_deref(),
+            Some(std::ffi::OsStr::new("from-rway"))
+        );
+
+        // Blank RWAY_* falls through to DELEGATE_*.
+        env::set_var(&rway_k, "");
+        assert_eq!(setting(KEY, "fallback"), "from-delegate");
+        assert_eq!(
+            setting_os(KEY).as_deref(),
+            Some(std::ffi::OsStr::new("from-delegate"))
+        );
+
+        env::remove_var(&rway_k);
+        env::remove_var(&del_k);
+        env::remove_var(&pi_k);
     }
 }

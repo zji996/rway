@@ -403,7 +403,7 @@ pub fn format_utc_iso(ts: i64) -> String {
 }
 
 pub fn resolve_status_path_in(cache: &Path) -> PathBuf {
-    if let Some(override_path) = env::var_os("DELEGATE_COLAB_STATUS_FILE").filter(|v| !v.is_empty())
+    if let Some(override_path) = crate::common::setting_os("COLAB_STATUS_FILE")
     {
         return PathBuf::from(override_path);
     }
@@ -426,15 +426,17 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 }
 
 pub fn resolve_colab_bin() -> Option<PathBuf> {
-    if let Some(override_bin) = env::var_os("DELEGATE_COLAB_BIN") {
-        if override_bin.is_empty() {
-            return None;
+    for key in ["RWAY_COLAB_BIN", "DELEGATE_COLAB_BIN", "PI_DELEGATE_COLAB_BIN"] {
+        if let Some(override_bin) = env::var_os(key) {
+            if override_bin.is_empty() {
+                return None;
+            }
+            let p = PathBuf::from(&override_bin);
+            if p.components().count() > 1 {
+                return p.is_file().then_some(p);
+            }
+            return find_in_path(&p.to_string_lossy());
         }
-        let p = PathBuf::from(&override_bin);
-        if p.components().count() > 1 {
-            return p.is_file().then_some(p);
-        }
-        return find_in_path(&p.to_string_lossy());
     }
     #[cfg(test)]
     {
@@ -1940,7 +1942,7 @@ pub fn colab_accounts_root() -> PathBuf {
 }
 
 pub fn resolve_keyring_path() -> PathBuf {
-    if let Some(override_path) = env::var_os("DELEGATE_COLAB_KEYRING_FILE").filter(|v| !v.is_empty())
+    if let Some(override_path) = crate::common::setting_os("COLAB_KEYRING_FILE")
     {
         return PathBuf::from(override_path);
     }
@@ -1949,7 +1951,7 @@ pub fn resolve_keyring_path() -> PathBuf {
 
 pub fn resolve_host_sessions_path() -> PathBuf {
     if let Some(override_path) =
-        env::var_os("DELEGATE_COLAB_SESSIONS_FILE").filter(|v| !v.is_empty())
+        crate::common::setting_os("COLAB_SESSIONS_FILE")
     {
         return PathBuf::from(override_path);
     }

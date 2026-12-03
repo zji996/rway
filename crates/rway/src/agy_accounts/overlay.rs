@@ -589,7 +589,14 @@ impl AgyCredOverlay {
             .env("XDG_CONFIG_HOME", self.temp_home.path.join(".config"))
             .env("DELEGATE_AGY_REAL_HOME", &self.real_home)
             .env("DELEGATE_AGY_ACCOUNT", &self.account_id);
-        if get_env("DELEGATE_AGY_KEEP_DBUS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        let keep_dbus = [
+            "RWAY_AGY_KEEP_DBUS",
+            "DELEGATE_AGY_KEEP_DBUS",
+            "PI_DELEGATE_AGY_KEEP_DBUS",
+        ]
+        .into_iter()
+        .find_map(|k| get_env(k).filter(|v| !v.is_empty()));
+        if keep_dbus.as_deref() != Some(std::ffi::OsStr::new("1")) {
             cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
         }
         // Keep non-credential XDG paths, Rust toolchain homes, and package-manager caches

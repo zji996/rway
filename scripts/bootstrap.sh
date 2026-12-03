@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-line installer: clone (or update) rway, then run scripts/install.sh.
+# One-line installer (Linux x86_64 / aarch64 only): clone (or update) rway, then run scripts/install.sh.
 #   curl -fsSL https://raw.githubusercontent.com/zji996/rway/main/scripts/bootstrap.sh | bash
 set -euo pipefail
 
@@ -10,17 +10,15 @@ MIRROR_URL="${RWAY_MIRROR:-${AIA_SKILLS_MIRROR:-}}"
 usage() {
   cat >&2 <<'EOF'
 usage: bootstrap.sh [--dir <path>] [--ref <branch|tag>] [--github | --source <git-url>]
-                    [--with-pi | --with-pi-sync] [install options...]
+                    [install options...]
+
+Linux-only installer (x86_64 / aarch64).
 
   --dir           checkout location (default: $RWAY_DIR or ~/.local/share/rway)
   --ref           branch or tag to install (default: main)
   --github        clone from GitHub instead of the primary repository
   --source        clone from a specific git URL
-  --with-pi       also install or update Pi via the bundled pi-kit, keeping existing
-                  Pi settings and packages (pi-kit --additive; optional Pi backend)
-  --with-pi-sync  same, but apply pi-kit's full declarative setup (pi-kit --sync)
 Remaining arguments go to scripts/install.sh, e.g. --copy, --force, --no-compat-delegate.
-Set PI_KIT_MIRROR=cn to force npm mirrors (npmmirror).
 Re-running the same command updates an existing checkout.
 EOF
   exit 2
@@ -29,19 +27,8 @@ EOF
 log() { printf '==> %s\n' "$*" >&2; }
 die() { printf 'bootstrap: %s\n' "$*" >&2; exit 1; }
 
-# pi-kit is a submodule with a URL relative to the checkout's origin, so it
-# comes from the same host rway was cloned from.
-install_pi() {
-  local dir=$1 mode=$2
-  log "Installing Pi via pi-kit ($mode)"
-  git -C "$dir" submodule sync --quiet -- third_party/pi-kit
-  GIT_TERMINAL_PROMPT=0 git -C "$dir" submodule update --init --quiet -- third_party/pi-kit ||
-    die "could not fetch third_party/pi-kit; rway is installed, re-run to retry Pi"
-  sh "$dir/third_party/pi-kit/install.sh" "--$mode" </dev/null || die "pi-kit failed; rway is installed, re-run to retry Pi"
-}
-
 main() {
-  local dir="${RWAY_DIR:-${AIA_SKILLS_DIR:-$HOME/.local/share/rway}}" ref=main source="" pi_mode=""
+  local dir="${RWAY_DIR:-${AIA_SKILLS_DIR:-$HOME/.local/share/rway}}" ref=main source=""
   local install_args=()
   while (( $# )); do
     case "$1" in
@@ -49,15 +36,14 @@ main() {
       --ref) [[ $# -ge 2 ]] || usage; ref=$2; shift 2 ;;
       --github) source=$GITHUB_URL; shift ;;
       --source) [[ $# -ge 2 ]] || usage; source=$2; shift 2 ;;
-      --with-pi) pi_mode=additive; shift ;;
-      --with-pi-sync) pi_mode=sync; shift ;;
       -h|--help) usage ;;
       *) install_args+=("$1"); shift ;;
     esac
   done
 
+  [[ "$(uname -s)" == "Linux" ]] || die "rway currently supports Linux (x86_64 / aarch64) only; detected $(uname -s)"
   command -v git >/dev/null || die "git is required"
-  (( BASH_VERSINFO[0] >= 4 )) || die "bash 4+ is required (on macOS: brew install bash)"
+  (( BASH_VERSINFO[0] >= 4 )) || die "bash 4+ is required"
 
   if [[ -d "$dir/.git" ]]; then
     log "Updating $dir to $ref"
@@ -87,7 +73,6 @@ main() {
   fi
 
   "$dir/scripts/install.sh" ${install_args[@]+"${install_args[@]}"}
-  [[ -z "$pi_mode" ]] || install_pi "$dir" "$pi_mode"
   log "Installed from $dir ($(git -C "$dir" describe --tags --always 2>/dev/null)). Re-run this command to update."
 }
 

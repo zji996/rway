@@ -574,7 +574,30 @@ fn cred_overlay_apply_env_anchors_toolchain_and_xdg_data_to_real_home() {
         );
     }
 
-    // 3. Real apply_env delegates consistently against the live process environment.
+    // 3. RWAY_AGY_KEEP_DBUS takes precedence over DELEGATE_AGY_KEEP_DBUS.
+    let mut cmd_rway_keep = Command::new("true");
+    overlay.apply_env_with(&mut cmd_rway_keep, |k| match k {
+        "RWAY_AGY_KEEP_DBUS" => Some(std::ffi::OsString::from("1")),
+        "DELEGATE_AGY_KEEP_DBUS" => Some(std::ffi::OsString::from("0")),
+        _ => None,
+    });
+    assert!(
+        !collect_envs(&cmd_rway_keep).contains_key("DBUS_SESSION_BUS_ADDRESS"),
+        "RWAY_AGY_KEEP_DBUS=1 must preserve DBUS_SESSION_BUS_ADDRESS"
+    );
+    let mut cmd_rway_strip = Command::new("true");
+    overlay.apply_env_with(&mut cmd_rway_strip, |k| match k {
+        "RWAY_AGY_KEEP_DBUS" => Some(std::ffi::OsString::from("0")),
+        "DELEGATE_AGY_KEEP_DBUS" => Some(std::ffi::OsString::from("1")),
+        _ => None,
+    });
+    assert_eq!(
+        collect_envs(&cmd_rway_strip).get("DBUS_SESSION_BUS_ADDRESS"),
+        Some(&None),
+        "RWAY_AGY_KEEP_DBUS=0 must override DELEGATE_AGY_KEEP_DBUS=1 and remove DBUS_SESSION_BUS_ADDRESS"
+    );
+
+    // 4. Real apply_env delegates consistently against the live process environment.
     let mut cmd_live = Command::new("true");
     overlay.apply_env(&mut cmd_live);
     let envs_live = collect_envs(&cmd_live);

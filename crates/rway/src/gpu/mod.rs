@@ -15,7 +15,6 @@ use config::GpuNodeConfig;
 use probe::{shorten_gpu_name, ProbedProcess};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -286,7 +285,7 @@ pub fn status_cache_path() -> PathBuf {
 }
 
 pub fn status_cache_path_in(cache: &Path) -> PathBuf {
-    if let Some(raw) = env::var_os("DELEGATE_GPU_STATUS_FILE").filter(|v| !v.is_empty()) {
+    if let Some(raw) = crate::common::setting_os("GPU_STATUS_FILE") {
         return PathBuf::from(raw);
     }
     cache.join(STATUS_FILE_NAME)

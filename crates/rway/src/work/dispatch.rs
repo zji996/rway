@@ -859,16 +859,17 @@ fn dispatch_work_auto(
     };
     if !ad.runs_dir.is_empty() {
         if runs_belongs_to_other_repo(&ad.runs_dir) {
+            cmd.env_remove("RWAY_RUNS");
             cmd.env_remove("DELEGATE_RUNS");
             cmd.env_remove("PI_DELEGATE_RUNS");
         } else {
+            cmd.env_remove("RWAY_RUNS");
             cmd.env("DELEGATE_RUNS", &ad.runs_dir);
         }
-    } else if let Some(inherited) = std::env::var_os("DELEGATE_RUNS")
-        .or_else(|| std::env::var_os("PI_DELEGATE_RUNS"))
-        .filter(|v| !v.is_empty())
+    } else if let Some(inherited) = crate::common::setting_os("RUNS")
     {
         if runs_belongs_to_other_repo(&inherited.to_string_lossy()) {
+            cmd.env_remove("RWAY_RUNS");
             cmd.env_remove("DELEGATE_RUNS");
             cmd.env_remove("PI_DELEGATE_RUNS");
         }

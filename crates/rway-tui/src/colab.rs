@@ -273,10 +273,12 @@ pub enum ColabEvent {
 }
 
 pub fn colab_status_path(home: Option<&Path>) -> Option<PathBuf> {
-    if let Some(raw) = env::var_os("DELEGATE_COLAB_STATUS_FILE") {
-        let p = PathBuf::from(raw);
-        if !p.as_os_str().is_empty() {
-            return Some(p);
+    for key in ["RWAY_COLAB_STATUS_FILE", "DELEGATE_COLAB_STATUS_FILE"] {
+        if let Some(raw) = env::var_os(key) {
+            let p = PathBuf::from(raw);
+            if !p.as_os_str().is_empty() {
+                return Some(p);
+            }
         }
     }
     home.map(|h| h.join(".cache").join("delegate").join("colab-status.json"))
@@ -304,12 +306,14 @@ pub fn load_colab_state_from_file(home: Option<&Path>) -> Option<ColabState> {
 }
 
 pub fn find_colab_bin() -> Option<PathBuf> {
-    if let Some(raw) = env::var_os("DELEGATE_COLAB_BIN") {
-        if raw.is_empty() {
-            return None;
+    for key in ["RWAY_COLAB_BIN", "DELEGATE_COLAB_BIN"] {
+        if let Some(raw) = env::var_os(key) {
+            if raw.is_empty() {
+                return None;
+            }
+            let p = PathBuf::from(raw);
+            return is_executable_file(&p).then_some(p);
         }
-        let p = PathBuf::from(raw);
-        return is_executable_file(&p).then_some(p);
     }
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {

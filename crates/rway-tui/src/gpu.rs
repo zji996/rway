@@ -743,14 +743,18 @@ pub fn format_gpu_capsule_candidates(state: &GpuState) -> Vec<String> {
 }
 
 pub fn gpu_status_override_set() -> bool {
-    env::var_os("DELEGATE_GPU_STATUS_FILE").is_some_and(|v| !v.is_empty())
+    ["RWAY_GPU_STATUS_FILE", "DELEGATE_GPU_STATUS_FILE"]
+        .into_iter()
+        .any(|k| env::var_os(k).is_some_and(|v| !v.is_empty()))
 }
 
 pub fn gpu_status_path(home: Option<&Path>) -> Option<PathBuf> {
-    if let Some(raw) = env::var_os("DELEGATE_GPU_STATUS_FILE") {
-        let p = PathBuf::from(raw);
-        if !p.as_os_str().is_empty() {
-            return Some(p);
+    for key in ["RWAY_GPU_STATUS_FILE", "DELEGATE_GPU_STATUS_FILE"] {
+        if let Some(raw) = env::var_os(key) {
+            let p = PathBuf::from(raw);
+            if !p.as_os_str().is_empty() {
+                return Some(p);
+            }
         }
     }
     if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {

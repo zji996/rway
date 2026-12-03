@@ -15,8 +15,8 @@ use rway_tui::data::{
 };
 use rway_tui::dump_html;
 use rway_tui::gpu::{
-    load_gpu_state_from_file, spawn_gpu_worker, GpuCmd, GpuEvent, GPU_ACTIVE_POLL_SECS,
-    GPU_IDLE_POLL_SECS,
+    gpu_status_override_set, load_gpu_state_from_file, spawn_gpu_worker, GpuCmd, GpuEvent,
+    GPU_ACTIVE_POLL_SECS, GPU_IDLE_POLL_SECS,
 };
 use rway_tui::model::{AgyAccountsState, AppSnapshot, LineStatsSnapshot};
 use rway_tui::ui;
@@ -1040,12 +1040,15 @@ fn run_dump_html(cli: &CliArgs, cols: u16, rows: u16) -> Result<(), String> {
             .map_err(|e| format!("failed to read snapshot `{}`: {e}", snap_path.display()))?;
         let snap = parse_snapshot_json(&raw, home.as_deref(), Some(&cwd))
             .map_err(|e| format!("failed to parse snapshot `{}`: {e}", snap_path.display()))?;
-        let colab = if env::var_os("DELEGATE_COLAB_STATUS_FILE").is_some_and(|v| !v.is_empty()) {
+        let colab = if ["RWAY_COLAB_STATUS_FILE", "DELEGATE_COLAB_STATUS_FILE"]
+            .into_iter()
+            .any(|k| env::var_os(k).is_some_and(|v| !v.is_empty()))
+        {
             load_colab_state_from_file(home.as_deref())
         } else {
             None
         };
-        let gpu = if env::var_os("DELEGATE_GPU_STATUS_FILE").is_some_and(|v| !v.is_empty()) {
+        let gpu = if gpu_status_override_set() {
             load_gpu_state_from_file(home.as_deref())
         } else {
             snap.gpus.clone()
@@ -1065,7 +1068,7 @@ fn run_dump_html(cli: &CliArgs, cols: u16, rows: u16) -> Result<(), String> {
             client.collect_snapshot(&repos, home.as_deref(), Some(&cwd))
         };
         let colab = load_colab_state_from_file(home.as_deref());
-        let gpu = if env::var_os("DELEGATE_GPU_STATUS_FILE").is_some_and(|v| !v.is_empty()) {
+        let gpu = if gpu_status_override_set() {
             load_gpu_state_from_file(home.as_deref())
         } else {
             snap.gpus.clone()
