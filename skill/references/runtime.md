@@ -30,6 +30,13 @@ remote 生效时，同事的 argv0 命中 programs 就转给 `_remote`；按名�
 
 验收的传输故障在 summary/status 标为 infrastructureFailure，命令未执行另标 accept.notExecuted；程序自身退出 75 仍是执行失败。远端槽锁排队也从 shell 执行超时中扣除；未执行不产生 acceptStillValid=false（apply 记 acceptPending），apply 给重排与本地跑命令，重试不占返工预算。clean/apply 清理非池化独占工作树时顺带删远端槽；池槽保留。远端不可达只诊断，不阻止本机清理。
 
+## 多机单卡 GPU 队列与隔离
+
+- **双层隔离与 PCI 核验**：用户顶层 `env` 默认设 `CUDA_DEVICE_ORDER=PCI_BUS_ID` 与 `CUDA_VISIBLE_DEVICES=""`，非 GPU 任务、两步探路（`scoutFirst`）与自动只读审查（`review`）永不占 GPU 槽；绑定 GPU 的任务才注入目标卡的 `CUDA_DEVICE_ORDER=PCI_BUS_ID` 与 `CUDA_VISIBLE_DEVICES=<gpuIndex>`，并在执行前按归一化 PCI Bus ID（`00000000:C4:00.0` → `0000:c4:00.0`）核验硬件槽位，失配直接失败关闭退出 75。
+- **本机直跑 vs 远端同步**：命中 `localhost` 卡走 `_gpu` shim，不走 SSH/rsync（保留本地 worktree 与 `.git`），持 `${XDG_STATE_HOME}/delegate/gpu/lanes/<id>/` 单卡 flock 票据与可选本地 `systemd-run --user --slice`；命中远端卡复用 `remote.rs` 双向 rsync 与 `systemd-run --user`（自动追加 `--property=MemoryMax=… --property=MemorySwapMax=0 --property=CPUQuota=…`），配置了 `slice`/`memoryMax`/`cpuQuota` 但 `systemd-run` 失败时严格退出 75、绝不降级裸跑。
+- **轻队列与同机双卡动态落槽**：命中 `light` 规则的命令强制注入 `CUDA_VISIBLE_DEVICES=""` 走 CPU 轻队列（`${XDG_STATE_HOME}/delegate/gpu/lanes-light/<host>/`），不抢显存；通过 `--gpu auto` 或标签（非硬钉单卡 ID）落到多卡远端主机且主槽忙、同机另一槽空闲时允许就地改拿空闲卡，硬钉具体卡 ID 时严格等该卡。
+- **运行态运维与边界**：`rway gpu drain|disable|enable` 仅原子写 `${XDG_STATE_HOME}/delegate/gpu/admin.json`（支持 `--until` 到期自动恢复），绝不回写用户 `config.json`；实时探测缓存写 `${XDG_CACHE_HOME}/delegate/gpu-status.json`（schemaVersion 2）。自有卡全满或显存不足时失败关闭并仅提示 `rway colab pick`，绝不静默跨池扣费；老用户单机 `remote.host` 与 `--no-remote` 100% 兼容。
+
 ### 后台服务回收
 
 以上回收阶段还检查项目脚本通过 `systemd-run --user` 启动、脱离任务进程组和 scope 的 service/scope；`clean` 和过期清理在删除 run/worktree 前也检查历史遗留。只查询用户实例，不按 unit 名前缀归属任务。以下任一条件足够：

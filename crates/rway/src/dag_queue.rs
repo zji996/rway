@@ -732,6 +732,7 @@ fn add_cmd(args: &[String]) -> Res<i32> {
         "--in",
         "--map",
         "--work",
+        "--gpu",
     ];
     let bool_start_flags = [
         "--read-only",
@@ -742,6 +743,7 @@ fn add_cmd(args: &[String]) -> Res<i32> {
         "--no-accept",
         "--no-evidence",
         "--no-remote",
+        "--no-gpu",
         "--no-scout",
         "--allow-parallel-writes",
     ];

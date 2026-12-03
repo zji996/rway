@@ -16,6 +16,23 @@ SSH host 只认用户配置；仓库 `remote.host` 始终报错。
 
 环境、profile、依赖与限制见 [runtime.md](runtime.md)。
 
+## GPU 节点表（`gpus[]` 与仓库 `gpu` 偏好）
+
+自有本机/多远端单卡槽位仅在用户配置 `~/.config/delegate/config.json` 的 `gpus[]` 声明；仓库 `.delegate.json` 写 `"gpus"` 直接报错退出 2（防内网主机名与 PCI 地址入库）。未入表卡（如本机 GPU 0）永不入池、永不路由。
+
+```json
+{"env":{"CUDA_DEVICE_ORDER":"PCI_BUS_ID","CUDA_VISIBLE_DEVICES":""},
+ "gpus":[
+   {"id":"gpu-box-3080-0","host":"gpu-box","gpuIndex":0,"pciBusId":"0000:01:00.0","vramGb":20,
+    "tags":["bf16","20gb","remote"],"slice":"delegate-gpu.slice","memoryMax":"48G","cpuQuota":"1600%"},
+   {"id":"local-170hx","host":"localhost","gpuIndex":1,"pciBusId":"0000:c4:00.0","vramGb":40,
+    "tags":["bf16","40gb","local"],"slice":"delegate-gpu.slice"}
+ ]}
+```
+
+- 字段：`id`（`^[a-z0-9][a-z0-9._-]{0,31}$`，避开 `auto`/`none`/`off`/`local`/`remote`/`all`）、`host`（`"localhost"` 或 SSH 主机）、`gpuIndex`（`PCI_BUS_ID` 序）、可选 `pciBusId`（兼容 8 位大写如 `00000000:C4:00.0` 归一化为 `0000:c4:00.0`）、`name`、`vramGb`、`tflopsBf16`、`tags[]`、`maxConcurrent`（默认 1）、`tempWarnC`（默认 85）、`powerLimitW`、`slice`/`memoryMax`/`cpuQuota`、远端 `root`/`profile`/`programs`/`light`/`maxLight`/`forwardEnv`、`enabled`、`note`。默认选卡优先级严格按 `gpus[]` 数组顺序。
+- 仓库 `.delegate.json` 仅可写 `"gpu"` 偏好对象（无主机名）：`default`（`"off"`/`"auto"`/节点 ID 或标签，仅对写任务自动生效）、`minVramGb`、`requireTags[]`、`preferTags[]`、`programs[]`、`light[]`、`maxLight`、`forwardEnv[]`；未配 `"gpu"` 时传 `--gpu` 自动回退继承仓库 `remote` 的 `programs`/`light`/`maxLight`/`forwardEnv`。
+
 ## 用户与仓库配置
 
 用户配置 `${XDG_CONFIG_HOME}/delegate/config.json` 支持 `remote`、`disk`、`agentDeny`、`measure`、`measureCpus`、`env`、`maxRework`、默认 `accept`/`acceptTimeout`/`evidence`、`maxActive`、`maxHeavy`、`heavyJobs`、`repoMaxActive`、`models`/`tiers`/`classModels`/`thinking`、`sourceBuild.paths`、`standing`、`defaults`、`resultChars`、`cleanupKeepExecutables`、`agy`。仓库根 `.delegate.json` 使用相同字段并保存仓库事实（`disk` 与 `remote.host` 仅限用户配置）。

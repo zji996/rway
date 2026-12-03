@@ -116,7 +116,11 @@ pub fn prepare(meta: &Value, run: &Path) -> Res<()> {
         }
     }
     let remote_programs = crate::remote::programs(&meta["remote"]);
+    let local_gpu_programs = crate::gpu::router::local_gpu_programs(meta);
     for program in &remote_programs {
+        programs.entry((*program).to_string()).or_default();
+    }
+    for program in &local_gpu_programs {
         programs.entry((*program).to_string()).or_default();
     }
     for program in resources.keys() {
@@ -140,6 +144,8 @@ pub fn prepare(meta: &Value, run: &Path) -> Res<()> {
     fs::create_dir(&measure_dir).map_err(|e| e.to_string())?;
     let remote_dir = run.join("remote-shims");
     fs::create_dir_all(&remote_dir).map_err(|e| e.to_string())?;
+    let gpu_dir = run.join("gpu-shims");
+    fs::create_dir_all(&gpu_dir).map_err(|e| e.to_string())?;
     crate::process_match::prepare(run, &path)?;
     for (program, rules) in programs {
         let program = program.as_str();
@@ -176,6 +182,14 @@ pub fn prepare(meta: &Value, run: &Path) -> Res<()> {
                 shell_quote(program)
             )
         });
+        let gpu_invoke = (remote_invoke.is_none() && local_gpu_programs.contains(&program)).then(|| {
+            format!(
+                "exec {} _gpu {} {} \"$@\"\n",
+                shell_quote(&script().to_string_lossy()),
+                shell_quote(&run.to_string_lossy()),
+                shell_quote(program)
+            )
+        });
         if let Some(invoke) = &remote_invoke {
             body.push_str(invoke);
             let shim = remote_dir.join(program);
@@ -183,7 +197,14 @@ pub fn prepare(meta: &Value, run: &Path) -> Res<()> {
             fs::set_permissions(shim, fs::Permissions::from_mode(0o700))
                 .map_err(|e| e.to_string())?;
         }
-        if remote_invoke.is_none() {
+        if let Some(invoke) = &gpu_invoke {
+            body.push_str(invoke);
+            let shim = gpu_dir.join(program);
+            write(&shim, format!("#!/bin/sh\n{invoke}"))?;
+            fs::set_permissions(shim, fs::Permissions::from_mode(0o700))
+                .map_err(|e| e.to_string())?;
+        }
+        if remote_invoke.is_none() && gpu_invoke.is_none() {
             if let (Some(cmd_list), Some(real)) = (cmd_outs.get(program), &real) {
                 let target = if resources.contains_key(program) {
                     resource_dir.join(program)
@@ -330,6 +351,30 @@ pub fn shell_path_with(meta: &Value, run: &Path, force_local: bool) -> Res<Optio
         let mut paths = vec![dir];
         paths.extend(env::split_paths(&original_path(meta)));
         return Ok(Some(env::join_paths(paths).map_err(|e| e.to_string())?));
+    }
+    if !force_local && crate::gpu::router::is_local_gpu_enabled(meta) {
+        let gpu_progs = crate::gpu::router::local_gpu_programs(meta);
+        if !gpu_progs.is_empty() {
+            let dir = run.join("gpu-shims");
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            for program in gpu_progs {
+                let shim = dir.join(program);
+                write(
+                    &shim,
+                    format!(
+                        "#!/bin/sh\nexec {} _gpu {} {} \"$@\"\n",
+                        shell_quote(&script().to_string_lossy()),
+                        shell_quote(&run.to_string_lossy()),
+                        shell_quote(program)
+                    ),
+                )?;
+                fs::set_permissions(shim, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| e.to_string())?;
+            }
+            let mut paths = vec![dir];
+            paths.extend(env::split_paths(&original_path(meta)));
+            return Ok(Some(env::join_paths(paths).map_err(|e| e.to_string())?));
+        }
     }
     resource_path(meta, run)
 }

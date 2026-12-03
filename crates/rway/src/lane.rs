@@ -16,6 +16,8 @@ pub enum LaneKind {
     Local,
     RemoteHeavy,
     RemoteLight,
+    Gpu,
+    GpuLight,
 }
 
 impl LaneKind {
@@ -24,6 +26,8 @@ impl LaneKind {
             LaneKind::Local => "local",
             LaneKind::RemoteHeavy => "remote-heavy",
             LaneKind::RemoteLight => "remote-light",
+            LaneKind::Gpu => "gpu",
+            LaneKind::GpuLight => "gpu-light",
         }
     }
 
@@ -426,7 +430,7 @@ fn held(p: &Path) -> bool {
     };
     unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 }
 }
-fn tickets_in(dir: &Path) -> Vec<(PathBuf, Value)> {
+pub(crate) fn tickets_in(dir: &Path) -> Vec<(PathBuf, Value)> {
     let Ok(entries) = fs::read_dir(dir) else {
         return vec![];
     };
@@ -576,6 +580,11 @@ pub fn run_active_lane(run: &Path) -> Option<Value> {
                     found = Some(info);
                 }
             }
+        }
+    }
+    if found.is_none() {
+        if let Some(gpu_lane) = crate::gpu::run_active_gpu_lane(run) {
+            return Some(gpu_lane);
         }
     }
     found
@@ -842,6 +851,164 @@ pub fn acquire_remote(
         waiting,
     )
 }
+pub(crate) fn acquire_gpu_lane(
+    dir: &Path,
+    node_id: &str,
+    limit: usize,
+    label: &str,
+    account: Option<&Path>,
+    waiting: impl FnMut(usize, &[String]),
+) -> Res<Slot> {
+    if std::env::var("DELEGATE_GPU_LANE_HELD").ok().as_deref() == Some(node_id) {
+        return Ok(Slot {
+            ticket: None,
+            _file: None,
+            proxy: None,
+            pushed_env: false,
+            pushed_kind: false,
+            queued: 0.0,
+            acquired_at: None,
+            rusage_start: None,
+            recorded_rusage: None,
+            event_run: String::new(),
+            event_repo: String::new(),
+            event_label: String::new(),
+            event_kind: LaneKind::Gpu,
+        });
+    }
+    acquire_in_unchecked(
+        dir,
+        limit,
+        label,
+        account,
+        account,
+        LaneKind::Gpu,
+        None,
+        waiting,
+    )
+}
+
+/// Non-blocking single-card GPU lane attempt (used for dynamic same-host fallback).
+pub(crate) fn try_acquire_gpu_lane(
+    dir: &Path,
+    node_id: &str,
+    limit: usize,
+    label: &str,
+    account: Option<&Path>,
+) -> Res<Option<Slot>> {
+    if std::env::var("DELEGATE_GPU_LANE_HELD").ok().as_deref() == Some(node_id) {
+        return Ok(Some(Slot {
+            ticket: None,
+            _file: None,
+            proxy: None,
+            pushed_env: false,
+            pushed_kind: false,
+            queued: 0.0,
+            acquired_at: None,
+            rusage_start: None,
+            recorded_rusage: None,
+            event_run: String::new(),
+            event_repo: String::new(),
+            event_label: String::new(),
+            event_kind: LaneKind::Gpu,
+        }));
+    }
+    if limit == 0 {
+        return Ok(Some(Slot {
+            ticket: None,
+            _file: None,
+            proxy: None,
+            pushed_env: false,
+            pushed_kind: false,
+            queued: 0.0,
+            acquired_at: None,
+            rusage_start: None,
+            recorded_rusage: None,
+            event_run: String::new(),
+            event_repo: String::new(),
+            event_label: String::new(),
+            event_kind: LaneKind::Gpu,
+        }));
+    }
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let _guard = crate::locks::acquire(crate::locks::LockKind::Lane, &dir.join(".lock"), true)
+        .map_err(|e| e.to_string())?;
+    let live = tickets_in(dir);
+    if live.len() >= limit {
+        return Ok(None);
+    }
+    let stamp = now_ns() as u64;
+    let run_started_ns = run_started_ns_for(account, stamp);
+    let me = json!({
+        "pid": std::process::id(),
+        "label": label,
+        "lane": LaneKind::Gpu.as_str(),
+        "since": iso(),
+        "epoch": epoch(),
+        "queuedNs": stamp,
+        "runStartedNs": run_started_ns,
+        "run": account,
+        "context": account,
+        "running": true,
+    });
+    let ticket = dir.join(format!("{stamp:020}-{}.ticket", std::process::id()));
+    let file = locked_file(&ticket, &me.to_string())?;
+    drop(_guard);
+    let event_run = account
+        .map(|r| crate::events::run_id_for(r, &json(r.join("meta.json"))))
+        .unwrap_or_default();
+    let event_repo = account
+        .map(crate::events::repo_for_run)
+        .filter(|r| !r.is_empty())
+        .unwrap_or_default();
+    crate::events::emit(
+        &event_run,
+        &event_repo,
+        "lane_acquired",
+        json!({
+            "label": label,
+            "queuedSeconds": 0.0,
+            "remote": true,
+            "lane": LaneKind::Gpu.as_str(),
+        }),
+    );
+    SLOT_KIND_STACK.with(|s| s.borrow_mut().push(LaneKind::Gpu));
+    Ok(Some(Slot {
+        ticket: Some(ticket),
+        _file: Some(file),
+        proxy: None,
+        pushed_env: false,
+        pushed_kind: true,
+        queued: 0.0,
+        acquired_at: Some(Instant::now()),
+        rusage_start: getrusage_children(),
+        recorded_rusage: None,
+        event_run,
+        event_repo,
+        event_label: label.to_string(),
+        event_kind: LaneKind::Gpu,
+    }))
+}
+
+pub(crate) fn acquire_gpu_light_lane(
+    dir: &Path,
+    limit: usize,
+    label: &str,
+    account: Option<&Path>,
+    waiting: impl FnMut(usize, &[String]),
+) -> Res<Slot> {
+    acquire_in_unchecked(
+        dir,
+        limit,
+        label,
+        account,
+        account,
+        LaneKind::GpuLight,
+        None,
+        waiting,
+    )
+}
+
 pub fn acquire_remote_light(
     label: &str,
     account: Option<&Path>,
@@ -892,6 +1059,25 @@ pub fn acquire_shell_for_commands_cancellable(
     let meta = context
         .map(|r| json(r.join("meta.json")))
         .unwrap_or(Value::Null);
+    if meta["gpu"].is_object() && !b(&meta["gpu"], "local") {
+        // Remote GPU runs serialize per-card inside `_remote` (with dynamic same-host fallback
+        // or per-host light lane), so shell steps must not block on legacy global `lane-remote`.
+        return Ok(Slot {
+            ticket: None,
+            _file: None,
+            proxy: None,
+            pushed_env: false,
+            pushed_kind: false,
+            queued: 0.0,
+            acquired_at: None,
+            rusage_start: None,
+            recorded_rusage: None,
+            event_run: String::new(),
+            event_repo: String::new(),
+            event_label: String::new(),
+            event_kind: LaneKind::Gpu,
+        });
+    }
     if crate::remote::enabled(&meta["remote"]) {
         if crate::remote::shell_commands_are_light(&meta["remote"], commands) {
             let lim = crate::remote::max_light(&meta["remote"]);
@@ -987,9 +1173,8 @@ fn acquire_in(
     context: Option<&Path>,
     kind: LaneKind,
     cancel: Option<&AtomicBool>,
-    mut waiting: impl FnMut(usize, &[String]),
+    waiting: impl FnMut(usize, &[String]),
 ) -> Res<Slot> {
-    let remote = kind.is_remote();
     if already_held_for(kind) {
         return Ok(Slot {
             ticket: None,
@@ -1007,6 +1192,21 @@ fn acquire_in(
             event_kind: kind,
         });
     }
+    acquire_in_unchecked(dir, limit, label, account, context, kind, cancel, waiting)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_in_unchecked(
+    dir: &Path,
+    limit: usize,
+    label: &str,
+    account: Option<&Path>,
+    context: Option<&Path>,
+    kind: LaneKind,
+    cancel: Option<&AtomicBool>,
+    mut waiting: impl FnMut(usize, &[String]),
+) -> Res<Slot> {
+    let remote = kind.is_remote();
     let event_run_path = account.or(context);
     let stamp_now = now_ns() as u64;
     let run_started_ns = run_started_ns_for(event_run_path, stamp_now);

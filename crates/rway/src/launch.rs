@@ -78,6 +78,8 @@ pub struct Options {
     pub card: Option<String>,
     pub no_card: bool,
     pub no_remote: bool,
+    pub gpu: Option<String>,
+    pub no_gpu: bool,
     pub no_brief_check: bool,
     pub no_scout: bool,
     pub map: Option<String>,
@@ -121,6 +123,8 @@ pub(crate) fn launch_valid_flags(reply: bool, collect: bool) -> Vec<&'static str
         "--no-evidence",
         "--evidence-timeout",
         "--no-remote",
+        "--gpu",
+        "--no-gpu",
         "--no-brief-check",
         "--timeout",
         "--max-answer",
@@ -268,6 +272,7 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
             "--over-limit",
             "--work",
             "--card",
+            "--gpu",
         ]
         .contains(&key);
         if takes {
@@ -337,6 +342,13 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
                 "--map" if !reply => o.map = Some(v),
                 "--over-limit" if reply => o.over_limit = Some(v),
                 "--work" => o.work = Some(v),
+                "--gpu" => {
+                    let trimmed = v.trim();
+                    if trimmed.is_empty() {
+                        return Err("--gpu requires a non-empty node id, tag, or 'auto'".into());
+                    }
+                    o.gpu = Some(trimmed.to_string());
+                }
                 "--card" if !reply => {
                     let trimmed = v.trim();
                     let opt_key = trimmed.split_once('=').map_or(trimmed, |(k, _)| k);
@@ -372,6 +384,7 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
                     o.evidence = None;
                 }
                 "--no-remote" => o.no_remote = true,
+                "--no-gpu" => o.no_gpu = true,
                 "--no-brief-check" => o.no_brief_check = true,
                 "--no-scout" => o.no_scout = true,
                 "--no-card" if !reply => o.no_card = true,
@@ -428,6 +441,9 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
     }
     if o.now && o.when_done {
         return Err("--now and --when-done are mutually exclusive".into());
+    }
+    if o.gpu.is_some() && o.no_gpu {
+        return Err("--gpu and --no-gpu cannot be combined".into());
     }
     if reply {
         if o.run.is_none() {
@@ -1855,6 +1871,7 @@ fn launch_scout_for_write(
     scout_o.no_brief_check = true;
     scout_o.no_scout = true;
     scout_o.no_remote = write_o.no_remote;
+    scout_o.no_gpu = true;
     scout_o.share = write_o.share.clone();
     scout_o.name = Some(scout_name_for_write(write_o.name.as_deref(), raw_brief));
     choose_tier(&mut scout_o)?;
@@ -1900,6 +1917,8 @@ fn launch_scout_for_write(
     } else {
         config.value["remote"].clone()
     };
+    extra["gpu"] = json!(false);
+    extra["gpuOff"] = json!(true);
     let (standing, sources) = standing_text(config, true, &extra["agentDeny"]);
     extra["standing"] = json!(standing);
     extra["standingSources"] = sources;
@@ -2315,6 +2334,36 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
     } else {
         config.value["remote"].clone()
     };
+    if let Some(bound) = crate::gpu::router::resolve_launch_gpu(
+        o.gpu.as_deref(),
+        o.no_gpu,
+        remote_off,
+        o.read_only,
+        &config.value,
+        repo.as_deref(),
+    )? {
+        extra["gpu"] = bound.meta_gpu;
+        extra["gpuEcho"] = json!(bound.echo_line);
+        extra["gpuOff"] = json!(false);
+        if let Some(rem) = bound.meta_remote {
+            extra["remote"] = rem;
+            extra["remoteOff"] = json!(false);
+        } else {
+            extra["remote"] = json!(false);
+            if let Some((order, idx)) = bound.local_cuda_env {
+                if !extra["env"].is_object() {
+                    extra["env"] = json!({});
+                }
+                if let Some(map) = extra["env"].as_object_mut() {
+                    map.insert("CUDA_DEVICE_ORDER".into(), json!(order));
+                    map.insert("CUDA_VISIBLE_DEVICES".into(), json!(idx));
+                }
+            }
+        }
+    } else {
+        extra["gpu"] = json!(false);
+        extra["gpuOff"] = json!(o.no_gpu);
+    }
     extra["resources"] = config.value["resources"].clone();
     extra["measure"] = config.value["measure"].clone();
     extra["measureCpus"] = config.value["measureCpus"].clone();
@@ -3366,6 +3415,49 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     } else {
         config.value["remote"].clone()
     };
+    match crate::gpu::router::resolve_reply_gpu(
+        &meta,
+        o.gpu.as_deref(),
+        o.no_gpu,
+        remote_off,
+        &config.value,
+        (!top.is_empty()).then_some(Path::new(top)),
+    )? {
+        crate::gpu::router::ReplyGpuResolution::Disabled => {
+            extra["gpu"] = json!(false);
+            extra["gpuOff"] = json!(true);
+            if b(&meta["gpu"], "local") {
+                extra["env"] = config.value["env"].clone();
+            }
+        }
+        crate::gpu::router::ReplyGpuResolution::Bound(bound) => {
+            extra["gpu"] = bound.meta_gpu;
+            extra["gpuEcho"] = json!(bound.echo_line);
+            extra["gpuOff"] = json!(false);
+            if let Some(rem) = bound.meta_remote {
+                extra["remote"] = rem;
+                extra["remoteOff"] = json!(false);
+                if b(&meta["gpu"], "local") {
+                    extra["env"] = config.value["env"].clone();
+                }
+            } else {
+                extra["remote"] = json!(false);
+                if let Some((order, idx)) = bound.local_cuda_env {
+                    if !extra["env"].is_object() {
+                        extra["env"] = json!({});
+                    }
+                    if let Some(map) = extra["env"].as_object_mut() {
+                        map.insert("CUDA_DEVICE_ORDER".into(), json!(order));
+                        map.insert("CUDA_VISIBLE_DEVICES".into(), json!(idx));
+                    }
+                }
+            }
+        }
+        crate::gpu::router::ReplyGpuResolution::Unchanged => {
+            extra["gpu"] = json!(false);
+            extra["gpuOff"] = json!(b(&meta, "gpuOff"));
+        }
+    }
     extra["lanePriority"] = json(parent.join("lane-priority.json"));
     extra["resources"] = meta["resources"].clone();
     extra["measure"] = meta["measure"].clone();
@@ -4441,6 +4533,9 @@ pub fn launch(
     if b(extra, "remoteOff") {
         eprintln!("{cli}: 远程：关", cli = crate::common::cli_name());
     }
+    if !s(extra, "gpuEcho").is_empty() {
+        eprintln!("{cli}: {}", s(extra, "gpuEcho"), cli = crate::common::cli_name());
+    }
     write(
         run.join("prompt.md"),
         if actual.ends_with('\n') {
@@ -4659,6 +4754,8 @@ pub fn launch(
         "resources",
         "remote",
         "remoteOff",
+        "gpu",
+        "gpuOff",
         "lanePriority",
         "measure",
         "measureCpus",

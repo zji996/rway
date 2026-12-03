@@ -24,6 +24,7 @@ mod fill;
 mod fit;
 mod fit_bench;
 mod gc;
+mod gpu;
 mod handoff;
 mod help;
 mod history;
@@ -101,6 +102,12 @@ fn print_status_lanes() -> Res<()> {
     for (label, since, running) in lane::remote_light_holders()? {
         println!(
             "remote {:<8} {since}  [轻队列]  {label}",
+            if running { "running" } else { "queued" }
+        );
+    }
+    for (node_id, label, since, running) in gpu::all_gpu_lane_holders() {
+        println!(
+            "gpu    {:<8} {since}  [GPU:{node_id}]  {label}",
             if running { "running" } else { "queued" }
         );
     }
@@ -3746,7 +3753,9 @@ fn main_inner(args: &[String]) -> Res<i32> {
         return Ok(0);
     }
     if command == "_remote" { return remote::command(rest); }
+    if command == "_gpu" { return gpu::router::local_gpu_command(rest); }
     if command == "remote" { return remote::check(rest); }
+    if command == "gpu" { return gpu::cli::command(rest); }
     if command == "_resource" {
         return resources::command(rest);
     }

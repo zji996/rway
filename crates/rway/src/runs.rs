@@ -1575,6 +1575,11 @@ fn status_with_opts_and_work(
     if b(&meta, "remoteOff") {
         out["remoteOff"] = json!(true);
     }
+    if meta["gpu"].is_object() {
+        out["gpu"] = meta["gpu"].clone();
+    } else if b(&meta, "gpuOff") {
+        out["gpuOff"] = json!(true);
+    }
     if crate::remote::enabled(&meta["remote"]) {
         out["remote"] = meta["remote"].clone();
         if let Ok(holders) = crate::lane::remote_holders() {

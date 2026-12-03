@@ -578,6 +578,12 @@ pub fn human_line_with_repo(
     if b(status, "remoteOff") {
         parts.push("远程：关".into());
     }
+    if status["gpu"].is_object() {
+        let gid = s(&status["gpu"], "id");
+        if !gid.is_empty() {
+            parts.push(format!("GPU:{gid}"));
+        }
+    }
     if status["lane"].is_object() {
         let queue_zh = match s(&status["lane"], "queue") {
             "remote-heavy" => "远端重队列",

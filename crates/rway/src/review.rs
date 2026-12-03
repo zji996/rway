@@ -2436,6 +2436,17 @@ pub(crate) fn build_reviewer_meta(
     prompt_file: &Path,
     fork: Option<&str>,
 ) -> Value {
+    let mut review_env = author_meta["env"].clone();
+    if author_meta["gpu"].is_object() {
+        // Automatic read-only reviewers must never inherit or touch the author's bound GPU slot.
+        if !review_env.is_object() {
+            review_env = json!({});
+        }
+        if let Some(map) = review_env.as_object_mut() {
+            map.insert("CUDA_DEVICE_ORDER".into(), json!("PCI_BUS_ID"));
+            map.insert("CUDA_VISIBLE_DEVICES".into(), json!(""));
+        }
+    }
     let mut m = json!({
         "run": author_meta["run"],
         "ownerRunDir": author_meta["dir"],
@@ -2457,7 +2468,7 @@ pub(crate) fn build_reviewer_meta(
         "fork": fork,
         "agentPromptFile": prompt_file,
         "images": [],
-        "env": author_meta["env"],
+        "env": review_env,
         "agy": author_meta["agy"],
         "stall": author_meta["stall"],
         "loop": author_meta["loop"],

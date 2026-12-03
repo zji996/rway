@@ -451,8 +451,12 @@ fn enqueue_inner(
         .into_owned();
     let images: Vec<Value> = o.images.iter().map(|p| json!(p)).collect();
     let pi_rpc_steer = run.join(PI_RPC_STEER_MARKER).is_file();
-    let force_fallback_scouting =
-        o.model.is_some() || o.tier.is_some() || o.thinking_cli.is_some() || o.no_remote;
+    let force_fallback_scouting = o.model.is_some()
+        || o.tier.is_some()
+        || o.thinking_cli.is_some()
+        || o.no_remote
+        || o.gpu.is_some()
+        || o.no_gpu;
     let force_fallback =
         o.fresh || force_fallback_scouting || (pi_rpc_steer && !o.images.is_empty());
 

@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
-    atomic::{AtomicI32, Ordering},
+    atomic::{AtomicBool, AtomicI32, Ordering},
     Arc,
 };
 use std::time::Duration;
@@ -176,7 +176,7 @@ fn split_pattern_tokens(s: &str) -> Option<Vec<String>> {
     Some(tokens)
 }
 
-fn parse_light_entry(entry: &Value) -> Option<Vec<String>> {
+pub(crate) fn parse_light_entry(entry: &Value) -> Option<Vec<String>> {
     if let Some(s) = entry.as_str() {
         return split_pattern_tokens(s);
     }
@@ -196,7 +196,7 @@ fn parse_light_entry(entry: &Value) -> Option<Vec<String>> {
 }
 
 pub fn light_patterns(v: &Value) -> Vec<Vec<String>> {
-    if !enabled(v) {
+    if !enabled(v) && !b(v, "local") {
         return vec![];
     }
     v["light"]
@@ -1077,9 +1077,13 @@ fn sync(host: &str, local: &Path, remote: &str, down: bool, excludes: &[String])
     capture(c, 1800.0, true).map(|_| ())
 }
 fn environment(meta: &Value) -> BTreeMap<String, String> {
-    environment_for(meta, false)
+    environment_for(meta, false, None)
 }
-fn environment_for(meta: &Value, light: bool) -> BTreeMap<String, String> {
+fn environment_for(
+    meta: &Value,
+    light: bool,
+    gpu_override: Option<&crate::gpu::router::ResolvedRemoteGpu>,
+) -> BTreeMap<String, String> {
     let mut vars = BTreeMap::new();
     for (k, v) in meta["env"].as_object().into_iter().flatten() {
         if let Some(v) = v.as_str() {
@@ -1113,6 +1117,15 @@ fn environment_for(meta: &Value, light: bool) -> BTreeMap<String, String> {
         .contains(&k.as_str())
             && !k.starts_with("DELEGATE_")
     });
+    if light {
+        // Light CPU commands must never touch GPU VRAM on remote hosts.
+        vars.insert("CUDA_DEVICE_ORDER".into(), "PCI_BUS_ID".into());
+        vars.insert("CUDA_VISIBLE_DEVICES".into(), String::new());
+    } else if let Some(gpu) = gpu_override {
+        vars.insert("CUDA_DEVICE_ORDER".into(), "PCI_BUS_ID".into());
+        vars.insert("CUDA_VISIBLE_DEVICES".into(), gpu.gpu_index.to_string());
+        vars.insert("DELEGATE_GPU_NODE".into(), gpu.id.clone());
+    }
     let plan = remote_plan(&meta["remote"], true);
     let jobs = if light && !plan.heavy_jobs_explicit && plan.budget > 0 {
         plan.budget
@@ -1261,6 +1274,7 @@ impl Drop for ActiveRemoteGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn relay(
     reader: impl Read,
     stderr: bool,
@@ -1268,6 +1282,7 @@ fn relay(
     local: String,
     marker: String,
     exit: Arc<AtomicI32>,
+    sd_marker: Option<(String, Arc<AtomicBool>)>,
     log: Option<Arc<std::sync::Mutex<TailLogWriter>>>,
 ) {
     let mut reader = BufReader::new(reader);
@@ -1278,6 +1293,26 @@ fn relay(
             break;
         }
         if stderr {
+            if let Some((ref sm, ref flag)) = sd_marker {
+                if let Some(pos) = buf
+                    .windows(sm.len())
+                    .position(|s| s == sm.as_bytes())
+                {
+                    flag.store(true, Ordering::SeqCst);
+                    let after = pos + sm.len();
+                    let trim_end = if buf.get(after) == Some(&b'\r') && buf.get(after + 1) == Some(&b'\n') {
+                        after + 2
+                    } else if buf.get(after) == Some(&b'\n') {
+                        after + 1
+                    } else {
+                        after
+                    };
+                    buf.drain(pos..trim_end);
+                    if buf.is_empty() {
+                        continue;
+                    }
+                }
+            }
             if let Some(pos) = buf
                 .windows(marker.len())
                 .rposition(|s| s == marker.as_bytes())
@@ -1352,8 +1387,33 @@ fn execute(run: &Path, meta: &Value, program: &str, args: &[String]) -> Res<i32>
         clip(&format!("{program} {}", args.join(" ")), 60)
     };
     let label = format!("{}: {cmd_preview}", top.display());
+    let is_remote_gpu = meta["gpu"].is_object() && !b(&meta["gpu"], "local");
     let mut shown = false;
-    let _lane = if light {
+    let mut resolved_gpu: Option<crate::gpu::router::ResolvedRemoteGpu> = None;
+    let _lane = if is_remote_gpu {
+        if light {
+            let light_lim = max_light(remote);
+            crate::lane::acquire_gpu_light_lane(
+                &crate::gpu::gpu_light_lane_dir(host),
+                light_lim,
+                &label,
+                Some(run),
+                |ahead, _| {
+                    if !shown {
+                        eprintln!(
+                            "{cli} remote light: queued behind {ahead}",
+                            cli = crate::common::cli_name()
+                        );
+                        shown = true;
+                    }
+                },
+            )?
+        } else {
+            let (slot, chosen) = crate::gpu::router::acquire_remote_gpu_slot(meta, run, &label)?;
+            resolved_gpu = Some(chosen);
+            slot
+        }
+    } else if light {
         crate::lane::acquire_remote_light(&label, Some(run), remote, |ahead, _| {
             if !shown {
                 eprintln!("{cli} remote light: queued behind {ahead}", cli = crate::common::cli_name());
@@ -1368,6 +1428,12 @@ fn execute(run: &Path, meta: &Value, program: &str, args: &[String]) -> Res<i32>
             }
         })?
     };
+    // Verify PCI Bus ID on remote GPU before syncing/executing (fail-closed -> exit 75).
+    if let Some(ref gpu) = resolved_gpu {
+        if let Some(ref exp_pci) = gpu.pci_bus_id {
+            crate::gpu::probe::verify_remote_pci_slot(&gpu.host, gpu.gpu_index, exp_pci)?;
+        }
+    }
     // Serialise upload/execute/download as one transaction for a warm slot.
     let locks = state_dir().join("lane-remote/slots");
     fs::create_dir_all(&locks).map_err(|e| e.to_string())?;
@@ -1445,7 +1511,7 @@ fn execute(run: &Path, meta: &Value, program: &str, args: &[String]) -> Res<i32>
         .join(relative_cwd)
         .to_string_lossy()
         .into_owned();
-    let env = environment_for(meta, light)
+    let env = environment_for(meta, light, resolved_gpu.as_ref())
         .into_iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>();
@@ -1458,7 +1524,30 @@ fn execute(run: &Path, meta: &Value, program: &str, args: &[String]) -> Res<i32>
         .map(|s| shell_quote(s))
         .collect::<Vec<_>>()
         .join(" ");
-    let slice = !s(remote, "slice").is_empty();
+    let eff_slice = resolved_gpu
+        .as_ref()
+        .and_then(|g| g.slice.clone())
+        .or_else(|| {
+            let sl = s(remote, "slice");
+            (!sl.is_empty()).then(|| sl.to_string())
+        });
+    let eff_memory_max = resolved_gpu
+        .as_ref()
+        .and_then(|g| g.memory_max.clone())
+        .or_else(|| {
+            let mm = s(remote, "memoryMax");
+            (!mm.is_empty()).then(|| mm.to_string())
+        });
+    let eff_cpu_quota = resolved_gpu
+        .as_ref()
+        .and_then(|g| g.cpu_quota.clone())
+        .or_else(|| {
+            let cq = s(remote, "cpuQuota");
+            (!cq.is_empty()).then(|| cq.to_string())
+        });
+    let slice = eff_slice.is_some() || eff_memory_max.is_some() || eff_cpu_quota.is_some();
+    let sd_marker_str = format!("__{id}_sd_ok");
+    let sd_started = Arc::new(AtomicBool::new(false));
     let profile = if s(remote, "profile").is_empty() {
         String::new()
     } else {
@@ -1476,13 +1565,24 @@ fn execute(run: &Path, meta: &Value, program: &str, args: &[String]) -> Res<i32>
             "systemd-run".to_string(),
             "--user".into(),
             format!("--unit={id}"),
-            format!("--slice={}", s(remote, "slice")),
+        ];
+        if let Some(ref sl) = eff_slice {
+            words.push(format!("--slice={sl}"));
+        }
+        if let Some(ref mm) = eff_memory_max {
+            words.push(format!("--property=MemoryMax={mm}"));
+            words.push("--property=MemorySwapMax=0".into());
+        }
+        if let Some(ref cq) = eff_cpu_quota {
+            words.push(format!("--property=CPUQuota={cq}"));
+        }
+        words.extend([
             "--wait".into(),
             "--pipe".into(),
             "--collect".into(),
             "--quiet".into(),
             format!("--working-directory={workdir}"),
-        ];
+        ]);
         for var in &env {
             words.extend(["-E".into(), var.clone()]);
         }
@@ -1493,7 +1593,10 @@ fn execute(run: &Path, meta: &Value, program: &str, args: &[String]) -> Res<i32>
                 .map(|s| shell_quote(s))
                 .collect::<Vec<_>>()
                 .join(" "),
-            shell_quote(&format!("{profile}exec {invocation}"))
+            shell_quote(&format!(
+                "printf '%s\\n' {} >&2; {profile}exec {invocation}",
+                shell_quote(&sd_marker_str)
+            ))
         )
     } else {
         invocation
@@ -1545,7 +1648,8 @@ fn execute(run: &Path, meta: &Value, program: &str, args: &[String]) -> Res<i32>
         code.clone(),
         Some(log_writer.clone()),
     );
-    let stdout = std::thread::spawn(move || relay(out, false, a.0, a.1, a.2, a.3, a.4));
+    let stdout = std::thread::spawn(move || relay(out, false, a.0, a.1, a.2, a.3, None, a.4));
+    let sd_arg = slice.then(|| (sd_marker_str, sd_started.clone()));
     let a = (
         absolute.clone(),
         top.to_string_lossy().into_owned(),
@@ -1553,7 +1657,7 @@ fn execute(run: &Path, meta: &Value, program: &str, args: &[String]) -> Res<i32>
         code.clone(),
         Some(log_writer),
     );
-    let stderr = std::thread::spawn(move || relay(err, true, a.0, a.1, a.2, a.3, a.4));
+    let stderr = std::thread::spawn(move || relay(err, true, a.0, a.1, a.2, a.3, sd_arg, a.4));
     let status = loop {
         if crate::lane::stopped() {
             stop(host, &id, &pidfile, slice);
@@ -1578,6 +1682,13 @@ fn execute(run: &Path, meta: &Value, program: &str, args: &[String]) -> Res<i32>
         return Err(format!(
             "ssh exited {} without completion",
             status.code().unwrap_or(255)
+        ));
+    }
+    if slice && !sd_started.load(Ordering::SeqCst) {
+        stop(host, &id, &pidfile, slice);
+        shell_status("infrastructure", false);
+        return Err(format!(
+            "systemd-run failed (exit {code}); refusing to run without slice/resource limits"
         ));
     }
     sync(host, &top, &absolute, true, &managed_excludes)?;

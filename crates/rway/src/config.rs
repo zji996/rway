@@ -140,6 +140,8 @@ pub fn read_file(path: &Path) -> Res<Option<Value>> {
 pub fn validate(value: &Value, path: &Path, repo: bool) -> Res<()> {
     let check = || -> Res<()> {
         crate::remote::validate(value.get("remote"), repo)?;
+        crate::gpu::config::validate_gpus(value.get("gpus"), repo)?;
+        crate::gpu::config::validate_repo_gpu(value.get("gpu"))?;
         crate::disk::validate_config(value.get("disk"), repo)?;
         if let Some(v) = value.get("agy") {
             let map = v.as_object().ok_or("agy must be an object")?;
@@ -1120,6 +1122,30 @@ pub fn load(top: Option<&Path>) -> Res<Config> {
         }
     }
     value["remote"] = crate::remote::effective(&remote);
+    if let Some(gpus) = user.as_ref().and_then(|u| u.get("gpus")).filter(|v| !v.is_null()) {
+        value["gpus"] = gpus.clone();
+    }
+    let mut gpu_pref = user
+        .as_ref()
+        .and_then(|u| u.get("gpu"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    if let Some(v) = repo.as_ref().and_then(|r| r.get("gpu")) {
+        if v == &json!(false) {
+            gpu_pref = json!(false);
+        } else if let Some(rmap) = v.as_object() {
+            if !gpu_pref.is_object() {
+                gpu_pref = json!({});
+            }
+            gpu_pref
+                .as_object_mut()
+                .unwrap()
+                .extend(rmap.clone());
+        }
+    }
+    if !gpu_pref.is_null() {
+        value["gpu"] = gpu_pref;
+    }
     value["env"] = env;
     value["resources"] = resources;
     value["agentDeny"] = json!(rules);

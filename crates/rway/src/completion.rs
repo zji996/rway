@@ -457,17 +457,109 @@ pub fn complete_words_with_colab(
                 _ => Vec::new(),
             }
         }
-        "start" | "run" => {
+        "start" | "run" | "reply" => {
+            if prev.last().map(String::as_str) == Some("--gpu") {
+                let mut cands = crate::gpu::config::list_node_ids_for_completion();
+                cands.push("auto".to_string());
+                return filter_prefix(cands, cur);
+            }
             if cur.starts_with('-') {
-                let collect = prev[0] == "run";
+                let is_reply = prev[0] == "reply";
+                let collect = prev[0] == "run" || is_reply;
                 return filter_prefix(
-                    crate::launch::launch_valid_flags(false, collect)
+                    crate::launch::launch_valid_flags(is_reply, collect)
                         .into_iter()
                         .map(str::to_string),
                     cur,
                 );
             }
             Vec::new()
+        }
+        "gpu" => {
+            if prev.len() == 1 {
+                if cur.starts_with('-') {
+                    return filter_prefix(
+                        ["--all", "--tag", "--min-vram", "--cached", "--json"]
+                            .iter()
+                            .map(|s| (*s).to_string()),
+                        cur,
+                    );
+                }
+                return filter_prefix(
+                    crate::gpu::GPU_SUBCOMMANDS
+                        .iter()
+                        .map(|s| (*s).to_string()),
+                    cur,
+                );
+            }
+            match prev[1].as_str() {
+                "status" | "list" => {
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            ["--all", "--tag", "--min-vram", "--cached", "--json"]
+                                .iter()
+                                .map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    Vec::new()
+                }
+                "show" => {
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            ["--cached", "--json"].iter().map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    filter_prefix(crate::gpu::config::list_node_ids_for_completion(), cur)
+                }
+                "check" | "enable" | "undrain" => {
+                    if cur.starts_with('-') {
+                        return filter_prefix(vec!["--json".to_string()], cur);
+                    }
+                    filter_prefix(crate::gpu::config::list_node_ids_for_completion(), cur)
+                }
+                "drain" | "disable" => {
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            ["--reason", "--until", "--json"]
+                                .iter()
+                                .map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    filter_prefix(crate::gpu::config::list_node_ids_for_completion(), cur)
+                }
+                "pick" => {
+                    let last = prev.last().map(String::as_str).unwrap_or("");
+                    if last == "--gpu" || last == "--exclude" {
+                        let mut cands = crate::gpu::config::list_node_ids_for_completion();
+                        if last == "--gpu" {
+                            cands.push("auto".to_string());
+                        }
+                        return filter_prefix(cands, cur);
+                    }
+                    if cur.starts_with('-') {
+                        return filter_prefix(
+                            [
+                                "--gpu",
+                                "--tag",
+                                "--min-vram",
+                                "--prefer",
+                                "--exclude",
+                                "--allow-shared",
+                                "--cached",
+                                "--json",
+                            ]
+                            .iter()
+                            .map(|s| (*s).to_string()),
+                            cur,
+                        );
+                    }
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            }
         }
         "colab" => {
             if prev.len() == 1 {

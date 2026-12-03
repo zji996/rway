@@ -1,5 +1,9 @@
 # rway
 
+## 多机单卡 GPU / 算力节点工作表（`rway gpu` 与 `--gpu` 路由）
+
+- 在用户配置 `~/.config/delegate/config.json` 声明 `gpus[]`（本机 `localhost:1` 与多卡远端主机如 `gpu-box:0/1`，仓库 `.delegate.json` 写 `"gpus"` 退出 2、仅可写 `"gpu"` 偏好），用 `rway gpu [status|list|show|pick|drain|disable|enable|check]` 并发实测并写 `~/.cache/delegate/gpu-status.json`（未入表卡永不暴露），按 `gpus[]` 数组顺序选卡且自有卡全满失败关闭仅提示 `rway colab pick`；`start`/`run`/`reply` 支持 `--gpu <id|tag|auto>` 与 `--no-gpu`（`scoutFirst` 与自动只读 `review` 不占槽、`reply` 继承），执行前按归一化 PCI Bus ID（兼容 `00000000:C4:00.0`）核验并在失配或 `systemd-run` `MemoryMax`/`CPUQuota` 限额失败时退出 75，`localhost` 卡免 SSH/rsync 直跑，非硬钉远端多卡任务主槽忙时可同机就地改拿空闲卡，`remote.light` 强制 `CUDA_VISIBLE_DEVICES=""`，老单机 `remote.host` 与 `--no-remote` 100% 兼容。Multi-machine single-GPU compute node table (`rway gpu status|list|show|pick|drain|disable|enable|check`, user-only `gpus[]` with repo `gpu` prefs, normalized PCI Bus ID fail-closed verification exit 75, localhost direct execution without SSH/rsync, remote `systemd-run` `MemoryMax`/`CPUQuota` fail-closed enforcement, `remote.light` forced `CUDA_VISIBLE_DEVICES=""`, dynamic same-host fallback for unpinned `--gpu auto`/tag runs, `colab pick` hint on exhaustion, and full legacy `remote.host` compatibility).
+
 ## 空白新手 L0 渐进式披露与 `argv[0]` 品牌一致性
 
 - 全新无历史记忆的 AI 仅看到 L0 `SKILL.md` 的一句话描述（不含任何旧名 `delegate` 提示），即可直接识别 `rway` 是后台多 Agent 委派编排器，零探路直接拼出 `rway work add`、`rway start --worktree --accept`、`rway wait`、`rway card`、`rway land` 完成隔离修复与提交；运行 `rway` 时 `--version`/`--help`/`status`/`work`/`card`/`hook pending` 与错误引导全程一致输出 `rway`，通过兼容软链 `delegate` 调用时同步保持输出 `delegate` 零断裂。A blank novice AI seeing only the L0 `SKILL.md` description (without historical naming) immediately identifies `rway` as a background multi-agent delegation orchestrator and directly invokes `rway work` / `rway start` / `rway wait` / `rway card` / `rway land`, receiving consistent `rway` next-step prompts end-to-end while `argv[0] == "delegate"` preserves full backwards compatibility.
