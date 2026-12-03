@@ -1085,6 +1085,145 @@ pub fn is_applied_marker(run: &Path) -> bool {
     matches!(s(&json(&marker), "appliedBy"), "manual" | "detected")
 }
 
+/// Unified, strictly zero-lock, zero-git, zero-subprocess snapshot of a run's normalized
+/// lifecycle flags (`applied`, `cleaned`, `replied`, `result_read`, `work_closed`, `caller`).
+///
+/// Consolidates dot-file markers (`.applied`, `.applied-cleaned`, `.generate-pending`) and
+/// `meta.json` fields so callers such as `hook_check`, `runs`, and `work` share one source
+/// of truth instead of hand-assembling `meta.json` checks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunStateSnapshot {
+    pub run_id: String,
+    pub state: String,
+    pub mode: String,
+    pub caller: String,
+    pub dir: Option<PathBuf>,
+    pub applied: bool,
+    pub cleaned: bool,
+    pub replied: bool,
+    pub result_read: bool,
+    pub work_closed: bool,
+    pub scout_adopted: bool,
+}
+
+impl RunStateSnapshot {
+    /// Build a normalized snapshot from an existing status/index JSON object, falling back
+    /// to lightweight dot-files and `meta.json` inside `obj["dir"]` only when needed.
+    pub fn from_run_obj(obj: &Value) -> Self {
+        let run_id = s(obj, "run").trim().to_string();
+        let state = s(obj, "state").trim().to_string();
+        let mode = s(obj, "mode").trim().to_string();
+        let mut caller = s(obj, "caller").trim().to_string();
+        let rdir_str = s(obj, "dir").trim();
+        let dir = (!rdir_str.is_empty()).then(|| PathBuf::from(rdir_str));
+
+        let mut applied = b(obj, "applied") || !s(obj, "appliedAt").trim().is_empty();
+        let cleaned = b(obj, "cleaned") || state == "cleaned";
+        let scout_adopted =
+            !s(obj, "scoutAdoptedBy").trim().is_empty() || b(obj, "scoutAdopted");
+        let mut replied = !s(obj, "repliedAt").trim().is_empty()
+            || !s(obj, "repliedBy").trim().is_empty()
+            || scout_adopted;
+        let mut result_read = !s(obj, "resultReadAt").trim().is_empty();
+        let mut work_closed = !s(obj, "workClosedAt").trim().is_empty();
+
+        if let Some(ref rdir) = dir {
+            let gen_pending = rdir.join(".generate-pending").exists();
+            if !applied
+                && (is_applied_marker(rdir)
+                    || (rdir.join(".applied-cleaned").exists() && !gen_pending))
+            {
+                applied = true;
+            }
+            if !(applied && replied && result_read && work_closed && !caller.is_empty()) {
+                let meta = json(rdir.join("meta.json"));
+                if meta.is_object() {
+                    if !result_read && !s(&meta, "resultReadAt").trim().is_empty() {
+                        result_read = true;
+                    }
+                    if !applied && !s(&meta, "appliedAt").trim().is_empty() && !gen_pending {
+                        applied = true;
+                    }
+                    if !replied
+                        && (!s(&meta, "repliedAt").trim().is_empty()
+                            || !s(&meta, "repliedBy").trim().is_empty()
+                            || !s(&meta, "scoutAdoptedBy").trim().is_empty()
+                            || b(&meta, "scoutAdopted"))
+                    {
+                        replied = true;
+                    }
+                    if !work_closed && !s(&meta, "workClosedAt").trim().is_empty() {
+                        work_closed = true;
+                    }
+                    if caller.is_empty() {
+                        let mc = s(&meta, "caller").trim();
+                        if !mc.is_empty() {
+                            caller = mc.to_string();
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            run_id,
+            state,
+            mode,
+            caller,
+            dir,
+            applied,
+            cleaned,
+            replied,
+            result_read,
+            work_closed,
+            scout_adopted,
+        }
+    }
+
+    /// Build a normalized snapshot directly from a run directory (`meta.json` + dot-files).
+    #[allow(dead_code)]
+    pub fn from_run_dir(run: &Path) -> Self {
+        let meta = json(run.join("meta.json"));
+        let run_id = {
+            let id = s(&meta, "run").trim();
+            if !id.is_empty() {
+                id.to_string()
+            } else {
+                run.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string()
+            }
+        };
+        let st = state(run);
+        let gen_pending = run.join(".generate-pending").exists();
+        let applied = is_applied_marker(run)
+            || (run.join(".applied-cleaned").exists() && !gen_pending)
+            || (!s(&meta, "appliedAt").trim().is_empty() && !gen_pending);
+        let cleaned = b(&meta, "cleaned") || st == "cleaned";
+        let scout_adopted =
+            !s(&meta, "scoutAdoptedBy").trim().is_empty() || b(&meta, "scoutAdopted");
+        let replied = !s(&meta, "repliedAt").trim().is_empty()
+            || !s(&meta, "repliedBy").trim().is_empty()
+            || scout_adopted;
+        let result_read = !s(&meta, "resultReadAt").trim().is_empty();
+        let work_closed = !s(&meta, "workClosedAt").trim().is_empty();
+        Self {
+            run_id,
+            state: st,
+            mode: s(&meta, "mode").trim().to_string(),
+            caller: s(&meta, "caller").trim().to_string(),
+            dir: Some(run.to_path_buf()),
+            applied,
+            cleaned,
+            replied,
+            result_read,
+            work_closed,
+            scout_adopted,
+        }
+    }
+}
+
 pub fn status(run: &Path) -> Value {
     status_with_opts(run, false)
 }

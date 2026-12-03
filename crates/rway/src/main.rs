@@ -3722,7 +3722,30 @@ fn main_inner(args: &[String]) -> Res<i32> {
         return Ok(0);
     }
     if command == "--help" || command == "-h" {
-        help::print(None);
+        let show_all = rest.iter().any(|a| a == "--all" || a == "-a");
+        help::print_top(show_all);
+        return Ok(0);
+    }
+    if command == "help" {
+        if rest.is_empty() {
+            help::print_top(false);
+            return Ok(0);
+        }
+        if rest.iter().any(|a| a == "--all" || a == "-a") {
+            help::print_top(true);
+            return Ok(0);
+        }
+        if rest.iter().any(|a| a == "--help" || a == "-h") {
+            help::print(Some("help"));
+            return Ok(0);
+        }
+        if let Some(target) = rest.first() {
+            if help::print(Some(target)) {
+                return Ok(0);
+            }
+            return Err(format!("unknown command for help: {target}"));
+        }
+        help::print_top(false);
         return Ok(0);
     }
     if command == "__complete" {

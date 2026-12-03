@@ -61,8 +61,6 @@ pub const GUARDS: [&str; 7] = [
 ];
 /// Parent-controller session variables stripped when launching colleagues (from `hosts.rs`).
 pub const CONTROLLER_ENV: &[&str] = &crate::hosts::CONTROLLER_STRIP_ENV;
-/// Where the caller's session id comes from (from `hosts.rs`).
-pub const CALLER_ENV: &[&str] = &crate::hosts::CALLER_ENV_ALL;
 fn env_nonempty(name: &str) -> Option<String> {
     env::var(name)
         .ok()

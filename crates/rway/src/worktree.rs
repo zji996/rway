@@ -969,7 +969,7 @@ fn recorded_entries(
         Some((path.to_string(), entry))
     }).collect()
 }
-fn entries_match_working_tree(
+pub(crate) fn entries_match_working_tree(
     root: &Path,
     entries: &serde_json::Map<String, Value>,
 ) -> bool {

@@ -154,8 +154,12 @@ class RwayBrandingTests(unittest.TestCase):
         self.assertIn("Usage: rway [-h] [--version] <command> [options]", r_help.stdout)
         self.assertIn("Background multi-agent delegation orchestrator", r_help.stdout)
         self.assertIn("rway-tui", r_help.stdout)
-        self.assertIn("rway completion bash", r_help.stdout)
+        self.assertIn("rway help --all", r_help.stdout)
         self.assertNotIn("Usage: delegate", r_help.stdout)
+
+        r_help_all = self._run(self.rway_bin, "help", "--all")
+        self.assertEqual(r_help_all.returncode, 0, r_help_all.stderr)
+        self.assertIn("rway completion bash", r_help_all.stdout)
 
         r_sub_help = self._run(self.rway_bin, "work", "--help")
         self.assertEqual(r_sub_help.returncode, 0)
@@ -171,8 +175,12 @@ class RwayBrandingTests(unittest.TestCase):
         self.assertIn("Usage: delegate [-h] [--version] <command> [options]", d_help.stdout)
         self.assertIn("Background multi-agent delegation orchestrator", d_help.stdout)
         self.assertIn("delegate-tui", d_help.stdout)
-        self.assertIn("delegate completion bash", d_help.stdout)
+        self.assertIn("delegate help --all", d_help.stdout)
         self.assertNotIn("Usage: rway", d_help.stdout)
+
+        d_help_all = self._run(self.delegate_link, "help", "--all")
+        self.assertEqual(d_help_all.returncode, 0, d_help_all.stderr)
+        self.assertIn("delegate completion bash", d_help_all.stdout)
 
         d_sub_help = self._run(self.delegate_link, "work", "--help")
         self.assertEqual(d_sub_help.returncode, 0)
@@ -266,6 +274,73 @@ class RwayBrandingTests(unittest.TestCase):
         self.assertEqual(d_ask_err.returncode, 2)
         self.assertIn("usage: delegate work ask", d_ask_err.stderr)
         self.assertNotIn("rway work ask", d_ask_err.stderr)
+
+    def test_help_first_screen_compact_help_all_and_soft_retired_compat(self):
+        # Default `--help` shows at most 15 core commands (exact 12) and hints `help --all`.
+        top = self._run(self.rway_bin, "--help")
+        self.assertEqual(top.returncode, 0, top.stderr)
+        self.assertIn("Core commands (12):", top.stdout)
+        self.assertIn("rway help --all", top.stdout)
+
+        # Parse listed command names under `Core commands (12):` up to `More commands:`.
+        lines = top.stdout.splitlines()
+        start_idx = next(i for i, ln in enumerate(lines) if ln.startswith("Core commands (")) + 1
+        core_cmds = []
+        for ln in lines[start_idx:]:
+            if not ln.strip():
+                break
+            if ln.startswith("  ") and not ln.startswith("   "):
+                core_cmds.append(ln.strip().split()[0])
+        self.assertEqual(len(core_cmds), 12, core_cmds)
+        self.assertLessEqual(len(core_cmds), 15)
+        for expected in ("start", "status", "wait", "result", "card", "diff", "land", "reply", "stop", "work", "board", "tui"):
+            self.assertIn(expected, core_cmds)
+        for retired in ("queue", "note", "handoff"):
+            self.assertNotIn(retired, core_cmds, f"soft-retired {retired} must not appear in default --help")
+
+        # `rway help --all` lists all commands including ops and soft-retired compatibility commands.
+        full = self._run(self.rway_bin, "help", "--all")
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertIn("Additional & ops commands", full.stdout)
+        self.assertIn("Compatibility / legacy commands", full.stdout)
+        for cmd in ("queue", "note", "handoff", "completion", "apply", "lane", "gpu", "colab", "init"):
+            self.assertRegex(full.stdout, rf"(?m)^  {cmd}\s+")
+
+        # Soft-retired commands remain 100% parseable and executable via CLI.
+        for cmd in ("queue", "note", "handoff"):
+            h_res = self._run(self.rway_bin, "help", cmd)
+            self.assertEqual(h_res.returncode, 0, (cmd, h_res.stderr))
+            self.assertIn(f"Usage: rway {cmd} ", h_res.stdout)
+        q_list = self._run(self.rway_bin, "queue", "list")
+        self.assertEqual(q_list.returncode, 0, q_list.stderr)
+        n_list = self._run(self.rway_bin, "note", "--all")
+        self.assertEqual(n_list.returncode, 0, n_list.stderr)
+        h_cmd = self._run(self.rway_bin, "handoff", "--help")
+        self.assertEqual(h_cmd.returncode, 0, h_cmd.stderr)
+
+    def test_hook_check_zero_subprocess_with_empty_path(self):
+        # Run `rway hook check` with completely empty PATH (no git/ps/pgrep/sh) and verify exit 0.
+        empty_path_env = dict(self.env)
+        empty_path_env["PATH"] = ""
+        payload = json.dumps({
+            "cwd": str(self.repo),
+            "session_id": "zero-subproc-session",
+            "stop_hook_active": False,
+        })
+        for fmt in ("claude", "agy", "json"):
+            proc = subprocess.run(
+                [str(self.rway_bin), "hook", "check", "--format", fmt],
+                cwd=self.repo,
+                env=empty_path_env,
+                input=payload,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, (fmt, proc.stdout, proc.stderr))
+            if proc.stdout.strip():
+                doc = json.loads(proc.stdout)
+                self.assertIsInstance(doc, dict)
 
 
 if __name__ == "__main__":
