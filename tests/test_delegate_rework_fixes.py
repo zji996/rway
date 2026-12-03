@@ -187,7 +187,7 @@ class DelegateReworkFixesTests(unittest.TestCase):
                 "src/mode.rs": "pub const MODE: &str = \"OLD\";\n",
                 ".delegate.json": json.dumps(
                     {
-                        "review": {"enabled": True, "tier": "review"},
+                        "review": {"enabled": True, "tier": "review", "skipSmallZeroRisk": False},
                         "accept": "true",
                     }
                 ),
@@ -236,7 +236,7 @@ class DelegateReworkFixesTests(unittest.TestCase):
                 "src/rule.rs": 'pub const RULE: &str = "INIT";\n',
                 ".delegate.json": json.dumps(
                     {
-                        "review": {"enabled": True, "tier": "review"},
+                        "review": {"enabled": True, "tier": "review", "skipSmallZeroRisk": False},
                         "accept": "true",
                         "scoutFirst": False,
                     }

@@ -445,14 +445,41 @@ class RwayInitOnboardingTests(unittest.TestCase):
         fit_raw = fit_path.read_text(encoding="utf-8")
         cfg = json.loads(cfg_raw)
 
-        self.assertEqual(cfg["tiers"]["write"], "neon")
+        self.assertEqual(cfg["tiers"]["write"], "neon-med")
         self.assertEqual(cfg["tiers"]["scout"], "neon-med")
-        self.assertEqual(cfg["tiers"]["review"], "neon")
+        self.assertEqual(cfg["tiers"]["review"], "neon-med")
         self.assertTrue(cfg["review"]["enabled"])
-        self.assertEqual(cfg["review"]["model"], "hydrogen")
+        self.assertEqual(cfg["review"]["model"], "neon-med")
+        self.assertEqual(cfg["review"]["thinking"], "medium")
+        self.assertEqual(cfg["classModels"]["build"], "neon-med")
+        self.assertEqual(cfg["classModels"]["hard"], "neon")
+        self.assertEqual(cfg["classModels"]["review"], "neon-med")
         self.assertEqual(cfg["classModels"]["design"], "carbon")
         self.assertTrue(cfg["defaults"]["worktree"])
         self.assertEqual(cfg["checkIn"], "30m")
+
+        # Verify `rway init --export-preset` uses strict field whitelist and never leaks private fields
+        dirty_cfg = json.loads(cfg_raw)
+        dirty_cfg["maxActive"] = 9
+        dirty_cfg["remote"] = {"host": "alice@10.0.0.9"}
+        dirty_cfg["models"]["private_alias"] = {"model": "agy/gemini-4-neon", "thinking": "high"}
+        dirty_cfg["review"]["rubric"] = "/home/alice/secret-rubric.md"
+        dirty_cfg["defaults"]["workdir"] = "/home/alice/secret-repo"
+        cfg_path.write_text(json.dumps(dirty_cfg), encoding="utf-8")
+        exp_res = self._run_rway("init", "--export-preset", env=env)
+        self.assertEqual(exp_res.returncode, 0, exp_res.stderr)
+        exported = json.loads(exp_res.stdout)
+        self.assertNotIn("maxActive", exported)
+        self.assertNotIn("remote", exported)
+        self.assertNotIn("private_alias", exported.get("models", {}))
+        self.assertNotIn("rubric", exported.get("review", {}))
+        self.assertNotIn("workdir", exported.get("defaults", {}))
+        self.assertEqual(exported["tiers"]["write"], "neon-med")
+        self.assertEqual(exported["review"]["model"], "neon-med")
+        for leak in ("private_alias", "alice@10.0.0.9", "/home/alice", "maxActive"):
+            self.assertNotIn(leak, exp_res.stdout)
+        # Restore clean preset config for subsequent validation assertions
+        cfg_path.write_text(cfg_raw, encoding="utf-8")
 
         # Validate through `rway config`, `rway tiers --json` (zero hints!), and `rway fit --json`
         self.assertEqual(self._run_rway("config", env=env).returncode, 0)

@@ -36,7 +36,9 @@ const EXTRA_TRIGGERS: [&str; 3] = ["controllerReviewPaths", "risk:high", "risk:c
 const DEFAULT_EXTRA_MIN_FIVE_HOUR_PCT: f64 = 50.0;
 const DEFAULT_EXTRA_MIN_WEEKLY_PCT: f64 = 30.0;
 
-const MAX_INLINE_DIFF_BYTES: usize = 200 * 1024;
+pub const MAX_INLINE_DIFF_BYTES: usize = 24 * 1024;
+pub const DEFAULT_SMALL_DIFF_MAX_LINES: usize = 50;
+const MAX_INDEXED_DIFF_FILES: usize = 60;
 const NEEDS_ATTENTION_REWORK_ROUND: u64 = 3;
 
 /// Streaming pure-Rust FIPS 180-4 SHA-256 — zero extra Cargo dependencies.
@@ -367,9 +369,33 @@ pub fn validate_review_config(value: Option<&Value>) -> Res<()> {
                     "extra" => {
                         validate_extra_review_config(val)?;
                     }
+                    "skipSmallZeroRisk" => {
+                        if !val.is_boolean() {
+                            return Err("review.skipSmallZeroRisk must be a boolean".into());
+                        }
+                    }
+                    "smallDiffMaxLines" => {
+                        if !val.as_u64().is_some_and(|n| n > 0) {
+                            return Err(
+                                "review.smallDiffMaxLines must be a positive integer".into(),
+                            );
+                        }
+                    }
+                    "highRiskModel" => {
+                        let m = val
+                            .as_str()
+                            .ok_or("review.highRiskModel must be a string")?;
+                        models::validate_model(m)?;
+                    }
+                    "highRiskThinking" => {
+                        let t = val
+                            .as_str()
+                            .ok_or("review.highRiskThinking must be a string")?;
+                        models::validate_thinking(t)?;
+                    }
                     other => {
                         return Err(format!(
-                            "review has unknown field {other:?} (allowed: enabled, tier, model, thinking, rubric, extra)"
+                            "review has unknown field {other:?} (allowed: enabled, tier, model, thinking, rubric, extra, skipSmallZeroRisk, smallDiffMaxLines, highRiskModel, highRiskThinking)"
                         ));
                     }
                 }
@@ -377,7 +403,7 @@ pub fn validate_review_config(value: Option<&Value>) -> Res<()> {
             Ok(())
         }
         _ => Err(
-            "review must be a boolean or {enabled?, tier?, model?, thinking?, rubric?, extra?}"
+            "review must be a boolean or {enabled?, tier?, model?, thinking?, rubric?, extra?, skipSmallZeroRisk?, smallDiffMaxLines?, highRiskModel?, highRiskThinking?}"
                 .into(),
         ),
     }
@@ -632,6 +658,16 @@ pub fn resolve_launch_config(
             }
         });
 
+    let skip_small_zero_risk = review_val
+        .get("skipSmallZeroRisk")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let small_diff_max_lines = review_val
+        .get("smallDiffMaxLines")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_SMALL_DIFF_MAX_LINES as u64);
+
     let mut out = json!({
         "enabled": true,
         "tier": sel.tier,
@@ -643,12 +679,57 @@ pub fn resolve_launch_config(
         "agentBin": agent_bin,
         "agentVersion": agent_version,
         "rubric": rubric.map(|p| p.to_string_lossy().into_owned()),
+        "skipSmallZeroRisk": skip_small_zero_risk,
+        "smallDiffMaxLines": small_diff_max_lines,
     });
     if let Some(fb) = fallback_json {
         out["fallback"] = fb;
     }
     if let Some(lfb) = launch_fallback {
         out["launchFallback"] = lfb;
+    }
+
+    // Resolve optional high-risk escalation target (`review.highRiskModel`, or auto-selected
+    // `neon` with `thinking: "high"`). Auto-escalation NEVER selects `carbon` models.
+    let explicit_hr_model = review_val["highRiskModel"]
+        .as_str()
+        .filter(|m| !m.is_empty());
+    let explicit_hr_thinking = review_val["highRiskThinking"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .unwrap_or("high");
+    let hr_candidate: Option<(&str, bool)> = if let Some(m) = explicit_hr_model {
+        Some((m, true))
+    } else if config_val["models"].get("neon").is_some() {
+        Some(("neon", false))
+    } else {
+        None
+    };
+    if let Some((hr_raw, is_explicit)) = hr_candidate {
+        if let Ok(hr_resolved) = models::resolve_model(hr_raw, config_val, &listed) {
+            if is_explicit || !is_carbon_model(&hr_resolved) {
+                let hr_think = models::thinking(
+                    Some(explicit_hr_thinking),
+                    &json!(hr_raw),
+                    config_val,
+                )
+                .ok()
+                .flatten()
+                .or_else(|| Some(explicit_hr_thinking.to_string()));
+                let hr_col = crate::agy::colleague(&hr_resolved);
+                if let Ok((hr_bin, hr_ver)) = agents::agent_identity(hr_col) {
+                    let hr_alias = models::selected_alias(hr_raw, config_val).to_string();
+                    out["highRisk"] = json!({
+                        "model": hr_resolved,
+                        "modelName": hr_alias,
+                        "thinking": hr_think,
+                        "agent": hr_col,
+                        "agentBin": hr_bin,
+                        "agentVersion": hr_ver,
+                    });
+                }
+            }
+        }
     }
 
     // Resolve optional supplementary reviewer (`review.extra`).
@@ -2179,7 +2260,242 @@ pub fn generate_reviewer_diff(
     }
 }
 
-fn format_diff_for_prompt(diff_text: &str, diff_file: &Path, top: &Path, from_tree: &str, to_tree: &str) -> String {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffFileIndex {
+    pub path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub added: usize,
+    pub deleted: usize,
+}
+
+/// Build 1-based line-range index for each file stanza in a unified `git diff`.
+pub fn index_diff_file_ranges(diff_text: &str) -> Vec<DiffFileIndex> {
+    let mut entries: Vec<DiffFileIndex> = Vec::new();
+    let mut cur: Option<DiffFileIndex> = None;
+    let mut last_line = 0usize;
+
+    for (idx, line) in diff_text.lines().enumerate() {
+        let lineno = idx + 1;
+        last_line = lineno;
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some(mut prev) = cur.take() {
+                prev.end_line = lineno.saturating_sub(1).max(prev.start_line);
+                entries.push(prev);
+            }
+            let path = rest
+                .split(" b/")
+                .nth(1)
+                .map(|p| p.trim_matches('"').to_string())
+                .unwrap_or_else(|| rest.trim().to_string());
+            cur = Some(DiffFileIndex {
+                path,
+                start_line: lineno,
+                end_line: lineno,
+                added: 0,
+                deleted: 0,
+            });
+        } else if let Some(ref mut item) = cur {
+            if line.starts_with('+') && !line.starts_with("+++") {
+                item.added += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                item.deleted += 1;
+            }
+        }
+    }
+    if let Some(mut prev) = cur.take() {
+        prev.end_line = last_line.max(prev.start_line);
+        entries.push(prev);
+    }
+    entries
+}
+
+/// Count net changed lines (`added + deleted`, excluding `+++`/`---` diff headers).
+pub fn count_diff_net_lines(diff_text: &str) -> usize {
+    let indexed = index_diff_file_ranges(diff_text);
+    if !indexed.is_empty() {
+        return indexed.iter().map(|e| e.added + e.deleted).sum();
+    }
+    diff_text
+        .lines()
+        .filter(|l| {
+            (l.starts_with('+') && !l.starts_with("+++"))
+                || (l.starts_with('-') && !l.starts_with("---"))
+        })
+        .count()
+}
+
+/// Returns true if a model identifier or alias refers to a high-leverage `carbon` model.
+pub fn is_carbon_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("carbon")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewRouteDecision {
+    /// Zero-LLM deterministic PASS: `<50` net lines, 0 high & 0 medium rule risks, acceptance passed.
+    SkipSmallZeroRisk {
+        net_lines: usize,
+        max_lines: usize,
+        risk_level: String,
+        reason: String,
+    },
+    /// Standard LLM review using configured default model (`neon-med`).
+    Standard { risk_level: String },
+    /// Escalated LLM review to `neon` (`high`) due to high/critical risks (never auto-escalated to `carbon`).
+    EscalateHighRisk {
+        target_model: String,
+        target_alias: String,
+        target_thinking: Option<String>,
+        risk_level: String,
+        reasons: Vec<String>,
+    },
+}
+
+/// Tiered automatic review funnel:
+/// 1. Small (<50 net lines), 0 high & 0 medium risk, acceptance-passed diffs skip LLM -> direct PASS.
+/// 2. High/critical rule risks, `controllerReviewPaths`, or explicit high-risk markers escalate to `neon` (`high`).
+/// 3. Pure line count NEVER triggers escalation to `carbon` (or `neon(high)`); `carbon` is only for explicit use.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_review_route(
+    review_cfg: &Value,
+    meta: &Value,
+    round: u64,
+    review_full: bool,
+    has_accept_plan: bool,
+    net_lines: usize,
+    risks: &[crate::card::RiskItem],
+    controller_paths_hit: bool,
+) -> ReviewRouteDecision {
+    let has_critical = risks
+        .iter()
+        .any(|r| r.severity == crate::card::Severity::Critical)
+        || s(meta, "riskLevel") == "critical";
+    let explicit_high_risk = matches!(s(meta, "riskLevel"), "high" | "critical")
+        || b(meta, "highRisk")
+        || s(meta, "class") == "hard";
+    let has_high = risks
+        .iter()
+        .any(|r| r.severity == crate::card::Severity::High)
+        || controller_paths_hit
+        || explicit_high_risk;
+    let has_medium = risks
+        .iter()
+        .any(|r| r.severity == crate::card::Severity::Medium);
+
+    let risk_level = if has_critical {
+        "critical"
+    } else if has_high {
+        "high"
+    } else if has_medium {
+        "medium"
+    } else if !risks.is_empty() {
+        "low"
+    } else {
+        "none"
+    }
+    .to_string();
+
+    let is_cli_pinned = s(review_cfg, "modelSource") == "cli";
+    let skip_enabled = review_cfg
+        .get("skipSmallZeroRisk")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let max_lines = review_cfg
+        .get("smallDiffMaxLines")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_SMALL_DIFF_MAX_LINES);
+
+    if skip_enabled
+        && round == 1
+        && !review_full
+        && !is_cli_pinned
+        && has_accept_plan
+        && net_lines < max_lines
+        && !has_critical
+        && !has_high
+        && !has_medium
+    {
+        return ReviewRouteDecision::SkipSmallZeroRisk {
+            net_lines,
+            max_lines,
+            risk_level,
+            reason: format!(
+                "小改零风险免审：净改 {net_lines} 行（< {max_lines} 行）、规则风险 0 高 0 中且验收通过，零 LLM 直接 PASS"
+            ),
+        };
+    }
+
+    if (has_critical || has_high) && !is_cli_pinned {
+        let mut reasons: Vec<String> = risks
+            .iter()
+            .filter(|r| r.severity <= crate::card::Severity::High)
+            .map(|r| format!("{}:{}", r.severity.as_str(), r.rule_id))
+            .collect();
+        if controller_paths_hit {
+            reasons.push("controllerReviewPaths".into());
+        }
+        if explicit_high_risk {
+            if s(meta, "class") == "hard" {
+                reasons.push("class:hard".into());
+            } else {
+                reasons.push("explicitHighRisk".into());
+            }
+        }
+        reasons.sort();
+        reasons.dedup();
+
+        let cur_model = s(review_cfg, "model");
+        let cur_thinking = s(review_cfg, "thinking");
+        let hr = &review_cfg["highRisk"];
+        if hr.is_object() {
+            let hr_model = s(hr, "model");
+            let hr_alias = {
+                let a = s(hr, "modelName");
+                if a.is_empty() { hr_model } else { a }
+            };
+            let hr_thinking = hr["thinking"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .or_else(|| Some("high".to_string()));
+            if !hr_model.is_empty()
+                && !is_carbon_model(hr_model)
+                && (hr_model != cur_model || hr_thinking.as_deref() != Some(cur_thinking))
+            {
+                return ReviewRouteDecision::EscalateHighRisk {
+                    target_model: hr_model.to_string(),
+                    target_alias: hr_alias.to_string(),
+                    target_thinking: hr_thinking,
+                    risk_level,
+                    reasons,
+                };
+            }
+        } else if cur_model.to_ascii_lowercase().contains("gemini-4-neon")
+            && cur_thinking != "high"
+        {
+            return ReviewRouteDecision::EscalateHighRisk {
+                target_model: cur_model.to_string(),
+                target_alias: "neon".to_string(),
+                target_thinking: Some("high".to_string()),
+                risk_level,
+                reasons,
+            };
+        }
+    }
+
+    ReviewRouteDecision::Standard { risk_level }
+}
+
+fn format_diff_for_prompt_with_risks(
+    diff_text: &str,
+    diff_file: &Path,
+    top: &Path,
+    from_tree: &str,
+    to_tree: &str,
+    risks: &[crate::card::RiskItem],
+) -> String {
     if diff_text.trim().is_empty() {
         return "（无改动 / empty diff）".to_string();
     }
@@ -2192,15 +2508,95 @@ fn format_diff_for_prompt(diff_text: &str, diff_file: &Path, top: &Path, from_tr
     } else {
         let stat = git_text(top, &["diff", "--stat", "-M", "-C", "-C", from_tree, to_tree])
             .unwrap_or_default();
-        let excerpt: String = diff_text.chars().take(60_000).collect();
-        format!(
-            "完整 diff 文件（{} 字节，过大已截断，请按需读取全文或对应源码文件）：`{}`\n\n```text\n{}\n```\n\n```diff\n{}\n...\n```",
+        let mut out = format!(
+            "完整 diff 文件（{} 字节，超过 {} KB 阈值已索引化，请按需读取对应行号区间或源码文件）：`{}`\n",
             diff_text.len(),
+            MAX_INLINE_DIFF_BYTES / 1024,
             diff_file.display(),
-            stat.trim(),
-            excerpt.trim_end_matches('\n')
-        )
+        );
+        if !stat.trim().is_empty() {
+            out.push_str(&format!("\n### 改动概览（git diff --stat）\n\n```text\n{}\n```\n", stat.trim()));
+        }
+        if !risks.is_empty() {
+            out.push_str("\n### 风险命中文件列表（优先核查）\n\n");
+            for item in risks.iter().take(30) {
+                let loc = if item.line > 0 {
+                    format!("{}:{}", item.file, item.line)
+                } else {
+                    item.file.clone()
+                };
+                out.push_str(&format!(
+                    "- [{}] `{}`（{}）— {}\n",
+                    item.severity.zh_label(),
+                    loc,
+                    item.rule_id,
+                    item.reason
+                ));
+            }
+            if risks.len() > 30 {
+                out.push_str(&format!("- … 另有 {} 项规则风险\n", risks.len() - 30));
+            }
+        }
+        let indexed = index_diff_file_ranges(diff_text);
+        if !indexed.is_empty() {
+            out.push_str(&format!(
+                "\n### 完整 diff 行号索引（`{}`）\n\n",
+                diff_file.display()
+            ));
+            for entry in indexed.iter().take(MAX_INDEXED_DIFF_FILES) {
+                out.push_str(&format!(
+                    "- `{}` — L{}-L{}（+{}/-{}）\n",
+                    entry.path, entry.start_line, entry.end_line, entry.added, entry.deleted
+                ));
+            }
+            if indexed.len() > MAX_INDEXED_DIFF_FILES {
+                out.push_str(&format!(
+                    "- … 其余 {} 个文件请直接按需查看 `{}`\n",
+                    indexed.len() - MAX_INDEXED_DIFF_FILES,
+                    diff_file.display()
+                ));
+            }
+        }
+        out.trim_end().to_string()
     }
+}
+
+fn format_diff_for_prompt(diff_text: &str, diff_file: &Path, top: &Path, from_tree: &str, to_tree: &str) -> String {
+    format_diff_for_prompt_with_risks(diff_text, diff_file, top, from_tree, to_tree, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_full_review_prompt_with_risks(
+    use_ro_workspace: bool,
+    workdir: &Path,
+    diff_file: &Path,
+    diff_text: &str,
+    top: &Path,
+    from_tree: &str,
+    to_tree: &str,
+    rubric_source: &str,
+    rubric_text: &str,
+    task_brief: &str,
+    risks: &[crate::card::RiskItem],
+) -> String {
+    let workdir_note = format_review_workdir_note(use_ro_workspace, workdir, None, false);
+    let diff_section =
+        format_diff_for_prompt_with_risks(diff_text, diff_file, top, from_tree, to_tree, risks);
+    let output_guide = "开头先给一句明确结论（通过 / 需返工 / 需主控决定，或 PASS / REWORK / NEEDS_CONTROLLER），下面自然写核查依据与重点关注位置。";
+    format!(
+        "请作为独立只读审查员审查以下写入任务的交付结果。\n\
+         {workdir_note}\
+         {REVIEW_ACCEPT_OWNED_NOTE}\n\
+         严格遵守：不修改任何文件，不委派子任务；{output_guide}\n\n\
+         ## 审查要点（{rubric_source}）\n\n\
+         {}\n\n\
+         ## 任务说明\n\n\
+         {}\n\n\
+         ## 本链净 diff（diff --total）\n\n\
+         {diff_section}\n",
+        rubric_text.trim(),
+        task_brief.trim(),
+    )
 }
 
 /// Build the full-scope initial review prompt (shared by `review.rs` and `fit_bench.rs`
@@ -2218,22 +2614,18 @@ pub(crate) fn build_full_review_prompt(
     rubric_text: &str,
     task_brief: &str,
 ) -> String {
-    let workdir_note = format_review_workdir_note(use_ro_workspace, workdir, None, false);
-    let diff_section = format_diff_for_prompt(diff_text, diff_file, top, from_tree, to_tree);
-    let output_guide = "开头先给一句明确结论（通过 / 需返工 / 需主控决定，或 PASS / REWORK / NEEDS_CONTROLLER），下面自然写核查依据与重点关注位置。";
-    format!(
-        "请作为独立只读审查员审查以下写入任务的交付结果。\n\
-         {workdir_note}\
-         {REVIEW_ACCEPT_OWNED_NOTE}\n\
-         严格遵守：不修改任何文件，不委派子任务；{output_guide}\n\n\
-         ## 审查要点（{rubric_source}）\n\n\
-         {}\n\n\
-         ## 任务说明\n\n\
-         {}\n\n\
-         ## 本链净 diff（diff --total）\n\n\
-         {diff_section}\n",
-        rubric_text.trim(),
-        task_brief.trim(),
+    build_full_review_prompt_with_risks(
+        use_ro_workspace,
+        workdir,
+        diff_file,
+        diff_text,
+        top,
+        from_tree,
+        to_tree,
+        rubric_source,
+        rubric_text,
+        task_brief,
+        &[],
     )
 }
 
@@ -2659,6 +3051,10 @@ pub fn compact_review_summary(doc: &Value) -> Value {
         "scope",
         "scopeFiles",
         "syncSkip",
+        "smallZeroRiskSkip",
+        "skipReason",
+        "riskLevel",
+        "escalatedBy",
         "round",
         "reworkRounds",
         "model",
@@ -3400,6 +3796,14 @@ fn attach_review_model_fields(doc: &mut Value, active_cfg: &Value, fallback: Opt
         doc["thinking"] = active_cfg["thinking"].clone();
     }
     doc["tier"] = active_cfg["tier"].clone();
+    if !s(active_cfg, "riskLevel").is_empty() {
+        doc["riskLevel"] = active_cfg["riskLevel"].clone();
+    }
+    if active_cfg["escalatedBy"].is_array()
+        && !active_cfg["escalatedBy"].as_array().unwrap().is_empty()
+    {
+        doc["escalatedBy"] = active_cfg["escalatedBy"].clone();
+    }
     if let Some(fb) = fallback {
         doc["fallback"] = fb.clone();
     }
@@ -4028,7 +4432,6 @@ pub fn run_accept_and_review(
 
         // Prepare review round inputs.
         let round_dir = review_root.join(format!("round-{round}"));
-        fs::create_dir_all(&round_dir).map_err(|e| e.to_string())?;
         let round_started = iso();
         let incremental = !review_full && prev_reviewed_tree.is_some();
         let review_scope = if incremental { "incremental" } else { "full" };
@@ -4054,6 +4457,162 @@ pub fn run_accept_and_review(
         };
         let (diff_text, scope_files) =
             generate_reviewer_diff(&top, &diff_from, &after_tree, exclude_mainline.as_ref());
+
+        // Evaluate tiered review routing funnel on round 1 (or current diff risks):
+        // - Zero-risk small diff (<50 net lines, 0 high & 0 medium risk, acceptance passed) -> zero-LLM PASS
+        // - High-risk rule hits / controllerReviewPaths / explicit high risk -> escalate to `neon` (`high`), never `carbon`
+        let route_total_diff = if diff_label == "total" {
+            diff_text.clone()
+        } else {
+            generate_reviewer_diff(&top, &current_total_base, &after_tree, None).0
+        };
+        let route_risks = crate::card::evaluate_diff_rule_risks(meta, &route_total_diff);
+        let route_controller_hit = evaluate_controller_paths(run, meta, false)
+            .ok()
+            .flatten()
+            .is_some();
+        let route_net_lines = count_diff_net_lines(&route_total_diff);
+        let has_accept_plan = !plan.fast.is_empty() || !plan.slow.is_empty();
+        let route_decision = decide_review_route(
+            &active_review_cfg,
+            meta,
+            round,
+            review_full,
+            has_accept_plan,
+            route_net_lines,
+            &route_risks,
+            route_controller_hit,
+        );
+        match &route_decision {
+            ReviewRouteDecision::SkipSmallZeroRisk {
+                net_lines,
+                max_lines,
+                risk_level,
+                reason,
+            } => {
+                let slow_outcome = if !plan.slow.is_empty() {
+                    Some(crate::accept::run_phase(
+                        meta,
+                        run,
+                        &plan.slow,
+                        fast_outcome.is_some(),
+                        holder.as_ref(),
+                        None,
+                        None,
+                    ))
+                } else {
+                    None
+                };
+                let (_, accept_after_snap) = crate::accept::snapshot_for_accept(meta, run);
+                let mut accept_doc = crate::accept::build_accept_summary(
+                    meta,
+                    run,
+                    &plan,
+                    fast_outcome.as_ref(),
+                    slow_outcome.as_ref(),
+                    false,
+                    excluded,
+                    accept_before_snap.as_ref(),
+                    accept_after_snap.as_ref(),
+                );
+                let accept_ok = b(&accept_doc, "ok");
+                if b(&accept_doc, "infrastructureFailure") {
+                    sum["infrastructureFailure"] = json!(true);
+                    sum["error"] = json!(
+                        "remote infrastructure failure; retry does not spend a rework round"
+                    );
+                }
+                if !accept_ok {
+                    apply_accept_failure_state(run, meta, &mut accept_doc, state, sum);
+                    emit_accept_event(run, meta, &accept_doc);
+                    sum["accept"] = accept_doc;
+                    break;
+                }
+                emit_accept_event(run, meta, &accept_doc);
+                sum["accept"] = accept_doc;
+
+                let now = iso();
+                let mut final_doc = json!({
+                    "status": "done",
+                    "verdict": "PASS",
+                    "scope": "small_zero_risk_skip",
+                    "scopeFiles": scope_files,
+                    "smallZeroRiskSkip": true,
+                    "skipReason": reason,
+                    "riskLevel": risk_level,
+                    "diffLines": net_lines,
+                    "smallDiffMaxLines": max_lines,
+                    "round": 0,
+                    "reworkRounds": 0,
+                    "rubric": rubric_source,
+                    "reviewedTree": after_tree,
+                    "reviewedBaseTree": current_total_base,
+                    "conclusion": reason,
+                    "needsAttention": false,
+                    "rounds": [],
+                    "startedAt": review_started_at,
+                    "updatedAt": now,
+                    "finishedAt": now,
+                });
+                attach_review_model_fields(
+                    &mut final_doc,
+                    &active_review_cfg,
+                    active_fallback.as_ref(),
+                );
+                write_json(run.join("review.json"), &final_doc)?;
+                sum["review"] = compact_review_summary(&final_doc);
+                events::emit(
+                    &run_id,
+                    &repo,
+                    "review_verdict",
+                    json!({
+                        "name": run_name,
+                        "round": 0,
+                        "verdict": "PASS",
+                        "scope": "small_zero_risk_skip",
+                        "smallZeroRiskSkip": true,
+                        "skipReason": reason,
+                        "riskLevel": risk_level,
+                        "reworkRounds": 0,
+                    }),
+                );
+                *state = "delivered".into();
+                sum["state"] = json!("delivered");
+                break;
+            }
+            ReviewRouteDecision::EscalateHighRisk {
+                target_model,
+                target_alias,
+                target_thinking,
+                risk_level,
+                reasons,
+            } => {
+                active_review_cfg["riskLevel"] = json!(risk_level);
+                active_review_cfg["model"] = json!(target_model);
+                active_review_cfg["modelName"] = json!(target_alias);
+                if let Some(t) = target_thinking {
+                    active_review_cfg["thinking"] = json!(t);
+                }
+                if let Some(hr) = active_review_cfg.get("highRisk").cloned() {
+                    if !s(&hr, "agent").is_empty() {
+                        active_review_cfg["agent"] = hr["agent"].clone();
+                    }
+                    if !s(&hr, "agentBin").is_empty() {
+                        active_review_cfg["agentBin"] = hr["agentBin"].clone();
+                    }
+                    if !s(&hr, "agentVersion").is_empty() {
+                        active_review_cfg["agentVersion"] = hr["agentVersion"].clone();
+                    }
+                }
+                active_review_cfg["escalatedBy"] = json!(reasons);
+                is_agy_reviewer = crate::agy::is_agy(s(&active_review_cfg, "model"));
+            }
+            ReviewRouteDecision::Standard { risk_level } => {
+                active_review_cfg["riskLevel"] = json!(risk_level);
+            }
+        }
+
+        fs::create_dir_all(&round_dir).map_err(|e| e.to_string())?;
         let diff_file = round_dir.join(format!("{diff_label}.diff"));
         write(&diff_file, &diff_text)?;
 
@@ -4280,7 +4839,14 @@ pub fn run_accept_and_review(
             prev_review_workdir.as_deref(),
             fork_target.is_some(),
         );
-        let diff_section = format_diff_for_prompt(&diff_text, &diff_file, &top, &diff_from, &after_tree);
+        let diff_section = format_diff_for_prompt_with_risks(
+            &diff_text,
+            &diff_file,
+            &top,
+            &diff_from,
+            &after_tree,
+            &route_risks,
+        );
         let prev_verdict_section = prev_verdict_text
             .as_deref()
             .filter(|t| !t.trim().is_empty())
@@ -4328,7 +4894,7 @@ pub fn run_accept_and_review(
                 task_brief.trim(),
             )
         } else {
-            build_full_review_prompt(
+            build_full_review_prompt_with_risks(
                 use_ro_workspace,
                 &reviewer_workdir,
                 &diff_file,
@@ -4339,6 +4905,7 @@ pub fn run_accept_and_review(
                 &rubric_source,
                 &rubric_text,
                 &task_brief,
+                &route_risks,
             )
         };
         let review_prompt_file = round_dir.join("prompt.md");
@@ -7132,6 +7699,50 @@ mod tests {
             load_inherited_review(&child4, &child4_meta).is_none(),
             "legacy stoppedDuringRework without reviewedTree must not fall back to changes.after"
         );
+
+        // 5. smallZeroRiskSkip ancestor (zero LLM calls) must NEVER be inherited as a reviewed tree:
+        //    a) Alone -> returns None so reply does full review when diff grows or becomes risky.
+        let (_, _) = mk_run(
+            "r-small-skip-only",
+            None,
+            "tree-small-1",
+            Some(json!({
+                "verdict": "PASS",
+                "scope": "small_zero_risk_skip",
+                "smallZeroRiskSkip": true,
+                "round": 0,
+                "reviewedTree": "tree-small-1",
+                "reviewedBaseTree": "base0",
+                "rounds": []
+            })),
+        );
+        let (child5a, child5a_meta) =
+            mk_run("r-child5a", Some("r-small-skip-only"), "tree-small-2", None);
+        assert!(
+            load_inherited_review(&child5a, &child5a_meta).is_none(),
+            "smallZeroRiskSkip ancestor must not be inherited as an LLM-reviewed tree"
+        );
+
+        //    b) Preceded by a real LLM PASS ancestor -> skips smallZeroRiskSkip and inherits the real PASS tree.
+        let (_, _) = mk_run(
+            "r-small-skip-after-pass",
+            Some("r-pass"),
+            "tree-small-after-pass",
+            Some(json!({
+                "verdict": "PASS",
+                "scope": "small_zero_risk_skip",
+                "smallZeroRiskSkip": true,
+                "round": 0,
+                "reviewedTree": "tree-small-after-pass",
+                "reviewedBaseTree": "base0",
+                "rounds": []
+            })),
+        );
+        let (child5b, child5b_meta) =
+            mk_run("r-child5b", Some("r-small-skip-after-pass"), "tree-after-reply", None);
+        let inh5b = load_inherited_review(&child5b, &child5b_meta)
+            .expect("should skip smallZeroRiskSkip and inherit earlier LLM-reviewed PASS");
+        assert_eq!(inh5b.reviewed_tree, "tree-pass");
     }
 
     #[test]
@@ -7151,5 +7762,174 @@ mod tests {
 
         let note_fresh = format_review_workdir_note(true, ro2, Some(ro1), false);
         assert!(note_fresh.contains("/tmp/review-ro/run-2"), "{note_fresh}");
+    }
+
+    #[test]
+    fn review_funnel_skips_small_zero_risk_and_respects_toggle() {
+        let cfg = json!({
+            "enabled": true,
+            "model": "agy/gemini-4-neon",
+            "modelName": "neon-med",
+            "thinking": "medium",
+            "modelSource": "user",
+            "skipSmallZeroRisk": true,
+            "smallDiffMaxLines": 50,
+            "highRisk": {
+                "model": "agy/gemini-4-neon",
+                "modelName": "neon",
+                "thinking": "high"
+            }
+        });
+        let meta = json!({"run": "r1"});
+
+        // <50 net lines, 0 high & 0 medium risk, acceptance present -> zero-LLM PASS
+        let d = decide_review_route(&cfg, &meta, 1, false, true, 12, &[], false);
+        assert!(
+            matches!(d, ReviewRouteDecision::SkipSmallZeroRisk { net_lines: 12, max_lines: 50, .. }),
+            "expected SkipSmallZeroRisk, got {d:?}"
+        );
+
+        // >=50 net lines -> Standard (no skip, no escalation to carbon)
+        let d_big = decide_review_route(&cfg, &meta, 1, false, true, 50, &[], false);
+        assert_eq!(d_big, ReviewRouteDecision::Standard { risk_level: "none".into() });
+
+        // Huge 1200-line zero-risk diff -> still Standard, NEVER auto-escalated to carbon
+        let d_huge = decide_review_route(&cfg, &meta, 1, false, true, 1200, &[], false);
+        assert_eq!(d_huge, ReviewRouteDecision::Standard { risk_level: "none".into() });
+
+        // Disabled via config toggle -> Standard
+        let mut cfg_off = cfg.clone();
+        cfg_off["skipSmallZeroRisk"] = json!(false);
+        let d_off = decide_review_route(&cfg_off, &meta, 1, false, true, 12, &[], false);
+        assert_eq!(d_off, ReviewRouteDecision::Standard { risk_level: "none".into() });
+
+        // Medium risk item present -> no skip, Standard
+        let med_risk = crate::card::RiskItem {
+            severity: crate::card::Severity::Medium,
+            file: "src/lib.rs".into(),
+            line: 10,
+            rule_id: "dependency".into(),
+            category: "依赖变更".into(),
+            source: "规则".into(),
+            reason: "新增依赖".into(),
+            hunk_index: None,
+            file_level: false,
+            verdict_file: None,
+        };
+        let d_med = decide_review_route(&cfg, &meta, 1, false, true, 5, &[med_risk], false);
+        assert_eq!(d_med, ReviewRouteDecision::Standard { risk_level: "medium".into() });
+    }
+
+    #[test]
+    fn review_funnel_escalates_high_risk_to_neon_high_never_carbon() {
+        let cfg = json!({
+            "enabled": true,
+            "model": "agy/gemini-4-neon",
+            "modelName": "neon-med",
+            "thinking": "medium",
+            "modelSource": "user",
+            "skipSmallZeroRisk": true,
+            "highRisk": {
+                "model": "agy/gemini-4-neon",
+                "modelName": "neon",
+                "thinking": "high"
+            }
+        });
+        let meta = json!({"run": "r2"});
+        let high_risk = crate::card::RiskItem {
+            severity: crate::card::Severity::High,
+            file: "crates/rway/src/locks.rs".into(),
+            line: 42,
+            rule_id: "concurrency_unsafe".into(),
+            category: "并发/锁".into(),
+            source: "规则".into(),
+            reason: "修改锁顺序".into(),
+            hunk_index: None,
+            file_level: false,
+            verdict_file: None,
+        };
+
+        let d = decide_review_route(&cfg, &meta, 1, false, true, 8, &[high_risk.clone()], false);
+        match d {
+            ReviewRouteDecision::EscalateHighRisk {
+                target_model,
+                target_alias,
+                target_thinking,
+                risk_level,
+                reasons,
+            } => {
+                assert_eq!(target_model, "agy/gemini-4-neon");
+                assert_eq!(target_alias, "neon");
+                assert_eq!(target_thinking.as_deref(), Some("high"));
+                assert_eq!(risk_level, "high");
+                assert!(reasons.iter().any(|r| r.contains("concurrency_unsafe")));
+            }
+            other => panic!("expected EscalateHighRisk, got {other:?}"),
+        }
+
+        // Even if highRisk accidentally points to carbon, auto-escalation refuses carbon.
+        let mut cfg_carbon = cfg.clone();
+        cfg_carbon["highRisk"] = json!({
+            "model": "agy/gemini-4-carbon",
+            "modelName": "carbon",
+            "thinking": "medium"
+        });
+        let d_no_carbon = decide_review_route(&cfg_carbon, &meta, 1, false, true, 800, &[high_risk], false);
+        assert_eq!(d_no_carbon, ReviewRouteDecision::Standard { risk_level: "high".into() });
+    }
+
+    #[test]
+    fn diff_prompt_indexes_above_24kb_without_raw_dump() {
+        assert_eq!(MAX_INLINE_DIFF_BYTES, 24 * 1024);
+
+        let small = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n fn a() {}\n+fn b() {}\n";
+        let diff_path = Path::new("/tmp/total.diff");
+        let small_out = format_diff_for_prompt_with_risks(
+            small,
+            diff_path,
+            Path::new("/nonexistent"),
+            "base",
+            "head",
+            &[],
+        );
+        assert!(small_out.contains("```diff"), "small diff should inline: {small_out}");
+        assert!(small_out.contains("+fn b() {}"));
+
+        // Build a >24 KB diff across two files
+        let mut big = String::from("diff --git a/src/locks.rs b/src/locks.rs\n--- a/src/locks.rs\n+++ b/src/locks.rs\n@@ -1 +1,400 @@\n");
+        for i in 0..400 {
+            big.push_str(&format!("+let lock_line_{i} = \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\";\n"));
+        }
+        big.push_str("diff --git a/src/ui.rs b/src/ui.rs\n--- a/src/ui.rs\n+++ b/src/ui.rs\n@@ -1 +1,10 @@\n+fn render() {}\n");
+        assert!(big.len() > MAX_INLINE_DIFF_BYTES);
+
+        let risk = crate::card::RiskItem {
+            severity: crate::card::Severity::High,
+            file: "src/locks.rs".into(),
+            line: 15,
+            rule_id: "concurrency_unsafe".into(),
+            category: "并发/锁".into(),
+            source: "规则".into(),
+            reason: "锁顺序调整".into(),
+            hunk_index: None,
+            file_level: false,
+            verdict_file: None,
+        };
+        let big_out = format_diff_for_prompt_with_risks(
+            &big,
+            diff_path,
+            Path::new("/nonexistent"),
+            "base",
+            "head",
+            &[risk],
+        );
+        assert!(!big_out.contains("```diff"), "large diff must NOT inline raw diff: {big_out}");
+        assert!(big_out.contains("24 KB"), "{big_out}");
+        assert!(big_out.contains("/tmp/total.diff"), "{big_out}");
+        assert!(big_out.contains("风险命中文件列表"), "{big_out}");
+        assert!(big_out.contains("src/locks.rs:15"), "{big_out}");
+        assert!(big_out.contains("`src/locks.rs` — L1-L404（+400/-0）"), "{big_out}");
+        assert!(big_out.contains("`src/ui.rs` — L405-"), "{big_out}");
+        assert!(big_out.len() < 4096, "indexed prompt must stay compact, got {} bytes", big_out.len());
     }
 }

@@ -82,6 +82,7 @@ class DelegateIncrementalReviewTests(unittest.TestCase):
                     "review": "reviewer",
                     "write": "writer",
                 },
+                "review": {"skipSmallZeroRisk": False},
             }
         )
         return log_file

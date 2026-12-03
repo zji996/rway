@@ -172,7 +172,7 @@ class Delegate633Tests(unittest.TestCase):
                 "prompts/p.md": "p0\n",
                 ".delegate.json": json.dumps(
                     {
-                        "review": True,
+                        "review": {"enabled": True, "skipSmallZeroRisk": False},
                         "controllerReviewPaths": ["prompts/**"],
                     }
                 ),
@@ -254,7 +254,7 @@ class Delegate633Tests(unittest.TestCase):
             {
                 ".gitignore": ".local/\n",
                 "src/findme.rs": "pub fn unique_needle_633() -> i32 { 7 }\n",
-                ".delegate.json": json.dumps({"review": True}),
+                ".delegate.json": json.dumps({"review": {"enabled": True, "skipSmallZeroRisk": False}}),
             }
         )
         probe_file = self.work / "agy-probe.json"

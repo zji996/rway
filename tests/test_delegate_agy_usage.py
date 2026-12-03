@@ -118,7 +118,7 @@ class DelegateAgyUsageTests(unittest.TestCase):
         repo = self.repo(
             {
                 "src/app.txt": "v0\n",
-                ".delegate.json": json.dumps({"review": True}),
+                ".delegate.json": json.dumps({"review": {"enabled": True, "skipSmallZeroRisk": False}}),
             }
         )
         # Call 1: author round 1 (conv-author-1, cum 1000/200/10000)

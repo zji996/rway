@@ -21,29 +21,21 @@ pub struct PresetWriteReport {
     pub fit_path: std::path::PathBuf,
 }
 
-/// Build the sanitized recommended `agy` strategy config.json.
+/// Single source of truth for the recommended `agy` routing preset.
+pub const RECOMMENDED_AGY_PRESET_JSON: &str = include_str!("../../../presets/recommended-agy.json");
+
+/// Parse the embedded `presets/recommended-agy.json` single source of truth.
+pub fn recommended_agy_preset() -> Value {
+    serde_json::from_str(RECOMMENDED_AGY_PRESET_JSON)
+        .expect("presets/recommended-agy.json must be valid JSON")
+}
+
+/// Build the sanitized recommended `agy` strategy config.json from `presets/recommended-agy.json`.
 /// When `available_models` is non-empty, optional `sonnet`/`opus` aliases are kept only if
 /// the account's catalog exposes matching model families; core routing aliases (`neon`,
 /// `neon-med`, `carbon`, `hydrogen`) are always preserved so tiers/review/classModels stay valid.
 pub fn build_agy_preset_config(available_models: Option<&[AgyModelEntry]>) -> Value {
-    let mut models = serde_json::Map::new();
-    models.insert(
-        "neon".into(),
-        json!({"model": "agy/gemini-4-neon", "thinking": "high", "cost": "main"}),
-    );
-    models.insert(
-        "neon-med".into(),
-        json!({"model": "agy/gemini-4-neon", "thinking": "medium", "cost": "main"}),
-    );
-    models.insert(
-        "carbon".into(),
-        json!({"model": "agy/gemini-4-carbon", "thinking": "medium", "cost": "high"}),
-    );
-    models.insert(
-        "hydrogen".into(),
-        json!({"model": "agy/gemini-4-hydrogen", "thinking": "high", "cost": "low"}),
-    );
-
+    let mut doc = recommended_agy_preset();
     let (include_sonnet, include_opus) = match available_models {
         Some(list) if !list.is_empty() => {
             let has_sonnet = list.iter().any(|m| {
@@ -58,84 +50,260 @@ pub fn build_agy_preset_config(available_models: Option<&[AgyModelEntry]>) -> Va
         }
         _ => (true, true),
     };
-    if include_sonnet {
-        models.insert(
-            "sonnet".into(),
-            json!({"model": "agy/claude-sonnet-5-5", "thinking": "high", "cost": "high"}),
-        );
+    if let Some(models) = doc.get_mut("models").and_then(Value::as_object_mut) {
+        if !include_sonnet {
+            models.remove("sonnet");
+        }
+        if !include_opus {
+            models.remove("opus");
+        }
     }
-    if include_opus {
-        models.insert(
-            "opus".into(),
-            json!({"model": "agy/claude-opus-5-5", "thinking": "high", "cost": "high"}),
-        );
-    }
-
-    json!({
-        "models": Value::Object(models),
-        "thinking": "high",
-        "tiers": {
-            "scout": "neon-med",
-            "review": "neon",
-            "write": "neon",
-        },
-        "classModels": {
-            "design": "carbon",
-        },
-        "review": {
-            "enabled": true,
-            "model": "hydrogen",
-            "thinking": "high",
-        },
-        "defaults": {
-            "worktree": true,
-        },
-        "checkIn": "30m",
-    })
+    doc
 }
 
-/// Build the baseline suitability card (`fit.json`) matching the recommended `agy` preset
+fn is_safe_preset_str(val: &str) -> bool {
+    let trimmed = val.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains('@')
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with("~/")
+        && !trimmed.contains("/home/")
+        && !trimmed.contains("/Users/")
+        && !trimmed.contains('\\')
+}
+
+/// Export a shareable preset JSON using a strict field whitelist (never blacklist stripping),
+/// ensuring `maxActive`, private aliases, accounts/emails, local paths, and machine-specific
+/// blocks (`gpus`, `remote`, `agy`, `review.rubric`, etc.) can never leak.
+pub fn export_sanitized_preset(source: &Value) -> Value {
+    let baseline = recommended_agy_preset();
+    let standard_aliases: std::collections::BTreeSet<&str> = baseline["models"]
+        .as_object()
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    let mut out = serde_json::Map::new();
+
+    // 1. `models`: strict whitelist of standard preset aliases and standard fields (`model`, `thinking`, `cost`).
+    let mut exported_models = serde_json::Map::new();
+    if let Some(src_models) = source.get("models").and_then(Value::as_object) {
+        for (alias, spec) in src_models {
+            if !standard_aliases.contains(alias.as_str()) {
+                continue;
+            }
+            match spec {
+                Value::String(model_id) if is_safe_preset_str(model_id) => {
+                    exported_models.insert(alias.clone(), json!(model_id));
+                }
+                Value::Object(obj) => {
+                    let Some(model_id) = obj.get("model").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if !is_safe_preset_str(model_id) {
+                        continue;
+                    }
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("model".into(), json!(model_id));
+                    if let Some(thinking) = obj.get("thinking").and_then(Value::as_str) {
+                        if is_safe_preset_str(thinking) {
+                            entry.insert("thinking".into(), json!(thinking));
+                        }
+                    }
+                    if let Some(cost) = obj.get("cost").and_then(Value::as_str) {
+                        if is_safe_preset_str(cost) {
+                            entry.insert("cost".into(), json!(cost));
+                        }
+                    }
+                    exported_models.insert(alias.clone(), Value::Object(entry));
+                }
+                _ => {}
+            }
+        }
+    }
+    if !exported_models.is_empty() {
+        out.insert("models".into(), Value::Object(exported_models.clone()));
+    }
+
+    // 2. `thinking`: top-level default thinking string.
+    if let Some(thinking) = source.get("thinking").and_then(Value::as_str) {
+        if is_safe_preset_str(thinking) {
+            out.insert("thinking".into(), json!(thinking));
+        }
+    }
+
+    // 3. `tiers`: only `scout`, `review`, `write` referencing exported standard aliases.
+    if let Some(src_tiers) = source.get("tiers").and_then(Value::as_object) {
+        let mut tiers_out = serde_json::Map::new();
+        for tier in ["scout", "review", "write"] {
+            if let Some(alias) = src_tiers.get(tier).and_then(Value::as_str) {
+                if exported_models.contains_key(alias) {
+                    tiers_out.insert(tier.into(), json!(alias));
+                }
+            }
+        }
+        if !tiers_out.is_empty() {
+            out.insert("tiers".into(), Value::Object(tiers_out));
+        }
+    }
+
+    // 4. `classModels`: only valid `fit::CLASSES` referencing exported standard aliases.
+    if let Some(src_classes) = source.get("classModels").and_then(Value::as_object) {
+        let mut classes_out = serde_json::Map::new();
+        for cls in fit::CLASSES {
+            if let Some(alias) = src_classes.get(cls).and_then(Value::as_str) {
+                if exported_models.contains_key(alias) {
+                    classes_out.insert(cls.into(), json!(alias));
+                }
+            }
+        }
+        if !classes_out.is_empty() {
+            out.insert("classModels".into(), Value::Object(classes_out));
+        }
+    }
+
+    // 5. `review`: bool or strictly whitelisted non-path review settings (never exports `rubric`).
+    match source.get("review") {
+        Some(Value::Bool(flag)) => {
+            out.insert("review".into(), json!(*flag));
+        }
+        Some(Value::Object(src_rev)) => {
+            let mut rev_out = serde_json::Map::new();
+            if let Some(enabled) = src_rev.get("enabled").and_then(Value::as_bool) {
+                rev_out.insert("enabled".into(), json!(enabled));
+            }
+            if let Some(tier) = src_rev.get("tier").and_then(Value::as_str) {
+                if matches!(tier, "review" | "scout") {
+                    rev_out.insert("tier".into(), json!(tier));
+                }
+            }
+            if let Some(model) = src_rev.get("model").and_then(Value::as_str) {
+                if exported_models.contains_key(model) {
+                    rev_out.insert("model".into(), json!(model));
+                }
+            }
+            if let Some(thinking) = src_rev.get("thinking").and_then(Value::as_str) {
+                if is_safe_preset_str(thinking) {
+                    rev_out.insert("thinking".into(), json!(thinking));
+                }
+            }
+            if let Some(skip) = src_rev.get("skipSmallZeroRisk").and_then(Value::as_bool) {
+                rev_out.insert("skipSmallZeroRisk".into(), json!(skip));
+            }
+            if let Some(max_lines) = src_rev.get("smallDiffMaxLines").and_then(Value::as_u64) {
+                if max_lines > 0 {
+                    rev_out.insert("smallDiffMaxLines".into(), json!(max_lines));
+                }
+            }
+            if let Some(hm) = src_rev.get("highRiskModel").and_then(Value::as_str) {
+                if exported_models.contains_key(hm) {
+                    rev_out.insert("highRiskModel".into(), json!(hm));
+                }
+            }
+            if let Some(ht) = src_rev.get("highRiskThinking").and_then(Value::as_str) {
+                if is_safe_preset_str(ht) {
+                    rev_out.insert("highRiskThinking".into(), json!(ht));
+                }
+            }
+            if !rev_out.is_empty() {
+                out.insert("review".into(), Value::Object(rev_out));
+            }
+        }
+        _ => {}
+    }
+
+    // 6. `defaults`: strictly whitelisted boolean defaults only (no paths, no maxActive).
+    if let Some(src_def) = source.get("defaults").and_then(Value::as_object) {
+        let mut def_out = serde_json::Map::new();
+        for key in ["worktree", "scoutFirst", "autoCard"] {
+            if let Some(flag) = src_def.get(key).and_then(Value::as_bool) {
+                def_out.insert(key.into(), json!(flag));
+            }
+        }
+        if !def_out.is_empty() {
+            out.insert("defaults".into(), Value::Object(def_out));
+        }
+    }
+
+    // 7. `checkIn`: safe duration string.
+    if let Some(check_in) = source.get("checkIn").and_then(Value::as_str) {
+        if is_safe_preset_str(check_in) {
+            out.insert("checkIn".into(), json!(check_in));
+        }
+    }
+
+    Value::Object(out)
+}
+
+/// Build the baseline suitability card (`fit.json`) aligned with `presets/recommended-agy.json`
 /// so `rway tiers` reports zero missing-fit hints out of the box.
 pub fn build_agy_preset_fit() -> Res<Value> {
+    let preset = recommended_agy_preset();
+    let build_first = preset["classModels"]["build"]
+        .as_str()
+        .or_else(|| preset["tiers"]["write"].as_str())
+        .unwrap_or("neon-med");
+    let hard_first = preset["classModels"]["hard"]
+        .as_str()
+        .unwrap_or("neon");
+    let review_first = preset["review"]["model"]
+        .as_str()
+        .or_else(|| preset["tiers"]["review"].as_str())
+        .unwrap_or("neon-med");
+    let design_first = preset["classModels"]["design"]
+        .as_str()
+        .unwrap_or("carbon");
+
     let mut card = json!({});
     fit::set(
         &mut card,
         "build",
-        "neon",
+        build_first,
         "first",
-        "推荐预设：主力按规格实现、改代码与补测试",
+        "推荐预设：常规按规格实现、改代码与补测试默认主力（neon-med）",
         None,
     )?;
+    if build_first != "neon" {
+        fit::set(
+            &mut card,
+            "build",
+            "neon",
+            "ok",
+            "推荐预设：高思考写手备选（复杂实现或返工升档）",
+            None,
+        )?;
+    }
     fit::set(
         &mut card,
         "hard",
-        "neon",
+        hard_first,
         "first",
-        "推荐预设：并发时序、账本与疑难根因排查首选",
+        "推荐预设：并发时序、账本与疑难根因排查显式升档首选（--class hard）",
         None,
     )?;
     fit::set(
         &mut card,
         "review",
-        "hydrogen",
+        review_first,
         "first",
-        "推荐预设：写任务交付自动只读审查默认模型，高召回低消耗",
+        "推荐预设：常规写任务交付自动只读审查默认模型（neon-med）",
         None,
     )?;
-    fit::set(
-        &mut card,
-        "review",
-        "neon",
-        "ok",
-        "推荐预设：显式 review 档跨文件深度核查主力",
-        None,
-    )?;
+    if review_first != "neon" {
+        fit::set(
+            &mut card,
+            "review",
+            "neon",
+            "ok",
+            "推荐预设：高危规则命中或显式深度核查自动升档模型",
+            None,
+        )?;
+    }
     fit::set(
         &mut card,
         "design",
-        "carbon",
+        design_first,
         "first",
-        "推荐预设：架构方案、界面与信息设计稿首选（--class design）",
+        "推荐预设：架构方案、界面与高杠杆审阅首选（--class design）",
         None,
     )?;
     fit::set(
@@ -273,7 +441,7 @@ fn detect_installed_hosts(home_dir: &Path, agy_available: bool) -> Vec<&'static 
 fn print_init_help() {
     let cli = crate::common::cli_name();
     println!(
-        "usage: {cli} init [--auto] [--yes] [--preset agy] [--reset-preset] [--no-probe] [--dry-run] [--import-agy-swap] [--agy-bin PATH] [--json]\n\n\
+        "usage: {cli} init [--auto] [--yes] [--preset agy] [--reset-preset] [--export-preset] [--no-probe] [--dry-run] [--import-agy-swap] [--agy-bin PATH] [--json]\n\n\
          Initialize {cli} on a fresh machine with zero guesswork:\n\
          \x20 - Detect/import existing `agy` login (disk ~/.gemini or desktop Keyring/Keychain/ADC)\n\
          \x20 - Write the recommended `agy` routing preset (`config.json` + `fit.json`) without overwriting existing user config\n\
@@ -283,6 +451,7 @@ fn print_init_help() {
          \x20 --yes              Accept recommended defaults without prompting\n\
          \x20 --preset agy       Explicitly apply the recommended agy strategy preset\n\
          \x20 --reset-preset     Backup existing config.json to config.json.bak and rewrite preset\n\
+         \x20 --export-preset    Print a strictly whitelisted, sanitized preset JSON from current user config (or built-in preset)\n\
          \x20 --no-probe         Skip the lightweight post-init write-tier probe\n\
          \x20 --import-agy-swap  Import legacy ~/.gemini/agy-swap vault and enable auto mode when >=2 slots\n\
          \x20 --agy-bin PATH     Explicit path to executable `agy`\n\
@@ -302,7 +471,7 @@ pub fn command(args: &[String]) -> Res<i32> {
 
     let cli = crate::common::cli_name();
     let usage = format!(
-        "{cli} init [--auto] [--yes] [--preset agy] [--reset-preset] [--no-probe] [--dry-run] [--import-agy-swap] [--agy-bin PATH] [--json]"
+        "{cli} init [--auto] [--yes] [--preset agy] [--reset-preset] [--export-preset] [--no-probe] [--dry-run] [--import-agy-swap] [--agy-bin PATH] [--json]"
     );
     let (pos, flags, kv) = parse_simple(
         &usage,
@@ -311,6 +480,7 @@ pub fn command(args: &[String]) -> Res<i32> {
             "--auto",
             "--yes",
             "--reset-preset",
+            "--export-preset",
             "--no-probe",
             "--dry-run",
             "--import-agy-swap",
@@ -326,6 +496,7 @@ pub fn command(args: &[String]) -> Res<i32> {
                 "--yes",
                 "--preset",
                 "--reset-preset",
+                "--export-preset",
                 "--no-probe",
                 "--dry-run",
                 "--import-agy-swap",
@@ -339,6 +510,7 @@ pub fn command(args: &[String]) -> Res<i32> {
     let auto = has(&flags, "--auto");
     let yes = has(&flags, "--yes");
     let reset_preset = has(&flags, "--reset-preset");
+    let export_preset = has(&flags, "--export-preset");
     let no_probe = has(&flags, "--no-probe");
     let dry_run = has(&flags, "--dry-run");
     let import_agy_swap = has(&flags, "--import-agy-swap");
@@ -348,6 +520,16 @@ pub fn command(args: &[String]) -> Res<i32> {
         if p != "agy" {
             return Err(format!("unknown preset {p:?} (supported: agy)"));
         }
+    }
+    if export_preset {
+        let src = config::read_file(&config::user_path())?
+            .unwrap_or_else(recommended_agy_preset);
+        let sanitized = export_sanitized_preset(&src);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&sanitized).map_err(|e| e.to_string())?
+        );
+        return Ok(0);
     }
     let agy_bin_override = value(&kv, "--agy-bin");
     let interactive = !auto
@@ -642,10 +824,10 @@ pub fn command(args: &[String]) -> Res<i32> {
     };
     let policy_line = match preset_report.config_action {
         "written" | "reset" => {
-            "write=neon / scout=neon-med / auto-review=hydrogen / design=carbon（已写入推荐预设）".to_string()
+            "scout/write/review=neon-med / hard=neon / design=carbon（已写入推荐预设）".to_string()
         }
         "dry_run" => {
-            "将写入推荐预设（write=neon / scout=neon-med / auto-review=hydrogen / design=carbon）".to_string()
+            "将写入推荐预设（scout/write/review=neon-med / hard=neon / design=carbon）".to_string()
         }
         "kept" => "保留已有用户配置（未覆盖）".to_string(),
         _ => format!("暂未写入（可运行 `{cli} init --preset agy`）"),
@@ -715,5 +897,90 @@ mod tests {
         assert!(has_real_gemini_state(&tmp, true));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recommended_agy_preset_loads_and_validates() {
+        let cfg = build_agy_preset_config(None);
+        config::validate(&cfg, Path::new("presets/recommended-agy.json"), false)
+            .expect("embedded preset must pass config::validate");
+        assert_eq!(cfg["tiers"]["scout"], "neon-med");
+        assert_eq!(cfg["tiers"]["write"], "neon-med");
+        assert_eq!(cfg["tiers"]["review"], "neon-med");
+        assert_eq!(cfg["classModels"]["build"], "neon-med");
+        assert_eq!(cfg["classModels"]["hard"], "neon");
+        assert_eq!(cfg["classModels"]["review"], "neon-med");
+        assert_eq!(cfg["classModels"]["design"], "carbon");
+        assert_eq!(cfg["review"]["enabled"], true);
+        assert_eq!(cfg["review"]["model"], "neon-med");
+        assert_eq!(cfg["review"]["thinking"], "medium");
+
+        let fit_doc = build_agy_preset_fit().expect("fit card must build");
+        assert_eq!(fit_doc["build"]["neon-med"]["verdict"], "first");
+        assert_eq!(fit_doc["hard"]["neon"]["verdict"], "first");
+        assert_eq!(fit_doc["review"]["neon-med"]["verdict"], "first");
+        assert_eq!(fit_doc["design"]["carbon"]["verdict"], "first");
+    }
+
+    #[test]
+    fn export_sanitized_preset_uses_strict_whitelist_without_private_leaks() {
+        let dirty = json!({
+            "maxActive": 8,
+            "gpus": [{"id": "gpu0", "host": "10.0.0.5"}],
+            "remote": {"host": "user@private-box"},
+            "agy": {"account": "secret@example.com"},
+            "models": {
+                "neon": {"model": "agy/gemini-4-neon", "thinking": "high", "cost": "main", "apiKey": "secret-token-value"},
+                "neon-med": {"model": "agy/gemini-4-neon", "thinking": "medium", "cost": "main"},
+                "carbon": {"model": "agy/gemini-4-carbon", "thinking": "medium", "cost": "high"},
+                "private_alias": {"model": "agy/gemini-4-neon", "thinking": "high", "cost": "main"},
+                "local_bin": {"model": "/home/alice/bin/custom-model"}
+            },
+            "thinking": "medium",
+            "tiers": {
+                "scout": "neon-med",
+                "write": "private_alias",
+                "review": "neon-med"
+            },
+            "classModels": {
+                "build": "neon-med",
+                "hard": "neon",
+                "design": "carbon"
+            },
+            "review": {
+                "enabled": true,
+                "model": "neon-med",
+                "thinking": "medium",
+                "rubric": "/home/alice/private-rubric.md",
+                "skipSmallZeroRisk": true
+            },
+            "defaults": {
+                "worktree": true,
+                "workdir": "/home/alice/secret-repo"
+            },
+            "checkIn": "30m"
+        });
+        let exported = export_sanitized_preset(&dirty);
+        let text = serde_json::to_string_pretty(&exported).unwrap();
+
+        assert!(exported.get("maxActive").is_none());
+        assert!(exported.get("gpus").is_none());
+        assert!(exported.get("remote").is_none());
+        assert!(exported.get("agy").is_none());
+        assert!(exported["models"].get("private_alias").is_none());
+        assert!(exported["models"].get("local_bin").is_none());
+        assert!(exported["models"]["neon"].get("apiKey").is_none());
+        assert!(exported["tiers"].get("write").is_none(), "private alias in tiers must not leak");
+        assert_eq!(exported["tiers"]["scout"], "neon-med");
+        assert!(exported["review"].get("rubric").is_none(), "local rubric path must not leak");
+        assert_eq!(exported["review"]["model"], "neon-med");
+        assert_eq!(exported["review"]["skipSmallZeroRisk"], true);
+        assert!(exported["defaults"].get("workdir").is_none());
+        assert_eq!(exported["defaults"]["worktree"], true);
+        assert_eq!(exported["checkIn"], "30m");
+
+        for forbidden in ["private_alias", "secret-token-value", "secret@example.com", "/home/alice", "10.0.0.5", "maxActive"] {
+            assert!(!text.contains(forbidden), "leaked {forbidden} in exported preset: {text}");
+        }
     }
 }

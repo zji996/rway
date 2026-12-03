@@ -316,6 +316,8 @@ fn classify_ground_truth(
     }
     if b(review_doc, "syncSkip")
         || s(review_doc, "scope") == "sync_skip"
+        || b(review_doc, "smallZeroRiskSkip")
+        || s(review_doc, "scope") == "small_zero_risk_skip"
         || matches!(s(review_doc, "status"), "env_error" | "cancelled")
     {
         return None;

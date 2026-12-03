@@ -112,7 +112,7 @@ class Delegate629Tests(unittest.TestCase):
         # 2) Enabled with default rubric: fresh read-only reviewer sees brief + diff --total + default rubric.
         repo = self.make_repo("repo-default-rubric", {
             "a.txt": "v0\n",
-            ".delegate.json": json.dumps({"review": {"tier": "review"}}),
+            ".delegate.json": json.dumps({"review": {"tier": "review", "skipSmallZeroRisk": False}}),
         })
         log_file = self.install_scripted_pi(
             "if call_idx == 1:\n"
@@ -159,7 +159,7 @@ class Delegate629Tests(unittest.TestCase):
         repo_custom = self.make_repo("repo-custom-rubric", {
             "a.txt": "v0\n",
             "docs/my-rubric.md": "CUSTOM_RUBRIC_MARKER_999\nCheck domain invariants.\n",
-            ".delegate.json": json.dumps({"review": {"tier": "review", "rubric": "docs/my-rubric.md"}}),
+            ".delegate.json": json.dumps({"review": {"tier": "review", "rubric": "docs/my-rubric.md", "skipSmallZeroRisk": False}}),
         })
         (self.work / "scripted-pi-calls.jsonl").unlink(missing_ok=True)
         log_file2 = self.install_scripted_pi(
@@ -179,7 +179,7 @@ class Delegate629Tests(unittest.TestCase):
     def test_invalid_verdict_format_fails_closed_to_needs_controller_and_pauses_dag(self):
         repo = self.repo({
             "a.txt": "v0\n",
-            ".delegate.json": json.dumps({"review": True}),
+            ".delegate.json": json.dumps({"review": {"enabled": True, "skipSmallZeroRisk": False}}),
         })
         gate = self.work / "gate-bad-fmt"
         self.install_scripted_pi(
@@ -230,7 +230,7 @@ class Delegate629Tests(unittest.TestCase):
         repo = self.repo({
             "a.txt": "orig-a\n",
             "b.txt": "orig-b\n",
-            ".delegate.json": json.dumps({"review": {"tier": "review"}}),
+            ".delegate.json": json.dumps({"review": {"tier": "review", "skipSmallZeroRisk": False}}),
         })
         raw_rework_msg = "REWORK\n1. a.txt 漏改了 b.txt\n2. 保留原样标记: VERBATIM_PAYLOAD_777"
         gate = self.work / "gate-rw"
@@ -314,7 +314,7 @@ class Delegate629Tests(unittest.TestCase):
     def test_unlimited_rework_rounds_3_plus_emits_needs_attention_and_live_status_shows_states(self):
         repo = self.repo({
             "counter.txt": "0\n",
-            ".delegate.json": json.dumps({"review": True}),
+            ".delegate.json": json.dumps({"review": {"enabled": True, "skipSmallZeroRisk": False}}),
         })
         rev_gate = self.work / "gate-reviewing"
         rw_gate = self.work / "gate-reworking"
@@ -381,7 +381,7 @@ class Delegate629Tests(unittest.TestCase):
             "src/code.rs": "fn f() -> i32 { 1 }\n",
             "prompts/system.md": "Hello model v1\n",
             ".delegate.json": json.dumps({
-                "review": True,
+                "review": {"enabled": True, "skipSmallZeroRisk": False},
                 "controllerReviewPaths": ["prompts/**", "skills/*/SKILL.md"],
             }),
         })
@@ -472,7 +472,7 @@ class Delegate629Tests(unittest.TestCase):
     def test_reviewer_cannot_write_files_or_dispatch_subtasks(self):
         repo = self.repo({
             "a.txt": "v0\n",
-            ".delegate.json": json.dumps({"review": True}),
+            ".delegate.json": json.dumps({"review": {"enabled": True, "skipSmallZeroRisk": False}}),
         })
         delegate_bin = str(fixtures.DELEGATE)
         probe_out = self.work / "reviewer-probe.json"

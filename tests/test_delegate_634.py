@@ -126,7 +126,7 @@ class Delegate634Tests(unittest.TestCase):
                         "command": "true",
                     },
                 ],
-                "review": True,
+                "review": {"enabled": True, "skipSmallZeroRisk": False},
                 "controllerReviewPaths": ["skills/*/SKILL.md"],
             }),
             "skills/chat/SKILL.md": "---\nname: chat\n---\n# Chat v1\nUse concise replies.\n",
@@ -405,7 +405,7 @@ class Delegate634Tests(unittest.TestCase):
         )
         repo = self.repo({
             ".delegate.json": json.dumps({
-                "review": True,
+                "review": {"enabled": True, "skipSmallZeroRisk": False},
                 "accept": "true",
                 "acceptRules": [
                     {
@@ -464,7 +464,7 @@ class Delegate634Tests(unittest.TestCase):
         )
         repo = self.repo({
             ".delegate.json": json.dumps({
-                "review": True,
+                "review": {"enabled": True, "skipSmallZeroRisk": False},
                 "accept": "true",
                 "acceptRules": [
                     {"name": "fast", "tier": "fast", "paths": ["src/**"], "command": "true"},
@@ -508,7 +508,7 @@ class Delegate634Tests(unittest.TestCase):
         )
         repo = self.repo({
             ".delegate.json": json.dumps({
-                "review": True,
+                "review": {"enabled": True, "skipSmallZeroRisk": False},
                 "accept": "true",
                 "acceptRules": [
                     {

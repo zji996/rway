@@ -342,7 +342,7 @@ class DelegateAgyStickyTests(unittest.TestCase):
         repo = self.repo(
             {
                 "src/app.txt": "v0\n",
-                ".delegate.json": json.dumps({"review": True}),
+                ".delegate.json": json.dumps({"review": {"enabled": True, "skipSmallZeroRisk": False}}),
             }
         )
         delegate_bin = str(fixtures.DELEGATE)
@@ -396,7 +396,7 @@ class DelegateAgyStickyTests(unittest.TestCase):
         repo = self.repo(
             {
                 "src/app.txt": "v0\n",
-                ".delegate.json": json.dumps({"review": True}),
+                ".delegate.json": json.dumps({"review": {"enabled": True, "skipSmallZeroRisk": False}}),
             }
         )
         delegate_bin = str(fixtures.DELEGATE)

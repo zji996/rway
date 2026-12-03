@@ -4923,6 +4923,10 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
             "scope",
             "scopeFiles",
             "syncSkip",
+            "smallZeroRiskSkip",
+            "skipReason",
+            "riskLevel",
+            "escalatedBy",
             "fallback",
             "envError",
             "error",
@@ -5389,12 +5393,16 @@ pub fn render_card_human(card: &Value) -> String {
     let format_retry_failed =
         b(rev, "formatRetryFailed") || (b(rev, "formatError") && b(rev, "formatRetried"));
     let sync_skip = b(rev, "syncSkip") || s(rev, "scope") == "sync_skip";
+    let small_zero_risk_skip =
+        b(rev, "smallZeroRiskSkip") || s(rev, "scope") == "small_zero_risk_skip";
     let review_env_error = s(rev, "verdict") == crate::review::REVIEW_VERDICT_ENV_ERROR
         || s(rev, "status") == "env_error"
         || b(rev, "envError");
     let review_head = if b(rev, "enabled") {
         if sync_skip {
             "同步轮，沿用上一轮审查 PASS".to_string()
+        } else if small_zero_risk_skip {
+            "小改零风险免审 PASS（零 LLM）".to_string()
         } else if review_env_error {
             if !rev_model_label.is_empty() {
                 format!("审查环境错误 · {rev_model_label}")
@@ -5752,6 +5760,16 @@ pub fn render_card_human(card: &Value) -> String {
         };
         if sync_skip {
             out.push(format!("   审查员：同步轮，沿用上一轮审查 PASS{vf_part}"));
+        } else if small_zero_risk_skip {
+            let reason = {
+                let r = s(rev, "skipReason");
+                if !r.is_empty() {
+                    r
+                } else {
+                    &concl_part
+                }
+            };
+            out.push(format!("   审查员：PASS（零 LLM）— {reason}"));
         } else if review_env_error {
             let reason = {
                 let e = s(rev, "error");
@@ -5864,6 +5882,7 @@ pub fn render_card_human(card: &Value) -> String {
             "full" => "（审查范围：全量）".to_string(),
             "incremental" => format!("（审查范围：增量（{} 个文件））", n(rev, "scopeFiles")),
             "sync_skip" => "（审查范围：同步轮未审）".to_string(),
+            "small_zero_risk_skip" => "（审查范围：小改零风险免审）".to_string(),
             _ => String::new(),
         }
     } else {

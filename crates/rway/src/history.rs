@@ -31,6 +31,11 @@ pub struct HistoryEntry {
     pub tier: String,
     pub model: String,
     pub model_name: String,
+    pub thinking: String,
+    pub risk_level: String,
+    pub diff_lines: Option<i64>,
+    pub review_usage: Value,
+    pub scout_usage: Value,
     pub state: String,
     pub question: bool,
     pub policy_refused: bool,
@@ -108,6 +113,21 @@ impl HistoryEntry {
         }
         if !self.model_name.is_empty() {
             obj.insert("modelName".into(), json!(self.model_name));
+        }
+        if !self.thinking.is_empty() {
+            obj.insert("thinking".into(), json!(self.thinking));
+        }
+        if !self.risk_level.is_empty() {
+            obj.insert("riskLevel".into(), json!(self.risk_level));
+        }
+        if let Some(dl) = self.diff_lines {
+            obj.insert("diffLines".into(), json!(dl));
+        }
+        if self.review_usage.is_object() && !self.review_usage.as_object().unwrap().is_empty() {
+            obj.insert("reviewUsage".into(), self.review_usage.clone());
+        }
+        if self.scout_usage.is_object() && !self.scout_usage.as_object().unwrap().is_empty() {
+            obj.insert("scoutUsage".into(), self.scout_usage.clone());
         }
         obj.insert("state".into(), json!(self.state));
         if self.question {
@@ -567,6 +587,31 @@ fn compact_finish_record(mut rec: Value) -> Value {
     rec
 }
 
+fn non_empty_usage_obj(v: &Value) -> Option<Value> {
+    let obj = v.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let has_nonzero = obj
+        .values()
+        .any(|val| val.as_i64().is_some_and(|n| n > 0) || val.as_u64().is_some_and(|n| n > 0));
+    has_nonzero.then(|| Value::Object(obj.clone()))
+}
+
+fn lookup_scout_usage(run: &Path, scout_run: &str) -> Option<Value> {
+    if scout_run.is_empty() {
+        return None;
+    }
+    let candidate = run
+        .parent()
+        .map(|p| p.join(scout_run))
+        .filter(|p| p.join("summary.json").is_file())
+        .or_else(|| runs::resolve(scout_run).ok().filter(|p| p.join("summary.json").is_file()))?;
+    let scout_sum = json(candidate.join("summary.json"));
+    non_empty_usage_obj(&scout_sum["tokensDelta"])
+        .or_else(|| non_empty_usage_obj(&scout_sum["tokens"]))
+}
+
 fn build_finish_record(run: &Path) -> Option<(String, Value)> {
     let meta = json(run.join("meta.json"));
     if !meta.is_object() {
@@ -667,6 +712,49 @@ fn build_finish_record(run: &Path) -> Option<(String, Value)> {
     if !s(&meta, "modelName").is_empty() {
         rec.insert("modelName".into(), json!(s(&meta, "modelName")));
     }
+    let thinking = {
+        let t = s(&sum, "thinking");
+        if !t.is_empty() {
+            t.to_string()
+        } else {
+            s(&meta, "thinking").to_string()
+        }
+    };
+    if !thinking.is_empty() {
+        rec.insert("thinking".into(), json!(thinking));
+    }
+    let review_doc = json(run.join("review.json"));
+    let risk_level = {
+        let r1 = s(&review_doc, "riskLevel");
+        if !r1.is_empty() {
+            r1.to_string()
+        } else {
+            let r2 = s(&sum["review"], "riskLevel");
+            if !r2.is_empty() {
+                r2.to_string()
+            } else {
+                s(&meta, "riskLevel").to_string()
+            }
+        }
+    };
+    if !risk_level.is_empty() {
+        rec.insert("riskLevel".into(), json!(risk_level));
+    }
+    let diff_lines = sum["diffLines"]
+        .as_i64()
+        .or_else(|| review_doc["diffLines"].as_i64())
+        .or_else(|| {
+            (changes_files > 0 || added > 0 || deleted > 0).then_some(added + deleted)
+        });
+    if let Some(dl) = diff_lines {
+        rec.insert("diffLines".into(), json!(dl));
+    }
+    let review_usage = non_empty_usage_obj(&sum["reviewTokens"])
+        .or_else(|| non_empty_usage_obj(&sum["usage"]["reviewer"]))
+        .or_else(|| non_empty_usage_obj(&review_doc["tokens"]));
+    if let Some(ru) = review_usage {
+        rec.insert("reviewUsage".into(), ru);
+    }
     rec.insert("state".into(), json!(state));
     if b(&sum, "question") {
         rec.insert("question".into(), json!(true));
@@ -687,6 +775,12 @@ fn build_finish_record(run: &Path) -> Option<(String, Value)> {
     };
     if !scout_run.is_empty() {
         rec.insert("scoutRun".into(), json!(scout_run));
+    }
+    let scout_usage = non_empty_usage_obj(&sum["scoutUsage"])
+        .or_else(|| non_empty_usage_obj(&meta["scoutUsage"]))
+        .or_else(|| lookup_scout_usage(run, scout_run));
+    if let Some(su) = scout_usage {
+        rec.insert("scoutUsage".into(), su);
     }
     let map_source = {
         let v = s(&sum, "mapSource");
@@ -966,6 +1060,26 @@ fn load_entries_from_text(content: &str) -> Vec<HistoryEntry> {
                 }
                 if !s(&v, "modelName").is_empty() {
                     entry.model_name = s(&v, "modelName").to_string();
+                }
+                if !s(&v, "thinking").is_empty() {
+                    entry.thinking = s(&v, "thinking").to_string();
+                }
+                if !s(&v, "riskLevel").is_empty() {
+                    entry.risk_level = s(&v, "riskLevel").to_string();
+                }
+                if let Some(dl) = v["diffLines"].as_i64().or_else(|| {
+                    v["diffLines"]
+                        .as_object()
+                        .and_then(|o| o.get("total").and_then(Value::as_i64))
+                }) {
+                    entry.diff_lines = Some(dl);
+                }
+                if v["reviewUsage"].is_object() && !v["reviewUsage"].as_object().unwrap().is_empty()
+                {
+                    entry.review_usage = v["reviewUsage"].clone();
+                }
+                if v["scoutUsage"].is_object() && !v["scoutUsage"].as_object().unwrap().is_empty() {
+                    entry.scout_usage = v["scoutUsage"].clone();
                 }
                 if !s(&v, "state").is_empty() {
                     entry.state = s(&v, "state").to_string();
@@ -3556,5 +3670,111 @@ mod tests {
             state_label_with_reply("delivered", false, false, true, None, false),
             "已交付/已合入"
         );
+    }
+
+    #[test]
+    fn history_telemetry_fields_round_trip_and_backward_compat() {
+        // 1. Legacy line without new telemetry fields loads cleanly with defaults.
+        let legacy = json!({
+            "event": "finish",
+            "run": "20261201-010000-legacy",
+            "name": "legacy-task",
+            "state": "delivered",
+            "model": "agy/gemini-4-neon",
+            "modelName": "neon"
+        });
+        let entries = load_entries_from_text(&format!("{}\n", legacy));
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].thinking.is_empty());
+        assert!(entries[0].risk_level.is_empty());
+        assert_eq!(entries[0].diff_lines, None);
+        assert!(entries[0].review_usage.is_null());
+        assert!(entries[0].scout_usage.is_null());
+        let legacy_out = entries[0].to_json();
+        assert!(legacy_out.get("thinking").is_none());
+        assert!(legacy_out.get("riskLevel").is_none());
+        assert!(legacy_out.get("diffLines").is_none());
+        assert!(legacy_out.get("reviewUsage").is_none());
+        assert!(legacy_out.get("scoutUsage").is_none());
+
+        // 2. New run with meta/summary/review + sibling scoutRun builds and round-trips all 5 fields.
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-history-telemetry-{}-{}",
+            std::process::id(),
+            crate::common::epoch()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let scout_dir = tmp.join("20261204-040000-scout");
+        let run_dir = tmp.join("20261204-040100-write");
+        fs::create_dir_all(&scout_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        write_json(
+            scout_dir.join("summary.json"),
+            &json!({
+                "state": "answered",
+                "tokens": {"input": 10000, "output": 1200, "cacheRead": 50000, "total": 61200}
+            }),
+        )
+        .unwrap();
+        write_json(
+            run_dir.join("meta.json"),
+            &json!({
+                "run": "20261204-040100-write",
+                "name": "write-task",
+                "mode": "write",
+                "tier": "write",
+                "model": "agy/gemini-4-neon",
+                "modelName": "neon-med",
+                "thinking": "medium",
+                "scoutRun": "20261204-040000-scout",
+                "startedAt": "2026-12-04T04:01:00Z"
+            }),
+        )
+        .unwrap();
+        write_json(
+            run_dir.join("summary.json"),
+            &json!({
+                "state": "delivered",
+                "finishedAt": "2026-12-04T04:05:00Z",
+                "changes": {"files": 2, "added": 30, "deleted": 12},
+                "tokens": {"input": 25000, "output": 3000, "total": 28000},
+                "reviewTokens": {"input": 8000, "output": 600, "total": 8600}
+            }),
+        )
+        .unwrap();
+        write_json(
+            run_dir.join("review.json"),
+            &json!({
+                "status": "done",
+                "verdict": "PASS",
+                "riskLevel": "high"
+            }),
+        )
+        .unwrap();
+
+        let (_, rec) = build_finish_record(&run_dir).expect("finish record must build");
+        assert_eq!(rec["thinking"], "medium");
+        assert_eq!(rec["riskLevel"], "high");
+        assert_eq!(rec["diffLines"], 42);
+        assert_eq!(rec["reviewUsage"]["input"], 8000);
+        assert_eq!(rec["scoutUsage"]["input"], 10000);
+
+        let line = serde_json::to_string(&rec).unwrap();
+        let reloaded = load_entries_from_text(&format!("{line}\n"));
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].thinking, "medium");
+        assert_eq!(reloaded[0].risk_level, "high");
+        assert_eq!(reloaded[0].diff_lines, Some(42));
+        assert_eq!(reloaded[0].review_usage["input"], 8000);
+        assert_eq!(reloaded[0].scout_usage["input"], 10000);
+
+        let rt = reloaded[0].to_json();
+        assert_eq!(rt["thinking"], "medium");
+        assert_eq!(rt["riskLevel"], "high");
+        assert_eq!(rt["diffLines"], 42);
+        assert_eq!(rt["reviewUsage"]["total"], 8600);
+        assert_eq!(rt["scoutUsage"]["total"], 61200);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

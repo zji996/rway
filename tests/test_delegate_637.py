@@ -81,7 +81,7 @@ class Delegate637Tests(unittest.TestCase):
     def test_review_rework_preserves_every_round_result_and_card_links_them(self):
         repo = self.repo({
             ".delegate.json": json.dumps({
-                "review": True,
+                "review": {"enabled": True, "skipSmallZeroRisk": False},
                 "accept": "true",
             }),
             "app.py": "def run():\n    return 0\n",
@@ -191,7 +191,7 @@ class Delegate637Tests(unittest.TestCase):
 
     def test_result_reading_non_current_round_or_rounds_index_does_not_mark_delivered(self):
         repo = self.repo({
-            ".delegate.json": json.dumps({"review": True, "accept": "true"}),
+            ".delegate.json": json.dumps({"review": {"enabled": True, "skipSmallZeroRisk": False}, "accept": "true"}),
             "a.txt": "v0\n",
         })
         self.install_scripted_pi(
@@ -236,7 +236,7 @@ class Delegate637Tests(unittest.TestCase):
     def test_reply_chain_and_archived_parent_rounds_in_card_and_result(self):
         repo = self.repo({
             ".gitignore": "*.log\n",
-            ".delegate.json": json.dumps({"review": True, "accept": "true"}),
+            ".delegate.json": json.dumps({"review": {"enabled": True, "skipSmallZeroRisk": False}, "accept": "true"}),
             "lib.py": "x = 0\n",
         })
         self.install_scripted_pi(
@@ -334,7 +334,7 @@ class Delegate637Tests(unittest.TestCase):
 
     def test_apply_preserves_round_results_in_archive_and_card_result_still_work(self):
         repo = self.repo({
-            ".delegate.json": json.dumps({"review": True, "accept": "true"}),
+            ".delegate.json": json.dumps({"review": {"enabled": True, "skipSmallZeroRisk": False}, "accept": "true"}),
             "mod.py": "VAL = 0\n",
         })
         self.install_scripted_pi(

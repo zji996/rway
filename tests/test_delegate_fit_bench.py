@@ -39,7 +39,7 @@ class DelegateFitBenchTests(unittest.TestCase):
                 ".delegate.json": json.dumps(
                     {
                         "scoutFirst": False,
-                        "review": {"tier": "review"},
+                        "review": {"tier": "review", "skipSmallZeroRisk": False},
                         "accept": "true",
                     }
                 ),

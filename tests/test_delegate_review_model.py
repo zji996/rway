@@ -130,9 +130,15 @@ class DelegateReviewModelTests(unittest.TestCase):
         )
         agy.chmod(0o755)
         self.env["PATH"] = f"{agy.parent}:{self.env.get('PATH', '')}"
-        cfg = {"models": models, "tiers": tiers}
+        cfg = {"models": models, "tiers": tiers, "review": {"enabled": False, "skipSmallZeroRisk": False}}
         if extra_user:
-            cfg.update(extra_user)
+            for k, v in extra_user.items():
+                if k == "review" and isinstance(v, dict):
+                    merged_rev = dict(cfg["review"])
+                    merged_rev.update(v)
+                    cfg["review"] = merged_rev
+                else:
+                    cfg[k] = v
         self.write_user_config(cfg)
         return log_file
 

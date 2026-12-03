@@ -511,7 +511,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
         repo = self.repo(
             {
                 "src/app.txt": "v0\n",
-                ".delegate.json": json.dumps({"review": True}),
+                ".delegate.json": json.dumps({"review": {"enabled": True, "skipSmallZeroRisk": False}}),
             }
         )
         # Call 1: author on alpha succeeds.
@@ -530,7 +530,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
             "    emit_agy('PASS\\nreviewed on beta\\n\\n## 主控重点看\\n无', cid='conv-rev-b')\n",
             extra_config={
                 "tiers": {"scout": "neon", "review": "opus", "write": "neon"},
-                "review": {"enabled": True, "model": "neon"},
+                "review": {"enabled": True, "model": "neon", "skipSmallZeroRisk": False},
             },
         )
         self._write_quota_cache(alpha_gem=(80.0, 80.0), beta_gem=(85.0, 85.0))
@@ -565,7 +565,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
         repo = self.repo(
             {
                 "src/app.txt": "v0\n",
-                ".delegate.json": json.dumps({"review": True}),
+                ".delegate.json": json.dumps({"review": {"enabled": True, "skipSmallZeroRisk": False}}),
             }
         )
         # Round 1: author(alpha) -> rev1(alpha) asks REWORK.
@@ -585,7 +585,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
             "    emit_agy('PASS\\nall fixed on beta\\n\\n## 主控重点看\\n无', cid='conv-rev-beta')\n",
             extra_config={
                 "tiers": {"scout": "neon", "review": "opus", "write": "neon"},
-                "review": {"enabled": True, "model": "neon"},
+                "review": {"enabled": True, "model": "neon", "skipSmallZeroRisk": False},
             },
         )
         self._write_quota_cache(alpha_gem=(80.0, 80.0), beta_gem=(85.0, 85.0))
@@ -613,7 +613,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
         repo = self.repo(
             {
                 "src/app.txt": "v0\n",
-                ".delegate.json": json.dumps({"review": True}),
+                ".delegate.json": json.dumps({"review": {"enabled": True, "skipSmallZeroRisk": False}}),
             }
         )
         # Call 1: author(alpha) succeeds
@@ -658,7 +658,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
         repo = self.repo(
             {
                 "src/app.txt": "v0\n",
-                ".delegate.json": json.dumps({"review": True}),
+                ".delegate.json": json.dumps({"review": {"enabled": True, "skipSmallZeroRisk": False}}),
             }
         )
         # alpha Gemini is 80% Green, beta Gemini is 2% Red; Claude/GPT on both is 85% Green.
@@ -676,7 +676,7 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
             "    emit_agy('PASS\\nfallback opus passed\\n\\n## 主控重点看\\n无', cid='conv-rev-fb')\n",
             extra_config={
                 "tiers": {"scout": "neon", "review": "opus", "write": "neon"},
-                "review": {"enabled": True, "model": "neon"},
+                "review": {"enabled": True, "model": "neon", "skipSmallZeroRisk": False},
             },
         )
         self._write_quota_cache(

@@ -1,0 +1,55 @@
+{
+  "models": {
+    "neon": {
+      "model": "agy/gemini-4-neon",
+      "thinking": "high",
+      "cost": "main"
+    },
+    "neon-med": {
+      "model": "agy/gemini-4-neon",
+      "thinking": "medium",
+      "cost": "main"
+    },
+    "carbon": {
+      "model": "agy/gemini-4-carbon",
+      "thinking": "medium",
+      "cost": "high"
+    },
+    "hydrogen": {
+      "model": "agy/gemini-4-hydrogen",
+      "thinking": "high",
+      "cost": "low"
+    },
+    "sonnet": {
+      "model": "agy/claude-sonnet-5-5",
+      "thinking": "high",
+      "cost": "high"
+    },
+    "opus": {
+      "model": "agy/claude-opus-5-5",
+      "thinking": "high",
+      "cost": "high"
+    }
+  },
+  "thinking": "medium",
+  "tiers": {
+    "scout": "neon-med",
+    "review": "neon-med",
+    "write": "neon-med"
+  },
+  "classModels": {
+    "build": "neon-med",
+    "hard": "neon",
+    "review": "neon-med",
+    "design": "carbon"
+  },
+  "review": {
+    "enabled": true,
+    "model": "neon-med",
+    "thinking": "medium"
+  },
+  "defaults": {
+    "worktree": true
+  },
+  "checkIn": "30m"
+}
