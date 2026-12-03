@@ -205,7 +205,7 @@ pub fn release(slot: &Path, run: &Path) {
             // Release ownership so a broken disk config does not leak slots, but do NOT
             // silently substitute defaults for target relocation/pruning.
             let _ = release_owner_only(slot, run);
-            eprintln!("delegate: disk config error during pool release: {err}");
+            eprintln!("{cli}: disk config error during pool release: {err}", cli = crate::common::cli_name());
         }
     }
 }
@@ -271,7 +271,7 @@ pub fn release_if_applied_chain(run: &Path) -> bool {
         Ok(cfg) => release_with(slot, run, &cfg, &RealSpaceProbe, &root()),
         Err(err) => {
             let released = release_owner_only(slot, run);
-            eprintln!("delegate: disk config error during pool release: {err}");
+            eprintln!("{cli}: disk config error during pool release: {err}", cli = crate::common::cli_name());
             released
         }
     }
@@ -346,8 +346,8 @@ fn reset_with_config(
         Err(error) => {
             // A slot git cannot bring back is rebuilt from scratch rather than reused dirty.
             eprintln!(
-                "delegate: pool slot {} reset failed ({error}); recreating it",
-                slot.display()
+                "{cli}: pool slot {} reset failed ({error}); recreating it",
+                slot.display(), cli = crate::common::cli_name()
             );
             let _ = fs::remove_dir_all(slot);
             Ok(false)
@@ -451,9 +451,9 @@ fn trim_target_with(slot: &Path, idle_incremental_hours: u64) {
     );
     if stats.total_bytes() >= 1 << 30 {
         eprintln!(
-            "delegate: pool slot {} dropped {} GiB of zero-cost stale build artifacts",
+            "{cli}: pool slot {} dropped {} GiB of zero-cost stale build artifacts",
             slot.display(),
-            stats.total_bytes() >> 30
+            stats.total_bytes() >> 30, cli = crate::common::cli_name()
         );
     }
 }

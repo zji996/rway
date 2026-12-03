@@ -36,7 +36,7 @@ pub fn claim(
                 let holder = holder.trim();
                 if exclusive {
                     eprintln!(
-                        "delegate: {name} 已由 pid {holder} 等待，结束时会通知那一个 (exit {COVERED})"
+                        "{cli}: {name} 已由 pid {holder} 等待，结束时会通知那一个 (exit {COVERED})", cli = crate::common::cli_name()
                     );
                 } else {
                     let attach_path = run.join("waiter-attach.lock");
@@ -47,19 +47,19 @@ pub fn claim(
                         false,
                     ) {
                         Ok(guard) => {
-                            eprintln!("delegate: {name} 已由 pid {holder} 等待，附着等待结果");
+                            eprintln!("{cli}: {name} 已由 pid {holder} 等待，附着等待结果", cli = crate::common::cli_name());
                             held.push(guard);
                             claimed.push(run.clone());
                         }
                         Err(ae) => {
-                            eprintln!("delegate: cannot attach waiter lock: {ae}");
+                            eprintln!("{cli}: cannot attach waiter lock: {ae}", cli = crate::common::cli_name());
                             return Err(ae.to_string());
                         }
                     }
                 }
             }
             Err(e) => {
-                eprintln!("delegate: cannot lock waiter: {e}");
+                eprintln!("{cli}: cannot lock waiter: {e}", cli = crate::common::cli_name());
                 return Err(e.to_string());
             }
         }

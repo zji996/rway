@@ -579,7 +579,7 @@ pub fn remote_plan(remote: &Value, allow_ssh: bool) -> crate::lane::ConcurrencyP
                     "无法探测远端 {host} 线程数（{}），回退到配置值 maxHeavy={fallback_mh}",
                     err.lines().next().unwrap_or(&err)
                 );
-                eprintln!("delegate remote: {msg}");
+                eprintln!("{cli} remote: {msg}", cli = crate::common::cli_name());
                 return crate::lane::ConcurrencyPlan {
                     threads: 0,
                     budget: 0,
@@ -1356,14 +1356,14 @@ fn execute(run: &Path, meta: &Value, program: &str, args: &[String]) -> Res<i32>
     let _lane = if light {
         crate::lane::acquire_remote_light(&label, Some(run), remote, |ahead, _| {
             if !shown {
-                eprintln!("delegate remote light: queued behind {ahead}");
+                eprintln!("{cli} remote light: queued behind {ahead}", cli = crate::common::cli_name());
                 shown = true;
             }
         })?
     } else {
         crate::lane::acquire_remote(&label, Some(run), remote, |ahead, _| {
             if !shown {
-                eprintln!("delegate remote: queued behind {ahead}");
+                eprintln!("{cli} remote: queued behind {ahead}", cli = crate::common::cli_name());
                 shown = true;
             }
         })?
@@ -1387,7 +1387,7 @@ fn execute(run: &Path, meta: &Value, program: &str, args: &[String]) -> Res<i32>
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && !crate::lane::stopped() => {
                 if waiting.is_none() {
                     waiting = Some(locked_file(&marker, &json!({"epoch":epoch()}).to_string())?);
-                    eprintln!("delegate remote: queued for slot {dest}");
+                    eprintln!("{cli} remote: queued for slot {dest}", cli = crate::common::cli_name());
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -1430,10 +1430,10 @@ fn execute(run: &Path, meta: &Value, program: &str, args: &[String]) -> Res<i32>
             .join("; ");
         if std::env::var_os("DELEGATE_REMOTE_FALLBACK_ON_MISSING").is_some() {
             shell_status_missing(&paths, &reason);
-            eprintln!("delegate remote: managed path(s) unavailable on {host}: {reason}; falling back to local acceptance");
+            eprintln!("{cli} remote: managed path(s) unavailable on {host}: {reason}; falling back to local acceptance", cli = crate::common::cli_name());
             return Ok(75);
         }
-        eprintln!("delegate remote: warning: managed path(s) unavailable on {host}: {reason}");
+        eprintln!("{cli} remote: warning: managed path(s) unavailable on {host}: {reason}", cli = crate::common::cli_name());
     }
     if crate::lane::stopped() {
         return Ok(128 + crate::lane::SIGNAL.load(Ordering::SeqCst));
@@ -1608,8 +1608,8 @@ pub fn command(args: &[String]) -> Res<i32> {
 }
 fn unreachable(host: &str, reason: &str) {
     eprintln!(
-        "delegate remote: {host} unreachable ({}); remote mode does not fall back to local",
-        reason.lines().next().unwrap_or("transport failed")
+        "{cli} remote: {host} unreachable ({}); remote mode does not fall back to local",
+        reason.lines().next().unwrap_or("transport failed"), cli = crate::common::cli_name()
     );
 }
 pub fn clean(meta: &Value) {
@@ -1632,13 +1632,13 @@ pub fn clean(meta: &Value) {
 }
 pub fn check(args: &[String]) -> Res<i32> {
     if args != ["check"] {
-        return Err("usage: delegate remote check".into());
+        return Err(format!("usage: {} remote check", crate::common::cli_name()));
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let cfg = crate::config::load(git_top(&cwd).as_deref())?;
     let remote = &cfg.value["remote"];
     if !enabled(remote) {
-        println!("delegate remote: disabled");
+        println!("{cli} remote: disabled", cli = crate::common::cli_name());
         return Ok(0);
     }
     let dir = state_dir().join(format!("remote-check-{}-{}", std::process::id(), now_ns()));
@@ -1697,9 +1697,9 @@ pub fn check(args: &[String]) -> Res<i32> {
         Ok(()) => {
             let plan = remote_plan(remote, true);
             println!(
-                "delegate remote: {} ok (ssh + rsync + programs) · {}",
+                "{cli} remote: {} ok (ssh + rsync + programs) · {}",
                 s(remote, "host"),
-                plan.format_summary()
+                plan.format_summary(), cli = crate::common::cli_name()
             );
             Ok(0)
         }

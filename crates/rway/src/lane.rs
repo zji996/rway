@@ -1513,8 +1513,8 @@ pub fn lane_command(args: &[String]) -> Res<i32> {
         |ahead, labels| {
             if !shown {
                 eprintln!(
-                    "delegate lane: queued behind {ahead}: {}",
-                    labels.join("; ")
+                    "{cli} lane: queued behind {ahead}: {}",
+                    labels.join("; "), cli = crate::common::cli_name()
                 );
                 shown = true;
             }
@@ -1522,8 +1522,8 @@ pub fn lane_command(args: &[String]) -> Res<i32> {
     )?;
     if shown {
         eprintln!(
-            "delegate lane: started after {:.0}s in the queue",
-            slot.queued
+            "{cli} lane: started after {:.0}s in the queue",
+            slot.queued, cli = crate::common::cli_name()
         );
     }
     let mut c = if let Some(cpus) = crate::measure::remaining_cpus() {
@@ -2222,13 +2222,13 @@ impl LaneStallMonitor {
         let threshold_u64 = threshold_secs.round() as u64;
         if remote {
             eprintln!(
-                "delegate lane: 远端命令疑似卡住（pid={} comm={} wchan={}，已运行 {}s，远端静默 {}s 无新输出/心跳；不会自动终止）",
-                proc.pid, proc.comm, proc.wchan, elapsed_u64, window_u64
+                "{cli} lane: 远端命令疑似卡住（pid={} comm={} wchan={}，已运行 {}s，远端静默 {}s 无新输出/心跳；不会自动终止）",
+                proc.pid, proc.comm, proc.wchan, elapsed_u64, window_u64, cli = crate::common::cli_name()
             );
         } else {
             eprintln!(
-                "delegate lane: 疑似卡住（pid={} comm={} wchan={}，已运行 {}s，近 {}s 无明显 CPU/输出进展；不会自动终止）",
-                proc.pid, proc.comm, proc.wchan, elapsed_u64, window_u64
+                "{cli} lane: 疑似卡住（pid={} comm={} wchan={}，已运行 {}s，近 {}s 无明显 CPU/输出进展；不会自动终止）",
+                proc.pid, proc.comm, proc.wchan, elapsed_u64, window_u64, cli = crate::common::cli_name()
             );
         }
         let Some(ref run) = self.run_dir else {

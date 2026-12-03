@@ -2190,7 +2190,7 @@ impl App {
         };
         let Some((_, _, run_ref)) = self.snapshot.find_run_for_work(&item) else {
             if let Some(last_rid) = item.runs.last() {
-                self.set_toast(format!("关联 run 已清理（delegate show {last_rid}）"));
+                self.set_toast(format!("关联 run 已清理（rway show {last_rid}）"));
             } else {
                 self.set_toast("该工作项暂无关联 run");
             }
@@ -4319,7 +4319,7 @@ impl App {
                                 AppAction::Redraw
                             }
                         } else if !ev.run.is_empty() {
-                            self.set_toast(format!("该运行已清理（delegate show {}）", ev.run));
+                            self.set_toast(format!("该运行已清理（rway show {}）", ev.run));
                             AppAction::Redraw
                         } else {
                             AppAction::None
@@ -4770,7 +4770,7 @@ impl App {
                         );
                         if d.conclusion.trim().is_empty() {
                             body.push_str(&format!(
-                                "（历史记录无摘要，完整全文请运行：delegate show {}）",
+                                "（历史记录无摘要，完整全文请运行：rway show {}）",
                                 d.run
                             ));
                         } else {
@@ -5129,7 +5129,10 @@ pub fn build_work_next_command(delegate_bin: &Path, cwd: &Path, w: &WorkItem) ->
     } else {
         w.next.clone()
     };
-    let cmd = if let Some(stripped) = next.strip_prefix("delegate ") {
+    let cmd = if let Some(stripped) = next
+        .strip_prefix("rway ")
+        .or_else(|| next.strip_prefix("delegate "))
+    {
         format!("{bin} {stripped}")
     } else if next.starts_with("work ")
         || next.starts_with("start ")

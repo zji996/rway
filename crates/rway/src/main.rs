@@ -236,9 +236,9 @@ fn glance_line(run: &Path, next: &str) -> String {
         status["next"] = json!(next);
         if warn {
             status["suggestion"] = json!(format!(
-                "delegate stop {} then delegate reply {} \"纠正\"",
+                "{cli} stop {} then {cli} reply {} \"纠正\"",
                 s(&status, "run"),
-                s(&status, "run")
+                s(&status, "run"), cli = crate::common::cli_name()
             ));
         }
         return format_status(status);
@@ -425,27 +425,27 @@ fn hint_concurrent_writes(created: &Path) {
                 reasons.push(collisions.join("、"));
             }
             eprintln!(
-                "delegate: overlap: unapplied write task {name} ({run_id}) on this source ({} files changed{files_part}; {}): consider applying it first or queueing with delegate queue add … --after {run_id}",
+                "{cli}: overlap: unapplied write task {name} ({run_id}) on this source ({} files changed{files_part}; {}): consider applying it first or queueing with {cli} queue add … --after {run_id}",
                 other["changed"],
-                reasons.join("；")
+                reasons.join("；"), cli = crate::common::cli_name()
             );
         } else if !named_list.is_empty() {
             eprintln!(
-                "delegate: overlap: write task {name} is running on this source ({} files changed so far{files_part}); this prompt names {} of them ({}){coll_part}: consider waiting for {name}, using --protect, or queueing with --after {run_id}",
+                "{cli}: overlap: write task {name} is running on this source ({} files changed so far{files_part}); this prompt names {} of them ({}){coll_part}: consider waiting for {name}, using --protect, or queueing with --after {run_id}",
                 other["changed"],
                 named_list.len(),
-                named_list.join(", ")
+                named_list.join(", "), cli = crate::common::cli_name()
             );
         } else if !collisions.is_empty() {
             eprintln!(
-                "delegate: overlap: write task {name} ({run_id}) is running on this source ({} files changed so far{files_part}; {}): consider waiting for {name} or queueing with delegate queue add … --after {run_id}",
+                "{cli}: overlap: write task {name} ({run_id}) is running on this source ({} files changed so far{files_part}; {}): consider waiting for {name} or queueing with {cli} queue add … --after {run_id}",
                 other["changed"],
-                collisions.join("、")
+                collisions.join("、"), cli = crate::common::cli_name()
             );
         } else {
             eprintln!(
-                "delegate: note: write task {name} is running on this source ({} files changed so far{files_part})",
-                other["changed"]
+                "{cli}: note: write task {name} is running on this source ({} files changed so far{files_part})",
+                other["changed"], cli = crate::common::cli_name()
             );
         }
     }
@@ -544,8 +544,8 @@ fn print_answer(run: &Path, full: bool) -> bool {
                 run.join("result.md").display().to_string()
             } else {
                 format!(
-                    "delegate result {}",
-                    run.file_name().unwrap_or_default().to_string_lossy()
+                    "{cli} result {}",
+                    run.file_name().unwrap_or_default().to_string_lossy(), cli = crate::common::cli_name()
                 )
             },
             tail.trim_end_matches('\n')
@@ -568,9 +568,9 @@ fn print_answer(run: &Path, full: bool) -> bool {
         if rounds.len() > 1 {
             let run_id = run.file_name().unwrap_or_default().to_string_lossy();
             println!(
-                "各轮答复：共 {} 轮（当前最新；查看各轮：delegate result {run_id} --round <1..={}> / --all / --rounds）",
+                "各轮答复：共 {} 轮（当前最新；查看各轮：{cli} result {run_id} --round <1..={}> / --all / --rounds）",
                 rounds.len(),
-                rounds.len()
+                rounds.len(), cli = crate::common::cli_name()
             );
         }
     }
@@ -782,9 +782,9 @@ fn collect_timed(
                 }
             } else if !warnings.is_empty() {
                 println!(
-                    "提示：{} 个 worktree 参考路径问题；详情：delegate status {} --json",
+                    "提示：{} 个 worktree 参考路径问题；详情：{cli} status {} --json",
                     warnings.len(),
-                    run.file_name().unwrap_or_default().to_string_lossy()
+                    run.file_name().unwrap_or_default().to_string_lossy(), cli = crate::common::cli_name()
                 );
             }
         }
@@ -847,8 +847,8 @@ fn collect_timed(
             })
             .collect::<Vec<_>>();
         eprintln!(
-            "delegate: still running ({}); call wait again (exit 75)",
-            pending.join(", ")
+            "{cli}: still running ({}); call wait again (exit 75)",
+            pending.join(", "), cli = crate::common::cli_name()
         );
     }
     code
@@ -1342,8 +1342,8 @@ fn wait_each(
                             ));
                         } else {
                             let suffix = format!(
-                                " · 答复：delegate result {}",
-                                run.file_name().unwrap_or_default().to_string_lossy()
+                                " · 答复：{cli} result {}",
+                                run.file_name().unwrap_or_default().to_string_lossy(), cli = crate::common::cli_name()
                             );
                             if let Some(pos) = line.find('\n') {
                                 line.insert_str(pos, &suffix);
@@ -1586,7 +1586,7 @@ fn wait_each(
         .collect::<Vec<_>>();
     if !left.is_empty() {
         eprintln!(
-            "delegate: {} still running ({}); {}",
+            "{cli}: {} still running ({}); {}",
             left.len(),
             left.join(", "),
             if stream {
@@ -1595,10 +1595,10 @@ fn wait_each(
                 "call wait --any again (exit 75)".to_string()
             } else {
                 format!("collect the next with: {} wait --any", script().display())
-            }
+            }, cli = crate::common::cli_name()
         );
     } else if stream {
-        eprintln!("delegate: all {} runs reported", reported.len());
+        eprintln!("{cli}: all {} runs reported", reported.len(), cli = crate::common::cli_name());
     }
     code
 }
@@ -1681,8 +1681,8 @@ fn clean(args: &[String]) -> Res<i32> {
             }
             if runs::settled_apply_lock_owner(&run) == runs::ApplyLockOwner::Apply {
                 eprintln!(
-                    "delegate: skip run {} (apply in flight)",
-                    run.file_name().unwrap_or_default().to_string_lossy()
+                    "{cli}: skip run {} (apply in flight)",
+                    run.file_name().unwrap_or_default().to_string_lossy(), cli = crate::common::cli_name()
                 );
                 continue;
             }
@@ -1692,8 +1692,8 @@ fn clean(args: &[String]) -> Res<i32> {
                     == worktree::DetectAppliedOutcome::Undecided
                 {
                     eprintln!(
-                        "delegate: skip run {} (apply in flight)",
-                        run.file_name().unwrap_or_default().to_string_lossy()
+                        "{cli}: skip run {} (apply in flight)",
+                        run.file_name().unwrap_or_default().to_string_lossy(), cli = crate::common::cli_name()
                     );
                     continue;
                 }
@@ -1707,13 +1707,13 @@ fn clean(args: &[String]) -> Res<i32> {
                 targets.push(run);
             } else if runs::unmerged(&run) {
                 eprintln!(
-                    "delegate: keep unmerged worktree run {}; apply it or pass --force",
-                    run.file_name().unwrap_or_default().to_string_lossy()
+                    "{cli}: keep unmerged worktree run {}; apply it or pass --force",
+                    run.file_name().unwrap_or_default().to_string_lossy(), cli = crate::common::cli_name()
                 );
             } else if !runs::active(&runs::state(&run)) {
                 eprintln!(
-                    "delegate: keep unreported run {}; read it with wait/result or pass --force",
-                    run.file_name().unwrap_or_default().to_string_lossy()
+                    "{cli}: keep unreported run {}; read it with wait/result or pass --force",
+                    run.file_name().unwrap_or_default().to_string_lossy(), cli = crate::common::cli_name()
                 );
             }
         }
@@ -1745,14 +1745,14 @@ fn clean(args: &[String]) -> Res<i32> {
         let st = runs::state(&run);
         let name = run.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if pending_reply::status(&run).is_some() && !has(&flags, "--force") {
-            eprintln!("delegate: keep run {name}; pending reply (stop cancels it)");
+            eprintln!("{cli}: keep run {name}; pending reply (stop cancels it)", cli = crate::common::cli_name());
             continue;
         }
         if runs::active(&st) || runs::agent_alive(&run) {
             if runs::active(&st) {
-                eprintln!("delegate: skip active run {name}");
+                eprintln!("{cli}: skip active run {name}", cli = crate::common::cli_name());
             } else {
-                eprintln!("delegate: skip active run {name} (its agent outlived the supervisor; stop it first: {} stop {name})",script().display());
+                eprintln!("{cli}: skip active run {name} (its agent outlived the supervisor; stop it first: {} stop {name})",script().display(), cli = crate::common::cli_name());
             }
             continue;
         }
@@ -1762,7 +1762,7 @@ fn clean(args: &[String]) -> Res<i32> {
         if worktree::detect_applied_outcome(&run, &pre_meta)
             == worktree::DetectAppliedOutcome::Undecided
         {
-            eprintln!("delegate: skip active run {name} (apply in flight)");
+            eprintln!("{cli}: skip active run {name} (apply in flight)", cli = crate::common::cli_name());
             continue;
         }
         // Serialize archive + trash staging against `_gc-worker` (`remove_after_apply` /
@@ -1773,7 +1773,7 @@ fn clean(args: &[String]) -> Res<i32> {
                 if !run.is_dir() {
                     continue;
                 }
-                eprintln!("delegate: skip active run {name} (apply in flight)");
+                eprintln!("{cli}: skip active run {name} (apply in flight)", cli = crate::common::cli_name());
                 continue;
             }
         };
@@ -1783,9 +1783,9 @@ fn clean(args: &[String]) -> Res<i32> {
         let st = runs::state(&run);
         if runs::active(&st) || runs::agent_alive(&run) {
             if runs::active(&st) {
-                eprintln!("delegate: skip active run {name}");
+                eprintln!("{cli}: skip active run {name}", cli = crate::common::cli_name());
             } else {
-                eprintln!("delegate: skip active run {name} (its agent outlived the supervisor; stop it first: {} stop {name})",script().display());
+                eprintln!("{cli}: skip active run {name} (its agent outlived the supervisor; stop it first: {} stop {name})",script().display(), cli = crate::common::cli_name());
             }
             continue;
         }
@@ -2212,8 +2212,8 @@ fn print_archived_diff(run: &Path, paths: &[String], stat_only: bool) -> Res<i32
     let meta = json(run.join("meta.json"));
     let id = notes::run_id(run, &meta);
     eprintln!(
-        "delegate: {id} 已清理归档，从归档补丁读取（完整信息见 `delegate show {id}`）：{}",
-        patch_file.display()
+        "{cli}: {id} 已清理归档，从归档补丁读取（完整信息见 `{cli} show {id}`）：{}",
+        patch_file.display(), cli = crate::common::cli_name()
     );
     let data = fs::read(&patch_file).map_err(|e| format!("{}: {e}", patch_file.display()))?;
     let filtered = filter_patch_bytes(&data, paths)?;
@@ -2358,7 +2358,7 @@ fn adopt_command(args: &[String]) -> Res<i32> {
         output::enable_json();
     }
     if pos.is_empty() {
-        return Err("adopt requires at least one run (usage: delegate adopt <run>...)".into());
+        return Err(format!("adopt requires at least one run (usage: {} adopt <run>...)", crate::common::cli_name()));
     }
     let Some((new_caller, new_source)) = caller_source() else {
         return Err(format!(
@@ -2465,7 +2465,7 @@ fn mark_applied_command(args: &[String]) -> Res<i32> {
     }
     if pos.len() != 1 {
         return Err(
-            "usage: delegate mark-applied <run> [--commit <sha>] [--check-files] [--json]".into(),
+            format!("usage: {} mark-applied <run> [--commit <sha>] [--check-files] [--json]", crate::common::cli_name()),
         );
     }
     let resolved = runs::resolve(&pos[0])?;
@@ -2729,7 +2729,7 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
         None
     };
     if !land_mode && custom_message.is_some() && !commit_mode {
-        return Err("-m/--message/-F require --commit (or use delegate land)".into());
+        return Err(format!("-m/--message/-F require --commit (or use {} land)", crate::common::cli_name()));
     }
     let names = if pos.is_empty() {
         vec!["last".to_string()]
@@ -3171,7 +3171,7 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
                 let at = s(&conclusion["apply"], "appliedAt");
                 if output::json_enabled() {
                     println!("{}", format_status(conclusion.clone()));
-                    eprintln!("delegate: {run_id} 已于 {at} 合入");
+                    eprintln!("{cli}: {run_id} 已于 {at} 合入", cli = crate::common::cli_name());
                 } else {
                     println!("{run_id} 已于 {at} 合入");
                 }
@@ -3569,7 +3569,7 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
             let count = worktree::run_files(&item.run).len();
             if count > 0 {
                 let run_id = run_id_of(item);
-                println!("本 run 改动文件（{count} 个）：delegate files {run_id}");
+                println!("本 run 改动文件（{count} 个）：{cli} files {run_id}", cli = crate::common::cli_name());
             }
         }
     }
@@ -3631,11 +3631,11 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
                 match runs::auto_clean_applied_run(&item.run, !shared) {
                     Ok(Some(arch)) => {
                         staged_gc = true;
-                        eprintln!("delegate: archive: {}", arch.display());
+                        eprintln!("{cli}: archive: {}", arch.display(), cli = crate::common::cli_name());
                     }
                     Ok(None) => staged_gc = true,
                     Err(err) => {
-                        eprintln!("delegate: apply cleanup: kept run: {err}");
+                        eprintln!("{cli}: apply cleanup: kept run: {err}", cli = crate::common::cli_name());
                     }
                 }
             } else {
@@ -3644,7 +3644,7 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
                     staged_gc = true;
                 }
                 for diagnostic in diagnostics {
-                    eprintln!("delegate: apply cleanup: {diagnostic}");
+                    eprintln!("{cli}: apply cleanup: {diagnostic}", cli = crate::common::cli_name());
                 }
                 index::upsert_run(&item.run);
                 board::refresh_for_run(&item.run);
@@ -3678,7 +3678,7 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
             match runs::auto_clean_applied_run(pred, !shared) {
                 Ok(_) => staged_gc = true,
                 Err(err) => {
-                    eprintln!("delegate: apply predecessor cleanup: kept run: {err}");
+                    eprintln!("{cli}: apply predecessor cleanup: kept run: {err}", cli = crate::common::cli_name());
                 }
             }
         }
@@ -3704,7 +3704,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
         return Err("the following arguments are required: command".into());
     };
     if command == "--version" {
-        println!("delegate {}", env!("CARGO_PKG_VERSION"));
+        println!("{cli} {}", env!("CARGO_PKG_VERSION"), cli = crate::common::cli_name());
         return Ok(0);
     }
     if command == "--help" || command == "-h" {
@@ -3800,16 +3800,16 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 println!("{}", status_line(&run));
                 queue::notice(&run);
                 eprintln!(
-                    "delegate: started {}; collect with: {} wait {}",
+                    "{cli}: started {}; collect with: {} wait {}",
                     run.file_name().unwrap_or_default().to_string_lossy(),
                     script().display(),
-                    run.file_name().unwrap_or_default().to_string_lossy()
+                    run.file_name().unwrap_or_default().to_string_lossy(), cli = crate::common::cli_name()
                 );
                 Ok(0)
             } else {
                 eprintln!(
-                    "delegate: started {}",
-                    run.file_name().unwrap_or_default().to_string_lossy()
+                    "{cli}: started {}",
+                    run.file_name().unwrap_or_default().to_string_lossy(), cli = crate::common::cli_name()
                 );
                 let max = check_in(max, std::slice::from_ref(&run));
                 Ok(collect(
@@ -3856,7 +3856,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                         ));
                     }
                     if output::json_enabled() {
-                        eprintln!("delegate: {}", pending_reply::SCOUTING_HUMAN_NOTICE);
+                        eprintln!("{cli}: {}", pending_reply::SCOUTING_HUMAN_NOTICE, cli = crate::common::cli_name());
                         let mut st = runs::status(&enqueued.run);
                         st["appendDelivery"] = json!(enqueued.mode_str());
                         st["appendSeq"] = json!(enqueued.seq);
@@ -3868,7 +3868,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 }
                 if !runs::active(&runs::state(&target)) {
                     launch::check_reply_continuable(&target, &o, false)?;
-                    eprintln!("delegate: {target_id} 已结束，--now 按普通 reply 处理");
+                    eprintln!("{cli}: {target_id} 已结束，--now 按普通 reply 处理", cli = crate::common::cli_name());
                     o.now = false;
                     o.run = orig_run_ref;
                 } else {
@@ -3877,7 +3877,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                     match pending_reply::take_undelivered_for_now(&target)? {
                         pending_reply::TakeForNow::AlreadyFinished => {
                             launch::check_reply_continuable(&target, &o, false)?;
-                            eprintln!("delegate: {target_id} 已结束，--now 按普通 reply 处理");
+                            eprintln!("{cli}: {target_id} 已结束，--now 按普通 reply 处理", cli = crate::common::cli_name());
                             o.now = false;
                             o.prompt = Some(current_prompt);
                             o.prompt_file = None;
@@ -3913,7 +3913,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
             } else if let Some(enqueued) = pending_reply::enqueue(rest, &mut o)? {
                 if output::json_enabled() {
                     if enqueued.mode == pending_reply::EnqueueMode::Scouting {
-                        eprintln!("delegate: {}", pending_reply::SCOUTING_HUMAN_NOTICE);
+                        eprintln!("{cli}: {}", pending_reply::SCOUTING_HUMAN_NOTICE, cli = crate::common::cli_name());
                     }
                     let mut st = runs::status(&enqueued.run);
                     st["appendDelivery"] = json!(enqueued.mode_str());
@@ -3937,7 +3937,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 .to_string_lossy()
                 .into_owned();
             if wait {
-                eprintln!("delegate: started {name} (reply to {parent})");
+                eprintln!("{cli}: started {name} (reply to {parent})", cli = crate::common::cli_name());
                 let max = check_in(max, std::slice::from_ref(&run));
                 Ok(collect(
                     std::slice::from_ref(&run),
@@ -3952,8 +3952,8 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 println!("{}", status_line(&run));
                 queue::notice(&run);
                 eprintln!(
-                    "delegate: started {name} (reply to {parent}); collect with: {} wait {name}",
-                    script().display()
+                    "{cli}: started {name} (reply to {parent}); collect with: {} wait {name}",
+                    script().display(), cli = crate::common::cli_name()
                 );
                 Ok(0)
             }
@@ -4030,7 +4030,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
             }
             if list.is_empty() {
                 if !hinted {
-                    eprintln!("delegate: no active or undelivered runs");
+                    eprintln!("{cli}: no active or undelivered runs", cli = crate::common::cli_name());
                 }
                 return Ok(0);
             }
@@ -4074,7 +4074,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
             ))
         }
         "config" => {
-            if !rest.is_empty() { return Err("usage: delegate config".into()); }
+            if !rest.is_empty() { return Err(format!("usage: {} config", crate::common::cli_name())); }
             let cwd = env::current_dir().map_err(|e| e.to_string())?;
             let cfg = config::load(git_top(&cwd).as_deref())?;
             println!("{}", serde_json::to_string_pretty(&cfg.value).map_err(|e| e.to_string())?);
@@ -4522,7 +4522,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                     "archiveSizeWarning": arch_usage.size_warning,
                     "archiveWarnBytes": arch_usage.warn_bytes,
                     "diskHealth": disk_health.to_json(),
-                    "history": "delegate history"
+                    "history": format!("{} history", crate::common::cli_name())
                 });
                 if let Some(ref plan) = concurrency_plan {
                     summary["concurrency"] = match concurrency_pool.as_ref() {
@@ -4602,7 +4602,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 }
                 let mut footer_parts = Vec::new();
                 if finished_count > 0 {
-                    footer_parts.push(format!("另有 {finished_count} 条已结束：delegate history"));
+                    footer_parts.push(format!("另有 {finished_count} 条已结束：{cli} history", cli = crate::common::cli_name()));
                 }
                 if arch_usage.count > 0 {
                     let mut arch_text = format!(
@@ -4679,8 +4679,8 @@ fn main_inner(args: &[String]) -> Res<i32> {
                         String::new()
                     };
                     println!(
-                        "待拍板：{}{more}（全览：delegate work --owner）",
-                        preview.join("；")
+                        "待拍板：{}{more}（全览：{cli} work --owner）",
+                        preview.join("；"), cli = crate::common::cli_name()
                     );
                 }
             }
@@ -4779,7 +4779,7 @@ fn tiers_hints(config: &Value, listed: &[models::PiModel]) -> Res<Vec<String>> {
     }
     if !fit::has_record("build", &write, config)? {
         hints.push(format!(
-            "提示：写入档 {write} 还没有 build 类适配卡记录；先拿一份规格同题对比再长期用（delegate fit）。"
+            "提示：写入档 {write} 还没有 build 类适配卡记录；先拿一份规格同题对比再长期用（{cli} fit）。", cli = crate::common::cli_name()
         ));
     }
     if let Some(scout) = active_alias("scout") {
@@ -5055,17 +5055,17 @@ fn result_command(rest: &[String]) -> Res<i32> {
     if want_round.is_some() || show_all || list_rounds {
         if rounds.is_empty() {
             eprintln!(
-                "delegate: no result for {} (state: {})",
+                "{cli}: no result for {} (state: {})",
                 run_id,
-                runs::state(&run)
+                runs::state(&run), cli = crate::common::cli_name()
             );
             return Ok(1);
         }
     } else if !result.exists() {
         eprintln!(
-            "delegate: no result for {} (state: {})",
+            "{cli}: no result for {} (state: {})",
             run_id,
-            runs::state(&run)
+            runs::state(&run), cli = crate::common::cli_name()
         );
         return Ok(1);
     }
@@ -5085,9 +5085,9 @@ fn result_command(rest: &[String]) -> Res<i32> {
         }
         if want_round.is_none() && !show_all && !list_rounds && rounds.len() > 1 {
             eprintln!(
-                "rounds: 共 {} 轮（当前最新；单轮 delegate result {run_id} --round <1..={}>，全部 --all，索引 --rounds）",
+                "rounds: 共 {} 轮（当前最新；单轮 {cli} result {run_id} --round <1..={}>，全部 --all，索引 --rounds）",
                 rounds.len(),
-                rounds.len()
+                rounds.len(), cli = crate::common::cli_name()
             );
         }
     }
@@ -5145,8 +5145,8 @@ fn result_command(rest: &[String]) -> Res<i32> {
                 );
             }
             println!(
-                "查看单轮：delegate result {run_id} --round <1..={}> · 全部：delegate result {run_id} --all",
-                rounds.len()
+                "查看单轮：{cli} result {run_id} --round <1..={}> · 全部：{cli} result {run_id} --all",
+                rounds.len(), cli = crate::common::cli_name()
             );
         }
     } else if show_all {
@@ -5331,7 +5331,7 @@ fn main() {
     match result {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            eprintln!("delegate: {e}");
+            eprintln!("{cli}: {e}", cli = crate::common::cli_name());
             std::process::exit(2);
         }
     }

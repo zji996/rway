@@ -276,7 +276,7 @@ fn snapshot_events_tab_liveness_activity_and_dag_queue() {
     assert!(events_screen.contains("step-2"), "{events_screen}");
     assert!(events_screen.contains("事件 #3"), "{events_screen}");
     assert!(
-        events_screen.contains("更早的事件：delegate events --since 300"),
+        events_screen.contains("更早的事件：rway events --since 300"),
         "tail window hint missing:\n{events_screen}"
     );
 }
@@ -365,7 +365,7 @@ fn snapshot_merges_and_candidates_tabs_and_events() {
     assert!(cand_screen.contains("r-a1b2c3d4"), "{cand_screen}");
     assert!(cand_screen.contains("补齐 capabilities 缺口测试"), "{cand_screen}");
     assert!(cand_screen.contains("crates/api/src/lib.rs:42"), "{cand_screen}");
-    assert!(cand_screen.contains("delegate radar pick r-a1b2c3d4"), "{cand_screen}");
+    assert!(cand_screen.contains("rway radar pick r-a1b2c3d4"), "{cand_screen}");
 
     app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
     let pick_modal = render_to_string(&mut app, 148, 32);
@@ -380,7 +380,7 @@ fn snapshot_merges_and_candidates_tabs_and_events() {
     assert!(merges_screen.contains("20261123-110000-merge"), "{merges_screen}");
     assert!(merges_screen.contains("可自主合入"), "{merges_screen}");
     assert!(merges_screen.contains("SKIPPED"), "{merges_screen}");
-    assert!(merges_screen.contains("delegate apply --keep-commits 20261123-110000-merge"), "{merges_screen}");
+    assert!(merges_screen.contains("rway apply --keep-commits 20261123-110000-merge"), "{merges_screen}");
 
     app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
     let apply_modal = render_to_string(&mut app, 148, 32);
@@ -5145,7 +5145,7 @@ fn dump_html_cli_and_all_tabs_render_self_contained_dark_html() {
     );
     let html = std::fs::read_to_string(&out_path).expect("read dumped html");
     assert!(html.contains("<pre class=\"tui-screen\" data-cols=\"100\" data-rows=\"30\">"));
-    assert!(html.contains("delegate"));
+    assert!(html.contains("rway") || html.contains("delegate"));
 
     // Also test stdout mode (without --out)
     let out_stdout = Command::new(bin)
@@ -6758,7 +6758,7 @@ fn auth_failed_backup_and_colab_render_in_topbar_overview_and_quota_and_clear() 
                 "level": "P0",
                 "kind": "auth_failed",
                 "label": "登录失效",
-                "message": "agy 账号 orbit 登录已失效 → 运行 delegate agy login orbit",
+                "message": "agy 账号 orbit 登录已失效 → 运行 rway agy login orbit",
                 "targetTab": 3,
                 "targetId": "orbit"
             }
@@ -6799,7 +6799,7 @@ fn auth_failed_backup_and_colab_render_in_topbar_overview_and_quota_and_clear() 
     assert!(
         ov_screen.contains("登录失效")
             && ov_screen.contains("orbit")
-            && ov_screen.contains("delegate agy login orbit"),
+            && ov_screen.contains("rway agy login orbit"),
         "Overview must highlight expired backup account and exact login command:\n{ov_screen}"
     );
     assert!(
@@ -6820,11 +6820,11 @@ fn auth_failed_backup_and_colab_render_in_topbar_overview_and_quota_and_clear() 
     assert!(
         q_screen.contains("⚠ 失效")
             && q_screen.contains("登录已失效")
-            && q_screen.contains("delegate agy login orbit"),
+            && q_screen.contains("rway agy login orbit"),
         "Quota tab must display auth-failed badge and exact login command:\n{q_screen}"
     );
     assert!(
-        q_screen.contains("delegate colab login colab-bk"),
+        q_screen.contains("rway colab login colab-bk"),
         "Quota tab Colab detail must display exact colab login command:\n{q_screen}"
     );
 
@@ -7211,7 +7211,7 @@ fn colab_multi_account_concurrency_renders_in_topbar_and_quota_card_without_brea
         "top bar must show concurrency + auth-failed slot:\n{q_auth}"
     );
     assert!(
-        q_auth.contains("delegate colab login acc3"),
+        q_auth.contains("rway colab login acc3"),
         "quota card must show exact login command for expired slot:\n{q_auth}"
     );
 }

@@ -88,9 +88,9 @@ pub fn hints_for_wait(settled_runs: &[PathBuf]) -> Vec<String> {
                     owning_wids.insert(w.id.clone());
                     if seen_work.insert(w.id.clone()) {
                         let ptr = if !w.brief.is_empty() {
-                            format!("卡片：delegate work show {} · 说明：{}", w.id, w.brief)
+                            format!("卡片：{cli} work show {} · 说明：{}", w.id, w.brief, cli = crate::common::cli_name())
                         } else {
-                            format!("卡片：delegate work show {}", w.id)
+                            format!("卡片：{cli} work show {}", w.id, cli = crate::common::cli_name())
                         };
                         hints.push(format!(
                             "所属工作项：[{}] {}（{} · {}）",
@@ -154,27 +154,27 @@ pub fn hints_for_wait(settled_runs: &[PathBuf]) -> Vec<String> {
                     downstream_count += 1;
                     if waiting_applied {
                         hints.push(format!(
-                            "关联下游：[{}] {}（等 {} 合入后解锁 · 卡片：delegate work show {}）",
+                            "关联下游：[{}] {}（等 {} 合入后解锁 · 卡片：{cli} work show {}）",
                             w.id,
                             clip_chars(&w.title, 28),
                             rid,
-                            w.id
+                            w.id, cli = crate::common::cli_name()
                         ));
                     } else if w.state == "ready" {
                         hints.push(format!(
-                            "关联下游已就绪：[{}] {} → {}（卡片：delegate work show {}）",
+                            "关联下游已就绪：[{}] {} → {}（卡片：{cli} work show {}）",
                             w.id,
                             clip_chars(&w.title, 26),
                             ready_command_for(w),
-                            w.id
+                            w.id, cli = crate::common::cli_name()
                         ));
                     } else {
                         hints.push(format!(
-                            "关联下游：[{}] {}（{} · 卡片：delegate work show {}）",
+                            "关联下游：[{}] {}（{} · 卡片：{cli} work show {}）",
                             w.id,
                             clip_chars(&w.title, 28),
                             w.state,
-                            w.id
+                            w.id, cli = crate::common::cli_name()
                         ));
                     }
                 }
@@ -228,12 +228,12 @@ pub fn hints_for_events(evs: &[Value]) -> Vec<String> {
                     if let Some(w) = items.iter().find(|w| w.id == wid) {
                         if seen.insert(w.id.clone()) {
                             hints.push(format!(
-                                "工作项 [{}] {}（{}）→ {}（卡片：delegate work show {}）",
+                                "工作项 [{}] {}（{}）→ {}（卡片：{cli} work show {}）",
                                 w.id,
                                 clip_chars(&w.title, 28),
                                 w.state,
                                 next_action_for(w, &items, &state),
-                                w.id
+                                w.id, cli = crate::common::cli_name()
                             ));
                         }
                     }
@@ -268,11 +268,11 @@ pub fn hints_for_events(evs: &[Value]) -> Vec<String> {
                     });
                     if matches_down && seen.insert(format!("down:{}", w.id)) {
                         hints.push(format!(
-                            "关联下游：[{}] {}（等 {} 合入后解锁 · 卡片：delegate work show {}）",
+                            "关联下游：[{}] {}（等 {} 合入后解锁 · 卡片：{cli} work show {}）",
                             w.id,
                             clip_chars(&w.title, 28),
                             rid,
-                            w.id
+                            w.id, cli = crate::common::cli_name()
                         ));
                     }
                 }
@@ -341,12 +341,12 @@ pub fn hints_for_merge(merge_run_id: &str, report: &Value) -> Vec<String> {
         });
         if unlocks && seen.insert(w.id.clone()) {
             hints.push(format!(
-                "合入后将解锁 [{}] {} → delegate apply --keep-commits {}（卡片：delegate work show {} · 报告：{}）",
+                "合入后将解锁 [{}] {} → {cli} apply --keep-commits {}（卡片：{cli} work show {} · 报告：{}）",
                 w.id,
                 clip_chars(&w.title, 24),
                 merge_run_id,
                 w.id,
-                report_path
+                report_path, cli = crate::common::cli_name()
             ));
         }
     }

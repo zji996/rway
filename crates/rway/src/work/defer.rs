@@ -935,14 +935,14 @@ pub(super) fn defer_cmd(args: &[String]) -> Res<i32> {
         i += 1;
     }
 
-    let raw = target_raw.ok_or(
-        "usage: delegate work defer <Wxx|run> --reason \"<暂缓原因>\" [--until <4h|24h|YYYY-MM-DD|ISO>] [--wake-on <cond>] [--kind external|yield] [--time-only]",
-    )?;
+    let raw = target_raw.ok_or_else(|| {
+        format!("usage: {} work defer <Wxx|run> --reason \"<暂缓原因>\" [--until <4h|24h|YYYY-MM-DD|ISO>] [--wake-on <cond>] [--kind external|yield] [--time-only]", crate::common::cli_name())
+    })?;
     let r = reason
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            format!("work defer requires --reason \"<原因>\" (e.g. delegate work defer {raw} --reason \"等上游窗口\" --until 4h)")
+            format!("work defer requires --reason \"<原因>\" (e.g. {cli} work defer {raw} --reason \"等上游窗口\" --until 4h)", cli = crate::common::cli_name())
         })?;
 
     let kind = match kind_raw.as_deref().map(str::trim) {
@@ -980,7 +980,7 @@ pub(super) fn defer_cmd(args: &[String]) -> Res<i32> {
         None if has_explicit_wake || is_yield => DEFAULT_WAKE_ON_UNTIL.to_string(),
         None => {
             return Err(format!(
-                "work defer requires --until <4h|24h|YYYY-MM-DD|ISO> (e.g. delegate work defer {raw} --reason \"等上游窗口\" --until 4h；或附 --wake-on / --kind yield 默认 24h)"
+                "work defer requires --until <4h|24h|YYYY-MM-DD|ISO> (e.g. {cli} work defer {raw} --reason \"等上游窗口\" --until 4h；或附 --wake-on / --kind yield 默认 24h)", cli = crate::common::cli_name()
             ));
         }
     };
@@ -1081,7 +1081,7 @@ pub(super) fn defer_cmd(args: &[String]) -> Res<i32> {
 
         let (snap, run_only_rid, auto_c, auto_ids) = if let Some(norm) = normalize_work_id(&raw) {
             let pos = items.iter().position(|w| w.id == norm).ok_or_else(|| {
-                format!("work item '{norm}' not found (list with: delegate work --all)")
+                format!("work item '{norm}' not found (list with: {cli} work --all)", cli = crate::common::cli_name())
             })?;
             let (final_wake, auto_c, auto_ids) = resolve_wake_on(&items[pos], &items)?;
             apply_item_defer(
@@ -1210,10 +1210,10 @@ pub(super) fn defer_cmd(args: &[String]) -> Res<i32> {
             .map(String::as_str)
             .unwrap_or("Wxx");
         eprintln!(
-            "提示：已从原因自动挂载提前唤醒（{}）；纯时间暂缓加 --time-only，纯等前置用 delegate work wait {} --after-applied {}",
+            "提示：已从原因自动挂载提前唤醒（{}）；纯时间暂缓加 --time-only，纯等前置用 {cli} work wait {} --after-applied {}",
             auto_attached_wake_on.join(","),
             deferred_item.id,
-            first_wid
+            first_wid, cli = crate::common::cli_name()
         );
     }
 
@@ -1226,21 +1226,21 @@ pub(super) fn defer_cmd(args: &[String]) -> Res<i32> {
                 .iter()
                 .map(|(qid, label)| {
                     format!(
-                        "[{qid}] {} → delegate work wait {} --wait-owner {qid}",
+                        "[{qid}] {} → {cli} work wait {} --wait-owner {qid}",
                         clip_chars(label, 24),
-                        deferred_item.id
+                        deferred_item.id, cli = crate::common::cli_name()
                     )
                 })
                 .collect();
             eprintln!(
-                "提示：暂缓原因含所有者拍板语义；若在等所有者决定，优先关联既有项（{}），或新建：delegate work ask nod \"<问题>\" --rec \"…\" --if-undecided \"…\" --cost \"…\" --blocks {}",
+                "提示：暂缓原因含所有者拍板语义；若在等所有者决定，优先关联既有项（{}），或新建：{cli} work ask nod \"<问题>\" --rec \"…\" --if-undecided \"…\" --cost \"…\" --blocks {}",
                 existing_hints.join("；"),
-                deferred_item.id
+                deferred_item.id, cli = crate::common::cli_name()
             );
         } else {
             eprintln!(
-                "提示：暂缓原因含所有者拍板语义；若在等所有者决定，建议登记所有者案头以免遗忘：delegate work ask nod \"<问题>\" --rec \"…\" --if-undecided \"…\" --cost \"…\" --blocks {}",
-                deferred_item.id
+                "提示：暂缓原因含所有者拍板语义；若在等所有者决定，建议登记所有者案头以免遗忘：{cli} work ask nod \"<问题>\" --rec \"…\" --if-undecided \"…\" --cost \"…\" --blocks {}",
+                deferred_item.id, cli = crate::common::cli_name()
             );
         }
     }
@@ -1276,13 +1276,13 @@ pub(super) fn defer_cmd(args: &[String]) -> Res<i32> {
             .map(|d| format!(" · 提前唤醒：{}", d.wake_on.join(",")))
             .unwrap_or_default();
         println!(
-            "已暂缓 run {} 的待合入提醒至 {}（原因：{}{wake_part}；工作项 [{}] 状态保持 {} 不变，整项暂缓请用 delegate work defer {}）",
+            "已暂缓 run {} 的待合入提醒至 {}（原因：{}{wake_part}；工作项 [{}] 状态保持 {} 不变，整项暂缓请用 {cli} work defer {}）",
             rid,
             until_str,
             reason_str,
             deferred_item.id,
             deferred_item.state,
-            deferred_item.id
+            deferred_item.id, cli = crate::common::cli_name()
         );
     } else {
         let wake_part = if !deferred_item.defer_wake_on.is_empty() {
@@ -1296,12 +1296,12 @@ pub(super) fn defer_cmd(args: &[String]) -> Res<i32> {
             ""
         };
         println!(
-            "已暂缓 [{}] {} · deferred{kind_part} 至 {}（原因：{}{wake_part} · 卡片：delegate work show {}）",
+            "已暂缓 [{}] {} · deferred{kind_part} 至 {}（原因：{}{wake_part} · 卡片：{cli} work show {}）",
             deferred_item.id,
             deferred_item.title,
             deferred_item.defer_until,
             deferred_item.defer_reason,
-            deferred_item.id
+            deferred_item.id, cli = crate::common::cli_name()
         );
     }
     Ok(0)
@@ -1354,7 +1354,7 @@ pub(super) fn wake_cmd(args: &[String]) -> Res<i32> {
     }
 
     let raw = target_raw
-        .ok_or("usage: delegate work wake <Wxx|Qxx|Dxxx|run> [--reason \"<唤醒说明>\"] [--json]")?;
+        .ok_or_else(|| format!("usage: {} work wake <Wxx|Qxx|Dxxx|run> [--reason \"<唤醒说明>\"] [--json]", crate::common::cli_name()))?;
     let wake_reason_clean = wake_reason
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -1372,7 +1372,7 @@ pub(super) fn wake_cmd(args: &[String]) -> Res<i32> {
 
         let (pos, target_rid) = if let Some(norm) = normalize_work_id(&raw) {
             let pos = items.iter().position(|w| w.id == norm).ok_or_else(|| {
-                format!("work item '{norm}' not found (list with: delegate work --all)")
+                format!("work item '{norm}' not found (list with: {cli} work --all)", cli = crate::common::cli_name())
             })?;
             (pos, None)
         } else {
@@ -1482,13 +1482,13 @@ pub(super) fn wake_cmd(args: &[String]) -> Res<i32> {
         );
     } else if let Some(ref rid) = woken_run_only {
         println!(
-            "已唤醒 run {}（工作项 [{}] · {} · 下一步：{} · 卡片：delegate work show {}）",
-            rid, woken_item.id, woken_item.state, next, woken_item.id
+            "已唤醒 run {}（工作项 [{}] · {} · 下一步：{} · 卡片：{cli} work show {}）",
+            rid, woken_item.id, woken_item.state, next, woken_item.id, cli = crate::common::cli_name()
         );
     } else {
         println!(
-            "已唤醒 [{}] {} · {}（{} · 下一步：{} · 卡片：delegate work show {}）",
-            woken_item.id, woken_item.title, woken_item.state, focus, next, woken_item.id
+            "已唤醒 [{}] {} · {}（{} · 下一步：{} · 卡片：{cli} work show {}）",
+            woken_item.id, woken_item.title, woken_item.state, focus, next, woken_item.id, cli = crate::common::cli_name()
         );
     }
     Ok(0)

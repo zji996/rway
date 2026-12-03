@@ -360,9 +360,9 @@ pub fn resolve(reference: &str) -> Res<PathBuf> {
     let suggestions = suggest_similar_runs(reference, &runs);
     if !suggestions.is_empty() {
         return Err(format!(
-            "run '{reference}' matched 0 runs under {}；相近 run：{}（可用 delegate status --all 查看）",
+            "run '{reference}' matched 0 runs under {}；相近 run：{}（可用 {cli} status --all 查看）",
             root.display(),
-            suggestions.join(", ")
+            suggestions.join(", "), cli = crate::common::cli_name()
         ));
     }
     Err(format!("run '{reference}' matched 0 runs under {} (runs live under the git root of the directory where start ran; pass a run directory or set DELEGATE_RUNS)",root.display()))
@@ -872,7 +872,7 @@ pub fn other_runs_hint_with(runs: &[PathBuf], machine: bool) {
     } else {
         "wait --all"
     };
-    eprintln!("delegate: {} other runs not started by this session ({names}{more}); collect with {collect_cmd} or remove with clean <run>", runs.len());
+    eprintln!("{cli}: {} other runs not started by this session ({names}{more}); collect with {collect_cmd} or remove with clean <run>", runs.len(), cli = crate::common::cli_name());
 }
 pub fn events(run: &Path) -> Vec<Value> {
     read(run.join("events.jsonl"))
@@ -994,7 +994,7 @@ pub fn next_step(
             && !s(meta, "top").is_empty()
         {
             return Some(format!(
-                "复用地图：delegate start --tier write --map {name} ..."
+                "复用地图：{cli} start --tier write --map {name} ...", cli = crate::common::cli_name()
             ));
         }
         if s(meta, "mode") != "write" || changed_files == 0 {
@@ -1759,7 +1759,7 @@ pub fn remove_after_apply(run: &Path) -> (Vec<String>, bool) {
         });
     if !shared {
         match crate::archive::preserve(run) {
-            Ok(Some(path)) => eprintln!("delegate: archive: {}", path.display()),
+            Ok(Some(path)) => eprintln!("{cli}: archive: {}", path.display(), cli = crate::common::cli_name()),
             Ok(None) => {}
             Err(error) => return (vec![format!("kept worktree: archive failed: {error}")], false),
         }
@@ -2000,7 +2000,7 @@ pub fn prune() {
                         crate::board::refresh_for_meta(&meta);
                     }
                     Err(error) => {
-                        eprintln!("delegate: keep {}: archive failed: {error}", run.display())
+                        eprintln!("{cli}: keep {}: archive failed: {error}", run.display(), cli = crate::common::cli_name())
                     }
                 }
             }
@@ -3046,7 +3046,7 @@ mod agy_conversation_tests {
         });
         assert_eq!(
             next_step(dummy, &scout_git, "answered", &json!({}), false).as_deref(),
-            Some("复用地图：delegate start --tier write --map 20261130-100000-scout-map ...")
+            Some("复用地图：rway start --tier write --map 20261130-100000-scout-map ...")
         );
 
         let review_git = json!({
@@ -3057,7 +3057,7 @@ mod agy_conversation_tests {
         });
         assert_eq!(
             next_step(dummy, &review_git, "delivered", &json!({}), false).as_deref(),
-            Some("复用地图：delegate start --tier write --map 20261130-100100-rev-map ...")
+            Some("复用地图：rway start --tier write --map 20261130-100100-rev-map ...")
         );
 
         // Non-git directory (`top: null`) -> no --map hint.

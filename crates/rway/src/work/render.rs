@@ -1140,7 +1140,7 @@ pub(super) fn render_card_with_eta(
     if !item.class.is_empty() {
         lines.push(format!("价值类别：{}", item.class));
     } else if item.is_missing_class() {
-        lines.push("价值类别：缺类别（不参与补位，用 delegate work wait <ID> --class feat|unblock|infra|docs 补齐）".to_string());
+        lines.push(format!("价值类别：缺类别（不参与补位，用 {} work wait <ID> --class feat|unblock|infra|docs 补齐）", crate::common::cli_name()));
     }
     if !item.files.is_empty() {
         lines.push(format!("改动路径：{}", item.files.join("、")));
@@ -1229,7 +1229,7 @@ pub(super) fn render_card_with_eta(
                 } else {
                     ""
                 };
-                lines.push(format!("  - {rid} · {st}{applied_tag}（delegate show {rid}）"));
+                lines.push(format!("  - {rid} · {st}{applied_tag}（{cli} show {rid}）", cli = crate::common::cli_name()));
             } else if let Some(h) = folded_history_for_run(rid, state, Some(&item.repo)) {
                 let is_replied = !h.replied_at.is_empty() || !h.children.is_empty();
                 let suffix = if is_replied {
@@ -1240,11 +1240,11 @@ pub(super) fn render_card_with_eta(
                     String::new()
                 };
                 lines.push(format!(
-                    "  - {rid} · {}{suffix}（已清理 · delegate show {rid}）",
-                    h.state
+                    "  - {rid} · {}{suffix}（已清理 · {cli} show {rid}）",
+                    h.state, cli = crate::common::cli_name()
                 ));
             } else {
-                lines.push(format!("  - {rid}（delegate show {rid}）"));
+                lines.push(format!("  - {rid}（{cli} show {rid}）", cli = crate::common::cli_name()));
             }
         }
     }
@@ -1287,7 +1287,7 @@ pub(super) fn render_card_with_eta(
         } else {
             format!("，提醒至 {until}")
         };
-        lines.push(format!("{label}{until_tag}（释放：delegate work unclaim {}）", item.id));
+        lines.push(format!("{label}{until_tag}（释放：{cli} work unclaim {}）", item.id, cli = crate::common::cli_name()));
     }
     if !item.run_claims.is_empty() {
         for (rid, rc) in &item.run_claims {
@@ -1339,7 +1339,7 @@ pub(super) fn render_card_with_eta(
             lines.push(format!("⚡ {}（可直接唤醒）", sd.label));
         }
         if item.state == "deferred" {
-            lines.push(format!("唤醒：delegate work wake {}", item.id));
+            lines.push(format!("唤醒：{cli} work wake {}", item.id, cli = crate::common::cli_name()));
         }
     }
     if !item.run_defers.is_empty() {
@@ -1384,8 +1384,8 @@ pub(super) fn render_card_with_eta(
     // Layer-3 original pointers written deterministically by Host
     let mut ptrs = Vec::new();
     if let Some(rid) = item.latest_run_id() {
-        ptrs.push(format!("delegate result {rid}"));
-        ptrs.push(format!("delegate diff {rid} --total"));
+        ptrs.push(format!("{cli} result {rid}", cli = crate::common::cli_name()));
+        ptrs.push(format!("{cli} diff {rid} --total", cli = crate::common::cli_name()));
     }
     if !item.brief.is_empty() {
         ptrs.push(item.brief.clone());

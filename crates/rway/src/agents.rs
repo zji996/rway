@@ -3012,7 +3012,7 @@ pub fn run_agent_cancellable(
                         )
                     } else {
                         format!(
-                            "疑似机械重复（ADR 0120 规则：连续 {count} 次相同命令与结果）；请检查进展或执行 delegate stop {loop_run_id} 后 reply 纠正"
+                            "疑似机械重复（ADR 0120 规则：连续 {count} 次相同命令与结果）；请检查进展或执行 {cli} stop {loop_run_id} 后 reply 纠正", cli = crate::common::cli_name()
                         )
                     };
                     let warning = json!({

@@ -764,7 +764,10 @@ pub fn hosts_table_json() -> Value {
                     "bgWakesController": h.capabilities.bg_wakes_controller,
                     "checkIn50m": h.capabilities.check_in_50m,
                 },
-                "notes": h.notes,
+                "notes": h.notes.replace(
+                    "`delegate wait --max <mins>`",
+                    &format!("`{} wait --max <mins>`", crate::common::cli_name()),
+                ),
             })
         })
         .collect();
@@ -788,7 +791,10 @@ pub fn hosts_table_json() -> Value {
                     "bgWakesController": false,
                     "checkIn50m": false,
                 },
-                "notes": h.notes,
+                "notes": h.notes.replace(
+                    "`delegate wait --max <mins>`",
+                    &format!("`{} wait --max <mins>`", crate::common::cli_name()),
+                ),
             })
         })
         .collect();
@@ -1132,13 +1138,15 @@ pub fn apply_host_hooks(
             String::new()
         };
         Ok(format!(
-            "Configured delegate {} hooks in {}{note}.",
+            "Configured {} {} hooks in {}{note}.",
+            crate::common::cli_name(),
             host.id.as_str(),
             target_path.display()
         ))
     } else {
         Ok(format!(
-            "Removed delegate {} hooks from {}.",
+            "Removed {} {} hooks from {}.",
+            crate::common::cli_name(),
             host.id.as_str(),
             target_path.display()
         ))
@@ -1195,13 +1203,18 @@ pub fn install_hooks_command(args: &[String]) -> Res<i32> {
         i += 1;
     }
 
-    let raw_host = host_name.ok_or(
-        "install-hooks requires --host <claude|agy|codex|pi> (usage: delegate install-hooks --host <name> [--path PATH] [--stop-only] [--uninstall])",
-    )?;
+    let raw_host = host_name.ok_or_else(|| {
+        format!(
+            "install-hooks requires --host <claude|agy|codex|pi> (usage: {} install-hooks --host <name> [--path PATH] [--stop-only] [--uninstall])",
+            crate::common::cli_name()
+        )
+    })?;
     if let Some(ignored) = ignored_by_name(&raw_host) {
         return Err(format!(
-            "host '{}' ({}) is skill-only and intentionally does not install delegate hooks",
-            ignored.id, ignored.name
+            "host '{}' ({}) is skill-only and intentionally does not install {} hooks",
+            ignored.id,
+            ignored.name,
+            crate::common::cli_name()
         ));
     }
     let Some(host) = spec_by_name(&raw_host) else {

@@ -165,8 +165,7 @@ pub fn validate(value: &Value, path: &Path, repo: bool) -> Res<()> {
                     .ok_or("agy.autoSwitch must be an object")?;
                 if amap.contains_key("enabled") {
                     return Err(
-                        "agy.autoSwitch.enabled has been removed; use `delegate agy account use auto` (or `use <id>`) instead"
-                            .into(),
+                        format!("agy.autoSwitch.enabled has been removed; use `{} agy account use auto` (or `use <id>`) instead", crate::common::cli_name()),
                     );
                 }
                 let allowed = [

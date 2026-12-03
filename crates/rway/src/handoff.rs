@@ -133,27 +133,27 @@ fn next_command(run: &Path, meta: &Value, status: &Value) -> String {
     let id = s(status, "run");
     let st = s(status, "state");
     if runs::active(st) {
-        return format!("`delegate wait {id}`");
+        return format!("`{cli} wait {id}`", cli = crate::common::cli_name());
     }
     if b(status, "question") {
-        return format!("`delegate reply {id} '<决定>'`");
+        return format!("`{cli} reply {id} '<决定>'`", cli = crate::common::cli_name());
     }
     if matches!(st, "delivered" | "answered") {
         if s(meta, "mode") == "write" && meta["worktree"].is_object() {
-            return format!("`delegate diff {id} --total && delegate apply {id}`");
+            return format!("`{cli} diff {id} --total && {cli} apply {id}`", cli = crate::common::cli_name());
         }
         if s(meta, "mode") == "write" {
-            return format!("`delegate diff {id}`");
+            return format!("`{cli} diff {id}`", cli = crate::common::cli_name());
         }
         if !run.join(".delivered").exists() && run.join("result.md").is_file() {
-            return format!("`delegate result {id}`");
+            return format!("`{cli} result {id}`", cli = crate::common::cli_name());
         }
-        return format!("`delegate clean {id}`");
+        return format!("`{cli} clean {id}`", cli = crate::common::cli_name());
     }
     if matches!(st, "timeout" | "stalled") {
-        return format!("`delegate reply {id} '继续'`");
+        return format!("`{cli} reply {id} '继续'`", cli = crate::common::cli_name());
     }
-    format!("`delegate status {id}`")
+    format!("`{cli} status {id}`", cli = crate::common::cli_name())
 }
 
 fn net_base_short(run: &Path, meta: &Value) -> String {
@@ -311,8 +311,8 @@ pub fn render() -> String {
             out.push_str("\n### 未合入任务的待办\n\n");
             for (display_name, run_id, chain) in &unmerged_notes {
                 out.push_str(&format!(
-                    "- **{}**（`{}`）— `delegate note {} --done`\n",
-                    display_name, run_id, run_id
+                    "- **{}**（`{}`）— `{cli} note {} --done`\n",
+                    display_name, run_id, run_id, cli = crate::common::cli_name()
                 ));
                 for (i, item) in chain.items.iter().enumerate() {
                     if !item.done {
@@ -379,8 +379,8 @@ pub fn render() -> String {
     } else {
         for (chain, status_label) in &post_notes {
             out.push_str(&format!(
-                "- **{}**（`{}`，{}）— `delegate note {} --done`\n",
-                chain.name, chain.latest_run, status_label, chain.latest_run
+                "- **{}**（`{}`，{}）— `{cli} note {} --done`\n",
+                chain.name, chain.latest_run, status_label, chain.latest_run, cli = crate::common::cli_name()
             ));
             for (i, item) in chain.items.iter().enumerate() {
                 if !item.done {
@@ -394,7 +394,7 @@ pub fn render() -> String {
             }
         }
     }
-    out.push_str("\n详情：`delegate status <run>` · 完整改动：`delegate diff <run> --total`\n");
+    out.push_str(&format!("\n详情：`{cli} status <run>` · 完整改动：`{cli} diff <run> --total`\n", cli = crate::common::cli_name()));
     out
 }
 

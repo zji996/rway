@@ -13,8 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-const BENCH_USAGE: &str =
-    "use delegate fit bench review <alias> [--since 30d] [-n 10] [--estimate] [--yes] [--json]";
+fn bench_usage() -> String {
+    format!(
+        "use {} fit bench review <alias> [--since 30d] [-n 10] [--estimate] [--yes] [--json]",
+        crate::common::cli_name()
+    )
+}
 const BENCH_VALID_FLAGS: [&str; 6] = ["--since", "-n", "--limit", "--estimate", "--yes", "--json"];
 static BENCH_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -76,10 +80,10 @@ struct BenchArgs {
 
 fn parse_args(args: &[String]) -> Res<BenchArgs> {
     let Some((class, rest)) = args.split_first() else {
-        return Err(BENCH_USAGE.into());
+        return Err(bench_usage());
     };
     if class != "review" {
-        return Err(format!("unsupported bench class '{class}'; {BENCH_USAGE}"));
+        return Err(format!("unsupported bench class '{class}'; {}", bench_usage()));
     }
     let mut alias: Option<String> = None;
     let mut since_raw = "30d".to_string();
@@ -93,7 +97,7 @@ fn parse_args(args: &[String]) -> Res<BenchArgs> {
         let a = rest[i].as_str();
         if a == "--since" {
             let Some(val) = rest.get(i + 1) else {
-                return Err(format!("--since requires a value; {BENCH_USAGE}"));
+                return Err(format!("--since requires a value; {}", bench_usage()));
             };
             since_raw = val.clone();
             i += 2;
@@ -102,7 +106,7 @@ fn parse_args(args: &[String]) -> Res<BenchArgs> {
             i += 1;
         } else if a == "-n" || a == "--limit" {
             let Some(val) = rest.get(i + 1) else {
-                return Err(format!("{a} requires a positive integer; {BENCH_USAGE}"));
+                return Err(format!("{a} requires a positive integer; {}", bench_usage()));
             };
             limit = val
                 .parse::<usize>()
@@ -127,16 +131,16 @@ fn parse_args(args: &[String]) -> Res<BenchArgs> {
             json_out = true;
             i += 1;
         } else if a.starts_with('-') {
-            return Err(unrecognized_arg(a, &BENCH_VALID_FLAGS, BENCH_USAGE));
+            return Err(unrecognized_arg(a, &BENCH_VALID_FLAGS, &bench_usage()));
         } else if alias.is_none() {
             alias = Some(a.to_string());
             i += 1;
         } else {
-            return Err(format!("unexpected argument '{a}'; {BENCH_USAGE}"));
+            return Err(format!("unexpected argument '{a}'; {}", bench_usage()));
         }
     }
 
-    let alias = alias.ok_or_else(|| format!("missing model alias; {BENCH_USAGE}"))?;
+    let alias = alias.ok_or_else(|| format!("missing model alias; {}", bench_usage()))?;
     Ok(BenchArgs {
         alias,
         since_raw,
@@ -918,7 +922,7 @@ pub fn command(args: &[String], config: &Value) -> Res<i32> {
     let parsed = parse_args(args)?;
     let aliases = crate::fit::aliases(config);
     if !aliases.contains(&parsed.alias) {
-        return Err(format!("unknown alias {}; see delegate tiers", parsed.alias));
+        return Err(format!("unknown alias {}; see {cli} tiers", parsed.alias, cli = crate::common::cli_name()));
     }
 
     let (since_label, since_secs) = crate::fill::parse_since_arg(&parsed.since_raw)?;
@@ -1067,8 +1071,8 @@ pub fn command(args: &[String], config: &Value) -> Res<i32> {
                 println!("仅估算（--estimate），未派发任何模型调用。");
             } else {
                 println!(
-                    "未传 --yes，未派发模型调用；确认执行请加 --yes：delegate fit bench review {} --since {} -n {} --yes",
-                    parsed.alias, since_label, parsed.limit
+                    "未传 --yes，未派发模型调用；确认执行请加 --yes：{cli} fit bench review {} --since {} -n {} --yes",
+                    parsed.alias, since_label, parsed.limit, cli = crate::common::cli_name()
                 );
             }
         }

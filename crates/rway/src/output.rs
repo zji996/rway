@@ -189,7 +189,7 @@ pub fn disk_warnings() {
         if total >= threshold_bytes && !items.is_empty() {
             items.sort_by_key(|item| std::cmp::Reverse(item["bytes"].as_u64().unwrap_or(0)));
             items.truncate(3);
-            let next = "已确认合入后：delegate clean <name> --force";
+            let next = format!("已确认合入后：{} clean <name> --force", crate::common::cli_name());
             if json_enabled() {
                 println!(
                     "{}",
@@ -841,12 +841,12 @@ pub fn human_line_with_repo(
             recovery.to_string()
         }
     } else if runs::active(state) {
-        format!("等待交付：delegate wait {id}")
+        format!("等待交付：{cli} wait {id}", cli = crate::common::cli_name())
     } else if b(status, "applied") && s(status, "appliedBy") == "detected" {
-        format!("清理：delegate clean {id}")
+        format!("清理：{cli} clean {id}", cli = crate::common::cli_name())
     } else if !s(status, "next").is_empty() {
         if b(status, "question") {
-            format!("回答提问：delegate reply {id} '<决定>'（不计返工）")
+            format!("回答提问：{cli} reply {id} '<决定>'（不计返工）", cli = crate::common::cli_name())
         } else if b(status, "policyRefused")
             || state == "needs-redispatch"
             || b(status, "infrastructureFailure")
@@ -878,30 +878,30 @@ pub fn human_line_with_repo(
                         crate::review::review_env_error_retry_command(id)
                     }
                 };
-                format!("审查环境错误（{reason}）：delegate card {id}，重试：{retry}")
+                format!("审查环境错误（{reason}）：{cli} card {id}，重试：{retry}", cli = crate::common::cli_name())
             } else if rverdict == "NEEDS_CONTROLLER" {
                 let sign = &status["sign"];
                 if sign.is_object() && b(sign, "required") && !b(sign, "valid") {
-                    format!("先看审查卡并签字：delegate card {id}，delegate sign {id}，再 delegate apply {id}")
+                    format!("先看审查卡并签字：{cli} card {id}，{cli} sign {id}，再 {cli} apply {id}", cli = crate::common::cli_name())
                 } else {
-                    format!("主控审查结论（NEEDS_CONTROLLER）：delegate card {id}，再 delegate reply {id} '<决定>' 或 delegate apply {id}")
+                    format!("主控审查结论（NEEDS_CONTROLLER）：{cli} card {id}，再 {cli} reply {id} '<决定>' 或 {cli} apply {id}", cli = crate::common::cli_name())
                 }
             } else if has_worktree {
                 if status["sourceDrift"]["overlap"]
                     .as_array()
                     .is_some_and(|paths| !paths.is_empty())
                 {
-                    format!("源改动重叠，先看审查卡：delegate card {id}（或 delegate diff {id} --total），再 delegate apply {id} 或 delegate reply {id} --sync '<修正>'")
+                    format!("源改动重叠，先看审查卡：{cli} card {id}（或 {cli} diff {id} --total），再 {cli} apply {id} 或 {cli} reply {id} --sync '<修正>'", cli = crate::common::cli_name())
                 } else {
-                    format!("先看审查卡：delegate card {id}（或 delegate diff {id} --total），再 delegate apply {id}")
+                    format!("先看审查卡：{cli} card {id}（或 {cli} diff {id} --total），再 {cli} apply {id}", cli = crate::common::cli_name())
                 }
             } else {
-                format!("先看审查卡：delegate card {id}（或 delegate diff {id}）")
+                format!("先看审查卡：{cli} card {id}（或 {cli} diff {id}）", cli = crate::common::cli_name())
             }
         } else if state == "failed" && s(status, "error").contains("agy 登录失效") {
-            "agy 登录失效，`delegate agy account status`".into()
+            format!("agy 登录失效，`{} agy account status`", crate::common::cli_name())
         } else {
-            format!("查看结论后接手或返工：delegate status {id} --json")
+            format!("查看结论后接手或返工：{cli} status {id} --json", cli = crate::common::cli_name())
         }
     } else {
         String::new()
@@ -982,9 +982,9 @@ pub fn format_source_drift(drift: &Value) -> Option<String> {
 pub fn human_detail(run: &Path, status: &Value) -> String {
     let mut lines = vec![human_line(run, status, true)];
     if b(status, "interruptedByNow") {
-        lines.push("  中断：本轮被 delegate reply --now 打断".to_string());
+        lines.push(format!("  中断：本轮被 {} reply --now 打断", crate::common::cli_name()));
     } else if b(status, "replyNow") {
-        lines.push("  续做来源：由 delegate reply --now 打断上一轮后在同会话发起".to_string());
+        lines.push(format!("  续做来源：由 {} reply --now 打断上一轮后在同会话发起", crate::common::cli_name()));
     }
     let drifted_files = {
         let direct = strings(&status["mapDriftedFiles"]);
@@ -1033,11 +1033,11 @@ pub fn human_detail(run: &Path, status: &Value) -> String {
             };
             if has_patch {
                 lines.push(format!(
-                    "  本机试跑：delegate patch {cur_id} | git -C {dir_arg} apply"
+                    "  本机试跑：{cli} patch {cur_id} | git -C {dir_arg} apply", cli = crate::common::cli_name()
                 ));
             } else if !b(status, "worktreeCleaned") {
                 lines.push(format!(
-                    "  本机试跑：delegate diff {cur_id} --total | git -C {dir_arg} apply"
+                    "  本机试跑：{cli} diff {cur_id} --total | git -C {dir_arg} apply", cli = crate::common::cli_name()
                 ));
             }
         }
@@ -1117,8 +1117,8 @@ pub fn human_detail(run: &Path, status: &Value) -> String {
         let multi_run = unique_runs.len() > 1;
         let hint = if !cur_run_id.is_empty() && !author_rounds.is_empty() {
             format!(
-                "，查看：delegate result {cur_run_id} --round <1..={}> / --all",
-                author_rounds.len()
+                "，查看：{cli} result {cur_run_id} --round <1..={}> / --all",
+                author_rounds.len(), cli = crate::common::cli_name()
             )
         } else {
             String::new()
@@ -1456,12 +1456,12 @@ pub fn human_detail(run: &Path, status: &Value) -> String {
                 ));
             } else if b(sign, "invalidated") {
                 lines.push(format!(
-                    "  签字状态：已失效（原签字 {} ≠ 当前 {}）；重新审查后执行 delegate sign {id}",
+                    "  签字状态：已失效（原签字 {} ≠ 当前 {}）；重新审查后执行 {cli} sign {id}",
                     s(sign, "signedHash"),
-                    s(sign, "hash")
+                    s(sign, "hash"), cli = crate::common::cli_name()
                 ));
             } else {
-                lines.push(format!("  签字状态：未签字（确认无误后执行 delegate sign {id}）"));
+                lines.push(format!("  签字状态：未签字（确认无误后执行 {cli} sign {id}）", cli = crate::common::cli_name()));
             }
         }
     }
@@ -1495,8 +1495,8 @@ pub fn human_cleaned_note(chain: &crate::notes::ChainNotes, detail: bool) -> Str
     if pending > 0 {
         parts.push(format!("待办 {pending}"));
         parts.push(format!(
-            "下一步：delegate note {} --done",
-            chain.latest_run
+            "下一步：{cli} note {} --done",
+            chain.latest_run, cli = crate::common::cli_name()
         ));
     }
     let mut lines = vec![parts.join(" · ")];
@@ -1537,7 +1537,7 @@ pub fn cleaned_note_json(chain: &crate::notes::ChainNotes) -> Value {
         "pendingNotes": pending,
     });
     if pending > 0 {
-        obj["next"] = json!(format!("delegate note {} --done", chain.latest_run));
+        obj["next"] = json!(format!("{cli} note {} --done", chain.latest_run, cli = crate::common::cli_name()));
     }
     obj
 }

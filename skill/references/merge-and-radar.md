@@ -1,16 +1,16 @@
-# 合入员（`delegate merge`）与发散侦察（`delegate radar`）
+# 合入员（`rway merge`）与发散侦察（`rway radar`）
 
-## 一、合入员（`delegate merge`）
+## 一、合入员（`rway merge`）
 
 把多个已完成写入 run 在**独立集成 worktree** 中串行合入，产出提交链与一页报告 `merge-report.md`；合入员不 `git push`、不改 ADR、不碰受保护路径、不代解冲突、不改模型可见文字。
 
 ### 命令
 
 ```bash
-delegate merge <run>... [--name NAME] [--json]   # 按指定顺序串行合入
-delegate merge --ready [--name NAME] [--json]    # 取本仓所有已交付、验收通过、审查 PASS 或已签字的未合入 run（按时间 FIFO）
-delegate merge list [--all] [--json]             # 查看合入批次与报告（--all 跨仓库）
-delegate apply --keep-commits <merge-run>        # 主控确认后把提交链原样拿到源仓库，push 由主控执行
+rway merge <run>... [--name NAME] [--json]   # 按指定顺序串行合入
+rway merge --ready [--name NAME] [--json]    # 取本仓所有已交付、验收通过、审查 PASS 或已签字的未合入 run（按时间 FIFO）
+rway merge list [--all] [--json]             # 查看合入批次与报告（--all 跨仓库）
+rway apply --keep-commits <merge-run>        # 主控确认后把提交链原样拿到源仓库，push 由主控执行
 ```
 
 ### 串行合入流程
@@ -30,7 +30,7 @@ delegate apply --keep-commits <merge-run>        # 主控确认后把提交链�
 - 语义冲突（3-way 合并产生冲突或冲突标记）；
 - 重新生成失败，或仓库验收测试变红；
 - 命中 `defaults.protect`（含 ADR 如 `docs/decision/`）；
-- 命中 `controllerReviewPaths` 但未签字，或 `delegate sign --check` 失效，或合入后受控路径 diff 哈希与签字不一致；
+- 命中 `controllerReviewPaths` 但未签字，或 `rway sign --check` 失效，或合入后受控路径 diff 哈希与签字不一致；
 - 未交付、仍在运行、或审查为 `REWORK` / 未签字 `NEEDS_CONTROLLER`。
 
 ### 自主合入白名单（`autoMerge`）
@@ -46,7 +46,7 @@ delegate apply --keep-commits <merge-run>        # 主控确认后把提交链�
 
 ---
 
-## 二、发散侦察（`delegate radar`）
+## 二、发散侦察（`rway radar`）
 
 低成本夜间/周期性侦察：先跑确定性采集算指纹，无变化零 token 退出；有变化才派只读侦察员，Host 验锚点去重后落盘候选板，主控只挑不自动派活。
 
@@ -66,16 +66,16 @@ delegate apply --keep-commits <merge-run>        # 主控确认后把提交链�
 ```
 
 - `radar.collect`：必填，顺序执行的采集命令列表（字符串或 `{"name","command"}`）；可选 `tier`（仅限只读 `scout`/`review`，默认 `scout`）、`model`、`thinking`、`timeout`。
-- `delegate radar [run] [--force] [--dry-run] [--json]`：顺序执行采集并算 SHA-256 指纹。
+- `rway radar [run] [--force] [--dry-run] [--json]`：顺序执行采集并算 SHA-256 指纹。
   - **指纹未变**：零 token 退出，仅写一条 `radar_unchanged` 事件。
   - **指纹变化**：派只读侦察员（不能写文件、不能派活，越权写入失败关闭），输入带行号（`collect#N:LN`）的采集输出与上一份候选板。
 - **证据锚点与候选板**：每条候选必须含可核验锚点（`文件:行号`、`commit <短哈希>` 或采集输出行号 `collect#N:LN`），无锚点候选由 Host 自动丢弃；按指纹去重后由 Host 写入 `<state>/radar/<repo>/board.md`（与 `board.json`），每条含 ID、标题、证据、建议做法、粗估成本、能否直接写成任务说明，并发 `radar_done` 事件（TUI「4候选」标签页可读）。
-- `delegate radar list|board [--all] [--json]`：查看候选板（`--all` 跨仓库）。
-- `delegate radar pick <id> [--out PATH] [--json]`：把选中候选生成一份任务说明草稿，**不自动派活**。
+- `rway radar list|board [--all] [--json]`：查看候选板（`--all` 跨仓库）。
+- `rway radar pick <id> [--out PATH] [--json]`：把选中候选生成一份任务说明草稿，**不自动派活**。
 
 ### 定时运行安装说明（不自动安装）
 
-默认推荐夜间窗口 **00:30–04:30 每两小时一次**（00:30、02:30、04:30）。也可用 `delegate radar schedule` 为当前仓库直接生成完整片段。
+默认推荐夜间窗口 **00:30–04:30 每两小时一次**（00:30、02:30、04:30）。也可用 `rway radar schedule` 为当前仓库直接生成完整片段。
 
 **方式一：systemd user timer**
 
@@ -87,7 +87,7 @@ Description=Delegate Radar scout for <repo>
 [Service]
 Type=oneshot
 WorkingDirectory=/path/to/repo
-ExecStart=/path/to/delegate radar
+ExecStart=/path/to/rway radar
 ```
 
 2. 创建 `~/.config/systemd/user/delegate-radar-<repo>.timer`：
@@ -109,5 +109,5 @@ WantedBy=timers.target
 
 运行 `crontab -e` 添加：
 ```cron
-30 0,2,4 * * * cd /path/to/repo && /path/to/delegate radar >> ~/.local/state/delegate/radar/<repo>/cron.log 2>&1
+30 0,2,4 * * * cd /path/to/repo && /path/to/rway radar >> ~/.local/state/delegate/radar/<repo>/cron.log 2>&1
 ```

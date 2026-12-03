@@ -238,7 +238,7 @@ impl DelegateClient {
         let output = Command::new(&self.bin)
             .args(["lines", "--json"])
             .output()
-            .map_err(|e| format!("无法执行 delegate lines --json: {e}"))?;
+            .map_err(|e| format!("无法执行 rway lines --json: {e}"))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -5193,11 +5193,11 @@ fn parse_line_stats_window(v: &Value) -> LineStatsWindow {
 
 pub fn parse_line_stats_json(raw: &str) -> Result<LineStatsSnapshot, String> {
     let v: Value = serde_json::from_str(raw.trim())
-        .map_err(|e| format!("解析 delegate lines JSON 失败: {e}"))?;
+        .map_err(|e| format!("解析 rway lines JSON 失败: {e}"))?;
     let windows = v
         .get("windows")
         .and_then(Value::as_array)
-        .ok_or_else(|| "delegate lines JSON 缺少 windows 字段".to_string())?;
+        .ok_or_else(|| "rway lines JSON 缺少 windows 字段".to_string())?;
     let mut win_24h = LineStatsWindow {
         key: "24h".into(),
         label: "24 小时".into(),

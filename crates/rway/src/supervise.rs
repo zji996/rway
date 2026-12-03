@@ -978,7 +978,7 @@ fn format_policy_refused_result(
         lines.push("- 审查报告：无（未生成 review.md）".to_string());
     }
     if files.is_empty() {
-        lines.push(format!("- 改动文件清单：无改动（或查 `delegate files {run_id}`）"));
+        lines.push(format!("- 改动文件清单：无改动（或查 `{cli} files {run_id}`）", cli = crate::common::cli_name()));
     } else {
         let preview = if files.len() <= 10 {
             files.join(", ")
@@ -986,8 +986,8 @@ fn format_policy_refused_result(
             format!("{} 等 {} 个文件", files[..10].join(", "), files.len())
         };
         lines.push(format!(
-            "- 改动文件清单：`delegate files {run_id}`（{} 个：{preview}）",
-            files.len()
+            "- 改动文件清单：`{cli} files {run_id}`（{} 个：{preview}）",
+            files.len(), cli = crate::common::cli_name()
         ));
     }
     format!("{}\n", lines.join("\n"))
@@ -2054,7 +2054,7 @@ fn prepare_run_in_supervisor(run: &Path, meta: &mut Value) -> Res<()> {
                     "\n\n未提交的编号文件已占用这些编号，你的工作区里看不到；在同目录新增编号文件时用更大的编号 / Numbered files not yet committed hold these numbers and are not in your worktree; number new files in those directories above them: {list}\n"
                 ));
                 write(&prompt_path, &text)?;
-                append_prepare_notice(run, &format!("delegate: 已占用编号 {list}"));
+                append_prepare_notice(run, &format!("{cli}: 已占用编号 {list}", cli = crate::common::cli_name()));
             }
         }
 
@@ -2777,8 +2777,8 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
                         meta["phase"] = json!("finished");
                         write_meta_preserving_caller(run, meta)?;
                         let q_text = format!(
-                            "{}\n\n回复后起写手：delegate reply {run_id} \"<修正或决定>\"\n",
-                            note.trim()
+                            "{}\n\n回复后起写手：{cli} reply {run_id} \"<修正或决定>\"\n",
+                            note.trim(), cli = crate::common::cli_name()
                         );
                         write(run.join("result.md"), &q_text)?;
                         let _ = crate::pending_reply::close_scouting_channel(run);
@@ -3239,9 +3239,9 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
             && is_agy_run
             && crate::agy_accounts::attempt_quota_exhausted_error(run, attempts).is_some();
         let hint = if auth_failed && state == "failed" {
-            "agy 登录失效，`delegate agy account status`".into()
+            format!("agy 登录失效，`{} agy account status`", crate::common::cli_name())
         } else if quota_exhausted {
-            "agy 账号额度耗尽，请切换账号（`delegate agy account use <id|auto>`）".into()
+            format!("agy 账号额度耗尽，请切换账号（`{} agy account use <id|auto>`）", crate::common::cli_name())
         } else {
             match state.as_str() {
                 "malformed" => "answer was empty or a leaked tool call".into(),

@@ -126,7 +126,7 @@ pub(crate) fn build_colab_detail_lines(
         let cmds: Vec<String> = colab
             .auth_failed_accounts
             .iter()
-            .map(|id| format!("delegate colab login {id}"))
+            .map(|id| format!("rway colab login {id}"))
             .collect();
         let warn_txt = format!(
             "⚠ 登录已失效（{}）· 运行 {}",
@@ -167,7 +167,7 @@ pub(crate) fn build_colab_detail_lines(
                 .unwrap_or_default();
             let (status_tag, row_style) = if acc.auth_failed {
                 (
-                    format!(" · ⚠ 登录失效 · delegate colab login {}", acc.id),
+                    format!(" · ⚠ 登录失效 · rway colab login {}", acc.id),
                     Style::default()
                         .fg(STATUS_FAILED)
                         .add_modifier(Modifier::BOLD),
@@ -602,7 +602,7 @@ fn build_compact_colab_column_lines(
         out.push((
             truncate(
                 &format!(
-                    "⚠ 登录失效({}) · delegate colab login {}",
+                    "⚠ 登录失效({}) · rway colab login {}",
                     colab.auth_failed_accounts.join(","),
                     colab.auth_failed_accounts[0]
                 ),

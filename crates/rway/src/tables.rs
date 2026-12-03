@@ -224,8 +224,8 @@ impl LoadedTable {
                     let age = format_age_compact(snap.age_seconds);
                     if self.config.refresh_cmd.is_some() {
                         format!(
-                            "（过旧 {age} · 刷新：delegate table refresh {}）",
-                            self.config.id
+                            "（过旧 {age} · 刷新：{cli} table refresh {}）",
+                            self.config.id, cli = crate::common::cli_name()
                         )
                     } else {
                         format!("（过旧 {age}）")
@@ -234,13 +234,13 @@ impl LoadedTable {
                     String::new()
                 };
                 format!(
-                    "[{}] {}{repo_part} · {body}{alert_part}{snooze_part}{stale_part} · delegate table {}",
-                    self.config.id, self.config.title, self.config.id
+                    "[{}] {}{repo_part} · {body}{alert_part}{snooze_part}{stale_part} · {cli} table {}",
+                    self.config.id, self.config.title, self.config.id, cli = crate::common::cli_name()
                 )
             }
             TableLoadState::Missing => {
                 let refresh_hint = if self.config.refresh_cmd.is_some() {
-                    format!(" · 刷新：delegate table refresh {}", self.config.id)
+                    format!(" · 刷新：{cli} table refresh {}", self.config.id, cli = crate::common::cli_name())
                 } else {
                     String::new()
                 };
@@ -1720,7 +1720,7 @@ fn show_table_or_row_cmd(table_id: &str, args: &[String]) -> Res<i32> {
     }
 
     let repo_root = resolve_current_repo_for_cli()
-        .ok_or("delegate table requires a git repository with .delegate.json")?;
+        .ok_or_else(|| format!("{} table requires a git repository with .delegate.json", crate::common::cli_name()))?;
     let configs = load_repo_tables_config(&repo_root);
     let Some(cfg) = configs.iter().find(|c| c.id == table_id) else {
         let avail: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
@@ -1829,7 +1829,7 @@ fn render_table_l1(
                     resolved_path.display()
                 );
                 if cfg.refresh_cmd.is_some() {
-                    println!("刷新：delegate table refresh {}", cfg.id);
+                    println!("刷新：{cli} table refresh {}", cfg.id, cli = crate::common::cli_name());
                 }
             }
             Ok(0)
@@ -1853,7 +1853,7 @@ fn render_table_l1(
                 println!("⚠ 外挂表 [{}] 快照异常（{}）", cfg.id, clean_inline(reason));
                 println!("路径：{}", resolved_path.display());
                 if cfg.refresh_cmd.is_some() {
-                    println!("刷新：delegate table refresh {}", cfg.id);
+                    println!("刷新：{cli} table refresh {}", cfg.id, cli = crate::common::cli_name());
                 }
             }
             Ok(0)
@@ -1943,7 +1943,7 @@ fn render_table_l1(
             let stale_tag = if snap.is_stale {
                 let age = format_age_compact(snap.age_seconds);
                 if cfg.refresh_cmd.is_some() {
-                    format!("（快照过旧 {age} · 刷新：delegate table refresh {}）", cfg.id)
+                    format!("（快照过旧 {age} · 刷新：{cli} table refresh {}）", cfg.id, cli = crate::common::cli_name())
                 } else {
                     format!("（快照过旧 {age}）")
                 }
@@ -2018,19 +2018,19 @@ fn render_table_l1(
                 }
                 if !folded.is_empty() {
                     println!(
-                        "已折叠：{}（查看全部：delegate table {} --all）",
+                        "已折叠：{}（查看全部：{cli} table {} --all）",
                         folded.join(" · "),
-                        cfg.id
+                        cfg.id, cli = crate::common::cli_name()
                     );
                 }
             }
 
             let mut footer = vec![
-                format!("详情：delegate table {} <行ID>", cfg.id),
-                format!("全部：delegate table {} --all", cfg.id),
+                format!("详情：{cli} table {} <行ID>", cfg.id, cli = crate::common::cli_name()),
+                format!("全部：{cli} table {} --all", cfg.id, cli = crate::common::cli_name()),
             ];
             if cfg.refresh_cmd.is_some() {
-                footer.push(format!("刷新：delegate table refresh {}", cfg.id));
+                footer.push(format!("刷新：{cli} table refresh {}", cfg.id, cli = crate::common::cli_name()));
             }
             println!("{}", footer.join(" · "));
             Ok(0)
@@ -2110,8 +2110,8 @@ fn render_row_detail(
         let age = format_age_compact(snap.age_seconds);
         if cfg.refresh_cmd.is_some() {
             println!(
-                "（快照过旧 {age} · 刷新：delegate table refresh {}）",
-                cfg.id
+                "（快照过旧 {age} · 刷新：{cli} table refresh {}）",
+                cfg.id, cli = crate::common::cli_name()
             );
         } else {
             println!("（快照过旧 {age}）");
@@ -2169,7 +2169,7 @@ fn refresh_cmd(args: &[String]) -> Res<i32> {
     }
 
     let repo_root = resolve_current_repo_for_cli()
-        .ok_or("delegate table refresh requires a git repository with .delegate.json")?;
+        .ok_or_else(|| format!("{} table refresh requires a git repository with .delegate.json", crate::common::cli_name()))?;
     let configs = load_repo_tables_config(&repo_root);
     if configs.is_empty() {
         return Err("no tables configured in .delegate.json".into());
@@ -2314,9 +2314,9 @@ fn snooze_cmd(args: &[String]) -> Res<i32> {
         i += 1;
     }
 
-    let raw_target = target.ok_or(
-        "usage: delegate table snooze <id>[:<alert_id>] --until <4h|24h|ISO> --reason \"<原因>\"",
-    )?;
+    let raw_target = target.ok_or_else(|| {
+        format!("usage: {} table snooze <id>[:<alert_id>] --until <4h|24h|ISO> --reason \"<原因>\"", crate::common::cli_name())
+    })?;
     let (table_id, alert_id) = match raw_target.split_once(':') {
         Some((t, a)) => {
             if t.trim().is_empty() || a.trim().is_empty() {
@@ -2333,18 +2333,18 @@ fn snooze_cmd(args: &[String]) -> Res<i32> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or(format!(
-            "table snooze requires --until <4h|24h|ISO> (permanent ack is not supported; e.g. delegate table snooze {raw_target} --until 4h --reason \"…\")"
+            "table snooze requires --until <4h|24h|ISO> (permanent ack is not supported; e.g. {cli} table snooze {raw_target} --until 4h --reason \"…\")", cli = crate::common::cli_name()
         ))?;
     let reason = reason_raw
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or(format!(
-            "table snooze requires --reason \"<原因>\" (e.g. delegate table snooze {raw_target} --until 4h --reason \"维护窗口\")"
+            "table snooze requires --reason \"<原因>\" (e.g. {cli} table snooze {raw_target} --until 4h --reason \"维护窗口\")", cli = crate::common::cli_name()
         ))?;
 
     let repo_root = resolve_current_repo_for_cli()
-        .ok_or("delegate table snooze requires a git repository with .delegate.json")?;
+        .ok_or_else(|| format!("{} table snooze requires a git repository with .delegate.json", crate::common::cli_name()))?;
     let configs = load_repo_tables_config(&repo_root);
     let Some(cfg) = configs.iter().find(|c| c.id == table_id) else {
         let avail: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();

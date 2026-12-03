@@ -4652,8 +4652,8 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
     let base_info = resolve_base_info(run, meta);
 
     let mut next_cmds = vec![
-        json!({"label": "仅看风险改动", "command": format!("delegate diff {run_id} --risky")}),
-        json!({"label": "查看完整改动", "command": format!("delegate diff {run_id}{}", if meta["worktree"].is_object() { " --total" } else { "" })}),
+        json!({"label": "仅看风险改动", "command": format!("{cli} diff {run_id} --risky", cli = crate::common::cli_name())}),
+        json!({"label": "查看完整改动", "command": format!("{cli} diff {run_id}{}", if meta["worktree"].is_object() { " --total" } else { "" }, cli = crate::common::cli_name())}),
     ];
     if accept_val["failureAttribution"].is_object()
         && b(&accept_val["failureAttribution"], "suspectedMainline")
@@ -4682,7 +4682,7 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
         if !failed_cmd.is_empty() {
             next_cmds.push(json!({
                 "label": "在主干复现验收确认是否主干已有失败",
-                "command": format!("delegate lane {}", shell_quote(failed_cmd)),
+                "command": format!("{cli} lane {}", shell_quote(failed_cmd), cli = crate::common::cli_name()),
             }));
         }
     }
@@ -4710,9 +4710,9 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
         next_cmds.push(json!({"label": "本机试跑交付", "command": cmd}));
     }
     if needs_sign {
-        next_cmds.push(json!({"label": "受控路径签字", "command": format!("delegate sign {run_id}")}));
+        next_cmds.push(json!({"label": "受控路径签字", "command": format!("{cli} sign {run_id}", cli = crate::common::cli_name())}));
     }
-    next_cmds.push(json!({"label": "确认无误合入", "command": format!("delegate apply {run_id}")}));
+    next_cmds.push(json!({"label": "确认无误合入", "command": format!("{cli} apply {run_id}", cli = crate::common::cli_name())}));
 
     let rule_count = risks.iter().filter(|r| r.source.contains("规则")).count();
     let rev_count = risks.iter().filter(|r| r.source.contains("审查员")).count();
@@ -5142,9 +5142,9 @@ pub fn render_card_human(card: &Value) -> String {
         ));
     }
     if b(card, "interruptedByNow") {
-        out.push("中断：本轮被 delegate reply --now 打断".to_string());
+        out.push(format!("中断：本轮被 {} reply --now 打断", crate::common::cli_name()));
     } else if b(card, "replyNow") {
-        out.push("续做来源：由 delegate reply --now 打断上一轮后在同会话发起".to_string());
+        out.push(format!("续做来源：由 {} reply --now 打断上一轮后在同会话发起", crate::common::cli_name()));
     }
     if !s(card, "worktree").is_empty() {
         if b(card, "worktreeCleaned") {
@@ -5329,11 +5329,11 @@ pub fn render_card_human(card: &Value) -> String {
     if !result_path.is_empty() {
         if author_rounds.len() > 1 {
             out.push(format!(
-                "   原文：{result_path}（共 {} 行 / {} 字；共 {} 轮，查看：delegate result {run_id} --round <1..={}> / --all）",
+                "   原文：{result_path}（共 {} 行 / {} 字；共 {} 轮，查看：{cli} result {run_id} --round <1..={}> / --all）",
                 n(&card["author"], "totalLines"),
                 n(&card["author"], "totalChars"),
                 author_rounds.len(),
-                author_rounds.len()
+                author_rounds.len(), cli = crate::common::cli_name()
             ));
         } else {
             out.push(format!(
@@ -5529,8 +5529,8 @@ pub fn render_card_human(card: &Value) -> String {
         }
         if risks.len() > MAX_L1_RISK_ITEMS {
             out.push(format!(
-                "   … 另有 {} 项（完整见 delegate card {run_id} --json 或 delegate diff {run_id} --risky）",
-                risks.len() - MAX_L1_RISK_ITEMS
+                "   … 另有 {} 项（完整见 {cli} card {run_id} --json 或 {cli} diff {run_id} --risky）",
+                risks.len() - MAX_L1_RISK_ITEMS, cli = crate::common::cli_name()
             ));
         }
     }
@@ -5780,7 +5780,7 @@ pub fn render_risky_diff(
 
     if risks.is_empty() {
         return Ok((
-            format!("无命中风险项的改动；完整改动：delegate diff {run_id}\n"),
+            format!("无命中风险项的改动；完整改动：{cli} diff {run_id}\n", cli = crate::common::cli_name()),
             0,
         ));
     }
@@ -5891,8 +5891,8 @@ pub fn render_risky_diff(
     }
 
     out.push_str(&format!(
-        "\n# 下一步：完整改动 delegate diff {run_id}{} · 合入 delegate apply {run_id}\n",
-        if meta["worktree"].is_object() { " --total" } else { "" }
+        "\n# 下一步：完整改动 {cli} diff {run_id}{} · 合入 {cli} apply {run_id}\n",
+        if meta["worktree"].is_object() { " --total" } else { "" }, cli = crate::common::cli_name()
     ));
 
     Ok((out, emitted_hunks.max(risks.len())))
@@ -6336,7 +6336,7 @@ mod tests {
         assert!(multi_rendered.contains("round-1-result.md"), "{multi_rendered}");
         assert!(multi_rendered.contains("round-2-result.md"), "{multi_rendered}");
         assert!(
-            multi_rendered.contains("delegate result 20261124-020000-multi --round <1..=2> / --all"),
+            multi_rendered.contains("rway result 20261124-020000-multi --round <1..=2> / --all"),
             "{multi_rendered}"
         );
 

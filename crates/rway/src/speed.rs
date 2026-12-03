@@ -1002,7 +1002,7 @@ fn fmt_f1(v: Option<f64>) -> String {
 pub fn format_human(reports: &[RepoSpeedReport], requested_since: &str) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "delegate speed (请求窗口 {requested_since}，来源 events.jsonl)\n"
+        "{cli} speed (请求窗口 {requested_since}，来源 events.jsonl)\n", cli = crate::common::cli_name()
     ));
 
     if reports.is_empty() {
@@ -4032,8 +4032,8 @@ fn format_backtest_inline_summary(bt: &BacktestReport) -> String {
 pub fn format_backtest_human(bt: &BacktestReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "delegate speed --backtest (回放窗口 {}，滚动训练 {}d，严格因果)\n",
-        bt.window, bt.lookback_days
+        "{cli} speed --backtest (回放窗口 {}，滚动训练 {}d，严格因果)\n",
+        bt.window, bt.lookback_days, cli = crate::common::cli_name()
     ));
     if bt.overall_start.count == 0 && bt.overall_applied.count == 0 {
         out.push_str("\n（窗口内无可回测的已完成写任务）\n");
@@ -4849,7 +4849,7 @@ mod tests {
         // Evaluate only the slow tail (last 4 days where history starts fast and keeps climbing)
         let bt = backtest_from_events(&parsed, now, "14d", None).unwrap();
         let human = format_backtest_human(&bt);
-        assert!(human.contains("delegate speed --backtest"));
+        assert!(human.contains("rway speed --backtest"));
         assert!(bt.overall_start.p75_coverage.unwrap() < 0.85);
 
         // Purely synthetic metric check: 100% covered -> too_wide + alert; 30% covered -> optimistic + alert

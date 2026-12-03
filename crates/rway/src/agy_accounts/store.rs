@@ -1003,9 +1003,9 @@ pub(super) fn install_slot_to_home(src_slot: &Path, home_dir: &Path) -> Res<usiz
 pub(super) fn format_running_proc_line(p: &RunningAgy) -> String {
     match (&p.delegate_run, &p.account) {
         (Some(run), Some(acct)) => {
-            format!("  pid={} (delegate run: {}, account: {}) {}", p.pid, run, acct, p.cmdline)
+            format!("  pid={} ({cli} run: {}, account: {}) {}", p.pid, run, acct, p.cmdline, cli = crate::common::cli_name())
         }
-        (Some(run), None) => format!("  pid={} (delegate run: {}) {}", p.pid, run, p.cmdline),
+        (Some(run), None) => format!("  pid={} ({cli} run: {}) {}", p.pid, run, p.cmdline, cli = crate::common::cli_name()),
         (None, Some(acct)) => format!("  pid={} (account: {}) {}", p.pid, acct, p.cmdline),
         (None, None) => format!("  pid={} {}", p.pid, p.cmdline),
     }

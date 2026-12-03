@@ -19,7 +19,7 @@
 T_dev = max(D · t_crit, N · t_chain / P_eff) + T_merge
 ```
 
-运行 `delegate speed [--since 7d|14d|all] [--repo PATH] [--json]`，从全机事件流 `<state>/events.jsonl` 按仓库计算各参数（建议每周校准一次）：
+运行 `rway speed [--since 7d|14d|all] [--repo PATH] [--json]`，从全机事件流 `<state>/events.jsonl` 按仓库计算各参数（建议每周校准一次）：
 
 - **写任务链（`t_chain`）**：`started` 且 `mode == "write"` 的 run 按 `payload.parent` 递归归到根任务；统计从首次 `started` 到首次 `applied` 的墙钟分布（`p50` / `p75` / `mean` 与合入条数），公式中的 `t_chain` 取 `p50`。
 - **关键路径单链耗时（`t_crit`）**：非一次过写链（链内 `started` 的 run 数 `> 1` 或出现过 `rework_sent`）的 `p50` / `p75`；一次过写链的 `p50` 单独列出。
@@ -29,21 +29,21 @@ T_dev = max(D · t_crit, N · t_chain / P_eff) + T_merge
 - **只读链**：`mode != "write"` 的任务链按首次 `started` 到末次终态计算 `p50` / `p75`，单独列示。
 - **自动扩窗**：请求窗口短于 14 天（默认 `7d`）且该仓库已合入写链不足 30 条时，自动扩至 `14d` 并在表尾说明。
 - **历史记录与漂移**：每次运行将快照追加到 `<state>/speed/<repo-slug>.jsonl`，并与上一条记录对比 `t_chain`、`t_crit`、`P_eff`、`T_merge` 的相对变化，超过 `±20%` 标出 `⚠`。
-- **滚动回测（`--backtest`）**：`delegate speed --backtest` 按时间顺序严格因果回放近 14 天 `events.jsonl`（每条写链只用此前已完成样本），评估起跑/中段/合入链的 **p75 覆盖率**（健康区间 65%–85%，`<60%` 提醒偏乐观、`>90%` 提醒偏宽）与 **p50 中位相对偏差**（目标 `±15%` 内），不改写历史快照。
+- **滚动回测（`--backtest`）**：`rway speed --backtest` 按时间顺序严格因果回放近 14 天 `events.jsonl`（每条写链只用此前已完成样本），评估起跑/中段/合入链的 **p75 覆盖率**（健康区间 65%–85%，`<60%` 提醒偏乐观、`>90%` 提醒偏宽）与 **p50 中位相对偏差**（目标 `±15%` 内），不改写历史快照。
 
 ## 进度预估与停表归责（eta）
 
-零 token、无常驻进程、零锁只读投影；唯一模型缓存为 `<state>/eta-model.json`（由 `delegate speed` 原子写出，缺失/损坏或距上次更新超 15 分钟且 `events.seq` 推进时由读路径惰性重建，纯派生文件可随时删掉重建）。**ETA 超时只标「超常」提醒，绝不停任务。**
+零 token、无常驻进程、零锁只读投影；唯一模型缓存为 `<state>/eta-model.json`（由 `rway speed` 原子写出，缺失/损坏或距上次更新超 15 分钟且 `events.seq` 推进时由读路径惰性重建，纯派生文件可随时删掉重建）。**ETA 超时只标「超常」提醒，绝不停任务。**
 
 - **单 run 预估**：写任务默认估到交付（`delivered`，`status <run>` 附到合入），只读任务粗估到答复（`answered`）。按 `(repo, mode, class)` 稀疏分桶（最小样本 10）与 5 级冷启动回退（`L1` 仓+模式+类 → `L2` 仓+模式 → `L3` 全仓+模式+类 → `L4` 全仓+模式 → `L5` 内置先验并标 `(初估)`）；运行中取当前阶段经验条件剩余寿命 + 本桶经验后缀分位数，两段 p50 相加、p75 用根号合成避免虚高。实时折入重活 lane 持有者已占时长与前方排队数，以及容量排队释放点。
 - **停表归责（显示「卡在谁」）**：推进权不在后台机器时立即停表——卡在主控（提问 / `NEEDS_CONTROLLER` / 待签字 / 待合入）、卡在预合并冲突/失败、卡在主干阻塞（依赖 `class=unblock` 项，或同仓 ≥2 条未合入 run 的预合并/验收归因指向同一非本任务改动文件）、卡在所有者（`owner:Qxx`，仅附解锁后预估时长）、外部定时等待（`after_time:<ISO>` 仅作最早开工时间 `EST`，不计入研发墙钟）、疑似卡住（`stallWarning`）与等内存释放。
 - **工作表与 DAG 队列**：将活跃节点替换为实时剩余时间，与未开工节点按拓扑关键路径和有效并发吞吐下界 `max` 合成（`P_eff` 受历史 `p75` 与 `fill.target` 封顶；近 2h `lane_queue_share > 15%` 时对未开工写链叠加当前 lane 排队中位数）。
 - **防频繁跳动与 CLI 展示**：钟点按 `<5m` / `5–15m`（1m）/ `15–90m`（5m）/ `>90m`（10m 或 0.1h）分档取整；已直显在：
-  - `delegate eta [<run>|<Wxx>] [--work] [--queue] [--repo PATH] [--all] [--json]`：单独查看预估与分桶回退层级；
-  - `delegate status` / `status <run>`：L0 行尾追加 1 段预估或停表归责，`status <run>` 展开一行阶段拆解与返工率，`--json` 附结构化 `eta` 对象；
-  - `delegate work` / `work show <Wxx>`：L0 首行追加 `推进 X–Yh（N写链/深D，p50/p75）+ 外部等待/卡所有者`，L1 仍守 6 列与 100 字上限并在 `focus` 列内嵌 `~HH:MM` / `等Wxx(~HH:MM)` / `卡所有者Qxx`，`work show` 列出上游关键路径拆解；
-  - `delegate queue list`：顶部 1 行展示 `DAG 关键路径` 或停表卡点，`--json` 在每项附 `eta`；
-  - `delegate wait` / `wait --since`：尾部（同 `hints_for_wait` 位置）追加 1 行其余在跑波次最早/本波交付钟点与剩余工作链预估。
+  - `rway eta [<run>|<Wxx>] [--work] [--queue] [--repo PATH] [--all] [--json]`：单独查看预估与分桶回退层级；
+  - `rway status` / `status <run>`：L0 行尾追加 1 段预估或停表归责，`status <run>` 展开一行阶段拆解与返工率，`--json` 附结构化 `eta` 对象；
+  - `rway work` / `work show <Wxx>`：L0 首行追加 `推进 X–Yh（N写链/深D，p50/p75）+ 外部等待/卡所有者`，L1 仍守 6 列与 100 字上限并在 `focus` 列内嵌 `~HH:MM` / `等Wxx(~HH:MM)` / `卡所有者Qxx`，`work show` 列出上游关键路径拆解；
+  - `rway queue list`：顶部 1 行展示 `DAG 关键路径` 或停表卡点，`--json` 在每项附 `eta`；
+  - `rway wait` / `wait --since`：尾部（同 `hints_for_wait` 位置）追加 1 行其余在跑波次最早/本波交付钟点与剩余工作链预估。
 
 ## 无模型补位派发与热点
 
@@ -53,5 +53,5 @@ T_dev = max(D · t_crit, N · t_chain / P_eff) + T_merge
 
 ## 放开的节奏（不自动升降档）
 
-- `target` 从 6 起（只数写链）。满 20 次写入交付后运行 `delegate fill stats [--since 24h]` 检查停止线：premerge 冲突率 `>10%`、返工率 `>28.3%`、已交付未合入峰值 `>5`、lane 排队占比 `>15%`（并核对每 10 次交付 agy 周额度与只读 run 占比）。
+- `target` 从 6 起（只数写链）。满 20 次写入交付后运行 `rway fill stats [--since 24h]` 检查停止线：premerge 冲突率 `>10%`、返工率 `>28.3%`、已交付未合入峰值 `>5`、lane 排队占比 `>15%`（并核对每 10 次交付 agy 周额度与只读 run 占比）。
 - 没越线就试 `8`；越线就先补 `hotspots`，仍越线再退到 `5`。越线仅提醒（ADR 0120），不自动升降档，均由主控手动改 `.delegate.json`。

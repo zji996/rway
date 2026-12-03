@@ -981,7 +981,7 @@ fn render_card_owner_snapshot_shows_waiting_work_items() {
 在等它的工作：
   - [W001] 接入新路由 · 完成条件：全量单测与灰度通过 · 说明：docs/plan/routing-a.md
   - [W002] 清理旧路由配置 · 完成条件：删除旧配置并跑通冒烟
-闭环：delegate work close Q10 --evidence \"所有者：…\"（否决：delegate work drop Q10 --reason \"…\"）";
+闭环：rway work close Q10 --evidence \"所有者：…\"（否决：rway work drop Q10 --reason \"…\"）";
     assert_eq!(card, expected);
 
     let _ = fs::remove_dir_all(&dir);
@@ -1959,10 +1959,10 @@ fn unbriefed_unrun_ready_item_has_no_eta_and_no_start_command() {
 
     let ready_cmd = ready_command_for(&w1);
     assert!(
-        ready_cmd.contains("无任务说明：补 delegate work wait W001 --brief <文件> 再派，或直接 delegate work close W001 --evidence \"…\""),
+        ready_cmd.contains("无任务说明：补 rway work wait W001 --brief <文件> 再派，或直接 rway work close W001 --evidence \"…\""),
         "got: {ready_cmd}"
     );
-    assert!(!ready_cmd.contains("delegate start"), "got: {ready_cmd}");
+    assert!(!ready_cmd.contains("rway start") && !ready_cmd.contains("delegate start"), "got: {ready_cmd}");
 
     let next_act = next_action_for(&w1, &items, &state);
     assert_eq!(

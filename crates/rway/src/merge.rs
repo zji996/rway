@@ -801,8 +801,9 @@ fn render_merge_report_md(report: &Value) -> String {
     }
     md.push('\n');
     if merged_count > 0 && b(&report["mergeAccept"], "ok") {
+        let cli = crate::common::cli_name();
         md.push_str(&format!(
-            "## 下一步\n\n主控确认后将提交链原样合回源仓库（push 仍由主控执行）：\n\n```bash\ndelegate apply --keep-commits {merge_run}\n```\n"
+            "## 下一步\n\n主控确认后将提交链原样合回源仓库（push 仍由主控执行）：\n\n```bash\n{cli} apply --keep-commits {merge_run}\n```\n"
         ));
     } else if merged_count > 0 {
         md.push_str(&format!(
@@ -988,7 +989,7 @@ pub fn command(args: &[String]) -> Res<i32> {
         return Err("merge: cannot combine --ready with explicit run arguments".into());
     }
     if !ready_mode && pos.is_empty() {
-        return Err("usage: delegate merge [--ready | <run>...] [--name NAME] [--json] | delegate merge list [--all] [--json]".into());
+        return Err(format!("usage: {cli} merge [--ready | <run>...] [--name NAME] [--json] | {cli} merge list [--all] [--json]", cli = crate::common::cli_name()));
     }
 
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;

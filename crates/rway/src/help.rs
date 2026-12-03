@@ -271,9 +271,31 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ),
 ];
 
+fn brand_help(text: &str) -> std::borrow::Cow<'_, str> {
+    if crate::common::cli_name() == "delegate" {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    if !text.contains("delegate") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let out = text
+        .replace("delegate-tui", "rway-tui")
+        .replace("`delegate`", "`rway`")
+        .replace("delegate fit", "rway fit")
+        .replace("delegate apply", "rway apply")
+        .replace("delegate completion", "rway completion")
+        .replace("delegate __complete", "rway __complete")
+        .replace("delegate start", "rway start")
+        .replace("delegate history", "rway history")
+        .replace("delegate files", "rway files")
+        .replace("delegate lines", "rway lines");
+    std::borrow::Cow::Owned(out)
+}
+
 fn options(rows: &[(&str, &str)]) {
     for (name, description) in rows {
-        let name = (*name).to_string();
+        let name = brand_help(name);
+        let description = brand_help(description);
         let mut line = format!("  {name:<26} ");
         let indent = " ".repeat(29);
         for word in description.split_whitespace() {
@@ -289,9 +311,10 @@ fn options(rows: &[(&str, &str)]) {
 }
 
 pub fn print(command: Option<&str>) -> bool {
+    let cli = crate::common::cli_name();
     let Some(command) = command else {
-        println!("Usage: delegate [-h] [--version] <command> [options]\n");
-        println!("Delegate atomic tasks to Pi colleagues; judge them by results.\n");
+        println!("Usage: {cli} [-h] [--version] <command> [options]\n");
+        println!("Background multi-agent delegation orchestrator (compat alias: delegate): dispatch verifiable scout/review/write tasks to Pi or agy colleagues and review by results.\n");
         println!("Commands:");
         options(COMMANDS);
         println!("\nOptions:");
@@ -311,7 +334,7 @@ pub fn print(command: Option<&str>) -> bool {
         let cwd = std::env::current_dir().unwrap_or_default();
         match crate::config::load(crate::common::git_top(&cwd).as_deref()) {
             Ok(config) => println!("Remote: {} (user remote.host; --no-remote or DELEGATE_REMOTE=0 disables; remote.light routes light commands to an independent remote light lane; remote check probes)", config.value["remote"]),
-            Err(error) => eprintln!("delegate config: {error}"),
+            Err(error) => eprintln!("{cli} config: {error}"),
         }
         println!("Runs: $DELEGATE_RUNS or <git root of cwd>/.local/run/delegate (old .local/run/pi runs remain readable).");
         return true;
@@ -319,8 +342,8 @@ pub fn print(command: Option<&str>) -> bool {
     let Some((usage, description, rows)) = command_spec(command) else {
         return false;
     };
-    println!("Usage: delegate {command} {usage}\n");
-    println!("{description}\n");
+    println!("Usage: {cli} {command} {}\n", brand_help(usage));
+    println!("{}\n", brand_help(description));
     println!("Options:");
     options(&[("-h, --help", "Show this help.")]);
     options(rows);
@@ -337,11 +360,12 @@ pub fn print(command: Option<&str>) -> bool {
 }
 
 pub fn usage_line(command: &str) -> Option<String> {
+    let cli = crate::common::cli_name();
     let (usage, _, _) = command_spec(command)?;
     if usage.is_empty() {
-        Some(format!("delegate {command}"))
+        Some(format!("{cli} {command}"))
     } else {
-        Some(format!("delegate {command} {usage}"))
+        Some(format!("{cli} {command} {}", brand_help(usage)))
     }
 }
 

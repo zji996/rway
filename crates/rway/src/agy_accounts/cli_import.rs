@@ -361,7 +361,7 @@ pub(super) fn cmd_import_agy_swap(args: &[String]) -> Res<i32> {
             );
         }
         println!("No files were modified and no tokens were printed.");
-        println!("Next: delegate agy account import-agy-swap");
+        println!("Next: {cli} agy account import-agy-swap", cli = crate::common::cli_name());
     } else {
         println!(
             "imported {} slot(s) ({} skipped) into {} (active: {}, agy-swap source left intact).",
@@ -379,7 +379,7 @@ pub(super) fn cmd_import_agy_swap(args: &[String]) -> Res<i32> {
                 item["fileCount"].as_u64().unwrap_or(0)
             );
         }
-        println!("Next: delegate agy account list | delegate agy account restore-entry --dry-run");
+        println!("Next: {cli} agy account list | {cli} agy account restore-entry --dry-run", cli = crate::common::cli_name());
     }
     Ok(0)
 }
@@ -487,7 +487,7 @@ pub(super) fn cmd_restore_entry(args: &[String]) -> Res<i32> {
             println!("  real bin: {}", real_bin.display());
             println!("  mode:     {mode}");
             println!("  backup:   {}", backup.display());
-            println!("Next: delegate agy account restore-entry --mode {mode}");
+            println!("Next: {cli} agy account restore-entry --mode {mode}", cli = crate::common::cli_name());
         }
         return Ok(0);
     }
@@ -510,8 +510,8 @@ pub(super) fn cmd_restore_entry(args: &[String]) -> Res<i32> {
             );
         } else {
             eprintln!(
-                "delegate agy account restore-entry: refused — {} agy process(es) running in this HOME:",
-                running.len()
+                "{cli} agy account restore-entry: refused — {} agy process(es) running in this HOME:",
+                running.len(), cli = crate::common::cli_name()
             );
             for p in &running {
                 eprintln!("{}", format_running_proc_line(p));

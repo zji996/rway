@@ -168,15 +168,15 @@ fn failure_reason(st: &str, sum: &Value) -> String {
 
 fn failure_next_short(id: &str, st: &str, sum: &Value) -> String {
     if b(sum, "infrastructureFailure") || b(&sum["accept"], "notExecuted") {
-        return format!("delegate reply {id} '重试验收'");
+        return format!("{cli} reply {id} '重试验收'", cli = crate::common::cli_name());
     }
     match st {
         "blocked_mainline" => "等待主干修复后自动重验".to_string(),
-        "rejected" | "malformed" => format!("delegate reply {id} '<修正>' 或接手"),
-        "timeout" | "stalled" => format!("delegate reply {id} '继续完成'（不计返工）"),
-        "stopped" => format!("delegate clean {id}"),
-        "needs-redispatch" => format!("delegate status {id} 获取重派命令"),
-        _ => format!("delegate result {id} 或重派"),
+        "rejected" | "malformed" => format!("{cli} reply {id} '<修正>' 或接手", cli = crate::common::cli_name()),
+        "timeout" | "stalled" => format!("{cli} reply {id} '继续完成'（不计返工）", cli = crate::common::cli_name()),
+        "stopped" => format!("{cli} clean {id}", cli = crate::common::cli_name()),
+        "needs-redispatch" => format!("{cli} status {id} 获取重派命令", cli = crate::common::cli_name()),
+        _ => format!("{cli} result {id} 或重派", cli = crate::common::cli_name()),
     }
 }
 
@@ -332,8 +332,8 @@ pub fn render_for(key: &str, runs_dir: Option<&Path>) -> String {
                         String::new()
                     };
                     let line = format!(
-                        "- {name} · 合入 {}{head_part} · delegate show {id}",
-                        format_short_time(&applied_at)
+                        "- {name} · 合入 {}{head_part} · {cli} show {id}",
+                        format_short_time(&applied_at), cli = crate::common::cli_name()
                     );
                     applied_24h_map.insert(id.clone(), (ts, line));
                 }
@@ -379,7 +379,7 @@ pub fn render_for(key: &str, runs_dir: Option<&Path>) -> String {
                 )
             };
             let line = format!(
-                "- {name} · {model_label} · {tier_label} · {time_part} · {step_part} · {first_line} · delegate show {id}"
+                "- {name} · {model_label} · {tier_label} · {time_part} · {step_part} · {first_line} · {cli} show {id}", cli = crate::common::cli_name()
             );
             running_rows.push((started_ts, id, line));
             continue;
@@ -400,13 +400,13 @@ pub fn render_for(key: &str, runs_dir: Option<&Path>) -> String {
                 let conclusion = history::extract_conclusion(&read(run.join("result.md")));
                 let summary_line = first_conclusion_sentence(&conclusion);
                 let line = format!(
-                    "- {name} · 提问 · 交付 {} · {} · delegate show {id}",
+                    "- {name} · 提问 · 交付 {} · {} · {cli} show {id}",
                     format_short_time(finished_iso),
                     if summary_line.is_empty() {
                         "等待主控决定".into()
                     } else {
                         summary_line
-                    }
+                    }, cli = crate::common::cli_name()
                 );
                 pending_answer_rows.push((finished_ts, id, line));
             }
@@ -440,26 +440,26 @@ pub fn render_for(key: &str, runs_dir: Option<&Path>) -> String {
                     accept_short_verdict(&meta, &sum)
                 };
                 let line = format!(
-                    "- {name} · 交付 {} · {} · {scale} · {verdict} · delegate show {id}",
+                    "- {name} · 交付 {} · {} · {scale} · {verdict} · {cli} show {id}",
                     format_short_time(finished_iso),
                     if summary_line.is_empty() {
                         "已交付改动".into()
                     } else {
                         summary_line
-                    }
+                    }, cli = crate::common::cli_name()
                 );
                 pending_apply_rows.push((finished_ts, id, line));
             } else if !is_applied && !is_replied && !is_delivered_read {
                 let conclusion = history::extract_conclusion(&read(run.join("result.md")));
                 let summary_line = first_conclusion_sentence(&conclusion);
                 let line = format!(
-                    "- {name} · 待读 · 交付 {} · {} · delegate show {id}",
+                    "- {name} · 待读 · 交付 {} · {} · {cli} show {id}",
                     format_short_time(finished_iso),
                     if summary_line.is_empty() {
                         "已答复，待查看".into()
                     } else {
                         summary_line
-                    }
+                    }, cli = crate::common::cli_name()
                 );
                 pending_answer_rows.push((finished_ts, id, line));
             }
@@ -477,7 +477,7 @@ pub fn render_for(key: &str, runs_dir: Option<&Path>) -> String {
         if !handled {
             let reason = failure_reason(&st, &sum);
             let next = failure_next_short(&id, &st, &sum);
-            let line = format!("- {name} · {reason} · 下一步：{next} · delegate show {id}");
+            let line = format!("- {name} · {reason} · 下一步：{next} · {cli} show {id}", cli = crate::common::cli_name());
             failed_rows.push((finished_ts, id, line));
         }
     }
@@ -497,9 +497,9 @@ pub fn render_for(key: &str, runs_dir: Option<&Path>) -> String {
                     };
                     let name = clean_inline(&e.name);
                     let line = format!(
-                        "- {name} · 合入 {}{head_part} · delegate show {}",
+                        "- {name} · 合入 {}{head_part} · {cli} show {}",
                         format_short_time(&e.applied_at),
-                        e.run
+                        e.run, cli = crate::common::cli_name()
                     );
                     applied_24h_map.insert(e.run.clone(), (ts, line));
                 }
@@ -552,9 +552,9 @@ pub fn render_for(key: &str, runs_dir: Option<&Path>) -> String {
     let history_total = hist_by_id.len().max(all_known_ids.len());
     out.push('\n');
     let mut footer = format!(
-        "归档占用：{}（{} 份） · 历史总计：{history_total} 条：delegate history",
+        "归档占用：{}（{} 份） · 历史总计：{history_total} 条：{cli} history",
         format_bytes(arch.bytes),
-        arch.count
+        arch.count, cli = crate::common::cli_name()
     );
     if arch.size_warning {
         footer.push_str(&format!(
@@ -603,7 +603,7 @@ pub fn refresh_for_meta(meta: &Value) {
     let source_root = (!src.is_empty()).then(|| PathBuf::from(&src));
     let runs_dir = Path::new(s(meta, "dir")).parent().map(Path::to_path_buf);
     if let Err(err) = refresh_with(&key, source_root.as_deref(), runs_dir.as_deref()) {
-        eprintln!("delegate: board update failed: {err}");
+        eprintln!("{cli}: board update failed: {err}", cli = crate::common::cli_name());
     }
 }
 
@@ -620,7 +620,7 @@ pub fn refresh_current() {
     let key = history::current_history_key();
     let src = current_source_root();
     if let Err(err) = refresh_with(&key, src.as_deref(), None) {
-        eprintln!("delegate: board update failed: {err}");
+        eprintln!("{cli}: board update failed: {err}", cli = crate::common::cli_name());
     }
 }
 
@@ -842,8 +842,8 @@ impl ResumeBoard {
                     format!(" [{}]", r.repo)
                 };
                 out.push_str(&format!(
-                    "- [未登记]{repo_part} {} · {} · {} · delegate show {}\n",
-                    r.name, r.tier, r.state, r.run
+                    "- [未登记]{repo_part} {} · {} · {} · {cli} show {}\n",
+                    r.name, r.tier, r.state, r.run, cli = crate::common::cli_name()
                 ));
             }
         }
@@ -924,8 +924,8 @@ impl ResumeBoard {
         }
         if self.deferred_owner_count > 0 {
             out.push_str(&format!(
-                "（另有 {} 项已暂缓：delegate work --owner --all）\n",
-                self.deferred_owner_count
+                "（另有 {} 项已暂缓：{cli} work --owner --all）\n",
+                self.deferred_owner_count, cli = crate::common::cli_name()
             ));
         }
 
@@ -1160,7 +1160,7 @@ pub fn build_resume_summary_in(
                     verdict,
                     review_verdict,
                     summary: history::clip_chars(&summary_line, 48),
-                    next: format!("delegate land {id}"),
+                    next: format!("{cli} land {id}", cli = crate::common::cli_name()),
                 };
                 pending_deliveries.push((finished_ts, id.clone(), delivery.clone()));
                 pending_delivery = Some(delivery);
@@ -1245,7 +1245,7 @@ pub fn build_resume_summary_in(
                 waiting_secs: wait_secs,
                 waiting_age: wait_age,
                 blocking,
-                next: format!("delegate work show {}", w.id),
+                next: format!("{cli} work show {}", w.id, cli = crate::common::cli_name()),
             });
             continue;
         }
@@ -1292,12 +1292,12 @@ pub fn build_resume_summary_in(
 
         let next = if let Some(info) = latest_run_info {
             if info.pending_delivery.is_some() {
-                format!("delegate land {}", info.id)
+                format!("{cli} land {}", info.id, cli = crate::common::cli_name())
             } else {
-                format!("delegate work show {}", w.id)
+                format!("{cli} work show {}", w.id, cli = crate::common::cli_name())
             }
         } else {
-            format!("delegate work show {}", w.id)
+            format!("{cli} work show {}", w.id, cli = crate::common::cli_name())
         };
 
         active_cards.push((
@@ -1451,8 +1451,8 @@ pub fn command(args: &[String]) -> Res<i32> {
     let lock_dir = history::history_dir_for_key(&key);
     if let Err(err) = write_atomic_to(&lock_dir, &board_path, &content) {
         eprintln!(
-            "delegate: board update failed ({}): {err}",
-            board_path.display()
+            "{cli}: board update failed ({}): {err}",
+            board_path.display(), cli = crate::common::cli_name()
         );
     }
     print!("{content}");
@@ -1699,7 +1699,7 @@ mod tests {
         assert_eq!(summary.active_cards.len(), 2);
         assert_eq!(summary.active_cards[0].id, "W001");
         assert_eq!(summary.active_cards[0].stage, "已交付待合入");
-        assert_eq!(summary.active_cards[0].next, "delegate land 20261130-100000-auto-card");
+        assert_eq!(summary.active_cards[0].next, "rway land 20261130-100000-auto-card");
         assert_eq!(summary.active_cards[1].id, "W002");
         assert!(summary.active_cards[1].stage.contains("work_applied:W001"));
 
@@ -1728,7 +1728,7 @@ mod tests {
         assert!(md.contains("[W002]"));
         assert!(!md.contains("W003"));
         assert!(md.contains("## 待合入交付"));
-        assert!(md.contains("delegate land 20261130-100000-auto-card"));
+        assert!(md.contains("rway land 20261130-100000-auto-card"));
         assert!(md.contains("## 待所有者拍板"));
         assert!(md.contains("[Q01] [点头]"));
         assert!(md.contains("## Colab 状态"));
@@ -1854,7 +1854,7 @@ mod tests {
         assert!(md.contains("阻塞 W318"), "{md}");
         assert!(md.contains("是否允许删旧表？"), "must render Q01 ask: {md}");
         assert!(md.contains("空问句回退标题"), "empty ask falls back to title: {md}");
-        assert!(md.contains("（另有 1 项已暂缓：delegate work --owner --all）"), "{md}");
+        assert!(md.contains("（另有 1 项已暂缓：rway work --owner --all）"), "{md}");
 
         let js = summary.to_json();
         assert_eq!(js["counts"]["ownerItems"], 3);
@@ -1927,7 +1927,7 @@ mod tests {
         let md3 = s3.render_markdown();
         assert!(md3.contains("## 外挂表"), "{md3}");
         assert!(md3.contains("过旧"), "{md3}");
-        assert!(md3.contains("delegate table refresh gpu-queue"), "{md3}");
+        assert!(md3.contains("rway table refresh gpu-queue"), "{md3}");
 
         // 4. Fresh snapshot with rows & alerts -> visible with 1-line L0 summary
         write_json(

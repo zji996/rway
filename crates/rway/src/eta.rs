@@ -4085,7 +4085,7 @@ pub fn command(args: &[String]) -> Res<i32> {
             let items = work::load_readonly_in(&state);
             let Some(item_eta) = estimate_work_item_in(&wid, &items, &model, &ctx) else {
                 return Err(format!(
-                    "work item {wid} not found or already closed (try: delegate work show {wid})"
+                    "work item {wid} not found or already closed (try: {cli} work show {wid})", cli = crate::common::cli_name()
                 ));
             };
             if want_json {
@@ -4109,7 +4109,7 @@ pub fn command(args: &[String]) -> Res<i32> {
                 if let Some(b) = &item_eta.blocker {
                     println!("  卡点：{}", b.label);
                 }
-                println!("  详情：delegate work show {}", item_eta.id);
+                println!("  详情：{cli} work show {}", item_eta.id, cli = crate::common::cli_name());
             }
             return Ok(0);
         }
@@ -4144,10 +4144,10 @@ pub fn command(args: &[String]) -> Res<i32> {
                 );
             }
             println!(
-                "  分桶：{}（{}） · 详情：delegate status {}",
+                "  分桶：{}（{}） · 详情：{cli} status {}",
                 re.bucket_key,
                 re.fallback_level.as_str(),
-                re.run
+                re.run, cli = crate::common::cli_name()
             );
         }
         return Ok(0);
@@ -4225,8 +4225,8 @@ pub fn command(args: &[String]) -> Res<i32> {
         println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
     } else {
         if run_etas.is_empty() && work_dag.write_chains == 0 && work_dag.owner_blocked.is_empty() && queue_dag.write_chains == 0 {
-            println!("delegate eta：当前无在跑或待推进任务");
-            println!("校准回测：delegate speed --backtest");
+            println!("{cli} eta：当前无在跑或待推进任务", cli = crate::common::cli_name());
+            println!("校准回测：{cli} speed --backtest", cli = crate::common::cli_name());
             return Ok(0);
         }
         if !run_etas.is_empty() {
@@ -4244,7 +4244,7 @@ pub fn command(args: &[String]) -> Res<i32> {
         if queue_dag.write_chains > 0 || !queue_dag.blockers.is_empty() {
             println!("队列：{}", queue_dag.headline);
         }
-        println!("详情：delegate eta <run|Wxx> · 工作表：delegate eta --work · 回测：delegate speed --backtest");
+        println!("详情：{cli} eta <run|Wxx> · 工作表：{cli} eta --work · 回测：{cli} speed --backtest", cli = crate::common::cli_name());
     }
     Ok(0)
 }

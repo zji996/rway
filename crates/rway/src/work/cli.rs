@@ -76,9 +76,10 @@ pub fn command(args: &[String]) -> Res<i32> {
                 "unknown work subcommand: '{other}' (expected: list, show, add, ask, wait, close, reopen, drop, defer, wake, claim, unclaim, ack-drop, import-md, import-dag)"
             );
             if matches!(other, "answer" | "decide" | "approve" | "reject") {
-                msg.push_str(
-                    "；闭环所有者事项请用 delegate work close <Qxx> --evidence \"所有者：…\"（否决用 delegate work drop <Qxx> --reason \"…\"）",
-                );
+                msg.push_str(&format!(
+                    "；闭环所有者事项请用 {cli} work close <Qxx> --evidence \"所有者：…\"（否决用 {cli} work drop <Qxx> --reason \"…\"）",
+                    cli = crate::common::cli_name()
+                ));
             }
             Err(msg)
         }
@@ -336,23 +337,23 @@ fn list_cmd(args: &[String]) -> Res<i32> {
             String::new()
         };
         println!(
-            "交接目录新投递：{preview}{more}（确认无关：delegate work ack-drop <路径|--all>）"
+            "交接目录新投递：{preview}{more}（确认无关：{cli} work ack-drop <路径|--all>）", cli = crate::common::cli_name()
         );
     }
     if !show_all && state_filter.is_none() {
         let b_cnt = counts.get("blocked").copied().unwrap_or(0);
         let d_cnt = counts.get("deferred").copied().unwrap_or(0);
         if b_cnt > 0 || d_cnt > 0 {
-            println!("已折叠：等待 {b_cnt} · 暂缓 {d_cnt}（查看全部：delegate work --all）");
+            println!("已折叠：等待 {b_cnt} · 暂缓 {d_cnt}（查看全部：{cli} work --all）", cli = crate::common::cli_name());
         }
     }
     let done_cnt = counts.get("done").copied().unwrap_or(0);
     let done_hint = if done_cnt > 0 {
-        format!(" · 已关闭 {done_cnt}：delegate work --state done")
+        format!(" · 已关闭 {done_cnt}：{cli} work --state done", cli = crate::common::cli_name())
     } else {
         String::new()
     };
-    println!("卡片：delegate work show <ID> · 全部：delegate work --all{done_hint}");
+    println!("卡片：{cli} work show <ID> · 全部：{cli} work --all{done_hint}", cli = crate::common::cli_name());
     Ok(0)
 }
 
@@ -375,7 +376,7 @@ fn show_cmd(args: &[String]) -> Res<i32> {
             return Err(format!("unexpected positional argument: {a}"));
         }
     }
-    let raw = target.ok_or("usage: delegate work show <Wxx|R:run> [--json]")?;
+    let raw = target.ok_or_else(|| format!("usage: {} work show <Wxx|R:run> [--json]", crate::common::cli_name()))?;
     let state = state_dir();
     let items = load_readonly_in(&state);
     let now_epoch = epoch() as i64;
@@ -383,7 +384,7 @@ fn show_cmd(args: &[String]) -> Res<i32> {
     if let Some(norm) = normalize_work_id(&raw) {
         let Some(item) = items.iter().find(|w| w.id == norm) else {
             return Err(format!(
-                "work item '{norm}' not found (list with: delegate work --all)"
+                "work item '{norm}' not found (list with: {cli} work --all)", cli = crate::common::cli_name()
             ));
         };
         let dag_eta = if item.owner.is_none() && item.state != "done" {

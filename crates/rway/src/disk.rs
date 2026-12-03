@@ -2424,7 +2424,7 @@ impl StaleSlotRun {
             "slot": self.slot,
             "idleHours": self.idle_hours,
             "bytes": self.bytes,
-            "next": format!("delegate apply {} 或 delegate clean {} --force", self.run, self.run),
+            "next": format!("{cli} apply {} 或 {cli} clean {} --force", self.run, self.run, cli = crate::common::cli_name()),
         })
     }
 }
@@ -3247,13 +3247,13 @@ impl DiskHealthSummary {
             .iter()
             .map(|r| {
                 format!(
-                    "⚠ 占槽提醒：{}（{}）已 {}h 无进展且占 {}（不自动删 run；请检查后 delegate apply {} 或 delegate clean {} --force）",
+                    "⚠ 占槽提醒：{}（{}）已 {}h 无进展且占 {}（不自动删 run；请检查后 {cli} apply {} 或 {cli} clean {} --force）",
                     r.name,
                     r.slot,
                     r.idle_hours,
                     format_bytes(r.bytes),
                     r.run,
-                    r.run,
+                    r.run, cli = crate::common::cli_name()
                 )
             })
             .collect()
@@ -4065,13 +4065,13 @@ pub fn command(args: &[String]) -> Res<i32> {
                 }
                 for r in &report.stale_runs {
                     println!(
-                        "⚠ 占槽提醒：{}（{}）已 {}h 无进展且占 {}（不自动删 run；请检查后 delegate apply {} 或 delegate clean {} --force）",
+                        "⚠ 占槽提醒：{}（{}）已 {}h 无进展且占 {}（不自动删 run；请检查后 {cli} apply {} 或 {cli} clean {} --force）",
                         r.name,
                         r.slot,
                         r.idle_hours,
                         format_bytes(r.bytes),
                         r.run,
-                        r.run,
+                        r.run, cli = crate::common::cli_name()
                     );
                 }
                 if let Some(ref p) = report.diagnostic_path {

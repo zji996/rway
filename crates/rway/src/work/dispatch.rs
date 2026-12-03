@@ -374,12 +374,12 @@ pub(super) fn detect_cross_repo_add_warning(
             if let Some(target) = other_hit {
                 let target_s = target.to_string_lossy().into_owned();
                 return Some(format!(
-                    "提示：--brief 位于仓库 {}（{}），而当前登记仓库是 {}；如需改仓库：delegate work wait {} --repo {}",
+                    "提示：--brief 位于仓库 {}（{}），而当前登记仓库是 {}；如需改仓库：{cli} work wait {} --repo {}",
                     short_repo_name(&target_s),
                     target_s,
                     short_repo_name(cur_repo),
                     work_id,
-                    shell_quote(&target_s),
+                    shell_quote(&target_s), cli = crate::common::cli_name()
                 ));
             }
         }
@@ -488,13 +488,13 @@ pub(super) fn detect_cross_repo_add_warning(
         samples.join("、")
     };
     Some(format!(
-        "提示：标题/说明点名的路径（{}）在当前仓库 {} 不存在，均位于已登记仓库 {}（{}）；如需改仓库：delegate work wait {} --repo {}",
+        "提示：标题/说明点名的路径（{}）在当前仓库 {} 不存在，均位于已登记仓库 {}（{}）；如需改仓库：{cli} work wait {} --repo {}",
         sample_str,
         short_repo_name(cur_repo),
         short_repo_name(&target_s),
         target_s,
         work_id,
-        shell_quote(&target_s),
+        shell_quote(&target_s), cli = crate::common::cli_name()
     ))
 }
 
@@ -886,14 +886,14 @@ fn dispatch_work_auto(
     ) {
         cmd.env("DELEGATE_CALLER", override_caller);
     }
-    let out = cmd.output().map_err(|e| format!("spawn delegate start: {e}"))?;
+    let out = cmd.output().map_err(|e| format!("spawn {cli} start: {e}", cli = crate::common::cli_name()))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
         return Err(format!(
-            "delegate start exited {}: {}",
+            "{cli} start exited {}: {}",
             out.status.code().unwrap_or(1),
-            clip(stderr.trim(), 200)
+            clip(stderr.trim(), 200), cli = crate::common::cli_name()
         ));
     }
     for line in stdout.lines() {
@@ -907,6 +907,6 @@ fn dispatch_work_auto(
             }
         }
     }
-    Err("delegate start produced no run JSON".into())
+    Err(format!("{} start produced no run JSON", crate::common::cli_name()))
 }
 

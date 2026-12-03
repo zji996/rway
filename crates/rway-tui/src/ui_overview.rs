@@ -1105,7 +1105,7 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
             primary(),
         )));
         lines.push(Line::from(Span::styled(
-            truncate(" 未配置 agy 账号 · 运行 delegate agy account add 接入额度监控", inner_w),
+            truncate(" 未配置 agy 账号 · 运行 rway agy account add 接入额度监控", inner_w),
             muted(),
         )));
     } else {
@@ -1229,7 +1229,7 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
                 if q.is_auth_failed() {
                     lines.push(Line::from(Span::styled(
                         truncate(
-                            &format!("  ⚠ 登录已失效 · 运行 delegate agy login {}", acct.id),
+                            &format!("  ⚠ 登录已失效 · 运行 rway agy login {}", acct.id),
                             inner_w,
                         ),
                         Style::default()
@@ -2207,7 +2207,7 @@ fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
     )));
     if agy.accounts.is_empty() {
         lines.push(Line::from(Span::styled(
-            truncate("  未配置 agy 账号 · delegate agy account add", inner_w),
+            truncate("  未配置 agy 账号 · rway agy account add", inner_w),
             muted(),
         )));
     } else {

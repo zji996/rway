@@ -3034,12 +3034,13 @@ pub struct PendingItem {
 
 impl PendingItem {
     fn next_command(&self, format: HookFormat) -> String {
+        let cli = crate::common::cli_name();
         match &self.template {
             TemplateKind::UnreadDelivery { run, .. } => {
                 let cmd = repo_prefix_cmd(
                     self.repo_root.as_deref(),
                     self.is_current,
-                    &format!("delegate card {run}"),
+                    &format!("{cli} card {run}"),
                 );
                 format!("`{cmd}`")
             }
@@ -3047,56 +3048,56 @@ impl PendingItem {
                 let c1 = repo_prefix_cmd(
                     self.repo_root.as_deref(),
                     self.is_current,
-                    &format!("delegate result {run}"),
+                    &format!("{cli} result {run}"),
                 );
                 let c2 = repo_prefix_cmd(
                     self.repo_root.as_deref(),
                     self.is_current,
-                    &format!("delegate reply {run} \"<决定>\""),
+                    &format!("{cli} reply {run} \"<决定>\""),
                 );
                 format!("`{c1}`，再 `{c2}`")
             }
             TemplateKind::Waiter { any_current, .. } => {
                 let wcmd = if *any_current {
-                    "delegate wait --any"
+                    format!("{cli} wait --any")
                 } else {
-                    "delegate wait --machine"
+                    format!("{cli} wait --machine")
                 };
-                crate::hosts::waiter_next_command_hint(format, wcmd)
+                crate::hosts::waiter_next_command_hint(format, &wcmd)
             }
             TemplateKind::Unmerged { run, .. } => {
                 let card_cmd = repo_prefix_cmd(
                     self.repo_root.as_deref(),
                     self.is_current,
-                    &format!("delegate card {run}"),
+                    &format!("{cli} card {run}", cli = crate::common::cli_name()),
                 );
                 format!(
-                    "`{card_cmd}`；合不了用 `delegate work defer {run} --until 4h --reason \"…\"`"
+                    "`{card_cmd}`；合不了用 `{cli} work defer {run} --until 4h --reason \"…\"`", cli = crate::common::cli_name()
                 )
             }
             TemplateKind::WorkReady { wid, brief, .. } => {
                 let start_cmd = repo_prefix_cmd(
                     self.repo_root.as_deref(),
                     self.is_current,
-                    &format!("delegate start --work {wid} --prompt-file {brief}"),
+                    &format!("{cli} start --work {wid} --prompt-file {brief}", cli = crate::common::cli_name()),
                 );
                 format!("`{start_cmd}`")
             }
             TemplateKind::WorkMissingBrief { wid, .. } => {
                 format!(
-                    "`delegate work wait {wid} --brief <文件>`（无需派活则 `delegate work close {wid} --evidence \"…\"`）"
+                    "`{cli} work wait {wid} --brief <文件>`（无需派活则 `{cli} work close {wid} --evidence \"…\"`）", cli = crate::common::cli_name()
                 )
             }
             TemplateKind::WorkVerify { wid, .. } => {
-                format!("`delegate work close {wid} --evidence \"…\"`")
+                format!("`{cli} work close {wid} --evidence \"…\"`", cli = crate::common::cli_name())
             }
             TemplateKind::WorkApplyConflict { wid, run, .. } => {
-                let close_cmd = format!("delegate work close {wid} --evidence \"…\"");
+                let close_cmd = format!("{cli} work close {wid} --evidence \"…\"", cli = crate::common::cli_name());
                 if let Some(r) = run.as_deref().filter(|s| !s.is_empty()) {
                     let reply_cmd = repo_prefix_cmd(
                         self.repo_root.as_deref(),
                         self.is_current,
-                        &format!("delegate reply {r} --sync=agent \"…\""),
+                        &format!("{cli} reply {r} --sync=agent \"…\"", cli = crate::common::cli_name()),
                     );
                     format!("解冲突后 `{close_cmd}`，或撤销后 `{reply_cmd}`")
                 } else {
@@ -3104,16 +3105,16 @@ impl PendingItem {
                 }
             }
             TemplateKind::WorkStaleDefer { wid, is_yield, .. } if *is_yield => {
-                format!("`delegate work wake {wid}`")
+                format!("`{cli} work wake {wid}`", cli = crate::common::cli_name())
             }
             TemplateKind::WorkStaleDefer { wid, .. } => format!(
-                "`delegate work wake {wid}`（确需继续等用 `delegate work defer {wid} --until 4h --reason \"…\" --time-only`）"
+                "`{cli} work wake {wid}`（确需继续等用 `{cli} work defer {wid} --until 4h --reason \"…\" --time-only`）", cli = crate::common::cli_name()
             ),
             TemplateKind::UnreadEvent { cursor_seq, .. } => {
-                format!("`delegate events --since {cursor_seq}`")
+                format!("`{cli} events --since {cursor_seq}`", cli = crate::common::cli_name())
             }
             TemplateKind::Adopt { run, .. } => {
-                format!("`delegate adopt {run}`")
+                format!("`{cli} adopt {run}`", cli = crate::common::cli_name())
             }
             TemplateKind::OwnerDrop {
                 primary_path,
@@ -3134,9 +3135,9 @@ impl PendingItem {
                 } else {
                     String::new()
                 };
-                let ack_cmd = format!("delegate work ack-drop {ack_arg}{repo_flag}");
+                let ack_cmd = format!("{cli} work ack-drop {ack_arg}{repo_flag}", cli = crate::common::cli_name());
                 if let Some(qid) = matched_qid {
-                    format!("核实后 `delegate work close {qid} --evidence \"…\"`；若无关则 `{ack_cmd}`")
+                    format!("核实后 `{cli} work close {qid} --evidence \"…\"`；若无关则 `{ack_cmd}`", cli = crate::common::cli_name())
                 } else {
                     format!("处理后 `{ack_cmd}`")
                 }
@@ -3154,7 +3155,7 @@ impl PendingItem {
 
     pub fn format_block_reason(&self, remaining: usize, format: HookFormat) -> String {
         let more = if remaining > 0 {
-            format!("（另有 {remaining} 件：`delegate hook pending`）")
+            format!("（另有 {remaining} 件：`{cli} hook pending`）", cli = crate::common::cli_name())
         } else {
             String::new()
         };
@@ -3177,7 +3178,7 @@ impl PendingItem {
                     remaining > 0,
                 ) {
                     (Some(eta), true) => {
-                        format!("（最快预计 {eta}；另有 {remaining} 件：`delegate hook pending`）")
+                        format!("（最快预计 {eta}；另有 {remaining} 件：`{cli} hook pending`）", cli = crate::common::cli_name())
                     }
                     (Some(eta), false) => format!("（最快预计 {eta}）"),
                     (None, true) => more,
@@ -3336,7 +3337,7 @@ impl PendingItem {
                     .map(|p| format!("（原文：{p}）"))
                     .unwrap_or_default();
                 format!(
-                    "{repo_prefix}[{table_title}] {message}{dp}。下一步：{next}；暂缓：`delegate table snooze {table_id}:{alert_id} --until 4h --reason \"…\"`{more}"
+                    "{repo_prefix}[{table_title}] {message}{dp}。下一步：{next}；暂缓：`{cli} table snooze {table_id}:{alert_id} --until 4h --reason \"…\"`{more}", cli = crate::common::cli_name()
                 )
             }
         }
@@ -4974,7 +4975,7 @@ fn evaluate_core(
             {
                 continue;
             }
-            let login_cmd = format!("delegate agy login {}", af.id);
+            let login_cmd = format!("{cli} agy login {}", af.id, cli = crate::common::cli_name());
             let reason = af
                 .last_error
                 .unwrap_or_else(|| "登录已失效".to_string());
@@ -6431,11 +6432,11 @@ pub(crate) mod tests {
         });
         assert_eq!(
             t1.format_block_reason(0, HookFormat::Claude),
-            "feat-a 已交付待看。下一步：`delegate card r1`"
+            "feat-a 已交付待看。下一步：`rway card r1`"
         );
         assert_eq!(
             t1.format_block_reason(2, HookFormat::Claude),
-            "feat-a 已交付待看。下一步：`delegate card r1`（另有 2 件：`delegate hook pending`）"
+            "feat-a 已交付待看。下一步：`rway card r1`（另有 2 件：`rway hook pending`）"
         );
 
         let t2 = make(TemplateKind::Question {
@@ -6444,7 +6445,7 @@ pub(crate) mod tests {
         });
         assert_eq!(
             t2.format_block_reason(1, HookFormat::Claude),
-            "feat-q 在等你决定。下一步：`delegate result r2`，再 `delegate reply r2 \"<决定>\"`（另有 1 件：`delegate hook pending`）"
+            "feat-q 在等你决定。下一步：`rway result r2`，再 `rway reply r2 \"<决定>\"`（另有 1 件：`rway hook pending`）"
         );
 
         let t3 = make(TemplateKind::Waiter {
@@ -6456,15 +6457,15 @@ pub(crate) mod tests {
         });
         assert_eq!(
             t3.format_block_reason(0, HookFormat::Claude),
-            "job-1 等 3 个委派在跑，没有挂等待。下一步：后台跑 `delegate wait --any`"
+            "job-1 等 3 个委派在跑，没有挂等待。下一步：后台跑 `rway wait --any`"
         );
         assert_eq!(
             t3.format_block_reason(0, HookFormat::Agy),
-            "job-1 等 3 个委派在跑，没有挂等待。下一步：run_command 设 WaitMsBeforeAsync=500 后台跑 `delegate wait --any`"
+            "job-1 等 3 个委派在跑，没有挂等待。下一步：run_command 设 WaitMsBeforeAsync=500 后台跑 `rway wait --any`"
         );
         assert_eq!(
             t3.format_block_reason(0, HookFormat::Codex),
-            "job-1 等 3 个委派在跑，没有挂等待。下一步：前台分段跑 `delegate wait --any --max 5m`"
+            "job-1 等 3 个委派在跑，没有挂等待。下一步：前台分段跑 `rway wait --any --max 5m`"
         );
         let t3_eta = make(TemplateKind::Waiter {
             name: "job-1".into(),
@@ -6475,11 +6476,11 @@ pub(crate) mod tests {
         });
         assert_eq!(
             t3_eta.format_block_reason(0, HookFormat::Claude),
-            "job-1 等 3 个委派在跑，没有挂等待。下一步：后台跑 `delegate wait --any`（最快预计 02:52 交付）"
+            "job-1 等 3 个委派在跑，没有挂等待。下一步：后台跑 `rway wait --any`（最快预计 02:52 交付）"
         );
         assert_eq!(
             t3_eta.format_block_reason(2, HookFormat::Claude),
-            "job-1 等 3 个委派在跑，没有挂等待。下一步：后台跑 `delegate wait --any`（最快预计 02:52 交付；另有 2 件：`delegate hook pending`）"
+            "job-1 等 3 个委派在跑，没有挂等待。下一步：后台跑 `rway wait --any`（最快预计 02:52 交付；另有 2 件：`rway hook pending`）"
         );
 
         let t4_plain = make(TemplateKind::Unmerged {
@@ -6489,7 +6490,7 @@ pub(crate) mod tests {
         });
         assert_eq!(
             t4_plain.format_block_reason(0, HookFormat::Claude),
-            "feat-u 已交付未合入。下一步：`delegate card r4`；合不了用 `delegate work defer r4 --until 4h --reason \"…\"`"
+            "feat-u 已交付未合入。下一步：`rway card r4`；合不了用 `rway work defer r4 --until 4h --reason \"…\"`"
         );
 
         let t4_reason = make(TemplateKind::Unmerged {
@@ -6499,7 +6500,7 @@ pub(crate) mod tests {
         });
         assert_eq!(
             t4_reason.format_block_reason(3, HookFormat::Claude),
-            "feat-u 已交付未合入（预合并失败：generate）。下一步：`delegate card r4`；合不了用 `delegate work defer r4 --until 4h --reason \"…\"`（另有 3 件：`delegate hook pending`）"
+            "feat-u 已交付未合入（预合并失败：generate）。下一步：`rway card r4`；合不了用 `rway work defer r4 --until 4h --reason \"…\"`（另有 3 件：`rway hook pending`）"
         );
 
         let t5 = make(TemplateKind::WorkReady {
@@ -6510,7 +6511,7 @@ pub(crate) mod tests {
         });
         assert_eq!(
             t5.format_block_reason(0, HookFormat::Claude),
-            "[W012] 实现增量索引 就绪 9 小时没派。下一步：`delegate start --work W012 --prompt-file docs/w012.md`"
+            "[W012] 实现增量索引 就绪 9 小时没派。下一步：`rway start --work W012 --prompt-file docs/w012.md`"
         );
 
         let t6 = make(TemplateKind::WorkMissingBrief {
@@ -6519,7 +6520,7 @@ pub(crate) mod tests {
         });
         assert_eq!(
             t6.format_block_reason(0, HookFormat::Claude),
-            "[W059] 补测试说明 没有任务说明。下一步：`delegate work wait W059 --brief <文件>`（无需派活则 `delegate work close W059 --evidence \"…\"`）"
+            "[W059] 补测试说明 没有任务说明。下一步：`rway work wait W059 --brief <文件>`（无需派活则 `rway work close W059 --evidence \"…\"`）"
         );
 
         let t7 = make(TemplateKind::WorkVerify {
@@ -6531,7 +6532,7 @@ pub(crate) mod tests {
         });
         assert_eq!(
             t7.format_block_reason(0, HookFormat::Claude),
-            "[W054] 真机验过 待闭环 5 小时。下一步：`delegate work close W054 --evidence \"…\"`"
+            "[W054] 真机验过 待闭环 5 小时。下一步：`rway work close W054 --evidence \"…\"`"
         );
     }
 
@@ -6782,8 +6783,8 @@ pub(crate) mod tests {
         assert!(msg.contains("tmp/secret/acme-oauth"), "got: {msg}");
         assert!(msg.contains("0 B 空文件"), "got: {msg}");
         assert!(msg.contains("可能对应 [Q01]"), "got: {msg}");
-        assert!(msg.contains("delegate work close Q01"), "got: {msg}");
-        assert!(msg.contains("delegate work ack-drop tmp/secret/acme-oauth"), "got: {msg}");
+        assert!(msg.contains("rway work close Q01"), "got: {msg}");
+        assert!(msg.contains("rway work ack-drop tmp/secret/acme-oauth"), "got: {msg}");
 
         // Persist event so `seenSeq > 0`, then verify `events --since` cursor clears it for caller
         let sync_res = crate::owner_drop::sync_locked(&state, &mut items, Some(&repo_canon));
@@ -7198,10 +7199,10 @@ pub(crate) mod tests {
         let w292_msg = w292_item.format_block_reason(0, HookFormat::Claude);
         assert!(w292_msg.contains("已合入待结项"), "got: {w292_msg}");
         assert!(
-            w292_msg.contains("delegate work close W292 --evidence"),
+            w292_msg.contains("rway work close W292 --evidence"),
             "got: {w292_msg}"
         );
-        assert!(!w292_msg.contains("delegate start"), "got: {w292_msg}");
+        assert!(!w292_msg.contains("rway start") && !w292_msg.contains("delegate start"), "got: {w292_msg}");
 
         // W308's `work_ready` event (seq 7) MUST point cursor to `seq - 1 = 6`, NOT old `0`!
         let w308_ev = out
@@ -7211,7 +7212,7 @@ pub(crate) mod tests {
             .expect("W308 work_ready event must surface");
         let w308_msg = w308_ev.format_block_reason(0, HookFormat::Claude);
         assert!(
-            w308_msg.contains("delegate events --since 6"),
+            w308_msg.contains("rway events --since 6"),
             "cursor must point to seq-1=6, not old cursor 0: {w308_msg}"
         );
 
@@ -7224,11 +7225,11 @@ pub(crate) mod tests {
         let w305_msg = w305_item.format_block_reason(0, HookFormat::Claude);
         assert!(w305_msg.contains("合入中（有冲突）"), "got: {w305_msg}");
         assert!(
-            w305_msg.contains("delegate work close W305 --evidence"),
+            w305_msg.contains("rway work close W305 --evidence"),
             "got: {w305_msg}"
         );
         assert!(
-            w305_msg.contains("delegate reply 20261130-090000-w305-run --sync=agent"),
+            w305_msg.contains("rway reply 20261130-090000-w305-run --sync=agent"),
             "got: {w305_msg}"
         );
 
@@ -7365,7 +7366,7 @@ pub(crate) mod tests {
             .expect("recent W900 event past prev_claude cursor must still surface");
         let msg = w900_ev.format_block_reason(0, HookFormat::Agy);
         assert!(
-            msg.contains("delegate events --since 1198"),
+            msg.contains("rway events --since 1198"),
             "must suggest recent seq-1=1198, never stale default 27: {msg}"
         );
 
@@ -7876,7 +7877,7 @@ pub(crate) mod tests {
         assert_eq!(item.category, "colab_idle");
         assert_eq!(
             item.format_pending_line(),
-            "[Colab 空转] A100 空转 8m (1.96 CU/h) · 下一步：delegate colab stop train-a100"
+            "[Colab 空转] A100 空转 8m (1.96 CU/h) · 下一步：rway colab stop train-a100"
         );
         let block_reason = item.format_block_reason(0, HookFormat::Claude);
         assert!(
@@ -7884,7 +7885,7 @@ pub(crate) mod tests {
             "reason={block_reason}"
         );
         assert!(
-            block_reason.contains("delegate colab stop train-a100"),
+            block_reason.contains("rway colab stop train-a100"),
             "reason={block_reason}"
         );
 
@@ -7902,7 +7903,7 @@ pub(crate) mod tests {
         assert_eq!(out_orphan.items.len(), 1);
         assert_eq!(
             out_orphan.items[0].format_pending_line(),
-            "[Colab 空转] Colab GPU 空转 6m (1.96 CU/h) · 下一步：delegate colab stop"
+            "[Colab 空转] Colab GPU 空转 6m (1.96 CU/h) · 下一步：rway colab stop"
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -8437,7 +8438,7 @@ pub(crate) mod tests {
         let reason = top.format_block_reason(1, HookFormat::Claude);
         assert!(reason.contains("GPU 训练队列"), "{reason}");
         assert!(reason.contains("原文：.local/run/qwen3.yaml"), "{reason}");
-        assert!(reason.contains("delegate table snooze gpu-queue:8.18-idle-p0"), "{reason}");
+        assert!(reason.contains("rway table snooze gpu-queue:8.18-idle-p0"), "{reason}");
 
         let rec = top.stop_log_record(HookFormat::Claude);
         assert_eq!(rec["hook"], "table");
@@ -8632,7 +8633,7 @@ pub(crate) mod tests {
         let agy_reason = agy_item.format_block_reason(0, HookFormat::Claude);
         assert!(
             agy_reason.contains("orbit")
-                && agy_reason.contains("delegate agy login orbit"),
+                && agy_reason.contains("rway agy login orbit"),
             "unexpected agy block reason: {agy_reason}"
         );
         let colab_item = out1
@@ -8643,7 +8644,7 @@ pub(crate) mod tests {
         let colab_reason = colab_item.format_block_reason(0, HookFormat::Claude);
         assert!(
             colab_reason.contains("colab-main")
-                && colab_reason.contains("delegate colab login colab-main"),
+                && colab_reason.contains("rway colab login colab-main"),
             "unexpected colab block reason: {colab_reason}"
         );
 

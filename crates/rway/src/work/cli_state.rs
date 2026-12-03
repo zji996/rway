@@ -98,12 +98,12 @@ pub(super) fn close_cmd(args: &[String]) -> Res<i32> {
         i += 1;
     }
 
-    let raw = id_raw.ok_or("usage: delegate work close <Wxx|run> [--evidence] \"<commit/测试/截图记录>\"")?;
+    let raw = id_raw.ok_or_else(|| format!("usage: {} work close <Wxx|run> [--evidence] \"<commit/测试/截图记录>\"", crate::common::cli_name()))?;
     let ev = evidence
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            format!("work close requires --evidence \"<依据>\" (e.g. delegate work close {raw} --evidence \"<sha>, 验证已通过\")")
+            format!("work close requires --evidence \"<依据>\" (e.g. {cli} work close {raw} --evidence \"<sha>, 验证已通过\")", cli = crate::common::cli_name())
         })?;
 
     let state = state_dir();
@@ -117,7 +117,7 @@ pub(super) fn close_cmd(args: &[String]) -> Res<i32> {
         let _ = migrate_legacy_locked(&state, &mut items);
         let pos = if let Some(norm) = normalize_work_id(&raw) {
             items.iter().position(|w| w.id == norm).ok_or_else(|| {
-                format!("work item '{norm}' not found (list with: delegate work --all)")
+                format!("work item '{norm}' not found (list with: {cli} work --all)", cli = crate::common::cli_name())
             })?
         } else {
             // Target is a run id, unique prefix, or `R:<ref>`.
@@ -203,25 +203,25 @@ pub(super) fn close_cmd(args: &[String]) -> Res<i32> {
         println!("{}", closed_item.to_json());
     } else {
         println!(
-            "已关闭 [{}] {} · done（证据：{} · 卡片：delegate work show {}）",
-            closed_item.id, closed_item.title, closed_item.close_evidence, closed_item.id
+            "已关闭 [{}] {} · done（证据：{} · 卡片：{cli} work show {}）",
+            closed_item.id, closed_item.title, closed_item.close_evidence, closed_item.id, cli = crate::common::cli_name()
         );
         for w in outcome.unlocked_ready.iter().take(3) {
             println!(
-                "已解锁 [{}] {} → {}（卡片：delegate work show {}）",
+                "已解锁 [{}] {} → {}（卡片：{cli} work show {}）",
                 w.id,
                 clip_chars(&w.title, 28),
                 ready_command_for(w),
-                w.id
+                w.id, cli = crate::common::cli_name()
             );
         }
         for (w, trigger) in outcome.defer_woken.iter().take(3) {
             println!(
-                "已提前唤醒 [{}] {}（因 {trigger}）→ {}（卡片：delegate work show {}）",
+                "已提前唤醒 [{}] {}（因 {trigger}）→ {}（卡片：{cli} work show {}）",
                 w.id,
                 clip_chars(&w.title, 28),
                 ready_command_for(w),
-                w.id
+                w.id, cli = crate::common::cli_name()
             );
         }
         for (w, res) in dispatched.iter().take(3) {
@@ -232,12 +232,12 @@ pub(super) fn close_cmd(args: &[String]) -> Res<i32> {
                     String::new()
                 };
                 println!(
-                    "已自动派发 [{}] {} -> {}{}（卡片：delegate work show {}）",
+                    "已自动派发 [{}] {} -> {}{}（卡片：{cli} work show {}）",
                     w.id,
                     clip_chars(&w.title, 28),
                     new_run,
                     repo_suffix,
-                    w.id
+                    w.id, cli = crate::common::cli_name()
                 );
             }
         }
@@ -317,14 +317,14 @@ pub(super) fn reopen_cmd(args: &[String]) -> Res<i32> {
         i += 1;
     }
 
-    let raw = id_raw.ok_or("usage: delegate work reopen <Wxx> --reason \"<重开原因>\"")?;
+    let raw = id_raw.ok_or_else(|| format!("usage: {} work reopen <Wxx> --reason \"<重开原因>\"", crate::common::cli_name()))?;
     let norm = normalize_work_id(&raw)
         .ok_or_else(|| format!("invalid work id '{raw}' (expected W001...)"))?;
     let r = reason
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            format!("work reopen requires --reason \"<重开原因>\" (e.g. delegate work reopen {norm} --reason \"误关闭，实际未合入\")")
+            format!("work reopen requires --reason \"<重开原因>\" (e.g. {cli} work reopen {norm} --reason \"误关闭，实际未合入\")", cli = crate::common::cli_name())
         })?;
 
     let state = state_dir();
@@ -336,7 +336,7 @@ pub(super) fn reopen_cmd(args: &[String]) -> Res<i32> {
         let _ = migrate_legacy_locked(&state, &mut items);
         let Some(pos) = items.iter().position(|w| w.id == norm) else {
             return Err(format!(
-                "work item '{norm}' not found (list with: delegate work --all)"
+                "work item '{norm}' not found (list with: {cli} work --all)", cli = crate::common::cli_name()
             ));
         };
         if items[pos].state != "done" {
@@ -397,13 +397,13 @@ pub(super) fn reopen_cmd(args: &[String]) -> Res<i32> {
     } else {
         let focus = focus_for_item(&reopened_item, &all_items, &state, epoch() as i64);
         println!(
-            "已重开 [{}] {} · {}（{} · 原因：{} · 卡片：delegate work show {}）",
+            "已重开 [{}] {} · {}（{} · 原因：{} · 卡片：{cli} work show {}）",
             reopened_item.id,
             reopened_item.title,
             reopened_item.state,
             focus,
             reopened_item.reopen_reason,
-            reopened_item.id
+            reopened_item.id, cli = crate::common::cli_name()
         );
     }
     Ok(0)
@@ -451,14 +451,14 @@ pub(super) fn drop_cmd(args: &[String]) -> Res<i32> {
         i += 1;
     }
 
-    let raw = id_raw.ok_or("usage: delegate work drop <Wxx> --reason \"<放弃理由>\"")?;
+    let raw = id_raw.ok_or_else(|| format!("usage: {} work drop <Wxx> --reason \"<放弃理由>\"", crate::common::cli_name()))?;
     let norm = normalize_work_id(&raw)
         .ok_or_else(|| format!("invalid work id '{raw}' (expected W001...)"))?;
     let r = reason
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            format!("work drop requires --reason \"<放弃理由>\" (e.g. delegate work drop {norm} --reason \"方向已取消\")")
+            format!("work drop requires --reason \"<放弃理由>\" (e.g. {cli} work drop {norm} --reason \"方向已取消\")", cli = crate::common::cli_name())
         })?;
 
     let state = state_dir();
@@ -469,7 +469,7 @@ pub(super) fn drop_cmd(args: &[String]) -> Res<i32> {
         let _ = migrate_legacy_locked(&state, &mut items);
         let Some(pos) = items.iter().position(|w| w.id == norm) else {
             return Err(format!(
-                "work item '{norm}' not found (list with: delegate work --all)"
+                "work item '{norm}' not found (list with: {cli} work --all)", cli = crate::common::cli_name()
             ));
         };
         items[pos].closed_kind = "dropped".into();
@@ -510,8 +510,8 @@ pub(super) fn drop_cmd(args: &[String]) -> Res<i32> {
         println!("{}", dropped_item.to_json());
     } else {
         println!(
-            "已放弃 [{}] {} · done/dropped（理由：{} · 卡片：delegate work show {}）",
-            dropped_item.id, dropped_item.title, dropped_item.close_reason, dropped_item.id
+            "已放弃 [{}] {} · done/dropped（理由：{} · 卡片：{cli} work show {}）",
+            dropped_item.id, dropped_item.title, dropped_item.close_reason, dropped_item.id, cli = crate::common::cli_name()
         );
         if !dependents.is_empty() {
             println!(
@@ -578,12 +578,12 @@ pub(super) fn claim_cmd(args: &[String]) -> Res<i32> {
     }
 
     let raw = target_raw
-        .ok_or("usage: delegate work claim <run|Wxx> --note \"<在做什么>\" [--until <2h|4h|ISO>]")?;
+        .ok_or_else(|| format!("usage: {} work claim <run|Wxx> --note \"<在做什么>\" [--until <2h|4h|ISO>]", crate::common::cli_name()))?;
     let note_text = note
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            format!("work claim requires --note \"<在做什么>\" (e.g. delegate work claim {raw} --note \"工作树里跑真实评测\")")
+            format!("work claim requires --note \"<在做什么>\" (e.g. {cli} work claim {raw} --note \"工作树里跑真实评测\")", cli = crate::common::cli_name())
         })?;
     let until_spec = until_raw
         .map(|s| s.trim().to_string())
@@ -604,7 +604,7 @@ pub(super) fn claim_cmd(args: &[String]) -> Res<i32> {
 
         if let Some(norm) = normalize_work_id(&raw) {
             let pos = items.iter().position(|w| w.id == norm).ok_or_else(|| {
-                format!("work item '{norm}' not found (list with: delegate work --all)")
+                format!("work item '{norm}' not found (list with: {cli} work --all)", cli = crate::common::cli_name())
             })?;
             if items[pos].state == "done" {
                 return Err(format!("work item '{norm}' is already done"));
@@ -701,14 +701,14 @@ pub(super) fn claim_cmd(args: &[String]) -> Res<i32> {
             .unwrap_or_else(|| "主控处理中".into());
         let until_str = rc.map(|c| c.until.as_str()).unwrap_or("");
         println!(
-            "已标记 run {} · {label}（提醒至 {until_str} · 释放：delegate work unclaim {rid}）",
-            rid
+            "已标记 run {} · {label}（提醒至 {until_str} · 释放：{cli} work unclaim {rid}）",
+            rid, cli = crate::common::cli_name()
         );
     } else {
         let label = active_claim_label(&claimed_item.claim_note, &claimed_item.claim_at, now_epoch);
         println!(
-            "已标记 [{}] {} · {label}（提醒至 {} · 释放：delegate work unclaim {}）",
-            claimed_item.id, claimed_item.title, claimed_item.claim_until, claimed_item.id
+            "已标记 [{}] {} · {label}（提醒至 {} · 释放：{cli} work unclaim {}）",
+            claimed_item.id, claimed_item.title, claimed_item.claim_until, claimed_item.id, cli = crate::common::cli_name()
         );
     }
     Ok(0)
@@ -738,7 +738,7 @@ pub(super) fn unclaim_cmd(args: &[String]) -> Res<i32> {
         }
     }
 
-    let raw = target_raw.ok_or("usage: delegate work unclaim <run|Wxx> [--json]")?;
+    let raw = target_raw.ok_or_else(|| format!("usage: {} work unclaim <run|Wxx> [--json]", crate::common::cli_name()))?;
     let state = state_dir();
     let now_iso = iso();
     let prefetch = prefetch_reconcile_for_state(&state, &[]);
@@ -750,7 +750,7 @@ pub(super) fn unclaim_cmd(args: &[String]) -> Res<i32> {
 
         if let Some(norm) = normalize_work_id(&raw) {
             let pos = items.iter().position(|w| w.id == norm).ok_or_else(|| {
-                format!("work item '{norm}' not found (list with: delegate work --all)")
+                format!("work item '{norm}' not found (list with: {cli} work --all)", cli = crate::common::cli_name())
             })?;
             let had = items[pos].clear_all_claims();
             if had {
@@ -776,7 +776,7 @@ pub(super) fn unclaim_cmd(args: &[String]) -> Res<i32> {
                         || w.matches_run(run_ref)
                 })
                 .ok_or_else(|| {
-                    format!("work item or claimed run '{raw}' not found (list with: delegate work --all)")
+                    format!("work item or claimed run '{raw}' not found (list with: {cli} work --all)", cli = crate::common::cli_name())
                 })?;
             let had = items[pos].clear_claims_for_run(&resolved_rid)
                 | items[pos].clear_claims_for_run(run_ref);
@@ -851,7 +851,7 @@ pub(super) fn ack_drop_cmd(args: &[String]) -> Res<i32> {
     }
 
     if !all_flag && paths.is_empty() {
-        return Err("usage: delegate work ack-drop [<path>|--all] [--repo <目录>] [--json]".into());
+        return Err(format!("usage: {} work ack-drop [<path>|--all] [--repo <目录>] [--json]", crate::common::cli_name()));
     }
 
     let state = state_dir();

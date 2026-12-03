@@ -4,7 +4,7 @@
 
 `clean`、自动过期清理和 apply 自动释放工作树前，将任务记录（提示词、完整答复、meta、summary、patch 与 gzip 压缩后的 `events.jsonl.gz`）和 Git 忽略的非构建输出存到工具缓存 `archive/<run>/`（`record/` + `files/`），丢弃 worktree、shims、会话与 agent 输入流；`manifest.json` 记录保留路径及 `bytes`/`recordBytes`/`totalBytes`。答复 `result.md` / 原始长答复提及的现存文件或目录优先（含 tracked/untracked），不按大小跳过文件、全部保留；但引用落在可重建目录（`.venv`/`venv`/`target`/`node_modules`/`dist`/`build`/`__pycache__`/`.pytest_cache` 与常见缓存目录）内时只收被点名的单个文件，不因答复提到该目录或其父目录而整目录收入。内部普通文件符号链接按内容保存，不跟随目录链接或工作树外链接（托管链接可能指回源仓库），不会复制工作树外内容。
 
-归档不设单 run 或总量硬上限，平时不自动删除，只在 `status` 与看板末行显示归档占用与份数；总量达到阈值（默认 30 GiB，可用 `DELEGATE_ARCHIVE_WARN_GIB` 调整、`0` 关闭）时在 `status` 与看板提示归档总量异常偏大。手工删减归档文件或目录后，执行 `delegate clean --rescan-archive` 按实际磁盘文件重写过期的 `manifest.json`/`record/archive.json` 并刷新 `archive/.usage.json`。只有归档所在文件系统达到临界低空间水位（默认剩余不足 10 GiB 或 5%，可用 `DELEGATE_FS_CRITICAL_FREE_GIB` / `DELEGATE_FS_CRITICAL_FREE_PCT` 调整）时，才按最久未读顺序淘汰可重建/不再读的 `events.jsonl.gz`（仍不足再淘汰复制的 `files/`）；`prompt.md`、`result.md`、`meta.json`、`summary.json`、`applied.patch`/`changes.patch` 永不删除。`status`/`show`/`result` 访问刷新 `.access`；清理后仍可按 run id/名字查摘要、答复、补丁与归档路径。每仓库独立的 `history.jsonl` 存在状态目录、永久保留（单条 <2 KB），不随 `clean` 或归档清理删除；若归档目录被手动移除，`show` 说明「原文已过期，仅剩索引」。归档失败时 clean 不删工作树，apply 合入成功后也保留工作树并报诊断。`clean --no-archive` 明确放弃本次证据保护；`--force` 不绕过归档。
+归档不设单 run 或总量硬上限，平时不自动删除，只在 `status` 与看板末行显示归档占用与份数；总量达到阈值（默认 30 GiB，可用 `DELEGATE_ARCHIVE_WARN_GIB` 调整、`0` 关闭）时在 `status` 与看板提示归档总量异常偏大。手工删减归档文件或目录后，执行 `rway clean --rescan-archive` 按实际磁盘文件重写过期的 `manifest.json`/`record/archive.json` 并刷新 `archive/.usage.json`。只有归档所在文件系统达到临界低空间水位（默认剩余不足 10 GiB 或 5%，可用 `DELEGATE_FS_CRITICAL_FREE_GIB` / `DELEGATE_FS_CRITICAL_FREE_PCT` 调整）时，才按最久未读顺序淘汰可重建/不再读的 `events.jsonl.gz`（仍不足再淘汰复制的 `files/`）；`prompt.md`、`result.md`、`meta.json`、`summary.json`、`applied.patch`/`changes.patch` 永不删除。`status`/`show`/`result` 访问刷新 `.access`；清理后仍可按 run id/名字查摘要、答复、补丁与归档路径。每仓库独立的 `history.jsonl` 存在状态目录、永久保留（单条 <2 KB），不随 `clean` 或归档清理删除；若归档目录被手动移除，`show` 说明「原文已过期，仅剩索引」。归档失败时 clean 不删工作树，apply 合入成功后也保留工作树并报诊断。`clean --no-archive` 明确放弃本次证据保护；`--force` 不绕过归档。
 
 ## 容器回收
 
@@ -16,14 +16,14 @@
 
 ## 磁盘健康
 
-池槽无单槽上限、整盘总水位与三信号在用判活全局 LRU（`delegate disk prune/status`）、第二块盘满载溢出/回迁及用户 `disk` 配置，见 [磁盘健康](disk-health.md)。
+池槽无单槽上限、整盘总水位与三信号在用判活全局 LRU（`rway disk prune/status`）、第二块盘满载溢出/回迁及用户 `disk` 配置，见 [磁盘健康](disk-health.md)。
 
 ## worktree 自动回收（`_gc-worker`）
 
 - **不设固定 TTL 或容量上限**：不按天数或静态 GiB 上限强制删除未合入任务。
 - **已合入或已 drop 立即回收**：`_gc-worker` 扫描已合入（含已标 `.applied` 或检测到已入源仓工作树/HEAD，且无冲突、非共享、非在用）与已 `work drop` 的终态 run，先 `archive::preserve` 归档全文（`result.md`/`result-original.md`）与补丁，再立即回收 worktree（`--in`/`adopt` 可从归档重建）；已提交进 HEAD 后连轻量记录目录一起清理。
-- **未合入终态按整盘水位 LRU 回收**：仅在整盘水位触发（沿用 `delegate disk prune` 的 `highPct`/`minFreeGib` 水位与三信号在用检测）时，按最久未动（`exit_code` 等 mtime）顺序先归档再回收非在用的未合入终态 worktree，直到释放量满足目标水位；活跃 run、有待投递追问或在用 worktree 绝不触碰。
-- **`.truncated` 不再阻止清理**：`archive::preserve` 已完整保留 `result.md` 与 `result-original.md`，`apply`/`clean --finished`/`_gc-worker` 与自动清理均不再因答复曾截断展示而滞留 worktree，清理后仍可用 `delegate result <run>` 读全文。
+- **未合入终态按整盘水位 LRU 回收**：仅在整盘水位触发（沿用 `rway disk prune` 的 `highPct`/`minFreeGib` 水位与三信号在用检测）时，按最久未动（`exit_code` 等 mtime）顺序先归档再回收非在用的未合入终态 worktree，直到释放量满足目标水位；活跃 run、有待投递追问或在用 worktree 绝不触碰。
+- **`.truncated` 不再阻止清理**：`archive::preserve` 已完整保留 `result.md` 与 `result-original.md`，`apply`/`clean --finished`/`_gc-worker` 与自动清理均不再因答复曾截断展示而滞留 worktree，清理后仍可用 `rway result <run>` 读全文。
 
 ## 磁盘提示
 
@@ -34,7 +34,7 @@
 JSON 对应追加独立 `worktreeDisk` 行，含 `totalBytes`、`thresholdBytes`、`largest`（最多三项，每项 `run/name/bytes`）、`next`，未达阈值或关闭时不输出该行。例：
 
 ```json
-{"worktreeDisk":{"totalBytes":35433480192,"thresholdBytes":21474836480,"largest":[{"run":"r1","name":"impl","bytes":12884901888}],"next":"已确认合入后：delegate clean <name> --force"}}
+{"worktreeDisk":{"totalBytes":35433480192,"thresholdBytes":21474836480,"largest":[{"run":"r1","name":"impl","bytes":12884901888}],"next":"已确认合入后：rway clean <name> --force"}}
 ```
 
 改写后手动合入并提交的任务立即 `clean <name> --force`；检测只认完全包含，改写后可能仍显示部分包含。

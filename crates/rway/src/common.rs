@@ -7,9 +7,38 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static ATOMIC_NONCE: AtomicU64 = AtomicU64::new(1);
+static CLI_NAME: OnceLock<&'static str> = OnceLock::new();
+
+pub fn cli_name_from(override_env: Option<&str>, arg0: Option<&std::ffi::OsStr>) -> &'static str {
+    if let Some(raw) = override_env {
+        match raw.trim() {
+            "delegate" => return "delegate",
+            "rway" => return "rway",
+            _ => {}
+        }
+    }
+    if let Some(name) = arg0
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+    {
+        if name == "delegate" {
+            return "delegate";
+        }
+    }
+    "rway"
+}
+
+pub fn cli_name() -> &'static str {
+    CLI_NAME.get_or_init(|| {
+        let env_override = env::var("RWAY_CLI_NAME").ok();
+        let arg0 = env::args_os().next();
+        cli_name_from(env_override.as_deref(), arg0.as_deref())
+    })
+}
 
 pub type Res<T> = Result<T, String>;
 pub fn strings(value: &Value) -> Vec<String> {
@@ -1926,15 +1955,23 @@ pub fn unrecognized_arg(arg: &str, valid_flags: &[&str], usage: &str) -> String 
             format!("unrecognized argument '{arg}'; did you mean '{first}' or '{second}'?")
         }
     };
+    let cli = cli_name();
     let resolved_usage = if usage.is_empty() {
         String::new()
     } else if let Some(stripped) = usage
         .strip_prefix("usage:")
         .or_else(|| usage.strip_prefix("Usage:"))
     {
-        stripped.trim().to_string()
+        let trimmed = stripped.trim();
+        if let Some(rest) = trimmed.strip_prefix("delegate ") {
+            format!("{cli} {rest}")
+        } else {
+            trimmed.to_string()
+        }
     } else if !usage.contains(' ') {
-        crate::help::usage_line(usage).unwrap_or_else(|| format!("delegate {usage}"))
+        crate::help::usage_line(usage).unwrap_or_else(|| format!("{cli} {usage}"))
+    } else if let Some(rest) = usage.strip_prefix("delegate ") {
+        format!("{cli} {rest}")
     } else {
         usage.to_string()
     };
@@ -2063,17 +2100,47 @@ mod git_lock_tests {
     }
 
     #[test]
+    fn cli_name_from_detects_rway_delegate_and_override() {
+        use std::ffi::OsStr;
+        assert_eq!(cli_name_from(None, Some(OsStr::new("rway"))), "rway");
+        assert_eq!(cli_name_from(None, Some(OsStr::new("/usr/local/bin/rway"))), "rway");
+        assert_eq!(cli_name_from(None, Some(OsStr::new("delegate"))), "delegate");
+        assert_eq!(
+            cli_name_from(None, Some(OsStr::new("/home/user/.local/bin/delegate"))),
+            "delegate"
+        );
+        assert_eq!(cli_name_from(None, Some(OsStr::new("target/debug/deps/rway-abc"))), "rway");
+        assert_eq!(cli_name_from(None, None), "rway");
+        assert_eq!(
+            cli_name_from(Some("delegate"), Some(OsStr::new("/usr/local/bin/rway"))),
+            "delegate"
+        );
+        assert_eq!(
+            cli_name_from(Some("rway"), Some(OsStr::new("/usr/local/bin/delegate"))),
+            "rway"
+        );
+        assert_eq!(
+            cli_name_from(Some("invalid"), Some(OsStr::new("/usr/local/bin/delegate"))),
+            "delegate"
+        );
+        assert_eq!(
+            cli_name_from(Some("invalid"), Some(OsStr::new("/usr/local/bin/rway"))),
+            "rway"
+        );
+    }
+
+    #[test]
     fn unrecognized_arg_suggests_typos_synonyms_and_usage() {
         assert_eq!(levenshtein("comit", "commit"), 1);
         assert_eq!(levenshtein("readonl", "read-only"), 2);
 
         let err = unrecognized_arg("--comit", &["--commit", "--verify", "--json"], "apply");
         assert!(err.contains("unrecognized argument '--comit'; did you mean '--commit'?"), "{err}");
-        assert!(err.contains("usage: delegate apply "), "{err}");
+        assert!(err.contains("usage: rway apply "), "{err}");
 
         let err2 = unrecognized_arg("--readonl", &["--read-only", "--worktree"], "start");
         assert!(err2.contains("unrecognized argument '--readonl'; did you mean '--read-only'?"), "{err2}");
-        assert!(err2.contains("usage: delegate start "), "{err2}");
+        assert!(err2.contains("usage: rway start "), "{err2}");
 
         let err3 = unrecognized_arg(
             "--evidence",
@@ -2081,10 +2148,10 @@ mod git_lock_tests {
             "delegate work drop <Wxx> --reason <text> [--json]",
         );
         assert!(err3.contains("unrecognized argument '--evidence'; did you mean '--reason'?"), "{err3}");
-        assert!(err3.contains("usage: delegate work drop <Wxx>"), "{err3}");
+        assert!(err3.contains("usage: rway work drop <Wxx>"), "{err3}");
 
         let err4 = unrecognized_arg("--wait-manual", &["--repo", "--json"], "delegate work add <title>");
-        assert!(err4.starts_with("unrecognized argument '--wait-manual'\nusage: delegate work add <title>"), "{err4}");
+        assert!(err4.starts_with("unrecognized argument '--wait-manual'\nusage: rway work add <title>"), "{err4}");
 
         let reply_flags = &[
             "--prompt",

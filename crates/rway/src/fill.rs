@@ -683,7 +683,7 @@ pub(crate) fn parse_since_arg(raw: &str) -> Res<(String, Option<i64>)> {
 
 pub fn command(args: &[String]) -> Res<i32> {
     let Some((sub, rest)) = args.split_first() else {
-        return Err("usage: delegate fill stats [--since 24h] [--repo <PATH>] [--all] [--json]".into());
+        return Err(format!("usage: {} fill stats [--since 24h] [--repo <PATH>] [--all] [--json]", crate::common::cli_name()));
     };
     match sub.as_str() {
         "stats" => stats_cmd(rest),

@@ -313,10 +313,10 @@ pub fn note_done_for_run(
             .collect::<Vec<_>>()
             .join("\n");
         return Err(format!(
-            "{} 有 {} 条未完成待办，请指定序号（如 delegate note {} --done 1）或 --all：\n{listing}",
+            "{} 有 {} 条未完成待办，请指定序号（如 {cli} note {} --done 1）或 --all：\n{listing}",
             entry.title,
             pending_indices.len(),
-            latest
+            latest, cli = crate::common::cli_name()
         ));
     };
 

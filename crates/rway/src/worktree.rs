@@ -47,10 +47,10 @@ impl WorktreeDisplayInfo {
             "<dir>".to_string()
         };
         if has_patch {
-            Some(format!("delegate patch {run_id} | git -C {dir_arg} apply"))
+            Some(format!("{cli} patch {run_id} | git -C {dir_arg} apply", cli = crate::common::cli_name()))
         } else if !self.cleaned {
             Some(format!(
-                "delegate diff {run_id} --total | git -C {dir_arg} apply"
+                "{cli} diff {run_id} --total | git -C {dir_arg} apply", cli = crate::common::cli_name()
             ))
         } else {
             None
@@ -410,9 +410,9 @@ pub fn prepare(meta: &Value, run: &Path) -> Res<Option<String>> {
         c.args(["-p", &head]);
     }
     c.arg("-m").arg(format!(
-        "delegate: working tree of {} for {}",
+        "{cli}: working tree of {} for {}",
         source.display(),
-        run.file_name().unwrap_or_default().to_string_lossy()
+        run.file_name().unwrap_or_default().to_string_lossy(), cli = crate::common::cli_name()
     ));
     for who in ["AUTHOR", "COMMITTER"] {
         c.env(format!("GIT_{who}_NAME"), "delegate")
@@ -443,7 +443,7 @@ pub fn prepare(meta: &Value, run: &Path) -> Res<Option<String>> {
         false
     };
     if reused {
-        eprintln!("delegate: reused pool slot {}", path.display());
+        eprintln!("{cli}: reused pool slot {}", path.display(), cli = crate::common::cli_name());
     } else {
         if b(tree, "pooled") {
             // A slot removed by hand may still be registered; prune so add can take the path.
@@ -508,8 +508,8 @@ pub fn prepare(meta: &Value, run: &Path) -> Res<Option<String>> {
         }
         if !origin.exists() && !origin.is_symlink() {
             eprintln!(
-                "delegate: worktree source missing, skipping {}",
-                origin.display()
+                "{cli}: worktree source missing, skipping {}",
+                origin.display(), cli = crate::common::cli_name()
             );
             continue;
         }
@@ -2004,32 +2004,32 @@ pub fn format_sync_feedback(
     if report.synced {
         if let Some(short) = short_head {
             notices.push(format!(
-                "delegate: 基线已同步到主干 {short}（同步 {} 个文件）",
-                report.paths.len()
+                "{cli}: 基线已同步到主干 {short}（同步 {} 个文件）",
+                report.paths.len(), cli = crate::common::cli_name()
             ));
         } else {
             notices.push(format!(
-                "delegate: 基线已同步到当前源快照（同步 {} 个文件）",
-                report.paths.len()
+                "{cli}: 基线已同步到当前源快照（同步 {} 个文件）",
+                report.paths.len(), cli = crate::common::cli_name()
             ));
         }
         if !report.gitlink_mainline.is_empty() {
             notices.push(format!(
-                "delegate: 子模块指针冲突已默认取主干：{}",
-                report.gitlink_mainline.join("、")
+                "{cli}: 子模块指针冲突已默认取主干：{}",
+                report.gitlink_mainline.join("、"), cli = crate::common::cli_name()
             ));
         }
         if !report.regenerate_paths.is_empty() {
             if !report.generate_command.is_empty() {
                 notices.push(format!(
-                    "delegate: 生成文件冲突未合并，已提示同事运行 `{}` 重新生成：{}",
+                    "{cli}: 生成文件冲突未合并，已提示同事运行 `{}` 重新生成：{}",
                     report.generate_command,
-                    report.regenerate_paths.join("、")
+                    report.regenerate_paths.join("、"), cli = crate::common::cli_name()
                 ));
             } else {
                 notices.push(format!(
-                    "delegate: 生成文件冲突未合并，已提示同事重新生成：{}",
-                    report.regenerate_paths.join("、")
+                    "{cli}: 生成文件冲突未合并，已提示同事重新生成：{}",
+                    report.regenerate_paths.join("、"), cli = crate::common::cli_name()
                 ));
             }
         }
@@ -2127,8 +2127,8 @@ pub fn format_sync_feedback(
         }
     } else if mode == SyncMode::Auto && !report.conflicts.is_empty() {
         notices.push(format!(
-            "delegate: 主干改动与本链存在冲突，保持旧基线继续；重叠文件：{}（可用 --no-sync 跳过同步，或用 --sync=agent 写入冲突标记交同事解决）",
-            report.conflicts.join("、")
+            "{cli}: 主干改动与本链存在冲突，保持旧基线继续；重叠文件：{}（可用 --no-sync 跳过同步，或用 --sync=agent 写入冲突标记交同事解决）",
+            report.conflicts.join("、"), cli = crate::common::cli_name()
         ));
     } else if mode != SyncMode::Auto {
         if is_zh {
@@ -2671,9 +2671,9 @@ fn sync_with_mode_inner(
                 c.args(["-p", &source_head]);
             }
             c.arg("-m").arg(format!(
-                "delegate: synced baseline of {} for {}",
+                "{cli}: synced baseline of {} for {}",
                 source.display(),
-                run.file_name().unwrap_or_default().to_string_lossy()
+                run.file_name().unwrap_or_default().to_string_lossy(), cli = crate::common::cli_name()
             ));
             for who in ["AUTHOR", "COMMITTER"] {
                 c.env(format!("GIT_{who}_NAME"), "delegate")
@@ -2869,7 +2869,7 @@ pub(crate) struct ApplyInnerResult {
     pub stdout_lines: Vec<String>,
 }
 fn apply_progress(message: impl std::fmt::Display) {
-    eprintln!("delegate: {message}");
+    eprintln!("{cli}: {message}", cli = crate::common::cli_name());
     let _ = std::io::stderr().flush();
 }
 fn generation_markers(run: &Path, meta: &Value) -> Vec<PathBuf> {
@@ -3557,10 +3557,10 @@ fn record_dirty_overlap_failure(
         }
     }
     eprintln!(
-        "delegate: nothing applied; {} target file(s) already have uncommitted changes in {}: {}.\n  下一步（选项 1，推荐）：{commit_cmd}\n  下一步（选项 2，明确接受合并进未提交改动）：{allow_cmd}",
+        "{cli}: nothing applied; {} target file(s) already have uncommitted changes in {}: {}.\n  下一步（选项 1，推荐）：{commit_cmd}\n  下一步（选项 2，明确接受合并进未提交改动）：{allow_cmd}",
         dirty_overlap.len(),
         source.display(),
-        dirty_overlap.join(", "),
+        dirty_overlap.join(", "), cli = crate::common::cli_name()
     );
     conclusion["apply"]["failedStep"] = json!("dirty-overlap");
     conclusion["apply"]["failureDetail"] = json!(format!(
@@ -3713,7 +3713,7 @@ pub fn apply(
                     details.join("; ")
                 ));
             }
-            eprintln!("delegate: {msg}");
+            eprintln!("{cli}: {msg}", cli = crate::common::cli_name());
             let now = iso();
             let mut conclusion = json!({
                 "run": run_id,
@@ -4156,7 +4156,7 @@ fn apply_checked(
         .filter(|(_, in_place)| *in_place)
     {
         eprintln!(
-            "delegate: warning: in-place write task {name} is editing this tree; its commits may sweep up what apply writes. Wait for it, or commit the applied paths by path / 警告：原地写入任务 {name} 正在改这个工作区，应用的改动可能被它一并提交"
+            "{cli}: warning: in-place write task {name} is editing this tree; its commits may sweep up what apply writes. Wait for it, or commit the applied paths by path / 警告：原地写入任务 {name} 正在改这个工作区，应用的改动可能被它一并提交", cli = crate::common::cli_name()
         );
     }
     let mut conclusion = json!({"run":run.file_name().unwrap_or_default().to_string_lossy(),
@@ -4173,8 +4173,8 @@ fn apply_checked(
     if !uncommitted.is_empty() {
         conclusion["commitsDiffer"] = json!(uncommitted);
         eprintln!(
-            "delegate: commits differ from the final tree: {}",
-            uncommitted.join(", ")
+            "{cli}: commits differ from the final tree: {}",
+            uncommitted.join(", "), cli = crate::common::cli_name()
         );
     }
     let blind = crate::output::blind_files(
@@ -4290,7 +4290,7 @@ fn apply_checked(
                         eprint!("{}", String::from_utf8_lossy(&out.stderr));
                     }
                     if !out.status.success() {
-                        eprintln!("delegate: cherry-pick stopped at {hash}; resolve conflicts in {}, then continue with git cherry-pick --continue", source.display());
+                        eprintln!("{cli}: cherry-pick stopped at {hash}; resolve conflicts in {}, then continue with git cherry-pick --continue", source.display(), cli = crate::common::cli_name());
                         failed_commit = Some((hash.to_string(), title.to_string()));
                         let has_unmerged = git(source, &["diff", "--name-only", "--diff-filter=U"])
                             .map(|out| !out.trim_ascii().is_empty())
@@ -5158,7 +5158,7 @@ pub fn commit_applied(
             .join("\n");
         (titles[0].clone(), format!("{}\n\n{body}", titles[0]))
     } else {
-        let fallback = format!("delegate: apply {}", run_names.join(", "));
+        let fallback = format!("{cli}: apply {}", run_names.join(", "), cli = crate::common::cli_name());
         (fallback.clone(), fallback)
     };
     let mut trailers = Vec::new();
@@ -5266,9 +5266,9 @@ fn set_regeneration_failure_next(run: &Path, meta: &Value, conclusion: &mut Valu
                 .into_owned()
         }
     };
-    let resume_cmd = format!("delegate apply --resume-regenerate {run_id}");
+    let resume_cmd = format!("{cli} apply --resume-regenerate {run_id}", cli = crate::common::cli_name());
     let mark_cmd = format!(
-        "若已手动生成并提交，标记已合入以关闭工作项/解锁下游：delegate mark-applied {run_id}"
+        "若已手动生成并提交，标记已合入以关闭工作项/解锁下游：{cli} mark-applied {run_id}", cli = crate::common::cli_name()
     );
     conclusion["apply"]["next"] = json!([resume_cmd, mark_cmd]);
     conclusion["next"] = json!(resume_cmd);
@@ -5571,7 +5571,7 @@ fn apply_inner(
         return Err("pending regeneration requires generated.paths and generated.command".into());
     }
     if actions.is_empty() && conflicts.is_empty() && !pending_generation && !resume_regenerate {
-        eprintln!("delegate: no changes to apply");
+        eprintln!("{cli}: no changes to apply", cli = crate::common::cli_name());
         // Still record this round (including zero-change replies) as applied.
     }
     let mut stdout_lines = Vec::new();
@@ -5593,7 +5593,7 @@ fn apply_inner(
             format!("{} 等 {} 个文件", conflicts[..5].join(", "), conflicts.len())
         };
         let rebase_cmd = format!(
-            "delegate reply --sync=agent {run_id} \"rebase 到最新主干并解决冲突（{files_preview}）\""
+            "{cli} reply --sync=agent {run_id} \"rebase 到最新主干并解决冲突（{files_preview}）\"", cli = crate::common::cli_name()
         );
         let merge_cmd = format!("{} {cmd_name} --merge {run_id}", script().display());
         if !crate::output::json_enabled() {
@@ -5606,10 +5606,10 @@ fn apply_inner(
             }
         }
         eprintln!(
-            "delegate: nothing applied; {} file(s) were also changed in {} since the run started.\n  下一步（推荐，交同事 rebase 解决冲突）：{rebase_cmd}\n  或本地合并写入冲突标记：{merge_cmd}\n  或查看改动：{} diff {run_id} --total",
+            "{cli}: nothing applied; {} file(s) were also changed in {} since the run started.\n  下一步（推荐，交同事 rebase 解决冲突）：{rebase_cmd}\n  或本地合并写入冲突标记：{merge_cmd}\n  或查看改动：{} diff {run_id} --total",
             conflicts.len(),
             source.display(),
-            script().display(),
+            script().display(), cli = crate::common::cli_name()
         );
         conclusion["apply"]["failedStep"] = json!("conflicts");
         conclusion["apply"]["failureDetail"] = json!(format!(
@@ -5749,7 +5749,7 @@ fn apply_inner(
     }
     let mut regenerated = Vec::new();
     if dry {
-        eprintln!("delegate: dry run; nothing written");
+        eprintln!("{cli}: dry run; nothing written", cli = crate::common::cli_name());
         if regenerate {
             stdout_lines.push(format!(
                 " regenerated      {} (dry run)",
@@ -5765,7 +5765,7 @@ fn apply_inner(
         if let Some(code) = interrupted() {
             let (resume_cmd, mark_cmd) = set_regeneration_failure_next(run, &meta, conclusion);
             eprintln!(
-                "delegate: regeneration interrupted before start\n  下一步：{resume_cmd}\n  或：{mark_cmd}"
+                "{cli}: regeneration interrupted before start\n  下一步：{resume_cmd}\n  或：{mark_cmd}", cli = crate::common::cli_name()
             );
             conclusion["apply"]["failedStep"] = json!("regeneration");
             conclusion["apply"]["failureDetail"] = json!("regeneration interrupted before start");
@@ -5820,7 +5820,7 @@ fn apply_inner(
                     let (resume_cmd, mark_cmd) =
                         set_regeneration_failure_next(run, &meta, conclusion);
                     eprintln!(
-                        "delegate: regeneration interrupted while waiting for main repo target/\n  下一步：{resume_cmd}\n  或：{mark_cmd}"
+                        "{cli}: regeneration interrupted while waiting for main repo target/\n  下一步：{resume_cmd}\n  或：{mark_cmd}", cli = crate::common::cli_name()
                     );
                     conclusion["apply"]["failedStep"] = json!("regeneration");
                     conclusion["apply"]["failureDetail"] =
@@ -5857,7 +5857,7 @@ fn apply_inner(
                 let code = 128 + lane::SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
                 let (resume_cmd, mark_cmd) = set_regeneration_failure_next(run, &meta, conclusion);
                 eprintln!(
-                    "delegate: regeneration interrupted while queued\n  下一步：{resume_cmd}\n  或：{mark_cmd}"
+                    "{cli}: regeneration interrupted while queued\n  下一步：{resume_cmd}\n  或：{mark_cmd}", cli = crate::common::cli_name()
                 );
                 conclusion["apply"]["failedStep"] = json!("regeneration");
                 conclusion["apply"]["failureDetail"] = json!("regeneration interrupted while queued");
@@ -5920,8 +5920,8 @@ fn apply_inner(
             let _ = writeln!(file, "\n[interrupted]");
             let (resume_cmd, mark_cmd) = set_regeneration_failure_next(run, &meta, conclusion);
             eprintln!(
-                "delegate: regeneration interrupted; {}\n  下一步：{resume_cmd}\n  或：{mark_cmd}",
-                log.display()
+                "{cli}: regeneration interrupted; {}\n  下一步：{resume_cmd}\n  或：{mark_cmd}",
+                log.display(), cli = crate::common::cli_name()
             );
             conclusion["apply"]["failedStep"] = json!("regeneration");
             conclusion["apply"]["failureDetail"] =
@@ -5949,10 +5949,10 @@ fn apply_inner(
                 .collect::<String>();
             let (resume_cmd, mark_cmd) = set_regeneration_failure_next(run, &meta, conclusion);
             eprintln!(
-                "delegate: regeneration {} (exit {code}); {}\n{}\n  下一步：{resume_cmd}\n  或：{mark_cmd}",
+                "{cli}: regeneration {} (exit {code}); {}\n{}\n  下一步：{resume_cmd}\n  或：{mark_cmd}",
                 if timed { "timed out" } else { "failed" },
                 log.display(),
-                tail
+                tail, cli = crate::common::cli_name()
             );
             conclusion["apply"]["failedStep"] = json!("regeneration");
             conclusion["apply"]["failureDetail"] = json!(format!(

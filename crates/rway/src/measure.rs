@@ -246,8 +246,9 @@ fn record(
         .sum::<usize>();
     let value = json!({"event":event,"at":iso(),"label":label,"cpus":cpus,"loadavg":loadavg(),"queuedSeconds":(queued*1000.0).round()/1000.0,"heavyHolders":holders,"movedHolders":moved_values,"movedProcessCount":moved_count,"diagnostic":diagnostic});
     eprintln!(
-        "delegate measure: {event} {label} cpus={cpus} loadavg={}",
-        value["loadavg"]
+        "{cli} measure: {event} {label} cpus={cpus} loadavg={}",
+        value["loadavg"],
+        cli = crate::common::cli_name()
     );
     if let Some(run) = run {
         let _ = append(run.join("measure.jsonl"), &format!("{value}\n"));
@@ -544,12 +545,13 @@ pub fn execute_argv(run: &Path, real: &str, args: &[String]) -> Res<i32> {
     );
     let slot = acquire(&label, Some(run), &meta, |ahead, labels| {
         eprintln!(
-            "delegate measure: 等待测量预约，前面 {ahead} 个{}",
+            "{cli} measure: 等待测量预约，前面 {ahead} 个{}",
             if labels.is_empty() {
                 String::new()
             } else {
                 format!("：{}", labels.join("；"))
-            }
+            },
+            cli = crate::common::cli_name()
         );
     })?;
     let mut command = Command::new("taskset");
@@ -628,12 +630,12 @@ pub fn run_lane(
 ) -> Res<i32> {
     let slot = acquire(command, run, meta, |ahead, labels| {
         eprintln!(
-            "delegate lane --measure: 等待测量预约，前面 {ahead} 个{}",
+            "{cli} lane --measure: 等待测量预约，前面 {ahead} 个{}",
             if labels.is_empty() {
                 String::new()
             } else {
                 format!("：{}", labels.join("；"))
-            }
+            }, cli = crate::common::cli_name()
         );
     })?;
     let stdin_stdio = || {
@@ -685,7 +687,10 @@ pub fn run_lane(
             .spawn()
             .map_err(|e| e.to_string())?
     } else {
-        eprintln!("delegate measure: systemd-run unavailable; direct execution");
+        eprintln!(
+            "{cli} measure: systemd-run unavailable; direct execution",
+            cli = crate::common::cli_name()
+        );
         record(
             run,
             "diagnostic",
@@ -706,9 +711,9 @@ pub fn run_lane(
         rusage.map(|r| r.cpu_user_secs),
         rusage.map(|r| r.cpu_sys_secs),
     ) {
-        eprintln!("delegate lane --measure: {summary}");
+        eprintln!("{cli} lane --measure: {summary}", cli = crate::common::cli_name());
     } else {
-        eprintln!("delegate lane --measure: CPU — · 墙钟 {wall:.2}s · CPU/墙钟 —");
+        eprintln!("{cli} lane --measure: CPU — · 墙钟 {wall:.2}s · CPU/墙钟 —", cli = crate::common::cli_name());
     }
     Ok(crate::lane::wait_status_exit_code(raw_status))
 }

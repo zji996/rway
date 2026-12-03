@@ -419,7 +419,7 @@ pub(super) fn cmd_list(args: &[String]) -> Res<i32> {
     let is_auto = s(&snap, "mode") == AUTO_ACCOUNT_ID;
     if accounts.is_empty() {
         println!("No agy accounts configured ({}).", s(&snap, "root"));
-        println!("Next: delegate agy account add [<id>] | delegate agy login <id> | delegate agy account import-agy-swap --dry-run");
+        println!("Next: {cli} agy account add [<id>] | {cli} agy login <id> | {cli} agy account import-agy-swap --dry-run", cli = crate::common::cli_name());
         return Ok(0);
     }
     let age_hdr = snap["quotaAgeSeconds"]
@@ -500,7 +500,7 @@ pub(super) fn cmd_list(args: &[String]) -> Res<i32> {
     };
     println!("  {auto_mark} {:<16} [自动选号·并发均衡] {pools_desc}{auto_tail}", AUTO_ACCOUNT_ID);
     print_duplicate_quota_warnings(&snap);
-    println!("Next: delegate agy account use <id|auto> | delegate agy login <id> | delegate agy account status --quota");
+    println!("Next: {cli} agy account use <id|auto> | {cli} agy login <id> | {cli} agy account status --quota", cli = crate::common::cli_name());
     Ok(0)
 }
 
@@ -671,15 +671,15 @@ pub(super) fn cmd_status(args: &[String]) -> Res<i32> {
         let acct_opt = p["account"].as_str().filter(|a| !a.is_empty());
         match (run_opt, acct_opt) {
             (Some(run), Some(acct)) => {
-                println!("  pid={pid} (delegate run: {run}, account: {acct}) {cmd}");
+                println!("  pid={pid} ({cli} run: {run}, account: {acct}) {cmd}", cli = crate::common::cli_name());
             }
-            (Some(run), None) => println!("  pid={pid} (delegate run: {run}) {cmd}"),
+            (Some(run), None) => println!("  pid={pid} ({cli} run: {run}) {cmd}", cli = crate::common::cli_name()),
             (None, Some(acct)) => println!("  pid={pid} (account: {acct}) {cmd}"),
             (None, None) => println!("  pid={pid} {cmd}"),
         }
     }
     println!("store: {}", s(&snap, "root"));
-    println!("Next: delegate agy account list --quota | delegate agy account use <id|auto> | delegate agy login <id>");
+    println!("Next: {cli} agy account list --quota | {cli} agy account use <id|auto> | {cli} agy login <id>", cli = crate::common::cli_name());
     Ok(0)
 }
 
@@ -692,7 +692,7 @@ pub(super) fn cmd_use(args: &[String]) -> Res<i32> {
         &[],
     )?;
     if pos.len() != 1 {
-        return Err("usage: delegate agy account use <id|auto> [--force] [--json]".into());
+        return Err(format!("usage: {} agy account use <id|auto> [--force] [--json]", crate::common::cli_name()));
     }
     let target_id = &pos[0];
     let json_out = has(&flags, "--json");
@@ -705,8 +705,7 @@ pub(super) fn cmd_use(args: &[String]) -> Res<i32> {
         let acct_count = state["accounts"].as_object().map_or(0, Map::len);
         if acct_count == 0 {
             return Err(
-                "no agy account slots configured; run `delegate agy account add` or `import-agy-swap`"
-                    .into(),
+                format!("no agy account slots configured; run `{} agy account add` or `import-agy-swap`", crate::common::cli_name()),
             );
         }
         let prev_active = state["active"]
@@ -753,7 +752,7 @@ pub(super) fn cmd_use(args: &[String]) -> Res<i32> {
             );
         } else {
             println!("委派选号已切换为 auto（新会话按额度池自动选号，默认启用多号并发负载均衡）。");
-            println!("主控登录（~/.gemini）未改动：{live_label}；要改用 `delegate agy login <id>`");
+            println!("主控登录（~/.gemini）未改动：{live_label}；要改用 `{cli} agy login <id>`", cli = crate::common::cli_name());
             if !running.is_empty() {
                 println!(
                     "note: {} running agy process(es) and existing sessions will continue on their original account.",
@@ -776,7 +775,7 @@ pub(super) fn cmd_use(args: &[String]) -> Res<i32> {
 
     if state["accounts"].get(target_id).is_none() {
         return Err(format!(
-            "unknown agy account slot {target_id:?}; run `delegate agy account list`"
+            "unknown agy account slot {target_id:?}; run `{cli} agy account list`", cli = crate::common::cli_name()
         ));
     }
     let target_slot = slot_dir(&root, target_id);
@@ -824,7 +823,7 @@ pub(super) fn cmd_use(args: &[String]) -> Res<i32> {
         );
     } else {
         println!("委派选号已切换为 {target_id}（固定，{target_email}）。");
-        println!("主控登录（~/.gemini）未改动：{live_label}；要改用 `delegate agy login {target_id}`");
+        println!("主控登录（~/.gemini）未改动：{live_label}；要改用 `{cli} agy login {target_id}`", cli = crate::common::cli_name());
         if !running.is_empty() {
             println!(
                 "note: {} running agy process(es) and existing sessions will continue on their original account; new runs will use {target_id}.",
@@ -850,7 +849,7 @@ pub(super) fn cmd_remove(args: &[String]) -> Res<i32> {
         &[],
     )?;
     if pos.len() != 1 {
-        return Err("usage: delegate agy account remove <id> [--force] [--json]".into());
+        return Err(format!("usage: {} agy account remove <id> [--force] [--json]", crate::common::cli_name()));
     }
     let id = &pos[0];
     validate_id(id)?;
@@ -923,8 +922,7 @@ pub(super) fn cmd_note(args: &[String]) -> Res<i32> {
     )?;
     if pos.len() != 1 {
         return Err(
-            "usage: delegate agy account note <id> [--weekly PCT] [--five-hour PCT] [--clear] [--json]"
-                .into(),
+            format!("usage: {} agy account note <id> [--weekly PCT] [--five-hour PCT] [--clear] [--json]", crate::common::cli_name()),
         );
     }
     let id = &pos[0];
@@ -948,7 +946,7 @@ pub(super) fn cmd_note(args: &[String]) -> Res<i32> {
     let mut state = load_state(&root);
     if state["accounts"].get(id).is_none() {
         return Err(format!(
-            "unknown agy account slot {id:?}; run `delegate agy account list`"
+            "unknown agy account slot {id:?}; run `{cli} agy account list`", cli = crate::common::cli_name()
         ));
     }
 
@@ -1024,7 +1022,7 @@ pub(super) fn cmd_note(args: &[String]) -> Res<i32> {
             println!("{line}");
         }
     }
-    println!("Next: delegate agy account status | delegate usage --account {id}");
+    println!("Next: {cli} agy account status | {cli} usage --account {id}", cli = crate::common::cli_name());
     Ok(0)
 }
 
@@ -1104,7 +1102,7 @@ pub(super) fn cmd_pick(args: &[String]) -> Res<i32> {
             LOAD_BALANCE_FIVE_HOUR_GAP_PCT,
         )
     } else {
-        format!("固定号（{active}；执行 `delegate agy account use auto` 开启自动选号）")
+        format!("固定号（{active}；执行 `{cli} agy account use auto` 开启自动选号）", cli = crate::common::cli_name())
     };
     let cache_at = s(&report, "quotaUpdatedAt");
     let cache_age = report["quotaAgeSeconds"]
@@ -1182,9 +1180,9 @@ pub(super) fn cmd_pick(args: &[String]) -> Res<i32> {
 
 fn print_account_help() {
     println!(
-        "Usage: delegate agy login [<id>] [--reauth] [--force] [--cancel-pending] [--apply-pending] [--label TEXT] [--agy-bin PATH] [--json] [-- <agy-args>...]\n\
-         \x20      delegate agy account <subcommand> [options]\n\
-         \x20      delegate agy quota-rate ack [<id>|--all] [--json]\n\n\
+        "Usage: {cli} agy login [<id>] [--reauth] [--force] [--cancel-pending] [--apply-pending] [--label TEXT] [--agy-bin PATH] [--json] [-- <agy-args>...]\n\
+         \x20      {cli} agy account <subcommand> [options]\n\
+         \x20      {cli} agy quota-rate ack [<id>|--all] [--json]\n\n\
          Manage local Antigravity CLI (agy) accounts (~/.config/delegate/agy-accounts/).\n\
          Local ~/.gemini login (`agy login`) and delegate account selection (`agy account use`) are completely separate.\n\
          Real quota uses `agy -p /usage </dev/null` only (no internal HTTP APIs).\n\n\
@@ -1211,7 +1209,7 @@ fn print_account_help() {
          \x20 account restore-entry [--dry-run] [--mode wrapper|symlink] [--entry PATH] [--real-bin PATH] [--force] [--json]\n\
          \x20                                      Replace agy-swap wrapper with direct exec wrapper or symlink\n\
          \x20 quota-rate ack [<id>|--all] [--json]\n\
-         \x20                                      Acknowledge current quota rate shift(s); re-shows if 24h rate changes >1.5x again"
+         \x20                                      Acknowledge current quota rate shift(s); re-shows if 24h rate changes >1.5x again", cli = crate::common::cli_name()
     );
 }
 
@@ -1242,7 +1240,7 @@ pub(super) fn cmd_account_dispatch(rest: &[String]) -> Res<i32> {
     }
     let Some(entry) = find_subcommand(AGY_ACCOUNT_DISPATCH, sub) else {
         return Err(format!(
-            "unknown `delegate agy account` subcommand {sub:?} (try --help)"
+            "unknown `{cli} agy account` subcommand {sub:?} (try --help)", cli = crate::common::cli_name()
         ));
     };
     let sub_args = &rest[1..];

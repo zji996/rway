@@ -113,8 +113,8 @@ impl ColabAuthFailure {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(id) => format!("delegate colab login {}", quote_arg_if_needed(id)),
-            None => "delegate colab login <id>".to_string(),
+            Some(id) => format!("{cli} colab login {}", quote_arg_if_needed(id), cli = crate::common::cli_name()),
+            None => format!("{} colab login <id>", crate::common::cli_name()),
         }
     }
 
@@ -382,8 +382,8 @@ impl ColabSnapshot {
 
 pub fn colab_stop_command(session: Option<&str>) -> String {
     match session.map(str::trim).filter(|s| !s.is_empty() && *s != "?") {
-        Some(name) => format!("delegate colab stop {}", quote_arg_if_needed(name)),
-        None => "delegate colab stop".to_string(),
+        Some(name) => format!("{cli} colab stop {}", quote_arg_if_needed(name), cli = crate::common::cli_name()),
+        None => format!("{} colab stop", crate::common::cli_name()),
     }
 }
 
@@ -3316,8 +3316,8 @@ pub fn run_import(
     validate_alias(alias)?;
     if !host_keyring_file.is_file() {
         return Err(format!(
-            "未找到宿主默认 Colab 凭据文件：{}（请先登录默认 colab 或改用 `delegate colab login {alias}`）",
-            host_keyring_file.display()
+            "未找到宿主默认 Colab 凭据文件：{}（请先登录默认 colab 或改用 `{cli} colab login {alias}`）",
+            host_keyring_file.display(), cli = crate::common::cli_name()
         ));
     }
     let keyring_bytes = fs::read(host_keyring_file)
@@ -3672,12 +3672,11 @@ pub fn render_list_json(outcome: &ListOutcome) -> Value {
 
 pub fn render_list_human(outcome: &ListOutcome) -> String {
     if outcome.accounts.is_empty() {
+        let cli = crate::common::cli_name();
         return if outcome.colab_installed {
-            "未保存任何 Colab 账号（运行 `delegate colab import <别名>` 导入现役号，或 `delegate colab login <别名>` 隔离登录新号）"
-                .to_string()
+            format!("未保存任何 Colab 账号（运行 `{cli} colab import <别名>` 导入现役号，或 `{cli} colab login <别名>` 隔离登录新号）")
         } else {
-            "未保存任何 Colab 账号，且未检测到 colab 命令（安装 google-colab-cli 后可用 `delegate colab login <别名>` 登录并保存账号）"
-                .to_string()
+            format!("未保存任何 Colab 账号，且未检测到 colab 命令（安装 google-colab-cli 后可用 `{cli} colab login <别名>` 登录并保存账号）")
         };
     }
 
@@ -3746,8 +3745,7 @@ pub fn select_best_slot(
 ) -> Res<PickOutcome> {
     if items.is_empty() {
         return Err(
-            "未保存任何 Colab 账号槽位（请先运行 `delegate colab import <别名>` 或 `delegate colab login <别名>`）"
-                .into(),
+            format!("未保存任何 Colab 账号槽位（请先运行 `{cli} colab import <别名>` 或 `{cli} colab login <别名>`）", cli = crate::common::cli_name()),
         );
     }
 
@@ -3764,8 +3762,8 @@ pub fn select_best_slot(
             rejected.push((
                 item.id.clone(),
                 format!(
-                    "掉登录（请运行 `delegate colab login {}`）",
-                    quote_arg_if_needed(&item.id)
+                    "掉登录（请运行 `{cli} colab login {}`）",
+                    quote_arg_if_needed(&item.id), cli = crate::common::cli_name()
                 ),
             ));
             continue;
@@ -3841,8 +3839,7 @@ pub fn run_pick(
     let aliases = discover_stored_aliases(accounts_dir);
     if aliases.is_empty() {
         return Err(
-            "未保存任何 Colab 账号槽位（请先运行 `delegate colab import <别名>` 或 `delegate colab login <别名>`）"
-                .into(),
+            format!("未保存任何 Colab 账号槽位（请先运行 `{cli} colab import <别名>` 或 `{cli} colab login <别名>`）", cli = crate::common::cli_name()),
         );
     }
 
@@ -3951,11 +3948,11 @@ pub fn run_use(
         None => {
             let existing_aliases = discover_stored_aliases(accounts_dir);
             let hint = if existing_aliases.is_empty() {
-                format!("请先运行 `delegate colab login {alias}` 登录保存")
+                format!("请先运行 `{cli} colab login {alias}` 登录保存", cli = crate::common::cli_name())
             } else {
                 format!(
-                    "已保存账号：{}；或先运行 `delegate colab login {alias}`",
-                    existing_aliases.join(", ")
+                    "已保存账号：{}；或先运行 `{cli} colab login {alias}`",
+                    existing_aliases.join(", "), cli = crate::common::cli_name()
                 )
             };
             return Err(format!("Colab 账号 '{alias}' 不存在（{hint}）"));
@@ -3978,8 +3975,8 @@ pub fn run_use(
         })?;
         if pre_usage.active_assignments > 0 {
             return Err(format!(
-                "拒绝切换：当前 Colab 账号仍有 {} 个活跃实例（速率 {:.2} CU/h），直接切号会导致运行中的卡变成孤儿卡。请先运行 `delegate colab stop` 停机，或确认风险后加 `--force` 强制切换。",
-                pre_usage.active_assignments, pre_usage.usage_rate
+                "拒绝切换：当前 Colab 账号仍有 {} 个活跃实例（速率 {:.2} CU/h），直接切号会导致运行中的卡变成孤儿卡。请先运行 `{cli} colab stop` 停机，或确认风险后加 `--force` 强制切换。",
+                pre_usage.active_assignments, pre_usage.usage_rate, cli = crate::common::cli_name()
             ));
         }
         // Keep the previous account's cached balance fresh before switching away.
@@ -4210,7 +4207,7 @@ fn stop_cmd(args: &[String]) -> Res<i32> {
             }
             _ => {
                 if session_name.is_some() {
-                    return Err("usage: delegate colab stop [session_name] [--json]".into());
+                    return Err(format!("usage: {} colab stop [session_name] [--json]", crate::common::cli_name()));
                 }
                 session_name = Some(a.clone());
             }
@@ -4257,14 +4254,14 @@ fn login_cmd(args: &[String]) -> Res<i32> {
             }
             _ => {
                 if alias.is_some() {
-                    return Err("usage: delegate colab login <别名> [--json]".into());
+                    return Err(format!("usage: {} colab login <别名> [--json]", crate::common::cli_name()));
                 }
                 alias = Some(a.clone());
             }
         }
     }
     let Some(alias) = alias else {
-        return Err("缺少账号别名：usage: delegate colab login <别名> [--json]".into());
+        return Err(format!("缺少账号别名：usage: {} colab login <别名> [--json]", crate::common::cli_name()));
     };
 
     let accounts_dir = colab_accounts_root();
@@ -4306,14 +4303,14 @@ fn import_cmd(args: &[String]) -> Res<i32> {
             }
             _ => {
                 if alias.is_some() {
-                    return Err("usage: delegate colab import <别名> [--json]".into());
+                    return Err(format!("usage: {} colab import <别名> [--json]", crate::common::cli_name()));
                 }
                 alias = Some(a.clone());
             }
         }
     }
     let Some(alias) = alias else {
-        return Err("缺少账号别名：usage: delegate colab import <别名> [--json]".into());
+        return Err(format!("缺少账号别名：usage: {} colab import <别名> [--json]", crate::common::cli_name()));
     };
 
     let accounts_dir = colab_accounts_root();
@@ -4458,14 +4455,14 @@ fn use_cmd(args: &[String]) -> Res<i32> {
             }
             _ => {
                 if alias.is_some() {
-                    return Err("usage: delegate colab use <别名> [--force] [--json]".into());
+                    return Err(format!("usage: {} colab use <别名> [--force] [--json]", crate::common::cli_name()));
                 }
                 alias = Some(a.clone());
             }
         }
     }
     let Some(alias) = alias else {
-        return Err("缺少账号别名：usage: delegate colab use <别名> [--force] [--json]".into());
+        return Err(format!("缺少账号别名：usage: {} colab use <别名> [--force] [--json]", crate::common::cli_name()));
     };
 
     let accounts_dir = colab_accounts_root();
@@ -4603,7 +4600,7 @@ mod tests {
         assert_eq!(snap_dead.idle_alerts[0].reason_code, "dead_pid");
         assert_eq!(
             snap_dead.idle_alerts[0].format_pending_line(),
-            "[Colab 空转] A100 空转 2m (1.96 CU/h) · 下一步：delegate colab stop train-a100"
+            "[Colab 空转] A100 空转 2m (1.96 CU/h) · 下一步：rway colab stop train-a100"
         );
         assert!(snap_dead.format_status_compact_line().is_none());
 
@@ -4626,7 +4623,7 @@ mod tests {
         assert_eq!(snap_stale.idle_alerts[0].idle_mins, 8);
         assert_eq!(
             snap_stale.idle_alerts[0].format_pending_line(),
-            "[Colab 空转] A100 空转 8m (1.96 CU/h) · 下一步：delegate colab stop train-a100"
+            "[Colab 空转] A100 空转 8m (1.96 CU/h) · 下一步：rway colab stop train-a100"
         );
 
         // 4. Rule 2 boundary: exactly 5m (300s) is NOT > 5m.
@@ -4659,7 +4656,7 @@ mod tests {
         assert_eq!(snap_orphan.idle_alerts[0].idle_mins, 5);
         assert_eq!(
             snap_orphan.idle_alerts[0].format_pending_line(),
-            "[Colab 空转] Colab GPU 空转 5m (1.96 CU/h) · 下一步：delegate colab stop"
+            "[Colab 空转] Colab GPU 空转 5m (1.96 CU/h) · 下一步：rway colab stop"
         );
 
         // 6. Rule 3 grace: < 2m does not trigger yet.
@@ -5459,7 +5456,7 @@ exit 1
         assert!(snap.has_auth_failure());
         assert_eq!(snap.auth_failures.len(), 1);
         assert_eq!(snap.auth_failures[0].display_account(), "main");
-        assert_eq!(snap.auth_failures[0].login_command(), "delegate colab login main");
+        assert_eq!(snap.auth_failures[0].login_command(), "rway colab login main");
         let last_err = snap.auth_failures[0].last_error.as_deref().unwrap_or("");
         assert!(!last_err.contains("user@example.com"), "leaked email: {last_err}");
         assert!(!last_err.contains("ya29.COLAB_SECRET"), "leaked token: {last_err}");
@@ -5469,7 +5466,7 @@ exit 1
         assert!(
             alert_lines[0].contains("main")
                 && alert_lines[0].contains("登录已失效")
-                && alert_lines[0].contains("delegate colab login main"),
+                && alert_lines[0].contains("rway colab login main"),
             "unexpected alert line: {:?}",
             alert_lines
         );

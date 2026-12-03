@@ -84,7 +84,7 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
                 pos_title
             };
             if final_title.is_empty() {
-                return Err("usage: delegate work add --owner-kind direction --ask \"<方向问题>\" [--qid D003] [--brief <path>]".into());
+                return Err(format!("usage: {} work add --owner-kind direction --ask \"<方向问题>\" [--qid D003] [--brief <path>]", crate::common::cli_name()));
             }
             (
                 final_title,
@@ -132,7 +132,7 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
         }
     } else {
         if pos_title.is_empty() {
-            return Err("usage: delegate work add \"<title>\" [--done-when \"…\"] [--brief <path>] [--after-applied <run>] [--wait-owner <Qxx>] [--needs-owner nod|act|card --ask \"…\" --recommendation \"…\" --if-undecided \"…\" --cost \"…\"] [--auto -- <start-args>]".into());
+            return Err(format!("usage: {} work add \"<title>\" [--done-when \"…\"] [--brief <path>] [--after-applied <run>] [--wait-owner <Qxx>] [--needs-owner nod|act|card --ask \"…\" --recommendation \"…\" --if-undecided \"…\" --cost \"…\"] [--auto -- <start-args>]", crate::common::cli_name()));
         }
         let no_fields = if needs_owner_kind.is_some() {
             Some(validate_owner_fields(
@@ -372,7 +372,7 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
 
     let _ = emit_reconcile_events_and_dispatch(&state, &outcome);
     if should_warn_owner_kw {
-        eprintln!("{OWNER_WAIT_WARNING}");
+        eprintln!("{}", owner_wait_warning());
     }
     if let Some(cross_warn) = detect_cross_repo_add_warning(
         &state,
@@ -392,11 +392,11 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
         println!("{}", final_item.to_json());
     } else {
         println!(
-            "已建工作项：[{}] {} · {} · 卡片：delegate work show {}",
+            "已建工作项：[{}] {} · {} · 卡片：{cli} work show {}",
             final_item.id,
             final_item.title,
             final_item.state,
-            final_item.id
+            final_item.id, cli = crate::common::cli_name()
         );
         if !final_item.wait_on.is_empty() {
             let owner_note = created_owner_id
@@ -428,7 +428,8 @@ pub(super) fn ask_cmd(args: &[String]) -> Res<i32> {
     let mut qid_raw: Option<String> = None;
     let mut json_mode = crate::output::json_enabled();
 
-    let usage = "delegate work ask [nod|act|card|direction] \"<具体问句>\" [--kind K] [--title \"<短标题>\"] --rec \"<推荐>\" --if-undecided \"<不定后果>\" --cost \"<成本>\" [--blocks W318[,W319]] [--drop-path <rel>] [--brief <file>] [--repo <dir>] [--class <c>] [--qid Qxx|Dxxx] [--json]";
+    let cli = crate::common::cli_name();
+    let usage = format!("{cli} work ask [nod|act|card|direction] \"<具体问句>\" [--kind K] [--title \"<短标题>\"] --rec \"<推荐>\" --if-undecided \"<不定后果>\" --cost \"<成本>\" [--blocks W318[,W319]] [--drop-path <rel>] [--brief <file>] [--repo <dir>] [--class <c>] [--qid Qxx|Dxxx] [--json]");
     let valid_flags = [
         "--kind",
         "--title",
@@ -477,7 +478,7 @@ pub(super) fn ask_cmd(args: &[String]) -> Res<i32> {
             "--class" => class_raw = Some(take_val(key, &mut i)?),
             "--qid" | "--id" => qid_raw = Some(take_val(key, &mut i)?),
             other if other.starts_with('-') => {
-                return Err(unrecognized_arg(a, &valid_flags, usage));
+                return Err(unrecognized_arg(a, &valid_flags, &usage));
             }
             other => positional.push(other.to_string()),
         }
@@ -505,7 +506,7 @@ pub(super) fn ask_cmd(args: &[String]) -> Res<i32> {
             let p0 = positional[0].trim();
             if OWNER_KINDS.contains(&p0) {
                 return Err(format!(
-                    "delegate work ask {p0} 缺少 <具体问句>（例：delegate work ask {p0} \"是否允许…？\" --rec \"…\" --if-undecided \"…\" --cost \"…\"）"
+                    "{cli} work ask {p0} 缺少 <具体问句>（例：{cli} work ask {p0} \"是否允许…？\" --rec \"…\" --if-undecided \"…\" --cost \"…\"）", cli = crate::common::cli_name()
                 ));
             }
             let k = kind_from_flag.unwrap_or_else(|| "nod".to_string());
@@ -532,14 +533,13 @@ pub(super) fn ask_cmd(args: &[String]) -> Res<i32> {
         }
         _ => {
             return Err(
-                "delegate work ask 收到过多位置参数（问句如含空格请用引号括起来，例如：delegate work ask nod \"是否允许…？\" --rec \"…\" --if-undecided \"…\" --cost \"…\"）"
-                    .into(),
+                format!("{cli} work ask 收到过多位置参数（问句如含空格请用引号括起来，例如：{cli} work ask nod \"是否允许…？\" --rec \"…\" --if-undecided \"…\" --cost \"…\"）", cli = crate::common::cli_name()),
             );
         }
     };
 
     if ask_str.is_empty() {
-        return Err("delegate work ask 需要非空 <具体问句>".into());
+        return Err(format!("{} work ask 需要非空 <具体问句>", crate::common::cli_name()));
     }
 
     let explicit_title = match title_flag.as_deref() {
@@ -670,7 +670,7 @@ pub(super) fn ask_cmd(args: &[String]) -> Res<i32> {
         for tid in &blocks_ids {
             let Some(pos) = items.iter().position(|w| w.id == *tid) else {
                 return Err(format!(
-                    "work item '{tid}' not found (list with: delegate work --all)"
+                    "work item '{tid}' not found (list with: {cli} work --all)", cli = crate::common::cli_name()
                 ));
             };
             if items[pos].state == "done" {
@@ -812,12 +812,12 @@ pub(super) fn ask_cmd(args: &[String]) -> Res<i32> {
             format!(" · 阻塞：{}", blocks_ids.join("、"))
         };
         println!(
-            "已登记 [{}] [{}] {}（{}）{block_suffix} · 卡片：delegate work show {}",
+            "已登记 [{}] [{}] {}（{}）{block_suffix} · 卡片：{cli} work show {}",
             final_item.id,
             OwnerInfo::kind_label(&kind),
             ask_disp,
             final_item.state,
-            final_item.id
+            final_item.id, cli = crate::common::cli_name()
         );
         println!("拍板后闭环：{}", owner_close_drop_hint(&final_item.id));
     }
@@ -833,7 +833,7 @@ pub(super) fn wait_cmd(args: &[String]) -> Res<i32> {
     } = parse_wait_conditions(args, true)?;
     let raw_id = positional
         .first()
-        .ok_or("usage: delegate work wait <Wxx|Qxx> [--repo DIR] --after-applied <run>|--after-time <TIME>|--needs-owner nod|act|card [--brief <FILE>] [--auto -- <start-args>]")?;
+        .ok_or_else(|| format!("usage: {} work wait <Wxx|Qxx> [--repo DIR] --after-applied <run>|--after-time <TIME>|--needs-owner nod|act|card [--brief <FILE>] [--auto -- <start-args>]", crate::common::cli_name()))?;
     let norm = normalize_work_id(raw_id)
         .ok_or_else(|| format!("invalid work id '{raw_id}' (expected W001... / Q01...)"))?;
 
@@ -950,7 +950,7 @@ pub(super) fn wait_cmd(args: &[String]) -> Res<i32> {
         let _ = migrate_legacy_locked(&state, &mut items);
         let Some(pos) = items.iter().position(|w| w.id == norm) else {
             return Err(format!(
-                "work item '{norm}' not found (list with: delegate work --all)"
+                "work item '{norm}' not found (list with: {cli} work --all)", cli = crate::common::cli_name()
             ));
         };
         if items[pos].state == "done" {
@@ -1193,13 +1193,13 @@ pub(super) fn wait_cmd(args: &[String]) -> Res<i32> {
             .map(|qid| format!("（已建所有者项 [{qid}]）"))
             .unwrap_or_default();
         println!(
-            "已更新 [{}] {} · 状态：{} · {}{}（卡片：delegate work show {}）",
+            "已更新 [{}] {} · 状态：{} · {}{}（卡片：{cli} work show {}）",
             updated.id,
             updated.title,
             updated.state,
             focus_for_item(updated, &items, &state, now_epoch),
             owner_note,
-            updated.id
+            updated.id, cli = crate::common::cli_name()
         );
     }
     Ok(0)

@@ -549,8 +549,8 @@ pub fn command(args: &[String]) -> Res<i32> {
     jobs.retain(|m| seen.insert(m.clone()));
     if jobs.is_empty() {
         return Err(format!(
-            "no model to probe: register aliases with delegate tiers --alias name=provider/id; configure tiers: {} tiers --scout <alias|provider/id> --review <alias|provider/id> --write <alias|provider/id>",
-            script().display()
+            "no model to probe: register aliases with {cli} tiers --alias name=provider/id; configure tiers: {} tiers --scout <alias|provider/id> --review <alias|provider/id> --write <alias|provider/id>",
+            script().display(), cli = crate::common::cli_name()
         ));
     }
     let pi = agents::agent_bin(agents::AGENT);

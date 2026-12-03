@@ -267,7 +267,7 @@ pub(super) fn cmd_add(args: &[String]) -> Res<i32> {
             cap.active_after.as_str().unwrap_or("none")
         );
         println!("其他机器跑 lan-agent-sync 同步新槽位。");
-        println!("Next: delegate agy account use {} | delegate agy login {}", cap.id, cap.id);
+        println!("Next: {cli} agy account use {} | {cli} agy login {}", cap.id, cap.id, cli = crate::common::cli_name());
     }
     Ok(0)
 }
@@ -434,8 +434,10 @@ where
         return Ok(ApplyPendingOutcome::ClearedWarning {
             target: String::new(),
             reason: "invalid_pending_file",
-            message: "[delegate] 警告：待切换主控预约文件格式无效，已清理并继续启动 agy。"
-                .to_string(),
+            message: format!(
+                "[{cli}] 警告：待切换主控预约文件格式无效，已清理并继续启动 agy。",
+                cli = crate::common::cli_name()
+            ),
         });
     };
 
@@ -467,8 +469,8 @@ where
             target: pending.target.clone(),
             reason: "target_unavailable",
             message: format!(
-                "[delegate] 警告：待切换主控目标槽位 {} 已失效或不存在，已取消预约并继续启动 agy。",
-                pending.target
+                "[{cli}] 警告：待切换主控目标槽位 {} 已失效或不存在，已取消预约并继续启动 agy。",
+                pending.target, cli = crate::common::cli_name()
             ),
         });
     }
@@ -479,8 +481,8 @@ where
             target: pending.target.clone(),
             reason: "untracked_live_credentials",
             message: format!(
-                "[delegate] 警告：当前 ~/.gemini 凭据未纳入号池，已跳过并取消待切换主控预约（目标：{}）；请先导入或手动执行 delegate agy login {} --force。",
-                pending.target, pending.target
+                "[{cli}] 警告：当前 ~/.gemini 凭据未纳入号池，已跳过并取消待切换主控预约（目标：{}）；请先导入或手动执行 {cli} agy login {} --force。",
+                pending.target, pending.target, cli = crate::common::cli_name()
             ),
         });
     }
@@ -576,8 +578,8 @@ pub(super) fn cmd_login(args: &[String]) -> Res<i32> {
             }
             ApplyPendingOutcome::KeptDueToBareAgy { target, bare } => {
                 let msg = format!(
-                    "[delegate] 仍有 {} 个本机 agy 进程在运行，保留待切换主控预约（目标：{target}），待全部退出后下次启动生效。",
-                    bare.len()
+                    "[{cli}] 仍有 {} 个本机 agy 进程在运行，保留待切换主控预约（目标：{target}），待全部退出后下次启动生效。",
+                    bare.len(), cli = crate::common::cli_name()
                 );
                 if json_out {
                     println!(
@@ -645,7 +647,7 @@ pub(super) fn cmd_login(args: &[String]) -> Res<i32> {
                         })
                     );
                 } else {
-                    eprintln!("[delegate] 主控登录已自动切换至 {target}（~/.gemini）");
+                    eprintln!("[{cli}] 主控登录已自动切换至 {target}（~/.gemini）", cli = crate::common::cli_name());
                 }
             }
         }
@@ -655,7 +657,7 @@ pub(super) fn cmd_login(args: &[String]) -> Res<i32> {
     // No <id>: list pool accounts (masked emails), highlight local login & delegate selection, print usage.
     let Some(target_id) = pos.first() else {
         if reauth {
-            return Err("--reauth requires <id> (usage: delegate agy login <id> --reauth)".into());
+            return Err(format!("--reauth requires <id> (usage: {} agy login <id> --reauth)", crate::common::cli_name()));
         }
         let state = load_state(&root);
         let live = live_email(&home_dir).unwrap_or_default();
@@ -769,7 +771,7 @@ pub(super) fn cmd_login(args: &[String]) -> Res<i32> {
                 println!("  {id:<16} {masked:<24}{tag_str}");
             }
         }
-        println!("用法：delegate agy login <id> [--reauth] [--force] | --cancel-pending");
+        println!("用法：{cli} agy login <id> [--reauth] [--force] | --cancel-pending", cli = crate::common::cli_name());
         return Ok(0);
     };
 
@@ -831,7 +833,7 @@ pub(super) fn cmd_login(args: &[String]) -> Res<i32> {
                             })
                         );
                     } else {
-                        eprintln!("delegate agy login: refused — {message}");
+                        eprintln!("{cli} agy login: refused — {message}", cli = crate::common::cli_name());
                     }
                     return Ok(1);
                 }
@@ -880,7 +882,7 @@ pub(super) fn cmd_login(args: &[String]) -> Res<i32> {
                     } else {
                         println!("{msg}");
                         println!(
-                            "提示：如需立即强制写入 ~/.gemini，运行 `delegate agy login {target_id} --force`；取消预约运行 `delegate agy login --cancel-pending`。"
+                            "提示：如需立即强制写入 ~/.gemini，运行 `{cli} agy login {target_id} --force`；取消预约运行 `{cli} agy login --cancel-pending`。", cli = crate::common::cli_name()
                         );
                     }
                     return Ok(0);
@@ -972,7 +974,7 @@ pub(super) fn cmd_login(args: &[String]) -> Res<i32> {
                 })
             );
         } else {
-            eprintln!("delegate agy login: refused — {msg}");
+            eprintln!("{cli} agy login: refused — {msg}", cli = crate::common::cli_name());
         }
         return Ok(1);
     }
@@ -1056,7 +1058,7 @@ pub(super) fn cmd_login(args: &[String]) -> Res<i32> {
                 .map(|a| format!("{a}（固定）"))
                 .unwrap_or_else(|| "无".to_string())
         };
-        println!("委派选号未改动：{del_desc}；要改用 `delegate agy account use <id|auto>`。");
+        println!("委派选号未改动：{del_desc}；要改用 `{cli} agy account use <id|auto>`。", cli = crate::common::cli_name());
         if did_oauth {
             println!("其他机器跑 lan-agent-sync 同步新槽位。");
         }

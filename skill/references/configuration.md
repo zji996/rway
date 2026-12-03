@@ -51,7 +51,7 @@ SSH host 只认用户配置；仓库 `remote.host` 始终报错。
 
 ## 模型价位（cost）
 
-`models.<alias>` 支持可选相对价位档 `cost`（`"low" | "main" | "high"`，不写金额）；旧的字符串写法照常可用，非法值在配置校验时直接报错（退出 2，不静默回退）。`delegate fit`、`delegate tiers` 在每个别名旁显示价位（未设显示 `—`），`delegate fit --json` 带 `cost` 字段；`start`/`reply` 启动回显在模型旁附 `〔<cost>〕`，仅显示不自动换模型、不拦截。四类适配卡与路由规则见 [model-routing.md](model-routing.md)。
+`models.<alias>` 支持可选相对价位档 `cost`（`"low" | "main" | "high"`，不写金额）；旧的字符串写法照常可用，非法值在配置校验时直接报错（退出 2，不静默回退）。`rway fit`、`rway tiers` 在每个别名旁显示价位（未设显示 `—`），`rway fit --json` 带 `cost` 字段；`start`/`reply` 启动回显在模型旁附 `〔<cost>〕`，仅显示不自动换模型、不拦截。四类适配卡与路由规则见 [model-routing.md](model-routing.md)。
 
 ## 同事全量检查拦截（agentDeny）
 
@@ -74,17 +74,17 @@ SSH host 只认用户配置；仓库 `remote.host` 始终报错。
 - `agy`：`{"agent":"<名>"}` 为 agy 同事附加 `--agent <名>`（新会话、续做与 `probe` 生效），名称非空且无空白/控制字符，未设不变。agy 1.5.17 起自定义 agent 的对话按更高费率扣额度（上游实测约 4 倍，官方称有意为之），默认不设；同事规则写进 `~/.gemini/GEMINI.md`。
 - `review`（默认关）：`true` 或 `{"enabled"?,"tier"?:"review"|"scout","model"?,"thinking"?,"rubric"?,"extra"?}`（仓库按字段覆盖用户）。模型按 `--review-model` > 仓库 > 用户 > review 档选，快层过与慢层并行审查（[review-rubric.md](review-rubric.md)），`review.extra` 命中条件且额度够时并行给第二意见，详见 [review-card.md](review-card.md)。
 - `acceptRules` / `riskRules` / `diffCategories`（可选，向后兼容单条 `accept`）：按路径分快/慢验收层、定制审查卡风险/体量预算规则，以及补充审查卡改动行数分类（`code`/`test`/`snapshot`/`generated`/`docs` 与 `extra` 自定义类），详见 [review-card.md](review-card.md)。
-- `controllerReviewPaths`：glob 数组（`*`/`?`/`**`/末尾 `/`），仓库优先。命中一律升 `NEEDS_CONTROLLER` 并附 diff 与 SHA-256，主控 `delegate sign <run>` 签字（改一字即失效，`sign --check` 验签），并作为审查卡「模型可见文字」规则源。
-- `mergeAccept` / `autoMerge`（仓库级）：`mergeAccept` 为 `delegate merge` 终验命令（默认等于 `accept`）；`autoMerge` 为 glob 数组（默认空，支持 `!` 排除与 `add:` 纯新增），全改动命中且审查 `PASS` 标「可自主合入」，详见 [合入员与 Radar](merge-and-radar.md)。
+- `controllerReviewPaths`：glob 数组（`*`/`?`/`**`/末尾 `/`），仓库优先。命中一律升 `NEEDS_CONTROLLER` 并附 diff 与 SHA-256，主控 `rway sign <run>` 签字（改一字即失效，`sign --check` 验签），并作为审查卡「模型可见文字」规则源。
+- `mergeAccept` / `autoMerge`（仓库级）：`mergeAccept` 为 `rway merge` 终验命令（默认等于 `accept`）；`autoMerge` 为 glob 数组（默认空，支持 `!` 排除与 `add:` 纯新增），全改动命中且审查 `PASS` 标「可自主合入」，详见 [合入员与 Radar](merge-and-radar.md)。
 - `radar`（仓库级）：`{"collect":[命令或{"name","command"}],"tier"?:"scout"|"review","model"?,"thinking"?,"timeout"?}`；确定性采集算指纹，未变零 token 退出，变化派只读 scout 更新 `<state>/radar/<repo>/board.md`，见 [合入员与 Radar](merge-and-radar.md)。
 - `areas`（仓库级，默认关）：`{"<块名>":{"paths":["前缀",...],"l0":"..."}}`（或单串 `prefix`）；`start` 命中后按 `<state>/area-ab.json` 奇偶交替分 `B`（末尾追加 `l0` 前 3 非空行）与 `A`，写 `area`/`areaGroup`/`areaExperiment` 进 `meta.json`。
 - `fill` / `hotspots`（仓库级，默认关）：`fill: {"target":6,"maxInfraDocsShare":0.3}`（`target=0` 关）在 `reconcile` 写链 `< target` 时无模型补位（不计只读）；`hotspots: ["README.md",...]` 仅避让同撞热点的候选项，其余路径不互斥，见 [容量](capacity.md)。
 
 ## 主控宿主与钩子安装
 
-主控宿主表由 `delegate hosts [--json]` 统一维护；正式支持 4 个主控（`claude`、`agy`、`codex`、`pi`），Cursor 与 Kilo 只装 Skill、不接钩子、任何钩子调用均静默放行：
+主控宿主表由 `rway hosts [--json]` 统一维护；正式支持 4 个主控（`claude`、`agy`、`codex`、`pi`），Cursor 与 Kilo 只装 Skill、不接钩子、任何钩子调用均静默放行：
 
-- **安装 / 卸载钩子**：`delegate install-hooks --host <claude|agy|codex|pi> [--path PATH] [--stop-only] [--uninstall]`（幂等合并、写前备份 `.bak`、保留用户其他条目）。`scripts/install.sh` 检测到 `~/.claude`、`~/.gemini`、`~/.codex` 时自动调用。
-- **Codex（`codex-cli 0.171.0`）**：支持 `~/.codex/hooks.json` 的 `Stop` 与 `PreToolUse`（`--format codex`；无后台唤醒，PreToolUse 不拦前台 `delegate wait`，收结果用前台分段 `delegate wait --max <分钟>`；首次交互启动需确认信任 `hooks.json`）。
-- **Pi / rpi（`rpi 0.20.0`）**：扩展需编译 Rust cdylib，只装 Skill（`~/.agents/skills` 与 `~/.rpi/agent/skills`）并标能力位；delegate 启动的 Pi 同事通过 `--no-skills` 与 `DELEGATE_AGENT` 隔离，主控收结果用前台分段 `delegate wait --max <分钟>`。
+- **安装 / 卸载钩子**：`rway install-hooks --host <claude|agy|codex|pi> [--path PATH] [--stop-only] [--uninstall]`（幂等合并、写前备份 `.bak`、保留用户其他条目）。`scripts/install.sh` 检测到 `~/.claude`、`~/.gemini`、`~/.codex` 时自动调用。
+- **Codex（`codex-cli 0.171.0`）**：支持 `~/.codex/hooks.json` 的 `Stop` 与 `PreToolUse`（`--format codex`；无后台唤醒，PreToolUse 不拦前台 `rway wait`，收结果用前台分段 `rway wait --max <分钟>`；首次交互启动需确认信任 `hooks.json`）。
+- **Pi / rpi（`rpi 0.20.0`）**：扩展需编译 Rust cdylib，只装 Skill（`~/.agents/skills` 与 `~/.rpi/agent/skills`）并标能力位；delegate 启动的 Pi 同事通过 `--no-skills` 与 `DELEGATE_AGENT` 隔离，主控收结果用前台分段 `rway wait --max <分钟>`。
 - **收工拦截范围**：仅拦截本会话自己派的任务（caller 匹配）；跨会话 30 分钟卡链穿透与孤儿接盘只投给本仓库在 `sessions.json` 有记录（用过 delegate）的会话，从没派过活的会话与宿主表外工具（Cursor/Kilo 等）一律静默放行。

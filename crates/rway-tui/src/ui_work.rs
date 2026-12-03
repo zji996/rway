@@ -260,14 +260,14 @@ fn build_detail_lines(
     if run.interrupted_by_now {
         push_wrapped(
             &mut out,
-            "中断: 本轮被 delegate reply --now 打断",
+            "中断: 本轮被 rway reply --now 打断",
             width,
             Style::default().fg(STATUS_PENDING),
         );
     } else if run.reply_now {
         push_wrapped(
             &mut out,
-            "续做来源: 由 delegate reply --now 打断上一轮后在同会话发起",
+            "续做来源: 由 rway reply --now 打断上一轮后在同会话发起",
             width,
             Style::default().fg(STATUS_PENDING),
         );
@@ -1201,7 +1201,7 @@ fn render_merge_detail_item(
     push_indented_wrapped(
         &mut out,
         "  ",
-        &format!("delegate apply --keep-commits {}", m.merge_run),
+        &format!("rway apply --keep-commits {}", m.merge_run),
         inner_w,
         Style::default().fg(STATUS_QUEUED),
     );
@@ -1286,7 +1286,7 @@ fn render_candidate_detail_item(
     push_indented_wrapped(
         &mut out,
         "  ",
-        &format!("delegate radar pick {}", c.id),
+        &format!("rway radar pick {}", c.id),
         inner_w,
         Style::default().fg(STATUS_RUNNING),
     );
@@ -1883,7 +1883,7 @@ fn render_external_table_header_detail(
     if tbl.stale || tbl.error.is_some() {
         if let Some(ref cmd) = tbl.refresh_cmd {
             lines.push(Line::raw(""));
-            let hint = format!(" 刷新命令：delegate table refresh {}  ({cmd})", tbl.id);
+            let hint = format!(" 刷新命令：rway table refresh {}  ({cmd})", tbl.id);
             lines.push(Line::from(Span::styled(
                 truncate(&hint, inner_w),
                 Style::default().fg(STATUS_QUEUED),
@@ -2196,11 +2196,11 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
         } else if app.work_filter_mode == WorkFilterMode::DroppedOnly {
             "暂无已否/已放弃的工作项".to_string()
         } else if app.work_filter_mode == WorkFilterMode::OwnerOnly {
-            "暂无所有者事项（用 delegate work add --owner-kind 新建）".to_string()
+            "暂无所有者事项（用 rway work add --owner-kind 新建）".to_string()
         } else if !app.filter.is_empty() {
             format!("无匹配“{}”的工作项或运行", app.filter)
         } else {
-            "当前无开放工作项（用 delegate work add 新建）".to_string()
+            "当前无开放工作项（用 rway work add 新建）".to_string()
         };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -4238,7 +4238,7 @@ fn build_work_card_lines(app: &App, item: &WorkItem, width: usize) -> Vec<Line<'
                 push_indented_wrapped(
                     &mut out,
                     "  - ",
-                    &format!("{rid}（已清理 · delegate show {rid}）"),
+                    &format!("{rid}（已清理 · rway show {rid}）"),
                     width,
                     muted(),
                 );
@@ -4349,7 +4349,7 @@ fn build_work_card_lines(app: &App, item: &WorkItem, width: usize) -> Vec<Line<'
             push_indented_wrapped(
                 &mut out,
                 "  ",
-                &format!("唤醒：delegate work wake {}", item.id),
+                &format!("唤醒：rway work wake {}", item.id),
                 width,
                 Style::default().fg(STATUS_QUEUED),
             );
@@ -4380,11 +4380,11 @@ fn build_work_card_lines(app: &App, item: &WorkItem, width: usize) -> Vec<Line<'
 
     // Next step command
     let next_cmd = if item.next.is_empty() {
-        format!("delegate work show {}", item.id)
-    } else if item.next.starts_with("delegate ") {
+        format!("rway work show {}", item.id)
+    } else if item.next.starts_with("rway ") || item.next.starts_with("delegate ") {
         item.next.clone()
     } else {
-        format!("delegate {}", item.next)
+        format!("rway {}", item.next)
     };
     out.push(Line::raw(""));
     // Copy key `y` is already shown in the overlay bottom border.

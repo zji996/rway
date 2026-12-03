@@ -82,8 +82,12 @@ fn is_readonly_start_args(args: &[String]) -> bool {
 const OWNER_WAIT_KEYWORDS: [&str; 11] = [
     "点头", "确认", "真机", "对外", "发布", "删除", "不可逆", "所有者", "批准", "拍板", "审批",
 ];
-const OWNER_WAIT_WARNING: &str =
-    "这项像要所有者点头或等前置，仍放进就绪；若是，加 --needs-owner nod 或 --after-applied / --after-time（或单建：delegate work ask nod \"…\" --blocks Wxx）";
+fn owner_wait_warning() -> String {
+    format!(
+        "这项像要所有者点头或等前置，仍放进就绪；若是，加 --needs-owner nod 或 --after-applied / --after-time（或单建：{cli} work ask nod \"…\" --blocks Wxx）",
+        cli = crate::common::cli_name()
+    )
+}
 const OWNER_DEFER_KEYWORDS: [&str; 10] = [
     "所有者",
     "待拍板",
@@ -148,14 +152,16 @@ pub fn item_has_open_owner_wait(item: &WorkItem, open_owners: &HashSet<String>) 
 }
 
 fn owner_close_drop_hint(id: &str) -> String {
+    let cli = crate::common::cli_name();
     format!(
-        "delegate work close {id} --evidence \"所有者：…\"（否决：delegate work drop {id} --reason \"…\"）"
+        "{cli} work close {id} --evidence \"所有者：…\"（否决：{cli} work drop {id} --reason \"…\"）"
     )
 }
 
 fn owner_backfill_hint(id: &str) -> String {
+    let cli = crate::common::cli_name();
     format!(
-        "补齐建议：delegate work wait {id} --rec \"…\" --if-undecided \"…\" --cost \"…\""
+        "补齐建议：{cli} work wait {id} --rec \"…\" --if-undecided \"…\" --cost \"…\""
     )
 }
 
@@ -210,11 +216,12 @@ fn format_sole_owner_gate_hint(q: &WorkItem, blocked_wid: &str) -> String {
         format!("建议：{} · ", clip_chars(&rec.replace(['\n', '\r'], " "), 36))
     };
     format!(
-        "待所有者拍板 [{}] {}（{rec_part}阻塞 {} · 闭环：delegate work close {} --evidence \"所有者：…\"）",
+        "待所有者拍板 [{}] {}（{rec_part}阻塞 {} · 闭环：{cli} work close {} --evidence \"所有者：…\"）",
         q.id,
         clip_chars(clean_ask.trim(), 48),
         blocked_wid,
-        q.id
+        q.id,
+        cli = crate::common::cli_name()
     )
 }
 

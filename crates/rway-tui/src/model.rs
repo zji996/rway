@@ -2931,13 +2931,13 @@ impl AppSnapshot {
                 let id = &auth_failed[0].id;
                 (
                     "登录失效".to_string(),
-                    format!("agy 账号 {id} 登录已失效 → 运行 delegate agy login {id}"),
+                    format!("agy 账号 {id} 登录已失效 → 运行 rway agy login {id}"),
                 )
             } else {
                 let ids: Vec<&str> = auth_failed.iter().map(|a| a.id.as_str()).collect();
                 let cmds: Vec<String> = ids
                     .iter()
-                    .map(|id| format!("delegate agy login {id}"))
+                    .map(|id| format!("rway agy login {id}"))
                     .collect();
                 (
                     format!("登录失效({})", ids.len()),
@@ -3075,7 +3075,7 @@ impl AppSnapshot {
                         level: AlertLevel::P0,
                         kind: "disk_critical".to_string(),
                         label: "磁盘临界".to_string(),
-                        message: "磁盘水位临界 → 运行 delegate disk prune".to_string(),
+                        message: "磁盘水位临界 → 运行 rway disk prune".to_string(),
                         target_tab: 1,
                         target_id: None,
                     },
@@ -3085,7 +3085,7 @@ impl AppSnapshot {
                     level: AlertLevel::P1,
                     kind: "disk_high".to_string(),
                     label: "磁盘高水位".to_string(),
-                    message: "磁盘超过高水位 → 可运行 delegate disk prune".to_string(),
+                    message: "磁盘超过高水位 → 可运行 rway disk prune".to_string(),
                     target_tab: 1,
                     target_id: None,
                 });
@@ -3962,7 +3962,7 @@ pub fn shorten_running_cmd(raw: &str) -> String {
         idx += 2;
     }
     if idx >= tokens.len() {
-        return "delegate lane".to_string();
+        return "rway lane".to_string();
     }
 
     // Build compact 3-token command summary with executable basename and stripped HOME prefixes.

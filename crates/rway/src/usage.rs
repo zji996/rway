@@ -2388,7 +2388,7 @@ pub fn command(args: &[String]) -> Res<i32> {
         }
     }
 
-    println!("Next: delegate usage --since 7d --by account | delegate usage --by run");
+    println!("Next: {cli} usage --since 7d --by account | {cli} usage --by run", cli = crate::common::cli_name());
     Ok(0)
 }
 

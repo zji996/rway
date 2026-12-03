@@ -160,7 +160,7 @@ pub fn emit(run: &str, repo: &str, kind: &str, payload: Value) -> Option<u64> {
     match emit_in(&state_dir(), run, repo, kind, payload) {
         Ok(seq) => Some(seq),
         Err(err) => {
-            eprintln!("delegate: event stream write failed ({kind}): {err}");
+            eprintln!("{cli}: event stream write failed ({kind}): {err}", cli = crate::common::cli_name());
             None
         }
     }
@@ -295,7 +295,7 @@ pub fn emit_run_finished(run: &Path, meta: &Value, summary: &Value) {
         payload["premerge"] = pm;
     }
     if mode == "write" && kind == "delivered" {
-        payload["next"] = json!(format!("delegate card {run_id}"));
+        payload["next"] = json!(format!("{cli} card {run_id}", cli = crate::common::cli_name()));
     }
     if !s(summary, "error").is_empty() {
         payload["error"] = json!(clip(s(summary, "error"), 200));
@@ -1580,9 +1580,9 @@ pub fn format_human(ev: &Value) -> String {
             let wid = s(p, "workId");
             let brief = s(p, "brief");
             if brief.is_empty() {
-                format!("工作项就绪 [{wid}]（卡片：delegate work show {wid}）")
+                format!("工作项就绪 [{wid}]（卡片：{cli} work show {wid}）", cli = crate::common::cli_name())
             } else {
-                format!("工作项就绪 [{wid}] · 说明 {brief}（卡片：delegate work show {wid}）")
+                format!("工作项就绪 [{wid}] · 说明 {brief}（卡片：{cli} work show {wid}）", cli = crate::common::cli_name())
             }
         }
         "work_dispatched" => {
@@ -1605,7 +1605,7 @@ pub fn format_human(ev: &Value) -> String {
                     String::new()
                 };
                 format!(
-                    "工作项补位派发 [{wid}]（{cls} · 在跑 {active}{repo_part}）-> {next}（卡片：delegate work show {wid}）"
+                    "工作项补位派发 [{wid}]（{cls} · 在跑 {active}{repo_part}）-> {next}（卡片：{cli} work show {wid}）", cli = crate::common::cli_name()
                 )
             } else {
                 let repo_tag = if !repo_raw.is_empty() {
@@ -1613,24 +1613,24 @@ pub fn format_human(ev: &Value) -> String {
                 } else {
                     String::new()
                 };
-                format!("工作项自动派发 [{wid}]{repo_tag} -> {next}（卡片：delegate work show {wid}）")
+                format!("工作项自动派发 [{wid}]{repo_tag} -> {next}（卡片：{cli} work show {wid}）", cli = crate::common::cli_name())
             }
         }
         "work_defer_expired" => {
             let wid = s(p, "workId");
             let reason = s(p, "reason");
-            format!("暂缓到期 [{wid}]（{} · 卡片：delegate work show {wid}）", clip(reason, 60))
+            format!("暂缓到期 [{wid}]（{} · 卡片：{cli} work show {wid}）", clip(reason, 60), cli = crate::common::cli_name())
         }
         "work_woken" => {
             let wid = s(p, "workId");
             let trigger = s(p, "trigger");
             let new_state = s(p, "newState");
-            format!("提前唤醒 [{wid}] → {new_state}（触发：{trigger} · 卡片：delegate work show {wid}）")
+            format!("提前唤醒 [{wid}] → {new_state}（触发：{trigger} · 卡片：{cli} work show {wid}）", cli = crate::common::cli_name())
         }
         "work_stale" => {
             let wid = s(p, "workId");
             let reason = s(p, "reason");
-            format!("工作项停滞 [{wid}]（{} · 卡片：delegate work show {wid}）", clip(reason, 60))
+            format!("工作项停滞 [{wid}]（{} · 卡片：{cli} work show {wid}）", clip(reason, 60), cli = crate::common::cli_name())
         }
         "work_migrated" => {
             let ids = strings(&p["workIds"]);

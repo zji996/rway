@@ -104,7 +104,7 @@ pub fn holding_state_lock() -> bool {
 pub fn assert_not_holding_state_lock(op: &str) {
     if holding_state_lock() {
         let msg = format!(
-            "delegate: forbidden slow operation ({op}) while holding state/.state.lock"
+            "{cli}: forbidden slow operation ({op}) while holding state/.state.lock", cli = crate::common::cli_name()
         );
         #[cfg(debug_assertions)]
         panic!("{msg}");
@@ -291,11 +291,11 @@ fn check_order(kind: LockKind, path: &Path) {
             }
             if (*held_kind as u16) >= (kind as u16) {
                 let msg = format!(
-                    "delegate: lock order violation: acquiring {} ({}) while holding {} ({})",
+                    "{cli}: lock order violation: acquiring {} ({}) while holding {} ({})",
                     kind.name(),
                     path.display(),
                     held_kind.name(),
-                    held_path.display()
+                    held_path.display(), cli = crate::common::cli_name()
                 );
                 #[cfg(debug_assertions)]
                 panic!("{msg}");
@@ -882,12 +882,12 @@ fn acquire_inner(
                 if elapsed >= next_warn {
                     let holder = describe_holder(&f, path);
                     eprintln!(
-                        "delegate: lock wait >{:.1}s on {} ({}, waited {:.1}s); {} (report only, ADR 0120)",
+                        "{cli}: lock wait >{:.1}s on {} ({}, waited {:.1}s); {} (report only, ADR 0120)",
                         warn_after.as_secs_f64(),
                         path.display(),
                         kind.name(),
                         elapsed.as_secs_f64(),
-                        holder
+                        holder, cli = crate::common::cli_name()
                     );
                     next_warn = elapsed + repeat_interval;
                 }

@@ -665,8 +665,8 @@ fn pick_tier_under_cap(
     )?;
     if o.model.as_deref() != Some(&pick.model) {
         eprintln!(
-            "delegate: {tier} 档首选已到本机 maxActive 上限，改用 {}",
-            pick.model
+            "{cli}: {tier} 档首选已到本机 maxActive 上限，改用 {}",
+            pick.model, cli = crate::common::cli_name()
         );
     }
     o.model_name = Some(pick.name);
@@ -1141,7 +1141,7 @@ fn match_area_for_start(
     let (_, _, area, l0, matched) = best?;
     let Some(l0_lines) = read_l0_three_lines(repo, &l0) else {
         eprintln!(
-            "delegate: areas.{area}: L0 指针文件缺失或为空（{l0}），跳过 A/B 分组"
+            "{cli}: areas.{area}: L0 指针文件缺失或为空（{l0}），跳过 A/B 分组", cli = crate::common::cli_name()
         );
         return None;
     };
@@ -1303,9 +1303,9 @@ fn note_prompt_protected_paths(paths: &[String]) {
         .collect::<Vec<_>>()
         .join(" ");
     eprintln!(
-        "delegate: note: prompt mentions protected path(s) without --allow: {} (if edits are intended, add: {flags}) / 提示：正文提到受保护路径 {}（如需修改请加：{flags}）",
+        "{cli}: note: prompt mentions protected path(s) without --allow: {} (if edits are intended, add: {flags}) / 提示：正文提到受保护路径 {}（如需修改请加：{flags}）",
         paths.join(", "),
-        paths.join("、"),
+        paths.join("、"), cli = crate::common::cli_name()
     );
 }
 
@@ -1452,7 +1452,7 @@ fn fail_closed_in_err(run_id: &str, wt_path: &str, reason: &str) -> String {
     };
     format!(
         "--in {run_id}: 原 worktree 不可用（{wt_note}），且无法从归档重建只读快照（{reason}）；已拒绝启动，避免审查员静默读到主干。\n\
-         下一步：用 `delegate show {run_id}` 或 `delegate diff {run_id}` 查看归档记录；若确需审查当前主干，去掉 `--in {run_id}` 后重跑。"
+         下一步：用 `{cli} show {run_id}` 或 `{cli} diff {run_id}` 查看归档记录；若确需审查当前主干，去掉 `--in {run_id}` 后重跑。", cli = crate::common::cli_name()
     )
 }
 
@@ -2183,8 +2183,8 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
                 }
             };
             eprintln!(
-                "delegate: --in {rid} 的原 worktree 已清理，已从归档（{}）重建只读快照",
-                rec.summary
+                "{cli}: --in {rid} 的原 worktree 已清理，已从归档（{}）重建只读快照",
+                rec.summary, cli = crate::common::cli_name()
             );
             Some(rec)
         }
@@ -2249,7 +2249,7 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
             });
             let model_display = format_model_display(&o, &tier_config);
             eprintln!(
-                "delegate: 推断为设计类 → {model_display}（依据：{matched}/{total} 个路径在 designPaths；不对就加 --class build 重派）"
+                "{cli}: 推断为设计类 → {model_display}（依据：{matched}/{total} 个路径在 designPaths；不对就加 --class build 重派）", cli = crate::common::cli_name()
             );
         }
     }
@@ -2257,7 +2257,7 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
         eprintln!("{warn}");
     }
     if !o.allow.is_empty() {
-        eprintln!("delegate: open for this task / 本次开放：{}", o.allow.join(", "));
+        eprintln!("{cli}: open for this task / 本次开放：{}", o.allow.join(", "), cli = crate::common::cli_name());
     }
     let prompt_protected = if o.read_only {
         Vec::new()
@@ -2272,9 +2272,9 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
     let capacities = crate::config::capacities(&config.value)?;
     if !config.ignored.is_empty() {
         eprintln!(
-            "delegate: {}: ignoring repository-only fields: {}",
+            "{cli}: {}: ignoring repository-only fields: {}",
             crate::config::user_path().display(),
-            config.ignored.join(", ")
+            config.ignored.join(", "), cli = crate::common::cli_name()
         );
     }
     let mut extra = json!({"env":config.value["env"],"agentDeny":config.value["agentDeny"],"configSources":config.sources,"configCapacity":capacities,"tierModels":tier_models,"tierConfig":{"tiers":config.value["tiers"],"models":config.value["models"],"thinking":config.value["thinking"]}});
@@ -2333,7 +2333,7 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
                 .as_deref()
                 .is_some_and(|command| command != default)
             {
-                eprintln!("delegate: --accept replaces default accept {default:?}; use --accept-also COMMAND to keep it and append task tests / --accept 替换了默认验收；任务测试用 --accept-also 追加并保留默认验收");
+                eprintln!("{cli}: --accept replaces default accept {default:?}; use --accept-also COMMAND to keep it and append task tests / --accept 替换了默认验收；任务测试用 --accept-also 追加并保留默认验收", cli = crate::common::cli_name());
             }
         }
     }
@@ -2367,7 +2367,7 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
                 .cloned()
                 .collect::<Vec<_>>();
             if !overlap.is_empty() && !command.trim().is_empty() {
-                eprintln!("delegate: protected generated paths {} may only be changed by generated.command", overlap.join(", "));
+                eprintln!("{cli}: protected generated paths {} may only be changed by generated.command", overlap.join(", "), cli = crate::common::cli_name());
                 extra["protectGenerated"] = json!({"paths":overlap,"command":command,"inputs":worktree::generated_inputs(top)?});
             }
         }
@@ -2408,8 +2408,8 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
                     .map(|(name, _)| name.as_str())
                     .collect::<Vec<_>>();
                 eprintln!(
-                    "delegate: write task {} running on this source; this run uses a worktree so the source stays free for apply / 同源已有写入任务，本任务改用 worktree",
-                    names.join(", ")
+                    "{cli}: write task {} running on this source; this run uses a worktree so the source stays free for apply / 同源已有写入任务，本任务改用 worktree",
+                    names.join(", "), cli = crate::common::cli_name()
                 );
                 o.worktree = true;
                 extra["worktree"] = json!({"source":top,"sourceWorkdir":workdir,"config":cfg});
@@ -2468,7 +2468,7 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
             let candidates =
                 crate::scout_first::discover_reusable_maps(&prompt, top, &cand_runs);
             for line in crate::scout_first::format_reusable_map_hints(&candidates) {
-                eprintln!("delegate: {line}");
+                eprintln!("{cli}: {line}", cli = crate::common::cli_name());
             }
         }
     }
@@ -2518,7 +2518,7 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
                     scout_echo = Some(format!("探路：先探路（{scout_id}）"));
                 }
                 Err(err) => {
-                    eprintln!("delegate: 探路启动失败（{err}），跳过探路直接派写手");
+                    eprintln!("{cli}: 探路启动失败（{err}），跳过探路直接派写手", cli = crate::common::cli_name());
                     extra["scoutLaunchError"] = json!(err);
                     scout_echo = Some("探路：跳过（探路启动失败）".to_string());
                 }
@@ -2544,7 +2544,7 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
         }
     };
     if let Some((wid, title)) = created_auto_card {
-        eprintln!("delegate: 已建工作项 {wid}「{title}」（合入后自动关闭）");
+        eprintln!("{cli}: 已建工作项 {wid}「{title}」（合入后自动关闭）", cli = crate::common::cli_name());
     }
     if let Some(line) = scout_echo {
         eprintln!("{line}");
@@ -2779,7 +2779,7 @@ pub(crate) fn check_reply_continuable(parent: &Path, o: &Options, is_active: boo
 
     if crate::archive::is_record(parent) && !after_apply {
         return Err(format!(
-            "{parent_id} 已归档（工作区与会话已清理），无法继续投递；请用 `delegate start ... --brief` 重派"
+            "{parent_id} 已归档（工作区与会话已清理），无法继续投递；请用 `{cli} start ... --brief` 重派", cli = crate::common::cli_name()
         ));
     }
 
@@ -2820,11 +2820,11 @@ pub(crate) fn check_reply_continuable(parent: &Path, o: &Options, is_active: boo
             if is_active {
                 let st = state(parent);
                 return Err(format!(
-                    "无法用 --now 打断 {parent_id}：工作区尚未就绪或不存在（当前状态：{st}），停掉后无法在同一工作区续跑；未修改运行状态。请改用不带 --now 的 `delegate reply {parent_id} ...` 追加、等工作区就绪后再试，或用 `delegate start ... --brief` 重派"
+                    "无法用 --now 打断 {parent_id}：工作区尚未就绪或不存在（当前状态：{st}），停掉后无法在同一工作区续跑；未修改运行状态。请改用不带 --now 的 `{cli} reply {parent_id} ...` 追加、等工作区就绪后再试，或用 `{cli} start ... --brief` 重派", cli = crate::common::cli_name()
                 ));
             }
             return Err(format!(
-                "the worktree of {parent_id} no longer exists: {wt_path}；无法继续投递，请用 `delegate start ... --brief` 重派"
+                "the worktree of {parent_id} no longer exists: {wt_path}；无法继续投递，请用 `{cli} start ... --brief` 重派", cli = crate::common::cli_name()
             ));
         }
     }
@@ -2835,14 +2835,14 @@ pub(crate) fn check_reply_continuable(parent: &Path, o: &Options, is_active: boo
             if !has_continuable_session_readonly(parent, &meta, &summary) {
                 let st = state(parent);
                 return Err(format!(
-                    "无法用 --now 打断 {parent_id}：当前轮尚未建立可续接的会话（当前状态：{st}），停掉后无法在同一会话续跑；未修改运行状态。请改用不带 --now 的 `delegate reply {parent_id} ...` 追加、等会话建立后再试，或用 `delegate start ... --brief` 重派"
+                    "无法用 --now 打断 {parent_id}：当前轮尚未建立可续接的会话（当前状态：{st}），停掉后无法在同一会话续跑；未修改运行状态。请改用不带 --now 的 `{cli} reply {parent_id} ...` 追加、等会话建立后再试，或用 `{cli} start ... --brief` 重派", cli = crate::common::cli_name()
                 ));
             }
         } else {
             let sid = summary.get("session").and_then(Value::as_str).unwrap_or("");
             if sid.is_empty() || agents::continuation_target(&meta, sid).is_none() {
                 return Err(format!(
-                    "{parent_id} has no saved session to continue (runs before delegate 4.1 kept none)；可使用 `--fresh` 在同工作区开新会话，或用 `delegate start ... --brief` 重派"
+                    "{parent_id} has no saved session to continue (runs before delegate 4.1 kept none)；可使用 `--fresh` 在同工作区开新会话，或用 `{cli} start ... --brief` 重派", cli = crate::common::cli_name()
                 ));
             }
         }
@@ -2869,8 +2869,8 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     o.share = strings(&meta["share"]);
     if active(&state(&parent)) {
         return Err(format!(
-            "{} is still running; append directly with `delegate reply` or wait before launching a new round",
-            parent.file_name().unwrap_or_default().to_string_lossy()
+            "{} is still running; append directly with `{cli} reply` or wait before launching a new round",
+            parent.file_name().unwrap_or_default().to_string_lossy(), cli = crate::common::cli_name()
         ));
     }
     let summary = json(parent.join("summary.json"));
@@ -2880,13 +2880,13 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     let parent_name = crate::notes::run_id(&parent, &meta);
     if crate::archive::is_record(&parent) && !after_apply {
         return Err(format!(
-            "{parent_name} 已归档（工作区与会话已清理），无法继续投递；请用 `delegate start ... --brief` 重派"
+            "{parent_name} 已归档（工作区与会话已清理），无法继续投递；请用 `{cli} start ... --brief` 重派", cli = crate::common::cli_name()
         ));
     }
     let compose_after_apply = after_apply && !o.fresh;
     if after_apply {
         o.fresh = true;
-        eprintln!("delegate: 原会话已合入，已开新会话续做");
+        eprintln!("{cli}: 原会话已合入，已开新会话续做", cli = crate::common::cli_name());
     } else if scout_question {
         o.fresh = true;
     }
@@ -2921,8 +2921,8 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     if legacy && !o.fresh {
         o.fresh = true;
         eprintln!(
-            "delegate: {} 的会话无法由 Pi 或 agy 续接，已开新会话",
-            s(&meta, "agent")
+            "{cli}: {} 的会话无法由 Pi 或 agy 续接，已开新会话",
+            s(&meta, "agent"), cli = crate::common::cli_name()
         );
     }
     let mut session = if o.fresh {
@@ -2939,8 +2939,8 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
         && !Path::new(s(&meta["worktree"], "path")).exists()
     {
         return Err(format!(
-            "the worktree of {parent_name} no longer exists: {}；无法继续投递，请用 `delegate start ... --brief` 重派",
-            s(&meta["worktree"], "path")
+            "the worktree of {parent_name} no longer exists: {}；无法继续投递，请用 `{cli} start ... --brief` 重派",
+            s(&meta["worktree"], "path"), cli = crate::common::cli_name()
         ));
     }
     if !o.fresh
@@ -2948,7 +2948,7 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
             || agents::continuation_target(&meta, session.as_deref().unwrap_or("")).is_none())
     {
         return Err(format!(
-            "{parent_name} has no saved session to continue (runs before delegate 4.1 kept none)；可使用 `--fresh` 在同工作区开新会话，或用 `delegate start ... --brief` 重派"
+            "{parent_name} has no saved session to continue (runs before delegate 4.1 kept none)；可使用 `--fresh` 在同工作区开新会话，或用 `{cli} start ... --brief` 重派", cli = crate::common::cli_name()
         ));
     }
     if let Some(e) = nesting_error() {
@@ -3006,7 +3006,7 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     merged_allow.dedup();
     o.allow = merged_allow;
     if !added_allow.is_empty() {
-        eprintln!("delegate: open for this task / 本次开放：{}", o.allow.join(", "));
+        eprintln!("{cli}: open for this task / 本次开放：{}", o.allow.join(", "), cli = crate::common::cli_name());
     }
     if o.timeout.is_none() && !s(&meta, "timeout").is_empty() {
         o.timeout = Some(s(&meta, "timeout").into());
@@ -3144,7 +3144,7 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
                     session = None;
                     prompt = compose_fresh_reply_prompt(&parent, &meta, &raw_prompt);
                     eprintln!(
-                        "delegate: 原账号 {inherited} 不含 {eff_model}，已换到 {target_acct} 开新会话"
+                        "{cli}: 原账号 {inherited} 不含 {eff_model}，已换到 {target_acct} 开新会话", cli = crate::common::cli_name()
                     );
                     sticky_model_missing = Some((inherited.to_string(), target_acct, eff_model));
                 }
@@ -3204,7 +3204,7 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
             if crate::agy::colleague(o.model.as_deref().unwrap_or(""))
                 != crate::agy::colleague(s(&meta, "model")) =>
         {
-            eprintln!("delegate: 换到另一个同事（Pi / agy），会话无法续接，已开新会话");
+            eprintln!("{cli}: 换到另一个同事（Pi / agy），会话无法续接，已开新会话", cli = crate::common::cli_name());
             None
         }
         other => other,
@@ -3814,7 +3814,7 @@ pub fn allocate_tree(
             .then(|| crate::pool::claim(Path::new(s(tree, "source")), run, slots))
             .flatten();
         if mode == "write" && slots > 0 && tree["in"].is_null() && slot.is_none() {
-            eprintln!("delegate: all {slots} pool slots are held; this task gets its own worktree");
+            eprintln!("{cli}: all {slots} pool slots are held; this task gets its own worktree", cli = crate::common::cli_name());
         }
         let path = slot.clone().unwrap_or_else(|| {
             cache_dir().join("worktrees").join(format!(
@@ -4154,7 +4154,7 @@ pub fn launch(
     let warnings = tree_source_warnings(extra);
     if !warnings.is_empty() {
         for warning in &warnings {
-            eprintln!("delegate: {warning}");
+            eprintln!("{cli}: {warning}", cli = crate::common::cli_name());
         }
         write_json(run.join("warnings.json"), &json!(warnings))?;
     }
@@ -4257,7 +4257,7 @@ pub fn launch(
             source
         };
         if !source.is_empty() && prompt.contains(source) {
-            eprintln!("delegate: note: prompt contains the source repository absolute path; other absolute paths are read-only / 提示包含源仓库绝对路径，勿在该路径写入");
+            eprintln!("{cli}: note: prompt contains the source repository absolute path; other absolute paths are read-only / 提示包含源仓库绝对路径，勿在该路径写入", cli = crate::common::cli_name());
         }
     }
     if extra["protectGenerated"].is_object() {
@@ -4309,14 +4309,14 @@ pub fn launch(
         actual.push_str(&format!("\n\n{standing}\n"));
     }
     eprintln!(
-        "delegate: standing 附加 {} 行，来源 {}{}",
+        "{cli}: standing 附加 {} 行，来源 {}{}",
         if inherited {
             0
         } else {
             standing.lines().count()
         },
         extra["standingSources"],
-        if inherited { "（已有会话）" } else { "" }
+        if inherited { "（已有会话）" } else { "" }, cli = crate::common::cli_name()
     );
     let model = o.model.as_deref().unwrap_or("（Pi 默认）");
     let alias_input = o.model_name.as_deref().unwrap_or(model);
@@ -4390,15 +4390,15 @@ pub fn launch(
         && !o.agent_pinned
         && !o.class_model_picked
     {
-        eprintln!("delegate: 沿用原会话的模型 {model_display}，thinking {level}");
+        eprintln!("{cli}: 沿用原会话的模型 {model_display}，thinking {level}", cli = crate::common::cli_name());
     } else if o.agent_pinned {
         if o.class_inferred {
             eprintln!(
-                "delegate: 固定模型 {model_display}，thinking {level}（--model；类别 {}（推断））",
-                o.class.as_deref().unwrap_or("")
+                "{cli}: 固定模型 {model_display}，thinking {level}（--model；类别 {}（推断））",
+                o.class.as_deref().unwrap_or(""), cli = crate::common::cli_name()
             );
         } else {
-            eprintln!("delegate: 固定模型 {model_display}，thinking {level}（--model）");
+            eprintln!("{cli}: 固定模型 {model_display}，thinking {level}（--model）", cli = crate::common::cli_name());
         }
     } else if o.class_model_picked {
         let class_tag = if o.class_inferred {
@@ -4407,16 +4407,16 @@ pub fn launch(
             o.class.as_deref().unwrap_or("").to_string()
         };
         eprintln!(
-            "delegate: 类别 {class_tag}（classModels），模型 {model_display}，thinking {level}"
+            "{cli}: 类别 {class_tag}（classModels），模型 {model_display}，thinking {level}", cli = crate::common::cli_name()
         );
     } else {
         eprintln!(
-            "delegate: {} 档，模型 {model_display}，thinking {level}",
-            o.tier.as_deref().unwrap_or("")
+            "{cli}: {} 档，模型 {model_display}，thinking {level}",
+            o.tier.as_deref().unwrap_or(""), cli = crate::common::cli_name()
         );
     }
     if let Some(fallback) = &o.class_model_fallback {
-        eprintln!("delegate: {fallback}");
+        eprintln!("{cli}: {fallback}", cli = crate::common::cli_name());
     }
 
     if let Some(class) = &o.class {
@@ -4427,19 +4427,19 @@ pub fn launch(
         ) {
             Ok(notices) => {
                 for notice in notices {
-                    eprintln!("delegate: {notice}");
+                    eprintln!("{cli}: {notice}", cli = crate::common::cli_name());
                 }
             }
             Err(error) => {
-                eprintln!("delegate: 适配卡未读取（{error}）；请检查 delegate fit --json")
+                eprintln!("{cli}: 适配卡未读取（{error}）；请检查 {cli} fit --json", cli = crate::common::cli_name())
             }
         }
     }
     if extra["defaults"].as_object().is_some_and(|d| !d.is_empty()) {
-        eprintln!("delegate: 生效默认值及来源 {}", extra["defaults"]);
+        eprintln!("{cli}: 生效默认值及来源 {}", extra["defaults"], cli = crate::common::cli_name());
     }
     if b(extra, "remoteOff") {
-        eprintln!("delegate: 远程：关");
+        eprintln!("{cli}: 远程：关", cli = crate::common::cli_name());
     }
     write(
         run.join("prompt.md"),

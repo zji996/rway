@@ -3878,11 +3878,12 @@ fn render_human(
                     if prod > limit {
                         let delta = prod.saturating_sub(b.prod_baseline);
                         format!(
-                            "；生产 {}（较基线 {} +{}，达体检线 {}；体检后用 delegate lines baseline 更新）",
+                            "；生产 {}（较基线 {} +{}，达体检线 {}；体检后用 {cli} lines baseline 更新）",
                             format_commas(prod),
                             format_commas(b.prod_baseline),
                             format_commas(delta),
-                            format_commas(limit)
+                            format_commas(limit),
+                            cli = crate::common::cli_name()
                         )
                     } else {
                         let rem = limit.saturating_sub(prod);
@@ -5590,7 +5591,7 @@ fn prod_after() {}
         };
         let rendered = render_human(&[], &summary, true, &["demo".into()], &[]);
         assert!(
-            rendered.contains("生产 5,390（较基线 1,000 +4,390，达体检线 1,200；体检后用 delegate lines baseline 更新）"),
+            rendered.contains("生产 5,390（较基线 1,000 +4,390，达体检线 1,200；体检后用 rway lines baseline 更新）"),
             "{rendered}"
         );
         assert!(!rendered.contains("超出门禁"), "{rendered}");

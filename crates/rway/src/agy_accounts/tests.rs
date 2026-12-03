@@ -4152,7 +4152,7 @@ fn cred_overlay_fails_closed_without_slot_or_core_token() {
         Err(e) => e,
     };
     assert!(
-        err1.contains("delegate agy account add"),
+        err1.contains("rway agy account add"),
         "expected actionable add hint, got: {err1}"
     );
 
@@ -4172,7 +4172,7 @@ fn cred_overlay_fails_closed_without_slot_or_core_token() {
         Err(e) => e,
     };
     assert!(
-        err2.contains("delegate agy account add"),
+        err2.contains("rway agy account add"),
         "expected actionable add hint, got: {err2}"
     );
 }

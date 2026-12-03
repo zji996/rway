@@ -205,7 +205,7 @@ fn render_events_list_pane(frame: &mut Frame, app: &mut App, area: Rect) {
             .or_else(|| app.snapshot.events.first().map(|e| e.seq))
             .unwrap_or(1);
         let hint_seq = earliest.saturating_sub(200);
-        let hint = format!(" 更早的事件：delegate events --since {hint_seq}");
+        let hint = format!(" 更早的事件：rway events --since {hint_seq}");
         lines.push(Line::from(Span::styled(truncate(&hint, inner_w), muted())));
     }
     frame.render_widget(Paragraph::new(lines), inner);
@@ -243,7 +243,7 @@ fn render_event_detail_pane(frame: &mut Frame, app: &mut App, area: Rect) {
         let run_hint = if app.snapshot.find_run_by_id(&ev.run).is_some() {
             format!("运行: {}（按 t/Enter 跳到「2 工作」）", ev.run)
         } else {
-            format!("运行: {}（已清理 · delegate show {}）", ev.run, ev.run)
+            format!("运行: {}（已清理 · rway show {}）", ev.run, ev.run)
         };
         push_wrapped(&mut out, &run_hint, inner_w, primary());
     }

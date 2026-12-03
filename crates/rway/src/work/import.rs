@@ -349,7 +349,7 @@ pub(super) fn parse_markdown_backlog(
             if let Some((_, shared, rid, applied_at)) = best_match {
                 let short_at = &applied_at[..applied_at.len().min(10)];
                 suspected_stale = Some(format!(
-                    "history 命中已合入 {rid}（{short_at}，重合 {shared} 词 · delegate show {rid}）"
+                    "history 命中已合入 {rid}（{short_at}，重合 {shared} 词 · {cli} show {rid}）", cli = crate::common::cli_name()
                 ));
             }
         }
@@ -359,7 +359,7 @@ pub(super) fn parse_markdown_backlog(
                 if let Some(rref) = w.strip_prefix("run_applied:") {
                     if is_run_applied(rref, state, repo_hint) {
                         suspected_stale = Some(format!(
-                            "前置 {rref} 已合入，导入后可直接转 ready（delegate show {rref}）"
+                            "前置 {rref} 已合入，导入后可直接转 ready（{cli} show {rref}）", cli = crate::common::cli_name()
                         ));
                     }
                 }
@@ -441,7 +441,7 @@ pub(super) fn import_md_cmd(args: &[String]) -> Res<i32> {
         i += 1;
     }
 
-    let raw = file_raw.ok_or("usage: delegate work import-md <FILE> [--dry-run] [--repo <DIR>] [--json]")?;
+    let raw = file_raw.ok_or_else(|| format!("usage: {} work import-md <FILE> [--dry-run] [--repo <DIR>] [--json]", crate::common::cli_name()))?;
     let file_path = PathBuf::from(&raw);
     if !file_path.is_file() {
         return Err(format!("markdown file does not exist: {raw}"));
@@ -556,8 +556,8 @@ pub(super) fn import_md_cmd(args: &[String]) -> Res<i32> {
             );
         }
         println!(
-            "确认写入：delegate work import-md {}（写入后请人工核对再删除原文件）",
-            shell_quote(&file_str)
+            "确认写入：{cli} work import-md {}（写入后请人工核对再删除原文件）",
+            shell_quote(&file_str), cli = crate::common::cli_name()
         );
         return Ok(0);
     }
@@ -617,14 +617,14 @@ pub(super) fn import_md_cmd(args: &[String]) -> Res<i32> {
         );
     } else {
         println!(
-            "已导入 {} 条工作项（跳过 {} 条重复/疑似过期）：{} · 查看：delegate work --all",
+            "已导入 {} 条工作项（跳过 {} 条重复/疑似过期）：{} · 查看：{cli} work --all",
             created_ids.len(),
             skipped,
             if created_ids.is_empty() {
                 "-".to_string()
             } else {
                 created_ids.join(", ")
-            }
+            }, cli = crate::common::cli_name()
         );
     }
     Ok(0)
@@ -970,7 +970,7 @@ pub(super) fn import_dag_cmd(args: &[String]) -> Res<i32> {
     }
 
     let file_str =
-        file_path.ok_or("usage: delegate work import-dag <FILE> [--dry-run] [--repo <DIR>] [--json]")?;
+        file_path.ok_or_else(|| format!("usage: {} work import-dag <FILE> [--dry-run] [--repo <DIR>] [--json]", crate::common::cli_name()))?;
     let p = PathBuf::from(&file_str);
     if !p.is_file() {
         return Err(format!("file not found: {file_str}"));
@@ -1178,10 +1178,10 @@ pub(super) fn import_dag_cmd(args: &[String]) -> Res<i32> {
     } else {
         let ids: Vec<&str> = created_records.iter().map(|r| s(r, "id")).collect();
         println!(
-            "已导入 DAG {} 条工作项（{} 条依赖边）：{} · 查看：delegate work --all",
+            "已导入 DAG {} 条工作项（{} 条依赖边）：{} · 查看：{cli} work --all",
             created_records.len(),
             edges.len(),
-            ids.join(", ")
+            ids.join(", "), cli = crate::common::cli_name()
         );
     }
     Ok(0)

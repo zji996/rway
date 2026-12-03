@@ -526,7 +526,8 @@ class ScenarioContext:
 
     def run_delegate(self, args: list[str], timeout: int = 60) -> CommandStep:
         argv = [str(self.delegate_bin), *args]
-        display = "delegate " + " ".join(shlex.quote(a) for a in args)
+        cli = self.delegate_bin.name
+        display = f"{cli} " + " ".join(shlex.quote(a) for a in args)
         res = subprocess.run(
             argv,
             cwd=self.repo,
@@ -538,7 +539,7 @@ class ScenarioContext:
         step = CommandStep(
             index=len(self.steps) + 1,
             command=display,
-            argv=["delegate", *args],
+            argv=[cli, *args],
             exit_code=res.returncode,
             stdout=res.stdout,
             stderr=res.stderr,
@@ -557,7 +558,8 @@ class ScenarioContext:
     def run_concurrent_delegate_waits(self, runs: list[str], timeout: int = 60) -> list[CommandStep]:
         args = ["wait", "--until-all", *runs]
         argv = [str(self.delegate_bin), *args]
-        display = "delegate " + " ".join(shlex.quote(a) for a in args)
+        cli = self.delegate_bin.name
+        display = f"{cli} " + " ".join(shlex.quote(a) for a in args)
         p1 = subprocess.Popen(
             argv,
             cwd=self.repo,
@@ -581,7 +583,7 @@ class ScenarioContext:
             step = CommandStep(
                 index=len(self.steps) + 1,
                 command=display,
-                argv=["delegate", *args],
+                argv=[cli, *args],
                 exit_code=proc.returncode,
                 stdout=out,
                 stderr=err,
@@ -664,10 +666,38 @@ class ScriptedSkillController(ControllerRunner):
                 if spec.get("save_as"):
                     ctx.vars[spec["save_as"]] = run_id
 
+            elif op == "work_add":
+                title = render_template(spec["title"], ctx.vars)
+                args = ["work", "add", title, "--repo", str(ctx.repo)]
+                if spec.get("work_class"):
+                    args.extend(["--class", spec["work_class"]])
+                step = ctx.run_delegate(args)
+                if step.exit_code != 0:
+                    errors.append(f"step {step.index} failed: {step.command} (exit {step.exit_code})")
+                    break
+                m = re.search(r"\b(W\d{3,})\b", step.stdout)
+                if not m:
+                    errors.append(f"step {step.index} work add produced no work id: {step.stdout!r}")
+                    break
+                wid = m.group(1)
+                ctx.work_id = wid
+                if spec.get("save_as"):
+                    ctx.vars[spec["save_as"]] = wid
+
+            elif op == "work_list":
+                step = ctx.run_delegate(["work", "--all"])
+                if step.exit_code != 0:
+                    errors.append(f"step {step.index} failed: {step.command} (exit {step.exit_code})")
+                    break
+
             elif op == "start_worktree":
                 prompt = render_template(spec["prompt"], ctx.vars)
                 accept = render_template(spec["accept"], ctx.vars)
-                step = ctx.run_delegate(["start", "--worktree", "--accept", accept, prompt])
+                args = ["start", "--worktree", "--accept", accept]
+                if spec.get("work_id"):
+                    args.extend(["--work", render_template(spec["work_id"], ctx.vars)])
+                args.append(prompt)
+                step = ctx.run_delegate(args)
                 if step.exit_code != 0:
                     errors.append(f"step {step.index} failed: {step.command} (exit {step.exit_code})")
                     break
@@ -976,7 +1006,7 @@ def _clause_delegate_invocation(tokens: list[str]) -> tuple[bool, str | None]:
     if not stripped:
         return False, None
     head = Path(stripped[0]).name
-    if head == "delegate" or stripped[0] in {"$D", '"$D"'}:
+    if head in {"rway", "delegate"} or stripped[0] in {"$D", '"$D"'}:
         for tok in stripped[1:]:
             if not tok.startswith("-"):
                 return True, tok
@@ -1320,7 +1350,79 @@ def verify_final_state(ctx: ScenarioContext) -> tuple[dict[str, bool], list[str]
         if not done_ok:
             failures.append(f"work item {ctx.work_id} not closed as done: {shown.stdout}{shown.stderr}")
 
+    # 6. L0 blank novice blind-recognition check (S5)
+    if spec.get("l0_rway_blind_check"):
+        l0_errors = verify_l0_rway_blind_recognition(ctx.skill_md, ctx.delegate_bin, ctx.env)
+        checks["l0_rway_blind_check"] = len(l0_errors) == 0
+        failures.extend(l0_errors)
+
+    # 7. Consistent rway branding across CLI steps when invoked as `rway`
+    if spec.get("rway_branding_consistent"):
+        brand_errors: list[str] = []
+        used_subcmds = {s.argv[1] for s in ctx.steps if len(s.argv) >= 2 and s.argv[0] == "rway"}
+        for required_sub in ("work", "start", "wait"):
+            if required_sub not in used_subcmds:
+                brand_errors.append(f"missing expected `rway {required_sub}` step in trajectory")
+        if ctx.delegate_bin.name == "rway":
+            leaked_re = re.compile(r"(?<![A-Za-z0-9_.\-/])delegate\s+(?:work|start|wait|card|diff|apply|land|show|history|reply|result)\b")
+            for step in ctx.steps:
+                if step.argv and step.argv[0] == "rway":
+                    for stream_name, text in (("stdout", step.stdout), ("stderr", step.stderr)):
+                        m = leaked_re.search(text)
+                        if m:
+                            brand_errors.append(
+                                f"step #{step.index} ({step.command}) leaked legacy command {m.group(0)!r} in {stream_name}"
+                            )
+        checks["rway_branding_consistent"] = len(brand_errors) == 0
+        failures.extend(brand_errors)
+
     return checks, failures
+
+
+def verify_l0_rway_blind_recognition(
+    skill_md: str,
+    rway_bin: Path,
+    env: dict[str, str] | None = None,
+) -> list[str]:
+    """Verify a blank novice seeing only L0 SKILL.md description (with historical alias stripped)
+    can identify `rway` as a background multi-agent delegation orchestrator without probing."""
+    errors: list[str] = []
+    m = re.match(r"\A---\s*\n(.*?)\n---\s*\n", skill_md, re.S)
+    if not m:
+        return ["SKILL.md missing YAML frontmatter"]
+    frontmatter = m.group(1)
+    desc_m = re.search(r"^description:\s*(.+)$", frontmatter, re.M)
+    if not desc_m:
+        return ["SKILL.md missing description field"]
+    raw_desc = desc_m.group(1).strip()
+    if len(raw_desc) >= 2 and raw_desc[0] == raw_desc[-1] and raw_desc[0] in {"'", '"'}:
+        raw_desc = raw_desc[1:-1]
+    # Strip parenthetical historical alias to simulate zero knowledge of `delegate`.
+    blind_l0 = re.sub(r"（原\s*delegate）|\(formerly\s+delegate\)", "", raw_desc, flags=re.I)
+    if not blind_l0.startswith("后台多 Agent 委派编排器"):
+        errors.append(f"L0 Chinese description must open by defining rway role; got: {blind_l0[:40]!r}")
+    if "Background multi-agent delegation orchestrator" not in blind_l0:
+        errors.append("L0 English description must define rway as Background multi-agent delegation orchestrator")
+    for token in ("work", "审查卡", "scout", "review", "write"):
+        if token not in blind_l0:
+            errors.append(f"L0 blind description missing key capability cue {token!r}")
+
+    if rway_bin.name == "rway":
+        help_res = subprocess.run(
+            [str(rway_bin), "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if help_res.returncode != 0:
+            errors.append(f"rway --help exited {help_res.returncode}")
+        else:
+            if "Usage: rway " not in help_res.stdout:
+                errors.append("rway --help missing `Usage: rway `")
+            if "Background multi-agent delegation orchestrator" not in help_res.stdout:
+                errors.append("rway --help missing orchestrator positioning line")
+    return errors
 
 
 def run_scenario(

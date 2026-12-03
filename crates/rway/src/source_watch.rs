@@ -390,7 +390,7 @@ pub fn baseline(source: &Path) -> Res<Value> {
     ) {
         Ok(guard) => guard,
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-            eprintln!("delegate: waiting for apply to finish writing source workspace / 等待 apply 完成写盘...");
+            eprintln!("{cli}: waiting for apply to finish writing source workspace / 等待 apply 完成写盘...", cli = crate::common::cli_name());
             let _ = std::io::stderr().flush();
             crate::locks::acquire(crate::locks::LockKind::SourceWatch, &lock_path, false)
                 .map_err(|e| e.to_string())?

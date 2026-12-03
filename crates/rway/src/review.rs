@@ -1785,7 +1785,7 @@ pub fn sign_command(args: &[String]) -> Res<i32> {
         }
     }
     if pos.len() > 1 {
-        return Err("usage: delegate sign [--check] [--json] [<run>]".into());
+        return Err(format!("usage: {} sign [--check] [--json] [<run>]", crate::common::cli_name()));
     }
     let reference = pos.first().map(String::as_str).unwrap_or("last");
     let run = runs::resolve_head(reference)?;
@@ -2521,7 +2521,7 @@ pub const REVIEW_VERDICT_ENV_ERROR: &str = "ENV_ERROR";
 const REVIEW_ENV_ERROR_PREFIX: &str = "REVIEW_ENV_ERROR:";
 
 pub fn review_env_error_retry_command(run_id: &str) -> String {
-    format!("delegate reply {run_id} --review-full '重跑审查'")
+    format!("{cli} reply {run_id} --review-full '重跑审查'", cli = crate::common::cli_name())
 }
 
 /// Whether the reviewer can safely continue the previous review session on `current_workdir`.

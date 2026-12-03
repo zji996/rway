@@ -500,7 +500,7 @@ pub(super) fn evaluate_condition_with_prefetch_opts(
             raw: "idle".to_string(),
             satisfied: false,
             detail: "同仓空闲（静默 ≥2m 且无活跃/就绪/待处理项）".to_string(),
-            pointer: format!("delegate work wake {}", item.id),
+            pointer: format!("{cli} work wake {}", item.id, cli = crate::common::cli_name()),
         };
     }
     if let Some(run_ref) = cond.strip_prefix("run_applied:") {
@@ -520,7 +520,7 @@ pub(super) fn evaluate_condition_with_prefetch_opts(
             } else {
                 format!("等 {disp} 合入")
             },
-            pointer: format!("delegate show {run_ref}"),
+            pointer: format!("{cli} show {run_ref}", cli = crate::common::cli_name()),
         };
     }
     if let Some(run_ref) = cond.strip_prefix("run_delivered:") {
@@ -534,7 +534,7 @@ pub(super) fn evaluate_condition_with_prefetch_opts(
             } else {
                 format!("等 {disp} 交付")
             },
-            pointer: format!("delegate show {run_ref}"),
+            pointer: format!("{cli} show {run_ref}", cli = crate::common::cli_name()),
         };
     }
     if let Some(wid) = cond.strip_prefix("work_applied:") {
@@ -618,7 +618,7 @@ pub(super) fn evaluate_condition_with_prefetch_opts(
             raw: cond.to_string(),
             satisfied: ok,
             detail,
-            pointer: format!("delegate work show {norm}"),
+            pointer: format!("{cli} work show {norm}", cli = crate::common::cli_name()),
         };
     }
     if let Some(wid) = cond.strip_prefix("work_closed:") {
@@ -638,7 +638,7 @@ pub(super) fn evaluate_condition_with_prefetch_opts(
             raw: cond.to_string(),
             satisfied: ok,
             detail,
-            pointer: format!("delegate work show {norm}"),
+            pointer: format!("{cli} work show {norm}", cli = crate::common::cli_name()),
         };
     }
     if let Some(oref) = cond.strip_prefix("owner:") {
@@ -670,7 +670,7 @@ pub(super) fn evaluate_condition_with_prefetch_opts(
                 raw: cond.to_string(),
                 satisfied: ok,
                 detail,
-                pointer: format!("delegate work show {}", owner_item.id),
+                pointer: format!("{cli} work show {}", owner_item.id, cli = crate::common::cli_name()),
             };
         }
         let repo_path = if item.repo.is_empty() {
@@ -698,7 +698,7 @@ pub(super) fn evaluate_condition_with_prefetch_opts(
             raw: cond.to_string(),
             satisfied: false,
             detail: format!("待人工确认：{t}"),
-            pointer: format!("delegate work close {} --evidence \"…\"", item.id),
+            pointer: format!("{cli} work close {} --evidence \"…\"", item.id, cli = crate::common::cli_name()),
         };
     }
     if let Some(sha_raw) = cond.strip_prefix("commit_exists:") {

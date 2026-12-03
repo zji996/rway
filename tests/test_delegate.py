@@ -39,16 +39,41 @@ def source_binary():
     raise RuntimeError("cargo build of crates/rway produced no rway executable")
 
 
-DELEGATE = Path(
+def _compat_delegate_symlink(raw_bin: Path) -> Path:
+    """Return an unresolved `delegate` symlink pointing to `raw_bin` so legacy
+    compatibility tests exercise `argv[0] == "delegate"` end-to-end."""
+    if raw_bin.name == "delegate":
+        return raw_bin
+    link = raw_bin.parent / "delegate"
+    try:
+        if link.is_symlink() and link.resolve() == raw_bin.resolve():
+            return link
+        tmp = raw_bin.parent / f".delegate.compat.{os.getpid()}"
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        os.symlink(raw_bin.name, tmp)
+        os.replace(tmp, link)
+        return link
+    except OSError:
+        compat_dir = Path(tempfile.mkdtemp(prefix="rway-compat-delegate-"))
+        fallback = compat_dir / "delegate"
+        os.symlink(raw_bin, fallback)
+        return fallback
+
+
+RWAY_BIN_PATH = Path(
     os.environ.get("RWAY_BIN")
     or os.environ.get("DELEGATE_BIN")
     or source_binary()
     or (ROOT / "skill/bin/rway" if (ROOT / "skill/bin/rway").exists() else ROOT / "skill/bin/delegate")
 ).resolve()
-if not os.environ.get("RWAY_BIN") and not os.environ.get("DELEGATE_BIN") and DELEGATE == (ROOT / "skill/bin/rway").resolve():
-    print(f"note: no cargo or crates/rway; testing the installed {DELEGATE}", file=sys.stderr)
-if not os.access(DELEGATE, os.X_OK):
-    raise RuntimeError(f"{DELEGATE} is missing: install cargo, set RWAY_BIN/DELEGATE_BIN, or run scripts/fetch-binary.sh rway")
+if not os.environ.get("RWAY_BIN") and not os.environ.get("DELEGATE_BIN") and RWAY_BIN_PATH == (ROOT / "skill/bin/rway").resolve():
+    print(f"note: no cargo or crates/rway; testing the installed {RWAY_BIN_PATH}", file=sys.stderr)
+if not os.access(RWAY_BIN_PATH, os.X_OK):
+    raise RuntimeError(f"{RWAY_BIN_PATH} is missing: install cargo, set RWAY_BIN/DELEGATE_BIN, or run scripts/fetch-binary.sh rway")
+DELEGATE = _compat_delegate_symlink(RWAY_BIN_PATH)
 
 
 def _live_state_workers(state_home: Path) -> list[int]:

@@ -191,8 +191,8 @@ impl Containers {
     pub fn warn_kept(&self) {
         for name in &self.kept_serving {
             eprintln!(
-                "delegate: 警告：容器 {name} 仍在运行并对外开放端口，它是从这个工作树部署的服务，没有删除。\
-                 在源仓库用同一个 compose 重新部署它（之后旧容器会被替换），否则下次清理孤儿容器前它会失去源文件。"
+                "{cli}: 警告：容器 {name} 仍在运行并对外开放端口，它是从这个工作树部署的服务，没有删除。\
+                 在源仓库用同一个 compose 重新部署它（之后旧容器会被替换），否则下次清理孤儿容器前它会失去源文件。", cli = crate::common::cli_name()
             );
         }
     }
@@ -294,7 +294,7 @@ pub fn containers(root: &Path, missing_only: bool) -> Containers {
     if let Err(e) = collect() {
         let message = format!("docker: container cleanup skipped: {e}");
         if DOCKER_FAILURE.set(message.clone()).is_ok() {
-            eprintln!("delegate: {message}");
+            eprintln!("{cli}: {message}", cli = crate::common::cli_name());
         }
         report.diagnostic = Some(message);
     }

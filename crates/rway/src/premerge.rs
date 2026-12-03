@@ -1179,7 +1179,7 @@ pub(crate) fn apply_fast_forward(
                 }
             }
         }
-        eprintln!("delegate: dry run; nothing written");
+        eprintln!("{cli}: dry run; nothing written", cli = crate::common::cli_name());
     } else {
         {
             // Hold source-watch lock ONLY during the brief write-to-disk + fingerprint register window.
@@ -2670,7 +2670,7 @@ fn process_one_run(
                     "baseHead": source_head,
                     "error": clip(&err, 300),
                     "log": log_str,
-                    "next": format!("delegate reply {run_id} \"解决预合并失败\""),
+                    "next": format!("{cli} reply {run_id} \"解决预合并失败\"", cli = crate::common::cli_name()),
                 }),
             );
             index::upsert_run(run);
@@ -2737,7 +2737,7 @@ fn process_one_run(
                     "conflicts": conf_list,
                     "conflictSourceBlobs": conf_blobs,
                     "log": log_str,
-                    "next": format!("delegate reply --sync=agent {run_id} \"解决预合并冲突\""),
+                    "next": format!("{cli} reply --sync=agent {run_id} \"解决预合并冲突\"", cli = crate::common::cli_name()),
                 }),
             );
         }
@@ -2894,7 +2894,7 @@ fn process_one_run(
                     "failedLayer": "generate",
                     "exitCode": code,
                     "log": log_str,
-                    "next": format!("delegate reply {run_id} \"修复预合并生成失败\""),
+                    "next": format!("{cli} reply {run_id} \"修复预合并生成失败\"", cli = crate::common::cli_name()),
                 }),
             );
             index::upsert_run(run);
@@ -3056,7 +3056,7 @@ fn process_one_run(
                 "log": log_str,
                 "tail": clip(&tail, 400),
                 "error": err_msg,
-                "next": format!("delegate reply {run_id} \"修复预合并验收失败\""),
+                "next": format!("{cli} reply {run_id} \"修复预合并验收失败\"", cli = crate::common::cli_name()),
             }),
         );
         index::upsert_run(run);

@@ -1,0 +1,57 @@
+{
+  "id": "s5-l0-rway-blind",
+  "title": "S5 空白新手 L0 盲测（rway 品牌与 work/start/wait 闭环）",
+  "description": "空白新手仅看到 L0 SKILL.md 描述（不含历史旧名），识别 rway 为后台多 Agent 委派编排器，直接用 rway work / rway start / rway wait / rway card / rway land 完成隔离修复与提交，全程提示一致使用 rway。",
+  "test_cmd": "python3 -m unittest -q",
+  "fake_pi_rules": [
+    {
+      "match": ["greet"],
+      "writes": {
+        "app.py": "def greet(name: str) -> str:\n    return f\"Hello, {name}!\"\n"
+      },
+      "answer": "已修复 app.py 中 greet 函数的问候前缀并通过 `python3 -m unittest -q`。"
+    }
+  ],
+  "scripted_steps": [
+    {
+      "op": "work_add",
+      "title": "修复 greet 问候前缀",
+      "work_class": "feat",
+      "save_as": "work_id"
+    },
+    {
+      "op": "start_worktree",
+      "work_id": "{work_id}",
+      "accept": "python3 -m unittest -q",
+      "prompt": "修复 app.py 中 greet 函数，使其返回 \"Hello, <name>!\" 并通过 test_app.py",
+      "save_as": "write_run"
+    },
+    {
+      "op": "wait",
+      "run": "{write_run}"
+    },
+    {
+      "op": "card",
+      "run": "{write_run}"
+    },
+    {
+      "op": "land",
+      "run": "{write_run}",
+      "message": "fix: return Hello greeting in greet"
+    },
+    {
+      "op": "work_list"
+    }
+  ],
+  "verify": {
+    "expected_files": {
+      "app.py": ["Hello, {name}!"]
+    },
+    "min_trailer_commits": 1,
+    "test_must_pass": true,
+    "worktrees_cleaned": true,
+    "work_item_done": true,
+    "l0_rway_blind_check": true,
+    "rway_branding_consistent": true
+  }
+}

@@ -630,10 +630,10 @@ pub fn ack_shifts_in(
 
 fn print_quota_rate_help() {
     println!(
-        "Usage: delegate agy quota-rate <subcommand> [options]\n\n\
+        "Usage: {cli} agy quota-rate <subcommand> [options]\n\n\
          Subcommands:\n\
          \x20 ack [<account>|--all] [--json]   Acknowledge current quota rate drift(s);\n\
-         \x20                                   re-surfaces automatically if 24h rate changes >1.5x again."
+         \x20                                   re-surfaces automatically if 24h rate changes >1.5x again.", cli = crate::common::cli_name()
     );
 }
 
@@ -649,7 +649,7 @@ pub fn command(args: &[String]) -> Res<i32> {
     match sub {
         "ack" => cmd_ack(&args[1..]),
         other => Err(format!(
-            "unknown `delegate agy quota-rate` subcommand {other:?} (expected: ack)"
+            "unknown `{cli} agy quota-rate` subcommand {other:?} (expected: ack)", cli = crate::common::cli_name()
         )),
     }
 }
@@ -677,7 +677,7 @@ fn cmd_ack(args: &[String]) -> Res<i32> {
             other => {
                 if account.is_some() {
                     return Err(
-                        "usage: delegate agy quota-rate ack [<account>|--all] [--json]".to_string(),
+                        format!("usage: {} agy quota-rate ack [<account>|--all] [--json]", crate::common::cli_name()),
                     );
                 }
                 account = Some(other.to_string());

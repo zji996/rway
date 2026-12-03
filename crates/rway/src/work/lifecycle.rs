@@ -7,11 +7,11 @@ use super::*;
 pub fn validate_work_id(raw: &str) -> Res<WorkItem> {
     let state = state_dir();
     let norm = normalize_work_id(raw).ok_or_else(|| {
-        format!("invalid work id '{raw}' (expected W001...; list with: delegate work --all)")
+        format!("invalid work id '{raw}' (expected W001...; list with: {cli} work --all)", cli = crate::common::cli_name())
     })?;
     let items = load_readonly_in(&state);
     items.into_iter().find(|w| w.id == norm).ok_or_else(|| {
-        format!("work item '{norm}' not found (list with: delegate work --all)")
+        format!("work item '{norm}' not found (list with: {cli} work --all)", cli = crate::common::cli_name())
     })
 }
 
@@ -94,7 +94,7 @@ pub fn on_run_started(work_id: &str, run: &Path, meta: &Value) {
         return;
     };
     let Ok(_guard) = crate::locks::acquire_state(&state) else {
-        eprintln!("delegate: work table lock failed on start ({norm})");
+        eprintln!("{cli}: work table lock failed on start ({norm})", cli = crate::common::cli_name());
         return;
     };
     let mut items = load_raw(&state);
@@ -118,7 +118,7 @@ pub fn on_run_started(work_id: &str, run: &Path, meta: &Value) {
         w.defer_streak = 0;
         w.set_state("active", &now_iso);
         if let Err(err) = save_raw(&state, &items) {
-            eprintln!("delegate: work table write failed on start ({norm}): {err}");
+            eprintln!("{cli}: work table write failed on start ({norm}): {err}", cli = crate::common::cli_name());
         }
     }
 }
@@ -552,25 +552,25 @@ pub fn blocked_downstream_for_run(run_dir: &Path) -> Vec<String> {
 
 pub fn ready_command_for(item: &WorkItem) -> String {
     if item.state == "verify" {
-        return format!("delegate work close {} --evidence \"…\"", item.id);
+        return format!("{cli} work close {} --evidence \"…\"", item.id, cli = crate::common::cli_name());
     }
     if !item.brief.trim().is_empty() {
-        format!("delegate start --work {} --prompt-file {}", item.id, item.brief)
+        format!("{cli} start --work {} --prompt-file {}", item.id, item.brief, cli = crate::common::cli_name())
     } else if let Some(ad) = &item.auto_dispatch {
         format!(
-            "delegate start --work {} --prompt-file {}",
-            item.id, ad.prompt_file
+            "{cli} start --work {} --prompt-file {}",
+            item.id, ad.prompt_file, cli = crate::common::cli_name()
         )
     } else if item.is_unbriefed_unrun() {
         format!(
-            "无任务说明：补 delegate work wait {} --brief <文件> 再派，或直接 delegate work close {} --evidence \"…\"",
-            item.id, item.id
+            "无任务说明：补 {cli} work wait {} --brief <文件> 再派，或直接 {cli} work close {} --evidence \"…\"",
+            item.id, item.id, cli = crate::common::cli_name()
         )
     } else {
         format!(
-            "delegate start --work {} {}",
+            "{cli} start --work {} {}",
             item.id,
-            shell_quote(&clip_chars(&item.title, 36))
+            shell_quote(&clip_chars(&item.title, 36)), cli = crate::common::cli_name()
         )
     }
 }
@@ -1036,8 +1036,8 @@ pub fn on_runs_applied_with_options(
     for (w, rid, files) in conflict_stays.iter().take(2) {
         let files_str = clip_chars(&files.join("、"), 36);
         hints.push(format!(
-            "工作项 [{}] 合入中（有冲突）（{}）· 解冲突后：delegate work close {} --evidence \"…\"，或撤销后：delegate reply {} --sync=agent \"…\"（卡片：delegate work show {}）",
-            w.id, files_str, w.id, rid, w.id
+            "工作项 [{}] 合入中（有冲突）（{}）· 解冲突后：{cli} work close {} --evidence \"…\"，或撤销后：{cli} reply {} --sync=agent \"…\"（卡片：{cli} work show {}）",
+            w.id, files_str, w.id, rid, w.id, cli = crate::common::cli_name()
         ));
     }
 
@@ -1045,21 +1045,21 @@ pub fn on_runs_applied_with_options(
     for w in outcome.unlocked_ready.iter().take(3) {
         let cmd = ready_command_for(w);
         hints.push(format!(
-            "已解锁 [{}] {} → {}（卡片：delegate work show {}）",
+            "已解锁 [{}] {} → {}（卡片：{cli} work show {}）",
             w.id,
             clip_chars(&w.title, 30),
             cmd,
-            w.id
+            w.id, cli = crate::common::cli_name()
         ));
     }
     for (w, trigger) in outcome.defer_woken.iter().take(3) {
         let cmd = ready_command_for(w);
         hints.push(format!(
-            "已提前唤醒 [{}] {}（因 {trigger}）→ {}（卡片：delegate work show {}）",
+            "已提前唤醒 [{}] {}（因 {trigger}）→ {}（卡片：{cli} work show {}）",
             w.id,
             clip_chars(&w.title, 30),
             cmd,
-            w.id
+            w.id, cli = crate::common::cli_name()
         ));
     }
 
@@ -1073,22 +1073,22 @@ pub fn on_runs_applied_with_options(
                     String::new()
                 };
                 hints.push(format!(
-                    "已自动派发 [{}] {} -> {}{}（卡片：delegate work show {}）",
+                    "已自动派发 [{}] {} -> {}{}（卡片：{cli} work show {}）",
                     w.id,
                     clip_chars(&w.title, 28),
                     new_run,
                     repo_suffix,
-                    w.id
+                    w.id, cli = crate::common::cli_name()
                 ));
             }
             Err(err) => {
                 hints.push(format!(
-                    "自动派发失败 [{}] {}（{}）→ {}（卡片：delegate work show {}）",
+                    "自动派发失败 [{}] {}（{}）→ {}（卡片：{cli} work show {}）",
                     w.id,
                     clip_chars(&w.title, 24),
                     clip_chars(err, 40),
                     ready_command_for(w),
-                    w.id
+                    w.id, cli = crate::common::cli_name()
                 ));
             }
         }
@@ -1099,13 +1099,13 @@ pub fn on_runs_applied_with_options(
         let why = reasons.join("；");
         if w.state == "verify" {
             hints.push(format!(
-                "工作项 [{}] 留在 verify（已合入待结项：{}）· 闭环：delegate work close {} --evidence \"…\"（卡片：delegate work show {}）",
-                w.id, why, w.id, w.id
+                "工作项 [{}] 留在 verify（已合入待结项：{}）· 闭环：{cli} work close {} --evidence \"…\"（卡片：{cli} work show {}）",
+                w.id, why, w.id, w.id, cli = crate::common::cli_name()
             ));
         } else {
             hints.push(format!(
-                "工作项 [{}] 未自动关闭，保持 {}（{}）（卡片：delegate work show {}）",
-                w.id, w.state, why, w.id
+                "工作项 [{}] 未自动关闭，保持 {}（{}）（卡片：{cli} work show {}）",
+                w.id, w.state, why, w.id, cli = crate::common::cli_name()
             ));
         }
     }
@@ -1118,11 +1118,11 @@ pub fn on_runs_applied_with_options(
             "已关闭工作项"
         };
         hints.push(format!(
-            "{verb} [{}] {}（{} · 卡片：delegate work show {}）",
+            "{verb} [{}] {}（{} · 卡片：{cli} work show {}）",
             w.id,
             clip_chars(&w.title, 30),
             w.close_evidence,
-            w.id
+            w.id, cli = crate::common::cli_name()
         ));
     }
 
@@ -1223,11 +1223,11 @@ pub fn on_run_cleaned(run: &Path, meta: &Value) -> Option<String> {
     if let Some(snapshot) = snapshot {
         if snapshot.state != "done" {
             return Some(format!(
-                "工作项保留：[{}] {}（{} · 卡片：delegate work show {}）",
+                "工作项保留：[{}] {}（{} · 卡片：{cli} work show {}）",
                 snapshot.id,
                 clip_chars(&snapshot.title, 22),
                 snapshot.state,
-                snapshot.id
+                snapshot.id, cli = crate::common::cli_name()
             ));
         }
     }

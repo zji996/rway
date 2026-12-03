@@ -715,8 +715,8 @@ fn print_chain(entry: &ChainNotes) {
     }
     if pending > 0 {
         println!(
-            "标完成：delegate note {} --done <序号> 或 --done --all",
-            entry.latest_run
+            "标完成：{cli} note {} --done <序号> 或 --done --all",
+            entry.latest_run, cli = crate::common::cli_name()
         );
     }
 }
@@ -833,7 +833,7 @@ pub fn command(args: &[String]) -> Res<i32> {
     }
 
     if all_flag {
-        return Err("--all is only valid with `delegate note` (list) or `delegate note <run> --done --all`".into());
+        return Err(format!("--all is only valid with `{cli} note` (list) or `{cli} note <run> --done --all`", cli = crate::common::cli_name()));
     }
 
     let reference = &positional[0];

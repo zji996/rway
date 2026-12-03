@@ -1382,8 +1382,8 @@ pub(crate) fn preflight_agy_model_catalog_check_in(
 
     if supporting.is_empty() {
         return Err(format!(
-            "没有 agy 账号支持所选模型 {eff_model}：\n{}\n请更换模型或检查账号订阅；查看详情：`delegate agy account status`。",
-            format_catalog_lines()
+            "没有 agy 账号支持所选模型 {eff_model}：\n{}\n请更换模型或检查账号订阅；查看详情：`{cli} agy account status`。",
+            format_catalog_lines(), cli = crate::common::cli_name()
         ));
     }
 
@@ -1401,10 +1401,10 @@ pub(crate) fn preflight_agy_model_catalog_check_in(
                     _ => "且当前为固定号模式".to_string(),
                 };
                 return Err(format!(
-                    "原账号 {pin_id} 不含所选模型 {eff_model}（{act_note}；可用账号：{}）：\n{}\n可运行 `delegate agy account use {}` 或 `delegate agy account use auto` 后重试。",
+                    "原账号 {pin_id} 不含所选模型 {eff_model}（{act_note}；可用账号：{}）：\n{}\n可运行 `{cli} agy account use {}` 或 `{cli} agy account use auto` 后重试。",
                     supporting.join(", "),
                     format_catalog_lines(),
-                    supporting[0]
+                    supporting[0], cli = crate::common::cli_name()
                 ));
             }
         } else if let Some(ref act) = active_id {
@@ -1412,10 +1412,10 @@ pub(crate) fn preflight_agy_model_catalog_check_in(
                 && acct_known_missing_model(&quota_cache["accounts"][act.as_str()], model, thinking, now_ep)
             {
                 return Err(format!(
-                    "当前固定 agy 账号 {act} 不含所选模型 {eff_model}（可用账号：{}）：\n{}\n可运行 `delegate agy account use {}` 或 `delegate agy account use auto` 后重试。",
+                    "当前固定 agy 账号 {act} 不含所选模型 {eff_model}（可用账号：{}）：\n{}\n可运行 `{cli} agy account use {}` 或 `{cli} agy account use auto` 后重试。",
                     supporting.join(", "),
                     format_catalog_lines(),
-                    supporting[0]
+                    supporting[0], cli = crate::common::cli_name()
                 ));
             }
         }

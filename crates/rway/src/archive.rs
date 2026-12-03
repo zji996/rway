@@ -656,8 +656,8 @@ fn prune_if_fs_critical(keep: &Path) -> bool {
 
     if freed_total > 0 {
         eprintln!(
-            "delegate: archive filesystem critically low; trimmed {} ({trimmed_events} event log(s), {trimmed_files} evidence dir(s)); prompt/result/meta/summary/patch kept",
-            format_bytes(freed_total)
+            "{cli}: archive filesystem critically low; trimmed {} ({trimmed_events} event log(s), {trimmed_files} evidence dir(s)); prompt/result/meta/summary/patch kept",
+            format_bytes(freed_total), cli = crate::common::cli_name()
         );
         return true;
     }

@@ -1205,7 +1205,7 @@ fn render_board_md(board: &Value) -> String {
         if !picked_at.is_empty() {
             md.push_str(&format!("- **已生成草稿**：{picked_at}\n"));
         }
-        md.push_str(&format!("- **挑选生成草稿**：`delegate radar pick {id}`\n\n"));
+        md.push_str(&format!("- **挑选生成草稿**：`{cli} radar pick {id}`\n\n", cli = crate::common::cli_name()));
     }
     if !last_note.is_empty() {
         md.push_str(&format!("> 注：{last_note}\n"));
@@ -1307,7 +1307,7 @@ fn list_command(args: &[String]) -> Res<i32> {
         return Ok(0);
     }
     if candidates.is_empty() {
-        println!("候选板为空（先配置 .delegate.json 的 radar.collect 并运行 delegate radar）");
+        println!("候选板为空（先配置 .delegate.json 的 radar.collect 并运行 {cli} radar）", cli = crate::common::cli_name());
         return Ok(0);
     }
     for c in &candidates {
@@ -1366,8 +1366,8 @@ fn render_pick_draft(candidate: &Value, repo: &str) -> String {
     md.push_str("## 派发参考（本命令不会自动派活）\n\n");
     md.push_str("```bash\n");
     md.push_str(&format!(
-        "delegate start --worktree --name {} --prompt-file <本草稿路径>\n",
-        slug(title)
+        "{cli} start --worktree --name {} --prompt-file <本草稿路径>\n",
+        slug(title), cli = crate::common::cli_name()
     ));
     md.push_str("```\n");
     md
@@ -1384,7 +1384,7 @@ fn pick_command(args: &[String]) -> Res<i32> {
         output::enable_json();
     }
     if pos.len() != 1 {
-        return Err("usage: delegate radar pick <id> [--out PATH] [--json]".into());
+        return Err(format!("usage: {} radar pick <id> [--out PATH] [--json]", crate::common::cli_name()));
     }
     let query = pos[0].trim();
     if query.is_empty() {

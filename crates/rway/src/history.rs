@@ -789,7 +789,7 @@ pub fn record_finish(run: &Path) {
         return;
     };
     if let Err(err) = append_jsonl(&key, &rec) {
-        eprintln!("delegate: history finish write failed: {err}");
+        eprintln!("{cli}: history finish write failed: {err}", cli = crate::common::cli_name());
     }
 }
 
@@ -824,7 +824,7 @@ pub fn record_apply(
         ev["archive"] = json!(arch.to_string_lossy());
     }
     if let Err(err) = append_jsonl(&key, &ev) {
-        eprintln!("delegate: history apply write failed: {err}");
+        eprintln!("{cli}: history apply write failed: {err}", cli = crate::common::cli_name());
     }
 }
 
@@ -848,7 +848,7 @@ pub fn record_clean(run: &Path, meta: &Value, archive: Option<&Path>) {
         ev["archive"] = json!(arch.to_string_lossy());
     }
     if let Err(err) = append_jsonl(&key, &ev) {
-        eprintln!("delegate: history clean write failed: {err}");
+        eprintln!("{cli}: history clean write failed: {err}", cli = crate::common::cli_name());
     }
 }
 
@@ -873,7 +873,7 @@ pub fn record_reply(parent_meta: &Value, child_run: &Path, rework_count: u64) {
         ev["reworkCount"] = json!(rework_count);
     }
     if let Err(err) = append_jsonl(&key, &ev) {
-        eprintln!("delegate: history reply write failed: {err}");
+        eprintln!("{cli}: history reply write failed: {err}", cli = crate::common::cli_name());
     }
 }
 
@@ -1590,7 +1590,7 @@ pub fn warn_similar_runs(created_run: &Path, name: &str, raw_prompt: &str) {
     for (_, _, ts, id, other_name, label) in hits.into_iter().take(DEDUP_MAX_HINTS) {
         let age = if ts > 0 { relative_age(ts) } else { "未知时间".into() };
         let clean_name = other_name.replace(['\n', '\r'], " ");
-        eprintln!("相似：{clean_name} · {label} · {age} · delegate show {id}");
+        eprintln!("相似：{clean_name} · {label} · {age} · {cli} show {id}", cli = crate::common::cli_name());
     }
 }
 
@@ -1785,8 +1785,8 @@ pub fn history_command(args: &[String]) -> Res<i32> {
         let tok_str = format_tokens(entry.effective_tokens());
         if tok_str.is_empty() {
             println!(
-                "{time_str} · {clean_name} · {st_label} · {model_label} · {changes_label} · delegate show {}",
-                entry.run
+                "{time_str} · {clean_name} · {st_label} · {model_label} · {changes_label} · {cli} show {}",
+                entry.run, cli = crate::common::cli_name()
             );
         } else {
             let tok_suffix = if entry.tokens_delta.as_object().is_some_and(|o| !o.is_empty()) {
@@ -1795,8 +1795,8 @@ pub fn history_command(args: &[String]) -> Res<i32> {
                 ""
             };
             println!(
-                "{time_str} · {clean_name} · {st_label} · {model_label} · {changes_label} · tokens {tok_str}{tok_suffix} · delegate show {}",
-                entry.run
+                "{time_str} · {clean_name} · {st_label} · {model_label} · {changes_label} · tokens {tok_str}{tok_suffix} · {cli} show {}",
+                entry.run, cli = crate::common::cli_name()
             );
         }
     }
@@ -2378,7 +2378,7 @@ pub fn show_command(args: &[String]) -> Res<i32> {
                 } else {
                     "<dir>".to_string()
                 };
-                format!("delegate patch {run_id} | git -C {dir_arg} apply")
+                format!("{cli} patch {run_id} | git -C {dir_arg} apply", cli = crate::common::cli_name())
             })
         });
 
@@ -2400,10 +2400,10 @@ pub fn show_command(args: &[String]) -> Res<i32> {
     if json_mode {
         let mut next = serde_json::Map::new();
         if has_result {
-            next.insert("result".into(), json!(format!("delegate result {run_id}")));
+            next.insert("result".into(), json!(format!("{cli} result {run_id}", cli = crate::common::cli_name())));
         }
         if has_patch {
-            next.insert("patch".into(), json!(format!("delegate patch {run_id}")));
+            next.insert("patch".into(), json!(format!("{cli} patch {run_id}", cli = crate::common::cli_name())));
         }
         if let Some(ref cmd) = try_local_cmd {
             next.insert("tryLocal".into(), json!(cmd));
@@ -2531,9 +2531,9 @@ pub fn show_command(args: &[String]) -> Res<i32> {
     println!("{}", header.join(" · "));
 
     if interrupted_by_now {
-        println!("中断：本轮被 delegate reply --now 打断");
+        println!("中断：本轮被 {cli} reply --now 打断", cli = crate::common::cli_name());
     } else if reply_now {
-        println!("续做来源：由 delegate reply --now 打断上一轮后在同会话发起");
+        println!("续做来源：由 {cli} reply --now 打断上一轮后在同会话发起", cli = crate::common::cli_name());
     }
     if let Some(line) =
         crate::agy_accounts::format_account_switch_line(&agy_account_switch, false)
@@ -2708,10 +2708,10 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         }
         let mut next_parts = Vec::new();
         if has_result {
-            next_parts.push(format!("delegate result {run_id}"));
+            next_parts.push(format!("{cli} result {run_id}", cli = crate::common::cli_name()));
         }
         if has_patch {
-            next_parts.push(format!("delegate patch {run_id}"));
+            next_parts.push(format!("{cli} patch {run_id}", cli = crate::common::cli_name()));
         }
         if let Some(ref cmd) = try_local_cmd {
             next_parts.push(format!("本机试跑 {cmd}"));
@@ -2750,7 +2750,7 @@ fn show_reuse_map_command(
         && has_result
         && has_git_top
     {
-        Some(format!("delegate start --tier write --map {run_id} ..."))
+        Some(format!("{cli} start --tier write --map {run_id} ...", cli = crate::common::cli_name()))
     } else {
         None
     }
@@ -3504,12 +3504,12 @@ mod tests {
         assert_eq!(
             show_reuse_map_command("r-scout", "read-only", "scout", "answered", false, false, true, false, true)
                 .as_deref(),
-            Some("delegate start --tier write --map r-scout ...")
+            Some("rway start --tier write --map r-scout ...")
         );
         assert_eq!(
             show_reuse_map_command("r-rev", "read-only", "review", "delivered", false, false, true, false, true)
                 .as_deref(),
-            Some("delegate start --tier write --map r-rev ...")
+            Some("rway start --tier write --map r-rev ...")
         );
         assert_eq!(
             show_reuse_map_command("r-nongit", "read-only", "scout", "answered", false, false, true, false, false),

@@ -119,7 +119,7 @@ pub(super) fn resolve_run_ref_checked(raw: &str, state: &Path) -> Res<PathBuf> {
     let needle = raw.strip_prefix("R:").unwrap_or(raw).trim();
     if needle.is_empty() {
         return Err(format!(
-            "work item or run '{raw}' not found (list with: delegate work --all)"
+            "work item or run '{raw}' not found (list with: {cli} work --all)", cli = crate::common::cli_name()
         ));
     }
 
@@ -221,7 +221,7 @@ pub(super) fn resolve_run_ref_checked(raw: &str, state: &Path) -> Res<PathBuf> {
         }
     }
     Err(format!(
-        "work item or run '{raw}' not found (list with: delegate work --all)"
+        "work item or run '{raw}' not found (list with: {cli} work --all)", cli = crate::common::cli_name()
     ))
 }
 

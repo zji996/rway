@@ -1,4 +1,8 @@
-# delegate
+# rway
+
+## 空白新手 L0 渐进式披露与 `argv[0]` 品牌一致性
+
+- 全新无历史记忆的 AI 仅看到 L0 `SKILL.md` 的一句话描述（不含任何旧名 `delegate` 提示），即可直接识别 `rway` 是后台多 Agent 委派编排器，零探路直接拼出 `rway work add`、`rway start --worktree --accept`、`rway wait`、`rway card`、`rway land` 完成隔离修复与提交；运行 `rway` 时 `--version`/`--help`/`status`/`work`/`card`/`hook pending` 与错误引导全程一致输出 `rway`，通过兼容软链 `delegate` 调用时同步保持输出 `delegate` 零断裂。A blank novice AI seeing only the L0 `SKILL.md` description (without historical naming) immediately identifies `rway` as a background multi-agent delegation orchestrator and directly invokes `rway work` / `rway start` / `rway wait` / `rway card` / `rway land`, receiving consistent `rway` next-step prompts end-to-end while `argv[0] == "delegate"` preserves full backwards compatibility.
 
 ## 智能暂缓与提前唤醒机制（`work wake` / `defer --wake-on/--kind yield` / 失效暂缓检测）
 

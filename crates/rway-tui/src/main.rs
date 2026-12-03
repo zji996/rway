@@ -59,14 +59,14 @@ fn print_help() {
          Options:\n\
          \x20 --repo <PATH>           Monitor specific repository (repeatable)\n\
          \x20 --root <DIR>            Scan root directory for repos (default: $HOME)\n\
-         \x20 --delegate <PATH>       Path to delegate binary\n\
+         \x20 --delegate <PATH>       Path to rway/delegate binary\n\
          \x20 --interval <SECS>       Auto-refresh interval in seconds (default: 5)\n\
          \x20 --all                   Show stale repos (>7d inactive) and dispatched queue entries expanded\n\
          \x20 --here                  Scope initial view to the primary repository containing cwd\n\
          \x20 --scope <REPO>          Scope initial view to the named repository (useful with --dump-html)\n\
          \x20 --dump-html <COLSxROWS> Render non-interactively via TestBackend to self-contained dark HTML and exit 0\n\
          \x20 --tab <TAB>             Initial tab for --dump-html (work|overview|quota|events)\n\
-         \x20 --snapshot <JSON>       Read snapshot JSON from file instead of live delegate snapshot\n\
+         \x20 --snapshot <JSON>       Read snapshot JSON from file instead of live rway snapshot\n\
          \x20 --out <HTML>            Write --dump-html output to file instead of stdout\n\
          \x20 --version               Print version\n\
          \x20 -h, --help              Show this help\n\n\
@@ -1096,21 +1096,21 @@ fn main() {
         Ok(Some(c)) => c,
         Ok(None) => return,
         Err(e) => {
-            eprintln!("delegate-tui: {e}");
+            eprintln!("rway-tui: {e}");
             std::process::exit(2);
         }
     };
 
     if let Some((cols, rows)) = cli.dump_html {
         if let Err(e) = run_dump_html(&cli, cols, rows) {
-            eprintln!("delegate-tui: {e}");
+            eprintln!("rway-tui: {e}");
             std::process::exit(1);
         }
         return;
     }
 
     if !io::stdout().is_terminal() {
-        eprintln!("delegate-tui: stdout is not a TTY; run interactively in a terminal.");
+        eprintln!("rway-tui: stdout is not a TTY; run interactively in a terminal.");
         std::process::exit(1);
     }
 
@@ -1160,7 +1160,7 @@ fn main() {
     let _guard = match TerminalGuard::enter() {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("delegate-tui: 无法初始化终端: {e}");
+            eprintln!("rway-tui: 无法初始化终端: {e}");
             std::process::exit(1);
         }
     };
@@ -1169,7 +1169,7 @@ fn main() {
         Ok(t) => t,
         Err(e) => {
             drop(_guard);
-            eprintln!("delegate-tui: 终端初始化失败: {e}");
+            eprintln!("rway-tui: 终端初始化失败: {e}");
             std::process::exit(1);
         }
     };
@@ -1555,7 +1555,7 @@ fn main() {
         if app.dirty {
             if let Err(e) = draw_synced(&mut terminal, &mut app) {
                 drop(_guard);
-                eprintln!("delegate-tui: 绘制失败: {e}");
+                eprintln!("rway-tui: 绘制失败: {e}");
                 std::process::exit(1);
             }
             app.dirty = false;

@@ -72,8 +72,8 @@ impl AgyCredOverlay {
         let root = accounts_root();
         if !accounts_meta_path(&root).is_file() {
             return Err(format!(
-                "未配置 agy 账号槽位（{} 不存在）；委派不再使用本机 ~/.gemini 凭据。请先运行 `delegate agy account add <id>` 添加账号，再运行 `delegate agy account use <id|auto>`。",
-                accounts_meta_path(&root).display()
+                "未配置 agy 账号槽位（{} 不存在）；委派不再使用本机 ~/.gemini 凭据。请先运行 `{cli} agy account add <id>` 添加账号，再运行 `{cli} agy account use <id|auto>`。",
+                accounts_meta_path(&root).display(), cli = crate::common::cli_name()
             ));
         }
         let real_home = home();
@@ -415,15 +415,15 @@ impl AgyCredOverlay {
 
         let Some(selected_id) = selected_id else {
             return Err(
-                "未选中可用的 agy 账号槽位；委派不再回退到本机 ~/.gemini 凭据。请先运行 `delegate agy account add <id>` 添加账号，再运行 `delegate agy account use <id|auto>`。"
+                format!("未选中可用的 agy 账号槽位；委派不再回退到本机 ~/.gemini 凭据。请先运行 `{cli} agy account add <id>` 添加账号，再运行 `{cli} agy account use <id|auto>`。", cli = crate::common::cli_name())
                     .to_string(),
             );
         };
         let sdir = slot_dir(root, &selected_id);
         if !slot_has_core_token(&sdir) {
             return Err(format!(
-                "agy 账号槽位 {selected_id:?} 缺少核心 OAuth 令牌（{}）；委派不再回退到本机 ~/.gemini 凭据。请运行 `delegate agy account add {selected_id} --overwrite` 或 `delegate agy login {selected_id} --reauth` 重新登录。",
-                sdir.display()
+                "agy 账号槽位 {selected_id:?} 缺少核心 OAuth 令牌（{}）；委派不再回退到本机 ~/.gemini 凭据。请运行 `{cli} agy account add {selected_id} --overwrite` 或 `{cli} agy login {selected_id} --reauth` 重新登录。",
+                sdir.display(), cli = crate::common::cli_name()
             ));
         }
         let account_email = {

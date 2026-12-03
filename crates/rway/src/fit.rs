@@ -112,7 +112,7 @@ pub fn notices(class: &str, alias: &str, config: &Value) -> Res<Vec<String>> {
         }
     }
     if !unreviewed(&card, class, &aliases).is_empty() {
-        out.push("首次遇到这类任务可各派一路对比：delegate fit".into());
+        out.push(format!("首次遇到这类任务可各派一路对比：{} fit", crate::common::cli_name()));
     }
     Ok(out)
 }
@@ -123,11 +123,11 @@ pub fn command(args: &[String]) -> Res<i32> {
     let aliases = aliases(&config.value);
     if args.first().is_some_and(|a| a == "set") {
         if args.len() != 5 && !(args.len() == 7 && args[5] == "--sample") {
-            return Err("use delegate fit set <build|hard|review|design> <alias> <first|ok|avoid> \"note\" [--sample FILE]".into());
+            return Err(format!("use {} fit set <build|hard|review|design> <alias> <first|ok|avoid> \"note\" [--sample FILE]", crate::common::cli_name()));
         }
         validate_class(&args[1])?;
         if !aliases.contains(&args[2]) {
-            return Err(format!("unknown alias {}; see delegate tiers", args[2]));
+            return Err(format!("unknown alias {}; see {cli} tiers", args[2], cli = crate::common::cli_name()));
         }
         let path = path();
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -145,14 +145,13 @@ pub fn command(args: &[String]) -> Res<i32> {
         if let Some(alias) = demoted {
             println!("{alias} 自动降为 ok");
         }
-        println!("已记录 {} × {}；查看：delegate fit", args[1], args[2]);
+        println!("已记录 {} × {}；查看：{cli} fit", args[1], args[2], cli = crate::common::cli_name());
     } else if args.first().is_some_and(|a| a == "bench") {
         return crate::fit_bench::command(&args[1..], &config.value);
     } else {
         if !args.is_empty() && args != ["--json"] {
             return Err(
-                "use delegate fit [--json] | delegate fit set … | delegate fit bench review …"
-                    .into(),
+                format!("use {cli} fit [--json] | {cli} fit set … | {cli} fit bench review …", cli = crate::common::cli_name()),
             );
         }
         let card = load()?;

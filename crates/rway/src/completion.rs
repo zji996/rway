@@ -14,37 +14,43 @@ use crate::common::Res;
 use crate::help;
 use std::path::Path;
 
-const BASH_SCRIPT: &str = r#"_delegate_complete() {
-    local words=("${COMP_WORDS[@]:1:COMP_CWORD}")
+fn bash_script(cli: &str) -> String {
+    format!(
+        r#"_{cli}_complete() {{
+    local words=("${{COMP_WORDS[@]:1:COMP_CWORD}}")
     local out
-    out="$("${COMP_WORDS[0]:-delegate}" __complete -- "${words[@]}" 2>/dev/null)" || return 0
+    out="$("${{COMP_WORDS[0]:-{cli}}}" __complete -- "${{words[@]}}" 2>/dev/null)" || return 0
     COMPREPLY=()
     local line
     while IFS= read -r line; do
         [[ -n "$line" ]] && COMPREPLY+=("$line")
     done <<< "$out"
+}}
+complete -F _{cli}_complete rway
+complete -F _{cli}_complete delegate
+"#
+    )
 }
-complete -F _delegate_complete delegate
-"#;
 
 pub fn command(args: &[String]) -> Res<i32> {
+    let cli = crate::common::cli_name();
     let Some(shell) = args.first().map(String::as_str) else {
-        println!("Usage: delegate completion bash");
+        println!("Usage: {cli} completion bash");
         return Ok(0);
     };
     if matches!(shell, "-h" | "--help" | "help") {
-        println!("Usage: delegate completion bash");
+        println!("Usage: {cli} completion bash");
         println!();
         println!("Print a bash completion script. Enable in ~/.bashrc with:");
-        println!("  eval \"$(delegate completion bash)\"");
+        println!("  eval \"$({cli} completion bash)\"");
         return Ok(0);
     }
     if args.len() > 1 {
-        return Err("usage: delegate completion bash".into());
+        return Err(format!("usage: {cli} completion bash"));
     }
     match shell {
         "bash" => {
-            print!("{BASH_SCRIPT}");
+            print!("{}", bash_script(cli));
             Ok(0)
         }
         other => Err(format!("unsupported shell {other:?} (expected: bash)")),

@@ -594,14 +594,14 @@ fn dispatch_one(state: &Path, item: &Value) {
     }
 
     let result: Res<(String, String)> = (|| {
-        let out = cmd.output().map_err(|e| format!("spawn delegate start: {e}"))?;
+        let out = cmd.output().map_err(|e| format!("spawn {cli} start: {e}", cli = crate::common::cli_name()))?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success() {
             return Err(format!(
-                "delegate start exited {}: {}",
+                "{cli} start exited {}: {}",
                 out.status.code().unwrap_or(1),
-                clip(stderr.trim(), 240)
+                clip(stderr.trim(), 240), cli = crate::common::cli_name()
             ));
         }
         for line in stdout.lines() {
@@ -616,7 +616,7 @@ fn dispatch_one(state: &Path, item: &Value) {
                 }
             }
         }
-        Err("delegate start produced no run JSON".into())
+        Err(format!("{} start produced no run JSON", crate::common::cli_name()))
     })();
 
     if let Some(d) = shadow_hold {
@@ -851,7 +851,7 @@ fn add_cmd(args: &[String]) -> Res<i32> {
 
     let name = name
         .filter(|n| !n.trim().is_empty())
-        .ok_or("usage: delegate queue add <name> --after|--after-applied <run|name> --prompt-file <FILE> [start options...]")?;
+        .ok_or_else(|| format!("usage: {} queue add <name> --after|--after-applied <run|name> --prompt-file <FILE> [start options...]", crate::common::cli_name()))?;
     if after.is_empty() && after_applied.is_empty() {
         return Err("queue add requires at least one --after or --after-applied <run|name>".into());
     }
@@ -1122,7 +1122,7 @@ fn list_cmd(args: &[String]) -> Res<i32> {
         if !json_mode {
             if hidden_stale_dispatched > 0 {
                 println!(
-                    "续派队列无活跃项（另有 {hidden_stale_dispatched} 条超过 1 天的已派记录，查看全部：delegate queue list --all）"
+                    "续派队列无活跃项（另有 {hidden_stale_dispatched} 条超过 1 天的已派记录，查看全部：{cli} queue list --all）", cli = crate::common::cli_name()
                 );
             } else {
                 println!("续派队列为空");
@@ -1160,7 +1160,7 @@ fn list_cmd(args: &[String]) -> Res<i32> {
         }
         if hidden_stale_dispatched > 0 {
             println!(
-                "已隐藏 {hidden_stale_dispatched} 条超过 1 天的已派记录（查看全部：delegate queue list --all）"
+                "已隐藏 {hidden_stale_dispatched} 条超过 1 天的已派记录（查看全部：{cli} queue list --all）", cli = crate::common::cli_name()
             );
         }
     }

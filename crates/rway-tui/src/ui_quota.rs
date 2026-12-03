@@ -315,7 +315,7 @@ fn render_quota_accounts_pane(
             format!("无匹配“{}”的 agy 账号", app.filter)
         } else {
             format!(
-                "未配置多账号 · 本地近7d账本 {} · 运行 delegate agy account add 接入",
+                "未配置多账号 · 本地近7d账本 {} · 运行 rway agy account add 接入",
                 format_tokens_short(an.by_purpose.total())
             )
         };
@@ -1200,7 +1200,7 @@ fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
                         truncate(
-                            &format!("⚠ 登录已失效 · 请运行 delegate agy login {}", acct.id),
+                            &format!("⚠ 登录已失效 · 请运行 rway agy login {}", acct.id),
                             iw,
                         ),
                         Style::default()
@@ -1714,7 +1714,7 @@ fn render_quota_narrow_detail(
             if q.is_auth_failed() {
                 push_wrapped(
                     &mut out,
-                    &format!("⚠ 登录已失效 · 请运行 delegate agy login {}", acct.id),
+                    &format!("⚠ 登录已失效 · 请运行 rway agy login {}", acct.id),
                     inner_w,
                     Style::default()
                         .fg(STATUS_FAILED)

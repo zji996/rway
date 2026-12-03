@@ -568,7 +568,7 @@ pub(super) fn render_owner_list(
                 println!("  下一步：{}", owner_close_drop_hint(&w.id));
             }
         } else {
-            println!("（另有 {} 项已暂缓：delegate work --owner --all）", deferred.len());
+            println!("（另有 {} 项已暂缓：{cli} work --owner --all）", deferred.len(), cli = crate::common::cli_name());
         }
     }
 
@@ -640,7 +640,7 @@ pub(super) fn render_owner_list(
         }
     }
 
-    println!("\n卡片：delegate work show <ID> · 关闭：delegate work close <ID> --evidence \"所有者：…\" · 否决：delegate work drop <ID> --reason \"…\"");
+    println!("\n卡片：{cli} work show <ID> · 关闭：{cli} work close <ID> --evidence \"所有者：…\" · 否决：{cli} work drop <ID> --reason \"…\"", cli = crate::common::cli_name());
     Ok(0)
 }
 

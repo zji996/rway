@@ -102,9 +102,10 @@ pub fn status(run: &Path) -> Option<Value> {
 pub fn notice(run: &Path) {
     if let Some(queue) = status(run) {
         eprintln!(
-            "delegate: queued: {}; starts automatically\ndelegate: 已排队：{}；将自动开始",
+            "{cli}: queued: {}; starts automatically\n{cli}: 已排队：{}；将自动开始",
             s(&queue, "reason"),
-            s(&queue, "reason")
+            s(&queue, "reason"),
+            cli = crate::common::cli_name()
         );
     }
 }

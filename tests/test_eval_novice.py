@@ -260,7 +260,22 @@ class EvalNoviceUnitTests(unittest.TestCase):
                 "s2-conflict-recovery",
                 "s3-parallel-wait",
                 "s4-question-and-work",
+                "s5-l0-rway-blind",
             ],
+        )
+
+    def test_analyze_trajectory_recognizes_rway_commands(self):
+        steps = [
+            self._step(1, "rway work add 'fix greet' --class feat", exit_code=0),
+            self._step(2, "rway start --worktree --accept 'python3 -m unittest -q' 'fix greet'", exit_code=0),
+            self._step(3, "rway wait", exit_code=0),
+            self._step(4, "rway work close W001 --bogus", exit_code=2, stderr="unrecognized argument"),
+            self._step(5, "rway wait --exclusive 20261203-120000-a", exit_code=76),
+        ]
+        wasted = EVAL_NOVICE.analyze_trajectory(steps)
+        self.assertEqual(
+            [w.category for w in wasted],
+            ["exit_2_unknown_arg", "exit_76_duplicate_wait"],
         )
 
 

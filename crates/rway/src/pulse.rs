@@ -622,13 +622,13 @@ pub fn format_status_quota_alert_line_from_snapshot(agy_accounts_snap: &Value) -
         if auth_failed.len() == 1 {
             let id = &auth_failed[0].0;
             return Some(format!(
-                "⚠ 账号登录失效：agy 账号 {id} 登录已失效 → 请运行 delegate agy login {id} 重新登录"
+                "⚠ 账号登录失效：agy 账号 {id} 登录已失效 → 请运行 {cli} agy login {id} 重新登录", cli = crate::common::cli_name()
             ));
         }
         let ids: Vec<&str> = auth_failed.iter().map(|(id, _)| id.as_str()).collect();
         let cmds: Vec<String> = ids
             .iter()
-            .map(|id| format!("delegate agy login {id}"))
+            .map(|id| format!("{cli} agy login {id}", cli = crate::common::cli_name()))
             .collect();
         return Some(format!(
             "⚠ 账号登录失效：{} 个 agy 账号（{}）登录已失效 → 请运行 {}",
@@ -658,12 +658,12 @@ pub fn format_status_quota_alert_line_from_snapshot(agy_accounts_snap: &Value) -
 
     if b(agy_accounts_snap, "liveDrifted") {
         return Some(format!(
-            "⚠ 额度提醒：★{active_short} 当前本机登录态与记录不一致（请运行 delegate agy account status 核对，仅提醒不自动切号）"
+            "⚠ 额度提醒：★{active_short} 当前本机登录态与记录不一致（请运行 {cli} agy account status 核对，仅提醒不自动切号）", cli = crate::common::cli_name()
         ));
     }
     if active_acct.is_some_and(|a| b(&a["quota"], "identityMismatch")) {
         return Some(format!(
-            "⚠ 额度提醒：★{active_short} 额度缓存账号身份不匹配（请运行 delegate agy account status 核对，仅提醒不自动切号）"
+            "⚠ 额度提醒：★{active_short} 额度缓存账号身份不匹配（请运行 {cli} agy account status 核对，仅提醒不自动切号）", cli = crate::common::cli_name()
         ));
     }
     if is_auto {
@@ -739,8 +739,8 @@ pub fn format_status_quota_alert_line_from_snapshot(agy_accounts_snap: &Value) -
                 }
                 if !low_parts.is_empty() {
                     return Some(format!(
-                        "⚠ 额度偏低：★{active_short} {}（可按需切号或启用 auto：delegate agy account use auto）",
-                        low_parts.join("、")
+                        "⚠ 额度偏低：★{active_short} {}（可按需切号或启用 auto：{cli} agy account use auto）",
+                        low_parts.join("、"), cli = crate::common::cli_name()
                     ));
                 }
             }
@@ -945,13 +945,13 @@ pub fn compute_pulse_and_alerts(
                 let id = &auth_failed[0].0;
                 (
                     "登录失效".to_string(),
-                    format!("agy 账号 {id} 登录已失效 → 运行 delegate agy login {id}"),
+                    format!("agy 账号 {id} 登录已失效 → 运行 {cli} agy login {id}", cli = crate::common::cli_name()),
                 )
             } else {
                 let ids: Vec<&str> = auth_failed.iter().map(|(id, _)| id.as_str()).collect();
                 let cmds: Vec<String> = ids
                     .iter()
-                    .map(|id| format!("delegate agy login {id}"))
+                    .map(|id| format!("{cli} agy login {id}", cli = crate::common::cli_name()))
                     .collect();
                 (
                     format!("登录失效({})", ids.len()),
@@ -1172,7 +1172,7 @@ pub fn append_disk_alerts(
                     level: AlertLevel::P0,
                     kind: "disk_critical".to_string(),
                     label: "磁盘临界".to_string(),
-                    message: format!("{line} → 运行 delegate disk prune"),
+                    message: format!("{line} → 运行 {cli} disk prune", cli = crate::common::cli_name()),
                     target_tab: 2,
                     target_id: None,
                 },
@@ -1185,7 +1185,7 @@ pub fn append_disk_alerts(
                 level: AlertLevel::P1,
                 kind: "disk_high".to_string(),
                 label: "磁盘高水位".to_string(),
-                message: format!("{line} → 可运行 delegate disk prune"),
+                message: format!("{line} → 可运行 {cli} disk prune", cli = crate::common::cli_name()),
                 target_tab: 2,
                 target_id: None,
             });
@@ -2162,7 +2162,7 @@ mod tests {
         assert!(
             status_line.contains("orbit")
                 && status_line.contains("登录已失效")
-                && status_line.contains("delegate agy login orbit"),
+                && status_line.contains("rway agy login orbit"),
             "unexpected status line: {status_line}"
         );
 
@@ -2179,7 +2179,7 @@ mod tests {
             auth_alert.message.contains("orbit")
                 && auth_alert
                     .message
-                    .contains("delegate agy login orbit"),
+                    .contains("rway agy login orbit"),
             "unexpected alert message: {}",
             auth_alert.message
         );
@@ -2215,7 +2215,7 @@ mod tests {
         assert_eq!(colab_alert.target_tab, 3);
         assert!(
             colab_alert.message.contains("colab-bk")
-                && colab_alert.message.contains("delegate colab login colab-bk"),
+                && colab_alert.message.contains("rway colab login colab-bk"),
             "unexpected colab alert: {}",
             colab_alert.message
         );

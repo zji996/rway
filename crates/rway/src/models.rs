@@ -144,8 +144,8 @@ pub fn resolve_model(input: &str, config: &Value, listed: &[PiModel]) -> Res<Str
     } else {
         matches.clone()
     };
-    Err(format!("--model {input}: {}\ncandidates:\n  {}\nregister a model with: delegate tiers --alias name=provider/id",
-        if matches.is_empty() { "model not registered" } else { "ambiguous model" }, choices.join("\n  ")))
+    Err(format!("--model {input}: {}\ncandidates:\n  {}\nregister a model with: {cli} tiers --alias name=provider/id",
+        if matches.is_empty() { "model not registered" } else { "ambiguous model" }, choices.join("\n  "), cli = crate::common::cli_name()))
 }
 
 pub fn unregistered_count(config: &Value, listed: &[PiModel]) -> usize {
@@ -328,8 +328,8 @@ pub fn infer(read_only: bool) -> &'static str {
     }
 }
 pub fn inference_notice(tier: &str, name: &str, model: &str, thinking: Option<&str>) -> String {
-    format!("delegate: 未指定 --tier，按{}推断为 {tier} 档 → {name}（{model}，thinking {}）；明确用途请写 --tier scout|review|write 或 --model <别名>",
-        if tier == "write" { "写入" } else { "只读" }, thinking.unwrap_or("Pi 默认"))
+    format!("{cli}: 未指定 --tier，按{}推断为 {tier} 档 → {name}（{model}，thinking {}）；明确用途请写 --tier scout|review|write 或 --model <别名>",
+        if tier == "write" { "写入" } else { "只读" }, thinking.unwrap_or("Pi 默认"), cli = crate::common::cli_name())
 }
 
 /// Escalation advances within the captured tier list, never to another purpose.

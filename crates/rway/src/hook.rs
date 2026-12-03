@@ -702,7 +702,7 @@ pub fn render_stats_human(doc: &Value) -> String {
 pub fn command(args: &[String]) -> Res<i32> {
     let Some((first, rest)) = args.split_first() else {
         return Err(
-            "usage: delegate hook <check|pending|stats> [options]".into(),
+            format!("usage: {} hook <check|pending|stats> [options]", crate::common::cli_name()),
         );
     };
     match first.as_str() {
