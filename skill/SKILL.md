@@ -2,11 +2,10 @@
 name: rway
 description: "后台多 Agent 委派编排器（原 delegate）：把可独立验收的侦察/审查/写入任务交给 Pi 或 agy 同事在后台并行完成，用 work 工作表管账、按审查卡把关。需大范围只读调研、改动前要第二意见/看图审查、或有两个以上可并行且可命令验收的子任务时主动使用；按 scout（侦察）/ review（审查）/ write（写入带验收）三档派发，过程不进主控上下文，只回结论与下一步。Background multi-agent delegation orchestrator (formerly delegate): dispatch verifiable scout/review/write tasks to Pi or agy colleagues in parallel, track progress in the work table, and review by results. Use when you need parallel research, second-opinion review, or verifiable background coding."
 license: MIT
-compatibility: Linux x86_64 或 aarch64；入口是安装时下载的静态二进制 bin/rway（同步保留 delegate 兼容软链），不需要 Python；默认 agy 主线（开箱即用），pi/rpi 为可选后端。
+compatibility: Linux x86_64 或 aarch64；入口是安装时下载的单静态二进制 bin/rway（内置 `rway tui`，同步保留 rway-tui / delegate / delegate-tui 兼容软链），不需要 Python；默认 agy 主线（开箱即用），pi/rpi 为可选后端。
 metadata:
   version: "7.0.0"
   binary: rway
-  extra-binaries: [rway-tui]
 ---
 
 # rway — 后台多 Agent 委派编排器（原 delegate）

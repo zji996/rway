@@ -46,14 +46,31 @@ pub struct ActiveAlert {
 }
 
 impl ActiveAlert {
+    /// Split `message` into `(summary, optional action_hint)` on the canonical `→` separator.
+    pub fn split_summary_and_hint(&self) -> (&str, Option<&str>) {
+        if let Some((head, tail)) = self.message.split_once('→') {
+            let summary = head.trim();
+            let hint = tail.trim();
+            if !summary.is_empty() && !hint.is_empty() {
+                return (summary, Some(hint));
+            }
+        }
+        (self.message.trim(), None)
+    }
+
     pub fn to_json(&self) -> Value {
+        let (summary, action_hint) = self.split_summary_and_hint();
         let mut obj = json!({
             "level": self.level.as_str(),
             "kind": self.kind,
             "label": self.label,
+            "summary": summary,
             "message": self.message,
             "targetTab": self.target_tab,
         });
+        if let Some(hint) = action_hint {
+            obj["actionHint"] = json!(hint);
+        }
         if let Some(tid) = &self.target_id {
             obj["targetId"] = json!(tid);
         }

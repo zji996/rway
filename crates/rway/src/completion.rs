@@ -888,7 +888,7 @@ mod tests {
     fn extract_main_inner_public_commands(main_src: &str) -> BTreeSet<String> {
         let start = main_src
             .find("fn main_inner(")
-            .expect("fn main_inner not found in main.rs");
+            .expect("fn main_inner not found in lib.rs");
         let tail = &main_src[start..];
 
         // Isolate the exact `fn main_inner(...) { ... }` body using brace depth while
@@ -1021,7 +1021,7 @@ mod tests {
         // Strictly bidirectional check: every public command dispatched in `fn main_inner`
         // MUST be in `help::COMMANDS`, and every entry in `help::COMMANDS` MUST be dispatched
         // in `fn main_inner` (no filtering against `help::COMMANDS`).
-        let dispatched = extract_main_inner_public_commands(include_str!("main.rs"));
+        let dispatched = extract_main_inner_public_commands(include_str!("lib.rs"));
         let help_set: BTreeSet<String> = help::COMMANDS.iter().map(|(n, _)| (*n).to_string()).collect();
         assert_eq!(
             dispatched, help_set,

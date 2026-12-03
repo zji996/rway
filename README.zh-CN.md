@@ -48,7 +48,7 @@
 | **原生迭代加速（`step` 与 `gate`）** | 原生 Rust 实现跨 worktree 内容哈希步骤缓存（`rway step` / `rway steps`）与门禁预算/CPU 回退检测（`rway gate`，基于 `wait4` user+sys 时间并自动提取最慢测试）。 |
 | **全机工作表、DAG 队列与所有者案头** | `work.jsonl` 七态全机工作表与前置依赖；确定性零模型调用 DAG 续派队列（`rway queue`）；工期校准与 `rway work ask`（`Qxx`）只把高杠杆拍板呈上案头。 |
 | **多账号额度池与算力路由** | 多账号真实额度均衡选号、主控登录安全预约切换；本机 cgroup 感知 jobserver `lane` 限流；支持 SSH 远端构建机与 Colab GPU 路由。 |
-| **零锁 `rway-tui` 驾驶舱** | 独立 `rway-tui` 二进制，基于原子 `state/index.json` 与 Linux `inotify` 驱动 4 标签页实时看板（`1 总览 / 2 工作 / 3 额度 / 4 事件`），首次无激活号自动定位 `3 额度` 页一键选号，绝不阻塞派发与查询。 |
+| **零锁 `rway tui` 驾驶舱** | 内置于单一静态 `rway` 二进制（同步提供 `rway-tui` / `delegate-tui` 软链），直接进程内零锁读原子 `state/index.json` 快照并结合 Linux `inotify` 驱动 4 标签页实时看板（`1 总览 / 2 工作 / 3 额度 / 4 事件`），首次无激活号自动定位 `3 额度` 页一键选号，绝不阻塞派发与查询。 |
 
 ---
 
@@ -124,10 +124,9 @@ rway gate --name full --budget 6m -- ./scripts/gate.sh
 
 ```text
 rway/
-├── Cargo.toml                   # 统一 Cargo workspace（rway + rway-tui）
+├── Cargo.toml                   # 单静态二进制 Cargo workspace（rway 内置 rway tui）
 ├── crates/
-│   ├── rway/                    # 核心 CLI、worktree 池、审查卡、step/gate、额度路由
-│   └── rway-tui/                # 零锁 ratatui 4 标签页驾驶舱
+│   └── rway/                    # 核心 CLI、worktree 池、审查卡、step/gate、额度路由与内置 ratatui 4 标签页驾驶舱（src/tui/）
 ├── skill/                       # Agent 技能包（SKILL.md、hooks、references）
 ├── scripts/                     # bootstrap、install、release-binary、verify、check
 ├── tests/                       # 端到端 Python 与 CLI 集成测试集

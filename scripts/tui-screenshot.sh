@@ -102,13 +102,13 @@ resolve_bin() {
 
   local candidates=()
   local target_dir="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
-  local rel="$target_dir/release/rway-tui"
-  local dbg="$target_dir/debug/rway-tui"
+  local rel="$target_dir/release/rway"
+  local dbg="$target_dir/debug/rway"
   [ -x "$rel" ] && candidates+=("$rel")
   [ -x "$dbg" ] && candidates+=("$dbg")
-  [ -x "$REPO_ROOT/skill/bin/rway-tui" ] && candidates+=("$REPO_ROOT/skill/bin/rway-tui")
-  [ -x "$target_dir/release/delegate-tui" ] && candidates+=("$target_dir/release/delegate-tui")
-  [ -x "$target_dir/debug/delegate-tui" ] && candidates+=("$target_dir/debug/delegate-tui")
+  [ -x "$REPO_ROOT/skill/bin/rway" ] && candidates+=("$REPO_ROOT/skill/bin/rway")
+  [ -x "$target_dir/release/rway-tui" ] && candidates+=("$target_dir/release/rway-tui")
+  [ -x "$target_dir/debug/rway-tui" ] && candidates+=("$target_dir/debug/rway-tui")
 
   local best=""
   local cand
@@ -122,6 +122,10 @@ resolve_bin() {
     return
   fi
 
+  if command -v rway >/dev/null 2>&1; then
+    command -v rway
+    return
+  fi
   if command -v rway-tui >/dev/null 2>&1; then
     command -v rway-tui
     return
@@ -132,15 +136,15 @@ resolve_bin() {
   fi
 
   if command -v cargo >/dev/null 2>&1; then
-    echo "tui-screenshot: building rway-tui (debug)..." >&2
-    (cd "$REPO_ROOT" && cargo build -p rway-tui) >&2
+    echo "tui-screenshot: building rway (debug)..." >&2
+    (cd "$REPO_ROOT" && cargo build -p rway) >&2
     if [ -x "$dbg" ]; then
       printf '%s\n' "$dbg"
       return
     fi
   fi
 
-  echo "tui-screenshot: rway-tui binary not found; pass --bin <path> or build with cargo build -p rway-tui" >&2
+  echo "tui-screenshot: rway binary not found; pass --bin <path> or build with cargo build -p rway" >&2
   exit 1
 }
 
@@ -212,7 +216,14 @@ for tab in "${TABS[@]}"; do
     if [ -n "$SNAPSHOT_PATH" ]; then
       dump_args+=(--snapshot "$SNAPSHOT_PATH")
     fi
-    "$TUI_BIN" "${dump_args[@]}"
+    case "$(basename "$TUI_BIN")" in
+      rway-tui|delegate-tui)
+        "$TUI_BIN" "${dump_args[@]}"
+        ;;
+      *)
+        "$TUI_BIN" tui "${dump_args[@]}"
+        ;;
+    esac
     printf '%s\t%s\t%s\t%s\n' "$html_file" "$png_file" "$cols" "$rows" >> "$MANIFEST"
   done
 done

@@ -658,12 +658,25 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
         i += 1;
     }
 
+    let payload = build_snapshot_value(&explicit_repos, root.as_deref(), events_limit, show_all);
+    println!("{payload}");
+    Ok(0)
+}
+
+/// Build the unified snapshot JSON document in-process (zero locks, zero disk writes, zero subprocesses).
+/// Shared directly by `rway snapshot --json` and the in-process `rway tui` worker.
+pub fn build_snapshot_value(
+    explicit_repos: &[PathBuf],
+    root: Option<&Path>,
+    events_limit: usize,
+    show_all: bool,
+) -> Value {
     let _json_cache = ReadonlyJsonCacheGuard::enter();
     let state = state_dir();
     let now_ts = epoch() as i64;
     let index = load_index(&state);
     let wsig = work_file_sig(&state);
-    let repos = discover_snapshot_repos(&state, &explicit_repos, root.as_deref());
+    let repos = discover_snapshot_repos(&state, explicit_repos, root);
     let lane = crate::lane::status_json_readonly().unwrap_or_else(|_| json!({}));
 
     struct RawSnapshotGroup {
@@ -940,8 +953,8 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
 
     let table_repos = collect_snapshot_table_repos(
         &state,
-        &explicit_repos,
-        root.as_deref(),
+        explicit_repos,
+        root,
         &discovered_repo_paths,
         &unified_work.items,
     );
@@ -959,7 +972,7 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
         .map(crate::pulse::ActiveAlert::to_json)
         .collect();
 
-    let drop_snap = crate::owner_drop::inspect_readonly(&state, &unified_work.items, root.as_deref());
+    let drop_snap = crate::owner_drop::inspect_readonly(&state, &unified_work.items, root);
     let gpu_snap = crate::gpu::inspect_readonly_in(&state, &cache_dir(), now_ts);
     let mut payload = json!({
         "schemaVersion": SCHEMA_VERSION,
@@ -1000,8 +1013,7 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
             .map(|d| d.to_json())
             .collect::<Vec<_>>());
     }
-    println!("{payload}");
-    Ok(0)
+    payload
 }
 
 fn filter_snapshot_dag_queue(items: Vec<Value>, now_ts: i64, show_all: bool) -> Vec<Value> {

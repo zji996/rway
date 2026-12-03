@@ -20,41 +20,90 @@ class DelegateTuiTests(unittest.TestCase):
     cli = fixtures.DelegateTests.cli
     repo = fixtures.DelegateTests.repo
 
-    def test_delegate_tui_missing_binary_prints_install_hint(self):
-        missing = self.work / "no-such-delegate-tui"
-        res = subprocess.run(
-            [str(fixtures.DELEGATE), "tui"],
+    def test_rway_tui_runs_in_process_and_supports_argv0_symlinks(self):
+        snap_path = self.work / "empty-snap.json"
+        snap_path.write_text(
+            '{"schemaVersion":1,"repos":[],"work":[],"events":[],"lane":{},"dagQueue":[],"merges":[]}',
+            encoding="utf-8",
+        )
+        # 1. `rway tui --version` & `--dump-html` run directly in-process without any external rway-tui binary
+        ver = subprocess.run(
+            [str(fixtures.RWAY_BIN_PATH), "tui", "--version"],
             cwd=self.work,
-            env={**self.env, "DELEGATE_TUI_BIN": str(missing)},
+            env=self.env,
             capture_output=True,
             text=True,
             timeout=15,
         )
-        self.assertEqual(res.returncode, 1)
-        self.assertIn("delegate-tui", res.stderr)
-        self.assertIn("fetch-binary.sh", res.stderr)
-        self.assertIn("cargo build", res.stderr)
+        self.assertEqual(ver.returncode, 0, ver.stderr)
+        self.assertTrue(ver.stdout.strip().startswith("rway-tui "), ver.stdout)
 
-    def test_delegate_tui_execs_binary_and_forwards_args_and_delegate_bin(self):
-        stub = self.work / "stub-delegate-tui"
-        stub.write_text(
-            "#!/bin/sh\n"
-            'printf "BIN=%s\\nARGS=%s\\n" "$DELEGATE_BIN" "$*"\n'
-        )
-        stub.chmod(0o755)
-        env = {**self.env, "DELEGATE_TUI_BIN": str(stub)}
-        env.pop("DELEGATE_BIN", None)
-        res = subprocess.run(
-            [str(fixtures.DELEGATE), "tui", "--interval", "3", "--repo", "/tmp/x"],
+        html_res = subprocess.run(
+            [str(fixtures.RWAY_BIN_PATH), "tui", "--dump-html", "90x26", "--tab", "work", "--snapshot", str(snap_path)],
             cwd=self.work,
-            env=env,
+            env=self.env,
             capture_output=True,
             text=True,
             timeout=15,
         )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn(f"BIN={fixtures.DELEGATE}", res.stdout)
-        self.assertIn("ARGS=--interval 3 --repo /tmp/x", res.stdout)
+        self.assertEqual(html_res.returncode, 0, html_res.stderr)
+        self.assertIn('<pre class="tui-screen" data-cols="90" data-rows="26">', html_res.stdout)
+
+        # 2. Standalone `argv[0] == rway-tui` symlink (no sibling `rway` in dir, no RWAY_BIN/DELEGATE_BIN)
+        #    dispatches into TUI mode AND resolves non-TUI CLI for live snapshot/commands (never recurses).
+        solo_dir = self.work / "solo-tui-link"
+        solo_dir.mkdir()
+        rway_tui_link = solo_dir / "rway-tui"
+        os.symlink(fixtures.RWAY_BIN_PATH, rway_tui_link)
+        clean_env = {k: v for k, v in self.env.items() if k not in ("RWAY_BIN", "DELEGATE_BIN")}
+        link_ver = subprocess.run(
+            [str(rway_tui_link), "--version"],
+            cwd=self.work,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(link_ver.returncode, 0, link_ver.stderr)
+        self.assertTrue(link_ver.stdout.strip().startswith("rway-tui "), link_ver.stdout)
+
+        # Live --dump-html (without --snapshot) exercises DelegateClient discovery from standalone `rway-tui`
+        live_html = subprocess.run(
+            [str(rway_tui_link), "--dump-html", "100x28", "--tab", "work"],
+            cwd=self.work,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(live_html.returncode, 0, live_html.stderr)
+        self.assertNotIn("unknown argument", live_html.stderr)
+        self.assertIn('<pre class="tui-screen" data-cols="100" data-rows="28">', live_html.stdout)
+
+        # 3. `argv[0] == delegate-tui` compat symlink dispatches directly into TUI mode with delegate branding
+        del_tui_link = solo_dir / "delegate-tui"
+        os.symlink(fixtures.RWAY_BIN_PATH, del_tui_link)
+        del_ver = subprocess.run(
+            [str(del_tui_link), "--version"],
+            cwd=self.work,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(del_ver.returncode, 0, del_ver.stderr)
+        self.assertTrue(del_ver.stdout.strip().startswith("delegate-tui "), del_ver.stdout)
+
+        del_html = subprocess.run(
+            [str(del_tui_link), "--dump-html", "80x24", "--tab", "overview", "--snapshot", str(snap_path)],
+            cwd=self.work,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(del_html.returncode, 0, del_html.stderr)
+        self.assertIn('<pre class="tui-screen" data-cols="80" data-rows="24">', del_html.stdout)
 
     def test_delegate_lane_json_lists_occupancy_and_rejects_with_command(self):
         res = self.cli("lane", "--json")

@@ -1,32 +1,33 @@
+#![forbid(unsafe_code)]
+
+use crate::inotify::{StateWatcher, WakeFd};
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{self, DisableFocusChange, EnableFocusChange, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use rway_tui::app::{copy_to_clipboard, App, AppAction, Overlay, ViewTab};
-use rway_tui::colab::{
+use crate::tui::app::{copy_to_clipboard, App, AppAction, Overlay, ViewTab};
+use crate::tui::colab::{
     load_colab_state_from_file, spawn_colab_worker, ColabCmd, ColabEvent, COLAB_ACTIVE_POLL_SECS,
     COLAB_IDLE_POLL_SECS,
 };
-use rway_tui::data::{
+use crate::tui::data::{
     discover_repos, enrich_agy_procs_from_groups, home_dir, local_hms, parse_snapshot_json,
     state_dir, DelegateClient,
 };
-use rway_tui::dump_html;
-use rway_tui::gpu::{
+use crate::tui::dump_html;
+use crate::tui::gpu::{
     gpu_status_override_set, load_gpu_state_from_file, spawn_gpu_worker, GpuCmd, GpuEvent,
     GPU_ACTIVE_POLL_SECS, GPU_IDLE_POLL_SECS,
 };
-use rway_tui::model::{AgyAccountsState, AppSnapshot, LineStatsSnapshot};
-use rway_tui::ui;
+use crate::tui::model::{AgyAccountsState, AppSnapshot, LineStatsSnapshot};
+use crate::tui::ui;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use std::collections::HashSet;
 use std::env;
-use std::ffi::CString;
 use std::io::{self, IsTerminal, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -50,12 +51,23 @@ struct CliArgs {
     out: Option<PathBuf>,
 }
 
+fn tui_bin_name() -> &'static str {
+    if crate::common::cli_name() == "delegate" {
+        "delegate-tui"
+    } else {
+        "rway-tui"
+    }
+}
+
 fn print_help() {
+    let bin = tui_bin_name();
+    let cli = crate::common::cli_name();
     println!(
-        "rway-tui {}\n\n\
-         Interactive TUI dashboard for rway runs.\n\n\
+        "{bin} {}\n\n\
+         Interactive TUI dashboard for {cli} runs.\n\n\
          Usage:\n\
-         \x20 rway-tui [OPTIONS]\n\n\
+         \x20 {cli} tui [OPTIONS]\n\
+         \x20 {bin} [OPTIONS]\n\n\
          Options:\n\
          \x20 --repo <PATH>           Monitor specific repository (repeatable)\n\
          \x20 --root <DIR>            Scan root directory for repos (default: $HOME)\n\
@@ -72,14 +84,9 @@ fn print_help() {
          \x20 -h, --help              Show this help\n\n\
          Keys:\n\
          \x20 ↑↓/jk select/scroll  1-4/[/] tabs  L/. repo scope  Tab switch pane  Enter full result / confirm switch\n\
-         \x20 d diff --stat  / filter  r refresh  Q refresh quota  a/c/s/p write cmd  y copy  ? help  q quit",
+         \x20 d diff --stat  / filter  r refresh  Q refresh quota  a/p cmd  s/c confirm run  y copy  ? help  q quit",
         env!("CARGO_PKG_VERSION")
     );
-}
-
-fn parse_args() -> Result<Option<CliArgs>, String> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    parse_args_from(&args)
 }
 
 fn parse_args_from(args: &[String]) -> Result<Option<CliArgs>, String> {
@@ -103,7 +110,7 @@ fn parse_args_from(args: &[String]) -> Result<Option<CliArgs>, String> {
                 return Ok(None);
             }
             "--version" => {
-                println!("rway-tui {}", env!("CARGO_PKG_VERSION"));
+                println!("{} {}", tui_bin_name(), env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
             "--all" => {
@@ -247,6 +254,15 @@ enum WorkerCmd {
     AckQuotaRateShift {
         account: Option<String>,
     },
+    StopRun {
+        repo_path: PathBuf,
+        run_id: String,
+    },
+    CleanRun {
+        repo_path: PathBuf,
+        run_id: String,
+        force: bool,
+    },
     Shutdown,
 }
 
@@ -274,6 +290,11 @@ enum WorkerEvent {
         result: Result<String, String>,
     },
     HostAgyAccountImported {
+        result: Result<String, String>,
+    },
+    RunOpDone {
+        verb: &'static str,
+        run_id: String,
         result: Result<String, String>,
     },
     AgyHostLoginSwitched {
@@ -339,54 +360,24 @@ fn is_watched_state_file(name: &str) -> bool {
         || STATE_WATCH_SUFFIXES.iter().any(|suf| name.ends_with(suf))
 }
 
-fn parse_inotify_buffer(buf: &[u8]) -> StateWatchHit {
+fn classify_state_event(mask: u32, name: Option<&str>) -> StateWatchHit {
     let mut hit = StateWatchHit::default();
-    let header_size = std::mem::size_of::<libc::inotify_event>();
-    let mut offset = 0usize;
-    while offset + header_size <= buf.len() {
-        // SAFETY: `offset + header_size <= buf.len()` and `read_unaligned` handles arbitrary alignment.
-        let ev = unsafe {
-            std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const libc::inotify_event)
-        };
-        let name_len = ev.len as usize;
-        let next = match offset
-            .checked_add(header_size)
-            .and_then(|v| v.checked_add(name_len))
-        {
-            Some(n) if n <= buf.len() => n,
-            _ => break,
-        };
-        if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
+    if (mask & libc::IN_Q_OVERFLOW) != 0 {
+        hit.other_watched = true;
+    }
+    if let Some(name) = name {
+        if name == "events.seq" {
+            hit.events_seq = true;
+        } else if is_watched_state_file(name) {
             hit.other_watched = true;
         }
-        if name_len > 0 {
-            let raw_name = &buf[offset + header_size..next];
-            let nul_pos = raw_name
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(raw_name.len());
-            if let Ok(name) = std::str::from_utf8(&raw_name[..nul_pos]) {
-                if name == "events.seq" {
-                    hit.events_seq = true;
-                } else if is_watched_state_file(name) {
-                    hit.other_watched = true;
-                }
-            }
-        }
-        offset = next;
     }
     hit
 }
 
-fn drain_inotify_hits(fd: libc::c_int, buf: &mut [u8]) -> StateWatchHit {
+fn drain_watcher_hits(watcher: &StateWatcher) -> StateWatchHit {
     let mut hit = StateWatchHit::default();
-    loop {
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n <= 0 {
-            break;
-        }
-        hit.merge(parse_inotify_buffer(&buf[..n as usize]));
-    }
+    watcher.drain_names(|mask, name| hit.merge(classify_state_event(mask, name)));
     hit
 }
 
@@ -506,109 +497,54 @@ fn compute_state_snapshot_sig(dir: &Path) -> StateSnapshotSig {
 
 struct WatcherStop {
     flag: Arc<AtomicBool>,
-    event_fd: i32,
+    wake: Option<Arc<WakeFd>>,
 }
 
 impl WatcherStop {
     fn new() -> Self {
-        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         Self {
             flag: Arc::new(AtomicBool::new(false)),
-            event_fd: fd,
+            wake: WakeFd::new().map(Arc::new),
         }
     }
 
     fn signal(&self) {
         self.flag.store(true, Ordering::Relaxed);
-        if self.event_fd >= 0 {
-            let val: u64 = 1;
-            unsafe {
-                let _ = libc::write(
-                    self.event_fd,
-                    (&val as *const u64).cast(),
-                    std::mem::size_of::<u64>(),
-                );
-            }
+        if let Some(ref w) = self.wake {
+            w.notify();
         }
     }
 }
 
-impl Drop for WatcherStop {
-    fn drop(&mut self) {
-        if self.event_fd >= 0 {
-            unsafe {
-                libc::close(self.event_fd);
-            }
-            self.event_fd = -1;
-        }
-    }
-}
-
-/// Spawn a Linux `inotify` thread watching `<state>` for allowlisted state files
-/// (`events.seq`, `index.json`, `work.jsonl`, `dag-queue.json`, `agy-quota.json`, `*.slot`).
-/// Blocks infinitely in `poll([inotify_fd, stop_eventfd], -1)` when `eventfd` is available so
+/// Spawn a Linux `inotify` thread backed by `crate::inotify::StateWatcher` watching `<state>`
+/// for allowlisted state files (`events.seq`, `index.json`, `work.jsonl`, `dag-queue.json`,
+/// `agy-quota.json`, `*.slot`). Blocks indefinitely in `poll([inotify_fd, wake_fd], -1)` so
 /// idle watching causes zero periodic wakeups.
 fn spawn_state_watcher(stop: &WatcherStop) -> (mpsc::Receiver<()>, bool) {
     let (tx, rx) = mpsc::channel::<()>();
     let dir = state_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+    let Some(watcher) = StateWatcher::watch(&dir) else {
         return (rx, false);
     };
-    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-    if fd < 0 {
-        return (rx, false);
-    }
-    let mask = libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_CREATE | libc::IN_MODIFY;
-    let wd = unsafe { libc::inotify_add_watch(fd, cpath.as_ptr(), mask) };
-    if wd < 0 {
-        unsafe {
-            libc::close(fd);
-        }
-        return (rx, false);
-    }
     let stop_flag = stop.flag.clone();
-    // Duplicate stop eventfd so the watcher thread owns its fd safely until exit.
-    let stop_fd = if stop.event_fd >= 0 {
-        unsafe { libc::fcntl(stop.event_fd, libc::F_DUPFD_CLOEXEC, 0) }
-    } else {
-        -1
-    };
+    let wake = stop.wake.clone();
     thread::spawn(move || {
-        let mut buf = [0u8; 4096];
         let mut last_seq = std::fs::read_to_string(dir.join("events.seq")).unwrap_or_default();
         while !stop_flag.load(Ordering::Relaxed) {
-            let mut pfds = [
-                libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: stop_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            let (nfds, timeout_ms) = if stop_fd >= 0 { (2, -1) } else { (1, 1000) };
-            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
-            if rc <= 0 {
-                continue;
-            }
-            if stop_fd >= 0 && (pfds[1].revents & libc::POLLIN) != 0 {
+            let (has_fs, woken) = watcher.wait_indefinite_with_wake(wake.as_deref());
+            if woken || stop_flag.load(Ordering::Relaxed) {
                 break;
             }
-            if (pfds[0].revents & libc::POLLIN) == 0 {
+            if !has_fs {
                 continue;
             }
-            // Drain all buffered events and ignore non-allowlisted files (locks/caches/logs/tmp).
-            let mut hit = drain_inotify_hits(fd, &mut buf);
+            let mut hit = drain_watcher_hits(&watcher);
             if !hit.any() {
                 continue;
             }
             // Debounce slightly to coalesce paired atomic writes.
             thread::sleep(Duration::from_millis(60));
-            hit.merge(drain_inotify_hits(fd, &mut buf));
+            hit.merge(drain_watcher_hits(&watcher));
             let should_notify = if hit.other_watched {
                 if hit.events_seq {
                     last_seq = std::fs::read_to_string(dir.join("events.seq")).unwrap_or_default();
@@ -627,12 +563,6 @@ fn spawn_state_watcher(stop: &WatcherStop) -> (mpsc::Receiver<()>, bool) {
             };
             if should_notify && tx.send(()).is_err() {
                 break;
-            }
-        }
-        unsafe {
-            libc::close(fd);
-            if stop_fd >= 0 {
-                libc::close(stop_fd);
             }
         }
     });
@@ -863,6 +793,36 @@ fn spawn_worker(
                     let result = client.ack_quota_rate_shift(account.as_deref());
                     if tx_ev
                         .send(WorkerEvent::QuotaRateShiftAcked { result })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                WorkerCmd::StopRun { repo_path, run_id } => {
+                    let result = client.stop_run(&repo_path, &run_id);
+                    if tx_ev
+                        .send(WorkerEvent::RunOpDone {
+                            verb: "停止",
+                            run_id,
+                            result,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                WorkerCmd::CleanRun {
+                    repo_path,
+                    run_id,
+                    force,
+                } => {
+                    let result = client.clean_run(&repo_path, &run_id, force);
+                    if tx_ev
+                        .send(WorkerEvent::RunOpDone {
+                            verb: "清理",
+                            run_id,
+                            result,
+                        })
                         .is_err()
                     {
                         break;
@@ -1115,27 +1075,28 @@ fn run_dump_html(cli: &CliArgs, cols: u16, rows: u16) -> Result<(), String> {
     Ok(())
 }
 
-fn main() {
-    let cli = match parse_args() {
+pub fn run_args(args: &[String]) -> i32 {
+    let bin = tui_bin_name();
+    let cli = match parse_args_from(args) {
         Ok(Some(c)) => c,
-        Ok(None) => return,
+        Ok(None) => return 0,
         Err(e) => {
-            eprintln!("rway-tui: {e}");
-            std::process::exit(2);
+            eprintln!("{bin}: {e}");
+            return 2;
         }
     };
 
     if let Some((cols, rows)) = cli.dump_html {
         if let Err(e) = run_dump_html(&cli, cols, rows) {
-            eprintln!("rway-tui: {e}");
-            std::process::exit(1);
+            eprintln!("{bin}: {e}");
+            return 1;
         }
-        return;
+        return 0;
     }
 
     if !io::stdout().is_terminal() {
-        eprintln!("rway-tui: stdout is not a TTY; run interactively in a terminal.");
-        std::process::exit(1);
+        eprintln!("{bin}: stdout is not a TTY; run interactively in a terminal.");
+        return 1;
     }
 
     let prev_hook = std::panic::take_hook();
@@ -1398,7 +1359,7 @@ fn main() {
 
         // Sparse background GPU polling (30s with active remoteExec or busy local/remote GPU; 300s idle).
         let gpu_interval = if app.has_active_remote_exec()
-            || app.gpu.as_ref().is_some_and(rway_tui::gpu::GpuState::is_busy)
+            || app.gpu.as_ref().is_some_and(crate::tui::gpu::GpuState::is_busy)
         {
             Duration::from_secs(GPU_ACTIVE_POLL_SECS)
         } else {
@@ -1588,6 +1549,23 @@ fn main() {
                         });
                         last_refresh = Instant::now();
                     }
+                }
+                WorkerEvent::RunOpDone {
+                    verb,
+                    run_id,
+                    result,
+                } => {
+                    match result {
+                        Ok(msg) => app.set_toast(msg),
+                        Err(err) => app.set_toast(format!("{verb} {run_id} 失败: {err}")),
+                    }
+                    app.dirty = true;
+                    refresh_in_flight = true;
+                    let _ = tx_worker.send(WorkerCmd::Refresh {
+                        force: true,
+                        has_active_runs: current_has_active_runs,
+                    });
+                    last_refresh = Instant::now();
                 }
             }
         }
@@ -1855,6 +1833,22 @@ fn main() {
                                 colab_in_flight = true;
                                 let _ = tx_colab.send(ColabCmd::Stop { session_name });
                             }
+                            AppAction::StopRun { repo_path, run_id } => {
+                                app.set_toast(format!("正在停止 {run_id}…"));
+                                let _ = tx_worker.send(WorkerCmd::StopRun { repo_path, run_id });
+                            }
+                            AppAction::CleanRun {
+                                repo_path,
+                                run_id,
+                                force,
+                            } => {
+                                app.set_toast(format!("正在清理 {run_id}…"));
+                                let _ = tx_worker.send(WorkerCmd::CleanRun {
+                                    repo_path,
+                                    run_id,
+                                    force,
+                                });
+                            }
                             AppAction::Quit => break,
                             AppAction::QuitAndPrint(cmd) => {
                                 print_on_exit = Some(cmd);
@@ -1891,37 +1885,12 @@ fn main() {
     if let Some(cmd) = print_on_exit {
         println!("{cmd}");
     }
+    0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn push_inotify_event(buf: &mut Vec<u8>, mask: u32, name: &str) {
-        let name_bytes = name.as_bytes();
-        let padded_len = if name_bytes.is_empty() {
-            0
-        } else {
-            ((name_bytes.len() + 1) + 3) & !3
-        };
-        let ev = libc::inotify_event {
-            wd: 1,
-            mask,
-            cookie: 0,
-            len: padded_len as u32,
-        };
-        let header = unsafe {
-            std::slice::from_raw_parts(
-                (&ev as *const libc::inotify_event).cast::<u8>(),
-                std::mem::size_of::<libc::inotify_event>(),
-            )
-        };
-        buf.extend_from_slice(header);
-        if padded_len > 0 {
-            buf.extend_from_slice(name_bytes);
-            buf.resize(buf.len() + (padded_len - name_bytes.len()), 0);
-        }
-    }
 
     #[test]
     fn idle_poll_timeout_stays_nonzero_past_active_refresh_interval() {
@@ -2046,37 +2015,35 @@ mod tests {
     }
 
     #[test]
-    fn parse_inotify_buffer_classifies_allowlisted_and_ignored_events() {
-        let mut ignored_buf = Vec::new();
-        push_inotify_event(&mut ignored_buf, libc::IN_CLOSE_WRITE, ".state.lock");
-        push_inotify_event(&mut ignored_buf, libc::IN_MOVED_TO, "eta-model.json");
-        push_inotify_event(&mut ignored_buf, libc::IN_MOVED_TO, "index.json.tmp");
-        assert_eq!(parse_inotify_buffer(&ignored_buf), StateWatchHit::default());
-
-        let mut seq_only = Vec::new();
-        push_inotify_event(&mut seq_only, libc::IN_MOVED_TO, "events.seq");
+    fn classify_state_event_handles_allowlisted_ignored_and_overflow() {
         assert_eq!(
-            parse_inotify_buffer(&seq_only),
+            classify_state_event(libc::IN_CLOSE_WRITE, Some(".state.lock")),
+            StateWatchHit::default()
+        );
+        assert_eq!(
+            classify_state_event(libc::IN_MOVED_TO, Some("eta-model.json")),
+            StateWatchHit::default()
+        );
+        assert_eq!(
+            classify_state_event(libc::IN_MOVED_TO, Some("index.json.tmp")),
+            StateWatchHit::default()
+        );
+        assert_eq!(
+            classify_state_event(libc::IN_MOVED_TO, Some("events.seq")),
             StateWatchHit {
                 events_seq: true,
                 other_watched: false,
             }
         );
-
-        let mut slot_buf = Vec::new();
-        push_inotify_event(&mut slot_buf, libc::IN_CREATE, "worker-1.slot");
         assert_eq!(
-            parse_inotify_buffer(&slot_buf),
+            classify_state_event(libc::IN_CREATE, Some("worker-1.slot")),
             StateWatchHit {
                 events_seq: false,
                 other_watched: true,
             }
         );
-
-        let mut overflow_buf = Vec::new();
-        push_inotify_event(&mut overflow_buf, libc::IN_Q_OVERFLOW, "");
         assert_eq!(
-            parse_inotify_buffer(&overflow_buf),
+            classify_state_event(libc::IN_Q_OVERFLOW, None),
             StateWatchHit {
                 events_seq: false,
                 other_watched: true,
@@ -2112,7 +2079,7 @@ mod tests {
 
         // Apply --here in a synthetic repo cwd
         let mut snap = AppSnapshot::default();
-        snap.repos.push(rway_tui::model::RepoGroup {
+        snap.repos.push(crate::tui::model::RepoGroup {
             path: PathBuf::from("/tmp/fake-workspace/pi-rust"),
             runs_dir: PathBuf::new(),
             label: "pi-rust".to_string(),

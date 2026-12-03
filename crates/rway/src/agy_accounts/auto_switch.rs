@@ -817,6 +817,7 @@ pub fn select_account_for_new_session_with_totals_in(
 ///   and not passively exhausted.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub fn select_handoff_target_in(
     root: &Path,
     state: &Value,

@@ -48,7 +48,7 @@ Running one coding agent is easy. Running **four to eight agents in parallel acr
 | **Native Iteration Speed (`step` & `gate`)** | Built-in cross-worktree content-hash step memoization (`rway step` / `rway steps`) and gate budget/CPU regression tracking (`rway gate`, using `wait4` user+sys time and slowest-test extraction). |
 | **Worktable, DAG Queue & Owner Desk** | Machine-wide `work.jsonl` 7-state tracker with dependency prerequisites, deterministic zero-LLM DAG auto-dispatch (`rway queue`), ETA calibration, and `rway work ask` (`Qxx`) to surface only high-leverage human decisions. |
 | **Multi-Account Quota & Compute Router** | Load-balances across account pools with real usage telemetry, defers host login switches safely, serializes heavy builds via cgroup-aware jobserver `lane` queues, and offloads builds/GPU jobs over SSH or Colab. |
-| **Zero-Lock `rway-tui` Cockpit** | Separate `rway-tui` binary driven by atomic `state/index.json` snapshots and Linux `inotify` across 4 tabs (`1 Overview / 2 Work / 3 Quota / 4 Events`) with first-run account selection — never blocks dispatch or reads. |
+| **Zero-Lock `rway tui` Cockpit** | Built directly into the single static `rway` binary (with `rway-tui` / `delegate-tui` symlinks), driven by in-process `state/index.json` snapshots and Linux `inotify` across 4 tabs (`1 Overview / 2 Work / 3 Quota / 4 Events`) with first-run account selection — never blocks dispatch or reads. |
 
 ---
 
@@ -124,10 +124,9 @@ rway gate --name full --budget 6m -- ./scripts/gate.sh
 
 ```text
 rway/
-├── Cargo.toml                   # Unified Cargo workspace (rway + rway-tui)
+├── Cargo.toml                   # Single-binary Cargo workspace (rway + built-in rway tui)
 ├── crates/
-│   ├── rway/                    # Core CLI, worktree pool, review cards, step/gate, quota router
-│   └── rway-tui/                # Zero-lock ratatui 4-tab cockpit
+│   └── rway/                    # Core CLI, worktree pool, review cards, step/gate, quota router & built-in ratatui 4-tab cockpit (src/tui/)
 ├── skill/                       # Agent skill package (SKILL.md, hooks, references)
 ├── scripts/                     # bootstrap, install, release-binary, verify, check
 ├── tests/                       # End-to-end Python & CLI integration suites

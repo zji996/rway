@@ -1,12 +1,12 @@
-use crate::model::*;
-use crate::width::single_line;
+#![forbid(unsafe_code)]
+use crate::tui::model::*;
+use crate::tui::width::single_line;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
 
 const PRUNE_DIRS: &[&str] = &[".cache", "target", "node_modules", "third_party", ".git"];
 const MAX_WALK_DEPTH: usize = 6;
@@ -14,18 +14,22 @@ const MAX_WALK_DEPTH: usize = 6;
 #[derive(Debug, Clone)]
 pub struct DelegateClient {
     pub bin: PathBuf,
-    lane_json_supported: Arc<OnceLock<bool>>,
-    result_no_mark_supported: Arc<OnceLock<bool>>,
+    use_in_process: bool,
     show_all: bool,
 }
 
 impl DelegateClient {
     pub fn discover(explicit: Option<PathBuf>) -> Self {
+        let env_override = ["RWAY_BIN", "DELEGATE_BIN"].into_iter().any(|k| {
+            env::var(k)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        });
+        let use_in_process = explicit.is_none() && !env_override;
         let bin = resolve_delegate_bin(explicit);
         Self {
             bin,
-            lane_json_supported: Arc::new(OnceLock::new()),
-            result_no_mark_supported: Arc::new(OnceLock::new()),
+            use_in_process,
             show_all: false,
         }
     }
@@ -35,84 +39,10 @@ impl DelegateClient {
         self
     }
 
-    pub fn from_parts(
-        bin: PathBuf,
-        lane_json_supported: bool,
-        result_no_mark_supported: bool,
-    ) -> Self {
-        let lane = OnceLock::new();
-        let _ = lane.set(lane_json_supported);
-        let result = OnceLock::new();
-        let _ = result.set(result_no_mark_supported);
-        Self {
-            bin,
-            lane_json_supported: Arc::new(lane),
-            result_no_mark_supported: Arc::new(result),
-            show_all: false,
-        }
-    }
-
-    fn lane_json_supported(&self) -> bool {
-        *self
-            .lane_json_supported
-            .get_or_init(|| probe_help_contains(&self.bin, "lane", "--json"))
-    }
-
-    fn result_no_mark_supported(&self) -> bool {
-        *self
-            .result_no_mark_supported
-            .get_or_init(|| probe_help_contains(&self.bin, "result", "--no-mark"))
-    }
-
-    pub fn fetch_repo_status(&self, repo: &Path, home: Option<&Path>) -> Result<RepoGroup, String> {
-        let output = Command::new(&self.bin)
-            .args(["status", "--json", "--all", "--files"])
-            .current_dir(repo)
-            .output()
-            .map_err(|e| format!("无法执行 {}: {e}", self.bin.display()))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if !output.status.success() && stdout.trim().is_empty() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!(
-                "{}: status 失败 ({})",
-                repo_display_label(repo, home),
-                single_line(&stderr)
-            ));
-        }
-        let label = repo_display_label(repo, home);
-        Ok(parse_status_jsonl(repo, &label, &stdout))
-    }
-
-    pub fn fetch_lane(&self) -> Result<LaneStatus, String> {
-        let json_supported = self.lane_json_supported();
-        let mut cmd = Command::new(&self.bin);
-        cmd.arg("lane");
-        if json_supported {
-            cmd.arg("--json");
-        }
-        let output = cmd
-            .output()
-            .map_err(|e| format!("无法执行 {} lane: {e}", self.bin.display()))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("lane 失败: {}", single_line(&stderr)));
-        }
-        if json_supported {
-            parse_lane_json(&stdout).or_else(|_| Ok(parse_lane_text(&stdout)))
-        } else {
-            Ok(parse_lane_text(&stdout))
-        }
-    }
-
     pub fn fetch_result(&self, repo: &Path, run_id: &str) -> Result<String, String> {
-        let mut cmd = Command::new(&self.bin);
-        cmd.arg("result");
-        if self.result_no_mark_supported() {
-            cmd.arg("--no-mark");
-        }
-        cmd.arg(run_id).current_dir(repo);
-        let output = cmd
+        let output = Command::new(&self.bin)
+            .args(["result", "--no-mark", run_id])
+            .current_dir(repo)
             .output()
             .map_err(|e| format!("无法执行 result: {e}"))?;
         if output.status.success() {
@@ -143,76 +73,64 @@ impl DelegateClient {
         Ok(String::new())
     }
 
-    pub fn fetch_events(&self) -> Vec<EventItem> {
-        let Ok(output) = Command::new(&self.bin)
-            .args(["events", "--json"])
-            .output()
-        else {
-            return Vec::new();
-        };
-        if !output.status.success() {
-            return Vec::new();
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_events_jsonl(&stdout)
-    }
-
-    pub fn fetch_dag_queue(&self) -> Vec<DagQueueItem> {
+    pub fn stop_run(&self, repo: &Path, run_id: &str) -> Result<String, String> {
         let mut cmd = Command::new(&self.bin);
-        cmd.args(["queue", "list", "--json"]);
-        if self.show_all {
-            cmd.arg("--all");
+        cmd.args(["stop", run_id]);
+        if repo.is_dir() {
+            cmd.current_dir(repo);
         }
-        let Ok(output) = cmd.output() else {
-            return Vec::new();
-        };
-        if !output.status.success() {
-            return Vec::new();
-        }
+        let output = cmd
+            .output()
+            .map_err(|e| format!("无法执行 stop: {e}"))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_dag_queue_jsonl(&stdout)
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() {
+            let detail = single_line(&stdout);
+            Ok(if detail.is_empty() {
+                format!("已停止 {run_id}")
+            } else {
+                detail
+            })
+        } else {
+            let detail = single_line(&stderr);
+            Err(if detail.is_empty() {
+                format!("stop 失败（退出码 {:?}）", output.status.code())
+            } else {
+                detail
+            })
+        }
     }
 
-    pub fn fetch_merges(&self) -> Vec<MergeRunItem> {
-        let Ok(output) = Command::new(&self.bin)
-            .args(["merge", "list", "--all", "--json"])
-            .output()
-        else {
-            return Vec::new();
-        };
-        if !output.status.success() {
-            return Vec::new();
+    pub fn clean_run(&self, repo: &Path, run_id: &str, force: bool) -> Result<String, String> {
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg("clean");
+        if force {
+            cmd.arg("--force");
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_merges_jsonl(&stdout)
-    }
-
-    pub fn fetch_candidates(&self) -> Vec<RadarCandidateItem> {
-        let Ok(output) = Command::new(&self.bin)
-            .args(["radar", "list", "--all", "--json"])
-            .output()
-        else {
-            return Vec::new();
-        };
-        if !output.status.success() {
-            return Vec::new();
+        cmd.arg(run_id);
+        if repo.is_dir() {
+            cmd.current_dir(repo);
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_candidates_jsonl(&stdout)
-    }
-
-    pub fn fetch_agy_accounts(&self) -> AgyAccountsState {
-        let Ok(output) = Command::new(&self.bin)
-            .args(["agy", "account", "list", "--json"])
+        let output = cmd
             .output()
-        else {
-            return AgyAccountsState::default();
-        };
-        if !output.status.success() {
-            return AgyAccountsState::default();
-        }
+            .map_err(|e| format!("无法执行 clean: {e}"))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_agy_accounts_json(&stdout)
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() {
+            let detail = single_line(&stdout);
+            Ok(if detail.is_empty() {
+                format!("已清理 {run_id}")
+            } else {
+                detail
+            })
+        } else {
+            let detail = single_line(&stderr);
+            Err(if detail.is_empty() {
+                format!("clean 失败（退出码 {:?}）", output.status.code())
+            } else {
+                detail
+            })
+        }
     }
 
     pub fn refresh_agy_quota(&self, force: bool) -> Result<AgyAccountsState, String> {
@@ -517,13 +435,16 @@ pub fn parse_switch_agy_host_login_output(
 }
 
 impl DelegateClient {
-
     pub fn fetch_snapshot_fast(
         &self,
         repos: &[PathBuf],
         home: Option<&Path>,
         cwd: Option<&Path>,
     ) -> Option<AppSnapshot> {
+        if self.use_in_process {
+            let doc = crate::index::build_snapshot_value(repos, None, 200, self.show_all);
+            return parse_snapshot_value(&doc, home, cwd).ok();
+        }
         let run_once = |with_all: bool| -> Option<AppSnapshot> {
             let mut cmd = Command::new(&self.bin);
             cmd.args(["snapshot", "--json"]);
@@ -553,99 +474,15 @@ impl DelegateClient {
         home: Option<&Path>,
         cwd: Option<&Path>,
     ) -> AppSnapshot {
-        // Fast single-process path (delegate >= 6.32.0): zero locks, zero per-repo fanout.
         if let Some(snap) = self.fetch_snapshot_fast(repos, home, cwd) {
             return snap;
         }
-        // Fallback for older delegate binaries (< 6.32.0).
-        let mut groups = Vec::new();
-        let mut warnings = Vec::new();
-        let mut lane_res: Result<LaneStatus, String> = Ok(LaneStatus::default());
-        let mut events_list: Vec<EventItem> = Vec::new();
-        let mut dag_queue_list: Vec<DagQueueItem> = Vec::new();
-        let mut merges_list: Vec<MergeRunItem> = Vec::new();
-        let mut candidates_list: Vec<RadarCandidateItem> = Vec::new();
-        let mut agy_accounts_state = AgyAccountsState::default();
-
-        std::thread::scope(|s| {
-            let lane_handle = s.spawn(|| self.fetch_lane());
-            let events_handle = s.spawn(|| self.fetch_events());
-            let queue_handle = s.spawn(|| self.fetch_dag_queue());
-            let merges_handle = s.spawn(|| self.fetch_merges());
-            let candidates_handle = s.spawn(|| self.fetch_candidates());
-            let accounts_handle = s.spawn(|| self.fetch_agy_accounts());
-            let repo_handles: Vec<_> = repos
-                .iter()
-                .map(|repo| s.spawn(move || self.fetch_repo_status(repo, home)))
-                .collect();
-
-            for handle in repo_handles {
-                match handle.join() {
-                    Ok(Ok(group)) => {
-                        if !group.runs.is_empty() {
-                            groups.push(group);
-                        }
-                    }
-                    Ok(Err(err)) => warnings.push(err),
-                    Err(_) => warnings.push("仓库采集线程异常退出".to_string()),
-                }
-            }
-            if let Ok(res) = lane_handle.join() {
-                lane_res = res;
-            }
-            if let Ok(evs) = events_handle.join() {
-                events_list = evs;
-            }
-            if let Ok(qs) = queue_handle.join() {
-                dag_queue_list = qs;
-            }
-            if let Ok(ms) = merges_handle.join() {
-                merges_list = ms;
-            }
-            if let Ok(cs) = candidates_handle.join() {
-                candidates_list = cs;
-            }
-            if let Ok(ac) = accounts_handle.join() {
-                agy_accounts_state = ac;
-            }
-        });
-
-        sort_repos_for_cwd(&mut groups, cwd);
-
-        let lane = match lane_res {
-            Ok(lane) => lane,
-            Err(err) => {
-                warnings.push(err);
-                LaneStatus::default()
-            }
-        };
-        let host_load = read_host_load();
         AppSnapshot {
-            repos: groups,
-            work: Vec::new(),
-            lane,
-            events: events_list,
-            events_has_more: false,
-            events_earliest_seq: None,
-            dag_queue: dag_queue_list,
-            merges: merges_list,
-            candidates: candidates_list,
-            tables: Vec::new(),
-            agy_accounts: agy_accounts_state,
-            analytics: AnalyticsSnapshot::default(),
-            line_stats: None,
-            recent_deliveries: Vec::new(),
-            pulse: None,
-            alerts: Vec::new(),
-            alerts_from_snapshot: false,
-            eta: SnapshotEta::default(),
-            disk_health: None,
-            gpus: None,
-            host_load,
-            generated_epoch: None,
+            host_load: read_host_load(),
             today_ymd: local_ymd(),
             refreshed_at: local_hms(),
-            warnings,
+            warnings: vec![format!("{} snapshot --json 执行失败", self.bin.display())],
+            ..AppSnapshot::default()
         }
     }
 }
@@ -661,99 +498,115 @@ fn absolutize_bin(p: PathBuf) -> PathBuf {
     })
 }
 
-fn find_bin_in_path(name: &str) -> Option<PathBuf> {
-    let paths = env::var_os("PATH")?;
-    for dir in env::split_paths(&paths) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+/// Resolve a non-TUI CLI executable path from `self_bin` (typically `crate::common::script()`).
+///
+/// When launched via a `rway-tui` or `delegate-tui` symlink, returning `self_bin` directly would
+/// cause every child subprocess (`stop`, `clean`, `result`, `diff`, `agy`, `gpu status`, etc.)
+/// to re-enter TUI mode via `invoked_as_tui(argv[0])`. Instead, prefer a non-TUI sibling in the
+/// same directory, then the canonical/real target binary (if not named `*-tui`), and finally
+/// fall back to `fallback_cli` (`"rway"` / `"delegate"`).
+pub fn resolve_non_tui_cli_from_self(
+    self_bin: &Path,
+    current_exe: Option<&Path>,
+    fallback_cli: &str,
+) -> PathBuf {
+    if !crate::common::invoked_as_tui(Some(self_bin.as_os_str())) {
+        if self_bin.is_file() {
+            return self_bin.to_path_buf();
+        }
+        return PathBuf::from(fallback_cli);
+    }
+
+    let is_delegate_tui = self_bin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "delegate-tui");
+    let sibling_order: [&str; 2] = if is_delegate_tui {
+        ["delegate", "rway"]
+    } else {
+        ["rway", "delegate"]
+    };
+
+    if let Some(dir) = self_bin.parent() {
+        for name in sibling_order {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return cand;
+            }
         }
     }
-    None
+
+    if let Ok(canon) = fs::canonicalize(self_bin) {
+        if canon.is_file() && !crate::common::invoked_as_tui(Some(canon.as_os_str())) {
+            return canon;
+        }
+    }
+
+    if let Some(exe) = current_exe {
+        if exe.is_file() && !crate::common::invoked_as_tui(Some(exe.as_os_str())) {
+            return exe.to_path_buf();
+        }
+        if let Ok(canon) = fs::canonicalize(exe) {
+            if canon.is_file() && !crate::common::invoked_as_tui(Some(canon.as_os_str())) {
+                return canon;
+            }
+        }
+    }
+
+    PathBuf::from(fallback_cli)
 }
 
 pub fn resolve_delegate_bin(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(p) = explicit {
         return absolutize_bin(p);
     }
+    let fallback_cli = crate::common::cli_name();
+    let cur_exe = env::current_exe().ok();
     for env_key in ["RWAY_BIN", "DELEGATE_BIN"] {
         if let Ok(env_bin) = env::var(env_key) {
             let trimmed = env_bin.trim();
             if !trimmed.is_empty() {
                 let p = absolutize_bin(PathBuf::from(trimmed));
                 if p.is_file() {
+                    if crate::common::invoked_as_tui(Some(p.as_os_str())) {
+                        return resolve_non_tui_cli_from_self(&p, cur_exe.as_deref(), fallback_cli);
+                    }
                     return p;
                 }
             }
         }
     }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for name in ["rway", "delegate"] {
-                let sibling = dir.join(name);
-                if sibling.is_file() {
-                    return sibling;
-                }
-            }
-        }
-    }
-    if let Some(home) = home_dir() {
-        for rel in [
-            ".claude/skills/rway/bin/rway",
-            ".gemini/config/skills/rway/bin/rway",
-            ".agents/skills/rway/bin/rway",
-            ".codex/skills/rway/bin/rway",
-            ".cursor/skills/rway/bin/rway",
-            ".local/share/rway/skill/bin/rway",
-            ".claude/skills/delegate/bin/delegate",
-            ".gemini/config/skills/delegate/bin/delegate",
-            ".agents/skills/delegate/bin/delegate",
-            ".codex/skills/delegate/bin/delegate",
-            ".cursor/skills/delegate/bin/delegate",
-            ".local/share/aia-skills/skills/delegate/bin/delegate",
-        ] {
-            let candidate = home.join(rel);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    if let Some(found) = find_bin_in_path("rway").or_else(|| find_bin_in_path("delegate")) {
-        return found;
-    }
-    PathBuf::from("rway")
-}
-
-fn probe_help_contains(bin: &Path, subcommand: &str, needle: &str) -> bool {
-    let Ok(output) = Command::new(bin).args([subcommand, "--help"]).output() else {
-        return false;
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout.contains(needle)
+    let self_bin = crate::common::script();
+    resolve_non_tui_cli_from_self(&self_bin, cur_exe.as_deref(), fallback_cli)
 }
 
 pub fn home_dir() -> Option<PathBuf> {
-    env::var_os("HOME").map(PathBuf::from)
+    env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(crate::common::home()))
 }
 
 pub fn state_dir() -> PathBuf {
-    if let Some(s) = env::var_os("XDG_STATE_HOME") {
-        if !s.is_empty() {
-            return PathBuf::from(s).join("delegate");
-        }
-    }
-    home_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".local/state/delegate")
+    crate::common::state_dir()
 }
 
-/// Parse the single JSON document emitted by `delegate snapshot --json` into an `AppSnapshot`.
+/// Parse the single JSON document emitted by `rway snapshot --json` into an `AppSnapshot`.
 pub fn parse_snapshot_json(
     raw: &str,
     home: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Result<AppSnapshot, String> {
     let doc: Value = serde_json::from_str(raw.trim()).map_err(|e| format!("snapshot json: {e}"))?;
+    parse_snapshot_value(&doc, home, cwd)
+}
+
+/// Hydrate an `AppSnapshot` directly from an in-memory `snapshot --json` `Value`.
+pub fn parse_snapshot_value(
+    doc: &Value,
+    home: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Result<AppSnapshot, String> {
     if !doc.is_object() {
         return Err("snapshot json: expected object".to_string());
     }
@@ -839,7 +692,7 @@ pub fn parse_snapshot_json(
     let alerts = parse_alerts_value(&doc["alerts"]);
     let eta = parse_snapshot_eta_value(&doc["eta"]);
     let disk_health = parse_disk_health_value(&doc["diskHealth"]);
-    let gpus = crate::gpu::parse_gpu_status_value(&doc["gpus"]);
+    let gpus = crate::tui::gpu::parse_gpu_status_value(&doc["gpus"]);
     let host_load = read_host_load();
     let today_ymd = doc["generatedAt"]
         .as_str()
@@ -1002,15 +855,7 @@ pub fn sort_repos_for_cwd(repos: &mut [RepoGroup], cwd: Option<&Path>) {
 }
 
 fn find_git_root(start: &Path) -> Option<PathBuf> {
-    let mut cur = start.to_path_buf();
-    loop {
-        if cur.join(".git").exists() {
-            return Some(cur);
-        }
-        if !cur.pop() {
-            return None;
-        }
-    }
+    crate::common::git_top_fast(start)
 }
 
 /// Parse `delegate status --json --all [--files]` JSONL output into a chain-collapsed RepoGroup.
@@ -2945,30 +2790,16 @@ pub fn extract_result_excerpt(
 }
 
 pub fn local_hms() -> String {
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut tm).is_null() {
-            return "--:--:--".to_string();
-        }
-        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    let s = crate::common::format_time(true, "%H:%M:%S");
+    if s.is_empty() {
+        "--:--:--".to_string()
+    } else {
+        s
     }
 }
 
 pub fn local_ymd() -> String {
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut tm).is_null() {
-            return String::new();
-        }
-        format!(
-            "{:04}-{:02}-{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday
-        )
-    }
+    crate::common::format_time(true, "%Y-%m-%d")
 }
 
 pub fn parse_work_value(val: &Value) -> Vec<WorkItem> {
@@ -3579,7 +3410,7 @@ pub fn enrich_agy_procs_from_groups(groups: &[RepoGroup], agy_accounts: &mut Agy
             } else {
                 strip_run_id_timestamp(&r.run).to_string()
             };
-            let repo_key = crate::app::App::repo_lane_key(&r.display_repo_name());
+            let repo_key = crate::tui::app::App::repo_lane_key(&r.display_repo_name());
             id_to_meta.insert(
                 r.run.as_str(),
                 RunMeta {
@@ -4772,31 +4603,29 @@ pub fn parse_pulse_value(v: &Value) -> Option<SnapshotPulse> {
     })
 }
 
-fn normalize_alert_for_4_tabs(kind: &str, raw_target_tab: u8, raw_message: String) -> (u8, String) {
+fn normalize_alert_target_tab(kind: &str, raw_target_tab: u8) -> u8 {
     match kind {
         "run_failure" | "premerge_conflict" | "owner_blocked" | "controller_stalled"
-        | "disk_stale_slot" => {
-            let mut msg = raw_message
-                .replace("→ 按 3 查审查卡处理", "→ 按 2 查审查卡处理")
-                .replace("→ 按 1 查审查卡处理", "→ 按 2 查审查卡处理")
-                .replace("→ 按 1 处理", "→ 按 2 处理");
-            if msg.ends_with("→ 按 3") {
-                msg.truncate(msg.len() - "→ 按 3".len());
-                msg.push_str("→ 按 2");
-            } else if msg.ends_with("→ 按 1") {
-                msg.truncate(msg.len() - "→ 按 1".len());
-                msg.push_str("→ 按 2");
-            }
-            (2, msg)
-        }
-        "quota_drift" | "quota_depletion" | "quota_low" | "auth_failed" | "colab_auth_failed" => {
-            let msg = raw_message.replace("→ 按 4 核对", "→ 按 3 核对");
-            (3, msg)
-        }
-        "disk_critical" | "disk_high" => (1, raw_message),
-        "table_alert" => (2, raw_message),
-        _ => (raw_target_tab, raw_message),
+        | "disk_stale_slot" | "table_alert" => 2,
+        "quota_drift" | "quota_depletion" | "quota_low" | "auth_failed" | "colab_auth_failed" => 3,
+        "disk_critical" | "disk_high" => 1,
+        _ => raw_target_tab,
     }
+}
+
+/// Normalize a tab-navigation hint (`按 <digit><rest>`) to `target_tab` and report whether it is tab navigation.
+fn normalize_action_hint(hint: String, target_tab: u8) -> (String, bool) {
+    let trimmed = hint.trim();
+    if let Some(after_an) = trimmed.strip_prefix("按 ") {
+        let mut chars = after_an.chars();
+        if let Some(d) = chars.next() {
+            if d.is_ascii_digit() {
+                let rest = chars.as_str();
+                return (format!("按 {target_tab}{rest}"), true);
+            }
+        }
+    }
+    (trimmed.to_string(), false)
 }
 
 pub fn parse_alerts_value(v: &Value) -> Vec<ActiveAlertItem> {
@@ -4814,21 +4643,59 @@ pub fn parse_alerts_value(v: &Value) -> Vec<ActiveAlertItem> {
             };
             let kind = single_line(a.get("kind").and_then(Value::as_str).unwrap_or(""));
             let label = single_line(a.get("label").and_then(Value::as_str).unwrap_or(""));
-            let raw_message = single_line(a.get("message").and_then(Value::as_str).unwrap_or(""));
-            if raw_message.is_empty() {
-                return None;
-            }
             let raw_target_tab = a.get("targetTab").and_then(Value::as_u64).unwrap_or(1) as u8;
-            let (target_tab, message) = normalize_alert_for_4_tabs(&kind, raw_target_tab, raw_message);
+            let target_tab = normalize_alert_target_tab(&kind, raw_target_tab);
             let target_id = opt_nonempty_str(a.get("targetId"));
-            Some(ActiveAlertItem {
+
+            let structured_summary = a
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(single_line)
+                .filter(|s| !s.is_empty());
+            let structured_hint = a
+                .get("actionHint")
+                .and_then(Value::as_str)
+                .map(single_line)
+                .filter(|s| !s.is_empty());
+
+            let (summary, raw_hint) = if let Some(sum) = structured_summary {
+                (sum, structured_hint)
+            } else {
+                let raw_message =
+                    single_line(a.get("message").and_then(Value::as_str).unwrap_or(""));
+                if raw_message.is_empty() {
+                    return None;
+                }
+                if let Some((head, tail)) = raw_message.split_once('→') {
+                    let h = head.trim();
+                    let t = tail.trim();
+                    if !h.is_empty() && !t.is_empty() {
+                        (h.to_string(), Some(t.to_string()))
+                    } else {
+                        (raw_message, None)
+                    }
+                } else {
+                    (raw_message, None)
+                }
+            };
+
+            let (action_hint, hint_is_tab_nav) = match raw_hint {
+                Some(h) => {
+                    let (norm, is_nav) = normalize_action_hint(h, target_tab);
+                    (Some(norm), is_nav)
+                }
+                None => (None, false),
+            };
+            Some(ActiveAlertItem::new_structured(
                 level,
                 kind,
                 label,
-                message,
+                summary,
+                action_hint,
+                hint_is_tab_nav,
                 target_tab,
                 target_id,
-            })
+            ))
         })
         .collect()
 }
@@ -4892,7 +4759,7 @@ pub fn parse_agy_accounts_value(v: &Value) -> AgyAccountsState {
             let repo = p
                 .get("repo")
                 .and_then(Value::as_str)
-                .map(crate::app::App::repo_lane_key)
+                .map(crate::tui::app::App::repo_lane_key)
                 .filter(|s| !s.is_empty());
             let tier = p
                 .get("tier")

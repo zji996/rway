@@ -2,15 +2,15 @@
 //! Modals & full-screen overlays: FullResult / DiffStat text viewer, CommandModal, Help,
 //! and confirmation modals (account switch, host login switch, Colab stop).
 
-use crate::app::{App, Overlay};
-use crate::colab::{format_balance_2dp, format_rate_1dp};
-use crate::gpu::{GpuNodeState, GpuState};
-use crate::markdown::render_markdown;
-use crate::ui::{
+use crate::tui::app::{App, Overlay, RunOpKind};
+use crate::tui::colab::{format_balance_2dp, format_rate_1dp};
+use crate::tui::gpu::{GpuNodeState, GpuState};
+use crate::tui::markdown::render_markdown;
+use crate::tui::ui::{
     bold_primary, muted, primary, rounded_block, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
     STATUS_RUNNING,
 };
-use crate::width::{pad_right, truncate, wrap_text};
+use crate::tui::width::{pad_right, truncate, wrap_text};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -161,6 +161,69 @@ pub(crate) fn render_command_modal(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_run_op_modal(
+    frame: &mut Frame,
+    area: Rect,
+    kind: RunOpKind,
+    run_id: &str,
+    run_name: &str,
+    state_label: &str,
+    command: &str,
+    note: &str,
+) {
+    let w = area.width.saturating_sub(6).clamp(44, 86);
+    let iw = w.saturating_sub(2) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled("目标任务: ", muted()),
+        Span::styled(
+            truncate(&format!("{run_name} ({run_id})"), iw.saturating_sub(10)),
+            bold_primary(),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("当前状态: ", muted()),
+        Span::styled(truncate(state_label, iw.saturating_sub(10)), primary()),
+    ]));
+    lines.push(Line::raw(""));
+    for l in wrap_text(&format!("$ {command}"), iw) {
+        lines.push(Line::from(Span::styled(l, bold_primary())));
+    }
+    if !note.is_empty() {
+        lines.push(Line::raw(""));
+        for l in wrap_text(note, iw) {
+            lines.push(Line::from(Span::styled(
+                l,
+                Style::default().fg(STATUS_PENDING),
+            )));
+        }
+    }
+    let h = ((lines.len() + 2) as u16).clamp(8, area.height.saturating_sub(2).max(8));
+    let modal = centered_rect(area, w, h);
+    frame.render_widget(Clear, modal);
+
+    let title_color = match kind {
+        RunOpKind::Stop => STATUS_FAILED,
+        RunOpKind::Clean { force: true } => STATUS_PENDING,
+        RunOpKind::Clean { force: false } => STATUS_QUEUED,
+    };
+    let footer = format!(" Enter/y 确认{} · c 复制命令 · Esc/n 取消 ", kind.verb());
+    let block = rounded_block(
+        Line::from(Span::styled(
+            format!(" {} ", kind.title()),
+            Style::default()
+                .fg(title_color)
+                .add_modifier(Modifier::BOLD),
+        )),
+        true,
+    )
+    .title_bottom(Line::from(Span::styled(truncate(&footer, iw), muted())));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 pub(crate) fn render_help_modal(frame: &mut Frame, area: Rect) {
     let w = area.width.saturating_sub(6).clamp(44, 80);
     let h = 22u16.min(area.height.saturating_sub(2));
@@ -187,7 +250,7 @@ pub(crate) fn render_help_modal(frame: &mut Frame, area: Rect) {
         ("y / r / Q", "复制推荐命令 / 刷新快照 / 刷新额度"),
         ("u / o / x", "工作页筛选：仅看在跑 / 仅看等你 / 仅看已否"),
         ("d / t / w / i", "运行子行 Diff / 跳运行子行 / 回父工作项 / 窄屏工作卡"),
-        ("a / c / s / p", "运行子行：apply / clean / stop / reply（候选行 p 挑草稿）"),
+        ("a / c / s / p", "运行子行：a/p 预览命令 · s/c 二次确认直跑（候选行 p 挑草稿）"),
         ("a / u / m / c", "额度页：委派auto / 委派固定 / 切主控登录 / 确认费率变化"),
         ("i / e (额度页)", "显隐账号全称 / 展收已确认费率变化"),
         ("f / l", "事件页：开关跟随最新 / 显隐槽位事件"),

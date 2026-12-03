@@ -1,6 +1,6 @@
-use crate::app::{App, ViewTab};
-use crate::ui;
-use crate::width::display_width;
+use crate::tui::app::{App, ViewTab};
+use crate::tui::ui;
+use crate::tui::width::display_width;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};

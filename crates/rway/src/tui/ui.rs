@@ -1,20 +1,20 @@
-use crate::app::{App, Overlay, ViewTab};
-use crate::colab::{
+use crate::tui::app::{App, Overlay, ViewTab};
+use crate::tui::colab::{
     format_balance_1dp, format_balance_clean, format_colab_capsule, format_rate_1dp,
     ColabCapsuleKind, ColabState,
 };
-use crate::gpu::format_gpu_capsule_candidates;
-use crate::model::*;
-use crate::ui_events::render_events_tab;
-use crate::ui_modals::{
+use crate::tui::gpu::format_gpu_capsule_candidates;
+use crate::tui::model::*;
+use crate::tui::ui_events::render_events_tab;
+use crate::tui::ui_modals::{
     render_account_switch_modal, render_colab_stop_modal, render_command_modal,
     render_gpu_detail_modal, render_help_modal, render_host_login_switch_modal,
-    render_text_overlay,
+    render_run_op_modal, render_text_overlay,
 };
-use crate::ui_overview::render_overview_pane;
-use crate::ui_quota::render_quota_tab;
-use crate::ui_work::{render_work_card_overlay, render_work_tab};
-use crate::width::{display_width, truncate, wrap_text};
+use crate::tui::ui_overview::render_overview_pane;
+use crate::tui::ui_quota::render_quota_tab;
+use crate::tui::ui_work::{render_work_card_overlay, render_work_tab};
+use crate::tui::width::{display_width, truncate, wrap_text};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -144,6 +144,24 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             command,
             note,
         } => render_command_modal(frame, area, action_label, command, note),
+        Overlay::ConfirmRunOp {
+            kind,
+            run_id,
+            run_name,
+            state_label,
+            command,
+            note,
+            ..
+        } => render_run_op_modal(
+            frame,
+            area,
+            *kind,
+            run_id,
+            run_name,
+            state_label,
+            command,
+            note,
+        ),
         Overlay::GpuDetail { selected, scroll } => {
             if let Some(ref gpu) = app.gpu {
                 render_gpu_detail_modal(frame, gpu, *selected, *scroll, area);
@@ -160,20 +178,7 @@ fn format_alert_message_for_tab(alert: &ActiveAlertItem, tab: ViewTab) -> String
         ViewTab::Quota => 3,
         ViewTab::Events => 4,
     };
-    if alert.target_tab != cur_tab_num {
-        return alert.message.clone();
-    }
-    let needle = format!("→ 按 {cur_tab_num}");
-    let stripped = if let Some(pos) = alert.message.find(&needle) {
-        alert.message[..pos].trim_end()
-    } else {
-        alert.message.as_str()
-    };
-    if tab == ViewTab::Work && alert.target_id.is_some() {
-        format!("{stripped}（按 2 定位）")
-    } else {
-        stripped.to_string()
-    }
+    alert.render_for_tab(cur_tab_num)
 }
 
 fn compute_alert_strip_height(alerts: &[ActiveAlertItem], tab: ViewTab, width: u16) -> u16 {

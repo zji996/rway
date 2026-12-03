@@ -25,11 +25,17 @@ pub fn cli_name_from(override_env: Option<&str>, arg0: Option<&std::ffi::OsStr>)
         .and_then(|s| Path::new(s).file_name())
         .and_then(|n| n.to_str())
     {
-        if name == "delegate" {
+        if matches!(name, "delegate" | "delegate-tui") {
             return "delegate";
         }
     }
     "rway"
+}
+
+pub fn invoked_as_tui(arg0: Option<&std::ffi::OsStr>) -> bool {
+    arg0.and_then(|s| Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| matches!(name, "rway-tui" | "delegate-tui"))
 }
 
 pub fn cli_name() -> &'static str {

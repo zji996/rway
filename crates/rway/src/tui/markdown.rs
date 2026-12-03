@@ -1,4 +1,4 @@
-use crate::width::{display_width, wrap_styled_line};
+use crate::tui::width::{display_width, wrap_styled_line};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;

@@ -1865,6 +1865,95 @@ pub fn run_stop(
     })
 }
 
+/// Multi-slot aware `run_stop`: resolves `target_account` to its isolated `XDG_DATA_HOME` +
+/// `--config` when a stored slot exists under `accounts_dir`, then refreshes all slots via
+/// `run_status_in`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_stop_in(
+    accounts_dir: &Path,
+    status_file: &Path,
+    colab_bin: Option<&Path>,
+    session_name: Option<&str>,
+    target_account: Option<&str>,
+    now: i64,
+    stop_timeout: Duration,
+    refresh_timeout: Duration,
+    is_pid_alive: impl Fn(i32) -> bool,
+) -> Res<StopOutcome> {
+    let bin = colab_bin.ok_or_else(|| {
+        "未检测到 colab 命令，无法执行停机（请先安装 google-colab-cli 或设置 DELEGATE_COLAB_BIN）"
+            .to_string()
+    })?;
+
+    let sess = session_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "?");
+    let args: Vec<&str> = match sess {
+        Some(name) => vec!["stop", "-s", name],
+        None => vec!["stop"],
+    };
+
+    let slot_env = target_account
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .and_then(|alias| {
+            let keyring = account_isolated_keyring_path(accounts_dir, alias);
+            if keyring.is_file() {
+                Some((
+                    account_data_dir(accounts_dir, alias),
+                    account_sessions_config_path(accounts_dir, alias),
+                ))
+            } else {
+                None
+            }
+        });
+    let exec_env = match &slot_env {
+        Some((data, cfg)) => ColabExecEnv {
+            xdg_data_home: Some(data.as_path()),
+            sessions_config: Some(cfg.as_path()),
+        },
+        None => ColabExecEnv::default(),
+    };
+
+    let res = run_colab_cmd_env(bin, exec_env, &args, stop_timeout)?;
+    if res.timed_out {
+        return Err(format!("colab stop 超时（>{}s）", stop_timeout.as_secs()));
+    }
+    if res.exit_code != 0 {
+        let msg = first_nonempty_line(&res.stderr)
+            .or_else(|| first_nonempty_line(&res.stdout))
+            .unwrap_or("unknown error");
+        return Err(format!("colab stop 失败（exit {}）：{msg}", res.exit_code));
+    }
+    let combined_lc = format!("{}\n{}", res.stdout, res.stderr).to_ascii_lowercase();
+    if combined_lc.contains("not found") && !combined_lc.contains("terminated") {
+        let msg = first_nonempty_line(&res.stdout)
+            .or_else(|| first_nonempty_line(&res.stderr))
+            .unwrap_or("session not found");
+        return Err(format!("Colab 会话未找到：{msg}"));
+    }
+
+    let (snapshot, refresh_error) = match run_status_in(
+        accounts_dir,
+        status_file,
+        Some(bin),
+        now,
+        refresh_timeout,
+        is_pid_alive,
+    ) {
+        Ok(out) => (out.snapshot, out.refresh_error),
+        Err(err) => (inspect_readonly_path(status_file, now), Some(err)),
+    };
+
+    Ok(StopOutcome {
+        session: sess.map(str::to_string),
+        stop_stdout: res.stdout.trim().to_string(),
+        snapshot,
+        refresh_error,
+        status_file: status_file.to_path_buf(),
+    })
+}
+
 pub fn render_stop_json(outcome: &StopOutcome) -> Value {
     let mut obj = json!({
         "stopped": true,

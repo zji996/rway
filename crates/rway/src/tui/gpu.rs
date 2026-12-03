@@ -1,4 +1,5 @@
-//! Unified GPU node telemetry consumer for `rway-tui`.
+#![forbid(unsafe_code)]
+//! Unified GPU node telemetry consumer for `rway tui`.
 //!
 //! Strictly adheres to:
 //! - W538 P1-1 (single source of truth): NEVER spawns `ssh` or `nvidia-smi` directly and NEVER
@@ -8,17 +9,17 @@
 //! - P13: sparse background polling (5 min idle / 30 s active task, 10 s hard timeout),
 //!   never blocking the UI render thread; `--dump-html` performs zero GPU subprocesses.
 
-use crate::model::parse_iso_utc_epoch;
-use crate::width::truncate;
+pub use crate::gpu::probe::shorten_gpu_name;
+use crate::tui::model::parse_iso_utc_epoch;
+use crate::tui::width::truncate;
 use serde_json::Value;
 use std::env;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const GPU_IDLE_POLL_SECS: u64 = 300;
 pub const GPU_ACTIVE_POLL_SECS: u64 = 30;
@@ -593,68 +594,6 @@ pub fn mib_to_gib_rounded(mib: u64) -> u64 {
     mib.saturating_add(512) / 1024
 }
 
-/// Condense verbose GPU product names into compact dashboard identifiers (fallback for v1 JSON).
-pub fn shorten_gpu_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "GPU".to_string();
-    }
-
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let lower = tokens[idx].to_ascii_lowercase();
-        if matches!(lower.as_str(), "nvidia" | "geforce" | "tesla" | "quadro") {
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-    let rest = &tokens[idx..];
-    if rest.is_empty() {
-        return "GPU".to_string();
-    }
-
-    let first_lower = rest[0].to_ascii_lowercase();
-    if matches!(first_lower.as_str(), "rtx" | "gtx" | "cmp") && rest.len() >= 2 {
-        let model = rest[1].split('-').next().unwrap_or(rest[1]);
-        let starts_num_or_a_num = model.bytes().next().is_some_and(|b| b.is_ascii_digit())
-            || (model.len() >= 2
-                && matches!(model.as_bytes()[0], b'A' | b'a')
-                && model.as_bytes()[1].is_ascii_digit());
-        if starts_num_or_a_num {
-            let mut out = model.to_string();
-            if let Some(next) = rest.get(2) {
-                let nl = next.to_ascii_lowercase();
-                if matches!(nl.as_str(), "ti" | "super" | "d") {
-                    out.push_str(match nl.as_str() {
-                        "ti" => "Ti",
-                        "super" => "S",
-                        "d" => "D",
-                        _ => next,
-                    });
-                }
-            }
-            return out;
-        }
-    }
-
-    let head = rest[0].split('-').next().unwrap_or(rest[0]);
-    let head_is_sku = head.len() <= 8
-        && head.bytes().any(|b| b.is_ascii_digit())
-        && head.bytes().all(|b| b.is_ascii_alphanumeric());
-    if head_is_sku {
-        return head.to_string();
-    }
-
-    let joined = rest.join(" ");
-    if joined.chars().count() > 14 {
-        joined.chars().take(14).collect()
-    } else {
-        joined
-    }
-}
-
 /// Format ultra-compact top-bar GPU capsule candidates from widest to narrowest.
 pub fn format_gpu_capsule_candidates(state: &GpuState) -> Vec<String> {
     let Some(dev) = state.primary_device() else {
@@ -750,17 +689,15 @@ pub fn gpu_status_override_set() -> bool {
 
 pub fn gpu_status_path(home: Option<&Path>) -> Option<PathBuf> {
     for key in ["RWAY_GPU_STATUS_FILE", "DELEGATE_GPU_STATUS_FILE"] {
-        if let Some(raw) = env::var_os(key) {
-            let p = PathBuf::from(raw);
-            if !p.as_os_str().is_empty() {
-                return Some(p);
-            }
+        if let Some(raw) = env::var_os(key).filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(raw));
         }
     }
-    if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("delegate").join("gpu-status.json"));
+    if env::var_os("XDG_CACHE_HOME").is_some_and(|v| !v.is_empty()) {
+        return Some(crate::gpu::status_cache_path());
     }
-    home.map(|h| h.join(".cache").join("delegate").join("gpu-status.json"))
+    home.map(|h| crate::gpu::status_cache_path_in(&h.join(".cache").join("delegate")))
+        .or_else(|| Some(crate::gpu::status_cache_path()))
 }
 
 /// Read-only load of `~/.cache/delegate/gpu-status.json` (or `DELEGATE_GPU_STATUS_FILE`)
@@ -1117,97 +1054,15 @@ pub fn parse_gpu_status_json(raw: &str) -> Option<GpuState> {
     parse_gpu_status_value(&root)
 }
 
-/// Execute `<rway> gpu status --json` with stdin disconnected (`/dev/null`) and a hard timeout.
+/// Execute `<rway> gpu status --json` using the shared timeout runner in `crate::gpu::probe`.
 fn run_command_with_timeout(
     bin: &Path,
     args: &[&str],
     timeout: Duration,
 ) -> Result<String, String> {
     let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the child into its own
-        // process group so timeouts kill `rway gpu status` and any child probes cleanly.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
-    }
-
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let child_pid = child.id();
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-
-    let kill_child_tree = |child: &mut std::process::Child| {
-        #[cfg(unix)]
-        if child_pid > 0 && child_pid <= i32::MAX as u32 {
-            // SAFETY: child was placed in its own process group via `setpgid(0, 0)`.
-            unsafe {
-                libc::kill(-(child_pid as libc::pid_t), libc::SIGKILL);
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    };
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    kill_child_tree(&mut child);
-                    drop(stdout_handle);
-                    drop(stderr_handle);
-                    return Err(format!("超时 (>{}s)", timeout.as_secs()));
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => {
-                kill_child_tree(&mut child);
-                drop(stdout_handle);
-                drop(stderr_handle);
-                return Err(e.to_string());
-            }
-        }
-    };
-
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
-    if status.success() {
-        return Ok(stdout);
-    }
-    let msg = stderr
-        .lines()
-        .chain(stdout.lines())
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("exit {}", status.code().unwrap_or(-1)));
-    Err(msg)
+    cmd.args(args);
+    crate::gpu::probe::run_cmd_timeout(cmd, timeout)
 }
 
 /// Poll GPU state exclusively through `<rway> gpu status --json` (single source of truth),

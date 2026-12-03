@@ -252,54 +252,69 @@ impl StateWatcher {
         }
     }
 
-    /// Drain queued inotify events without blocking and classify by watched directory kind.
-    fn drain_classified(&self) -> WatchEvent {
+    /// Block until `self.fd` has events or `wake` is signaled (infinite wait when `wake` is `Some`,
+    /// 1s poll fallback when `None`). Returns `(has_fs_events, woken)`.
+    pub fn wait_indefinite_with_wake(&self, wake: Option<&WakeFd>) -> (bool, bool) {
+        let mut pfds = [
+            libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.map_or(-1, |w| w.fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let (nfds, timeout_ms) = if wake.is_some() { (2, -1) } else { (1, 1000) };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+        if rc <= 0 {
+            return (false, false);
+        }
+        let woken = wake.is_some() && (pfds[1].revents & libc::POLLIN) != 0;
+        if woken {
+            if let Some(w) = wake {
+                w.drain();
+            }
+        }
+        let has_fs = (pfds[0].revents & libc::POLLIN) != 0;
+        (has_fs, woken)
+    }
+
+    /// Drain queued inotify events without blocking, invoking `f(mask, filename)` for each event.
+    pub fn drain_names(&self, mut f: impl FnMut(u32, Option<&str>)) {
         let mut buf = [0u8; 4096];
-        let mut out = WatchEvent::default();
-        let header_size = std::mem::size_of::<libc::inotify_event>();
         loop {
             let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
             if n <= 0 {
                 break;
             }
-            let slice = &buf[..n as usize];
-            let mut offset = 0usize;
-            while offset + header_size <= slice.len() {
-                let raw_ev = unsafe {
-                    std::ptr::read_unaligned(
-                        slice.as_ptr().add(offset) as *const libc::inotify_event
-                    )
-                };
-                let name_len = raw_ev.len as usize;
-                let next = match offset
-                    .checked_add(header_size)
-                    .and_then(|v| v.checked_add(name_len))
-                {
-                    Some(v) if v <= slice.len() => v,
-                    _ => break,
-                };
-                offset = next;
-                if (raw_ev.mask & libc::IN_Q_OVERFLOW) != 0 {
+            for_each_inotify_event(&buf[..n as usize], |_wd, mask, name| f(mask, name));
+        }
+    }
+
+    /// Drain queued inotify events without blocking and classify by watched directory kind.
+    fn drain_classified(&self) -> WatchEvent {
+        let mut buf = [0u8; 4096];
+        let mut out = WatchEvent::default();
+        loop {
+            let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            for_each_inotify_event(&buf[..n as usize], |wd, mask, name_opt| {
+                if (mask & libc::IN_Q_OVERFLOW) != 0 {
                     out.primary_changed = true;
                     out.runs_dir_changed = true;
                     out.run_changed = true;
-                    continue;
+                    return;
                 }
-                if (raw_ev.mask & libc::IN_IGNORED) != 0 {
-                    continue;
+                if (mask & libc::IN_IGNORED) != 0 {
+                    return;
                 }
-                let Some(&kind) = self.wd_kinds.get(&raw_ev.wd) else {
-                    continue;
-                };
-                let name_opt = if name_len > 0 {
-                    let raw_name = &slice[next - name_len..next];
-                    let nul = raw_name
-                        .iter()
-                        .position(|&b| b == 0)
-                        .unwrap_or(raw_name.len());
-                    std::str::from_utf8(&raw_name[..nul]).ok()
-                } else {
-                    None
+                let Some(&kind) = self.wd_kinds.get(&wd) else {
+                    return;
                 };
                 match kind {
                     WatchKind::Primary => {
@@ -318,7 +333,7 @@ impl StateWatcher {
                         }
                     }
                 }
-            }
+            });
         }
         out
     }
@@ -338,6 +353,38 @@ impl Drop for StateWatcher {
             }
             self.fd = -1;
         }
+    }
+}
+
+/// Parse raw Linux `inotify_event` records from `buf`, invoking `f(wd, mask, name)` for each.
+pub fn for_each_inotify_event(buf: &[u8], mut f: impl FnMut(i32, u32, Option<&str>)) {
+    let header_size = std::mem::size_of::<libc::inotify_event>();
+    let mut offset = 0usize;
+    while offset + header_size <= buf.len() {
+        // SAFETY: `offset + header_size <= buf.len()` and `read_unaligned` handles arbitrary alignment.
+        let raw_ev = unsafe {
+            std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const libc::inotify_event)
+        };
+        let name_len = raw_ev.len as usize;
+        let next = match offset
+            .checked_add(header_size)
+            .and_then(|v| v.checked_add(name_len))
+        {
+            Some(v) if v <= buf.len() => v,
+            _ => break,
+        };
+        offset = next;
+        let name_opt = if name_len > 0 {
+            let raw_name = &buf[next - name_len..next];
+            let nul = raw_name
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(raw_name.len());
+            std::str::from_utf8(&raw_name[..nul]).ok()
+        } else {
+            None
+        };
+        f(raw_ev.wd, raw_ev.mask, name_opt);
     }
 }
 

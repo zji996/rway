@@ -1,12 +1,12 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rway_tui::app::{
+use rway::tui::app::{
     build_write_command, App, AppAction, Overlay, WorkFoldKind, WorkRow, WriteAction,
 };
-use rway_tui::data::{
+use rway::tui::data::{
     extract_result_excerpt, parse_lane_json, parse_lane_text, parse_proc_loadavg,
     parse_proc_meminfo, parse_status_jsonl, sort_repos_for_cwd,
 };
-use rway_tui::model::*;
+use rway::tui::model::*;
 use std::path::{Path, PathBuf};
 
 const STATUS_FIXTURE: &str = r#"
@@ -179,7 +179,7 @@ fn folds_stale_pending_and_merged_by_default_and_toggles_on_enter() {
             )
         })
         .expect("UnregisteredHistory fold present");
-    app.tab = rway_tui::app::ViewTab::Work;
+    app.tab = rway::tui::app::ViewTab::Work;
     app.selected_work_row = Some(hist_idx);
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
@@ -340,7 +340,7 @@ fn write_actions_only_generate_commands_and_filter_narrows_rows() {
         PathBuf::from("/home/dev/other"),
         5,
     );
-    app.tab = rway_tui::app::ViewTab::Work;
+    app.tab = rway::tui::app::ViewTab::Work;
 
     // Press 'a' -> opens CommandModal with cd prefix (since cwd != repo)
     let action = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
@@ -392,11 +392,11 @@ fn run_appends_counts_parse_and_render_in_detail_pane() {
         PathBuf::from("/home/dev/demo-api"),
         30,
     );
-    app.tab = rway_tui::app::ViewTab::Work;
+    app.tab = rway::tui::app::ViewTab::Work;
     let backend = ratatui::backend::TestBackend::new(120, 32);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
     terminal
-        .draw(|f| rway_tui::ui::render(f, &mut app))
+        .draw(|f| rway::tui::ui::render(f, &mut app))
         .unwrap();
     let buf = terminal.backend().buffer();
     let mut rendered = String::new();
@@ -405,7 +405,7 @@ fn run_appends_counts_parse_and_render_in_detail_pane() {
         while x < 120 {
             let sym = buf[(x, y)].symbol();
             rendered.push_str(sym);
-            x = x.saturating_add(rway_tui::width::display_width(sym).max(1) as u16);
+            x = x.saturating_add(rway::tui::width::display_width(sym).max(1) as u16);
         }
         rendered.push('\n');
     }
@@ -473,7 +473,7 @@ fn collected_readonly_and_cleaned_runs_fold_by_default_and_exclude_from_pending(
             )
         })
         .expect("UnregisteredHistory fold present");
-    app.tab = rway_tui::app::ViewTab::Work;
+    app.tab = rway::tui::app::ViewTab::Work;
     app.selected_work_row = Some(hist_idx);
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let visible_expanded = app
@@ -529,7 +529,7 @@ fn parses_remote_exec_and_fallback_lane_and_chain_rounds() {
 
 #[test]
 fn parse_line_stats_json_reads_windows_daily_and_errors() {
-    use rway_tui::data::parse_line_stats_json;
+    use rway::tui::data::parse_line_stats_json;
 
     let raw = r#"{
         "generatedAt": "2026-11-26T13:00:00Z",
@@ -590,7 +590,7 @@ fn parse_line_stats_json_reads_windows_daily_and_errors() {
 
 #[test]
 fn parse_line_stats_json_reads_total_lines_by_repo_and_daily_totals() {
-    use rway_tui::data::parse_line_stats_json;
+    use rway::tui::data::parse_line_stats_json;
 
     let raw = r#"{
         "totalLines": {
@@ -657,7 +657,7 @@ fn parse_line_stats_json_reads_total_lines_by_repo_and_daily_totals() {
 
 #[test]
 fn tokens_delta_and_rework_author_rounds_never_double_count() {
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::data::parse_snapshot_json;
 
     let raw = r#"{
         "schemaVersion": 1,
@@ -759,7 +759,7 @@ fn tokens_delta_and_rework_author_rounds_never_double_count() {
 
 #[test]
 fn parse_alerts_normalizes_legacy_5_tab_hints_and_is_idempotent() {
-    use rway_tui::data::parse_alerts_value;
+    use rway::tui::data::parse_alerts_value;
     use serde_json::json;
 
     let legacy = json!([

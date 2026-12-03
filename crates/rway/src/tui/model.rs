@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -831,9 +832,73 @@ pub struct ActiveAlertItem {
     pub level: AlertLevel,
     pub kind: String,
     pub label: String,
+    /// Core human-readable summary without any trailing navigation hint (`→ 按 N ...`).
+    pub summary: String,
+    /// Optional structured action hint (e.g. `按 2 查审查卡处理` or `运行 rway disk prune`).
+    pub action_hint: Option<String>,
+    /// True when `action_hint` is a tab-navigation hint (`按 N ...`) that is omitted/adapted on `target_tab`.
+    pub hint_is_tab_nav: bool,
+    /// Composed display message (`summary` + optional `→ action_hint`) for cross-tab views & compatibility.
     pub message: String,
     pub target_tab: u8,
     pub target_id: Option<String>,
+}
+
+impl ActiveAlertItem {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_structured(
+        level: AlertLevel,
+        kind: impl Into<String>,
+        label: impl Into<String>,
+        summary: impl Into<String>,
+        action_hint: Option<String>,
+        hint_is_tab_nav: bool,
+        target_tab: u8,
+        target_id: Option<String>,
+    ) -> Self {
+        let summary = summary.into().trim().to_string();
+        let action_hint = action_hint
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty());
+        let message = match &action_hint {
+            Some(hint) => format!("{summary} → {hint}"),
+            None => summary.clone(),
+        };
+        Self {
+            level,
+            kind: kind.into(),
+            label: label.into(),
+            summary,
+            action_hint,
+            hint_is_tab_nav,
+            message,
+            target_tab,
+            target_id,
+        }
+    }
+
+    /// Render the alert text adapted to the active tab (`1..=4`) using structured fields —
+    /// never slicing raw strings for `"→ 按 N"`.
+    pub fn render_for_tab(&self, cur_tab_num: u8) -> String {
+        if self.target_tab != cur_tab_num {
+            return match &self.action_hint {
+                Some(hint) => format!("{} → {hint}", self.summary),
+                None => self.summary.clone(),
+            };
+        }
+        if self.hint_is_tab_nav {
+            if cur_tab_num == 2 && self.target_id.is_some() {
+                format!("{}（按 2 定位）", self.summary)
+            } else {
+                self.summary.clone()
+            }
+        } else {
+            match &self.action_hint {
+                Some(hint) => format!("{} → {hint}", self.summary),
+                None => self.summary.clone(),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -2583,7 +2648,7 @@ pub struct AppSnapshot {
     pub alerts_from_snapshot: bool,
     pub eta: SnapshotEta,
     pub disk_health: Option<DiskHealthSnapshot>,
-    pub gpus: Option<crate::gpu::GpuState>,
+    pub gpus: Option<crate::tui::gpu::GpuState>,
     pub host_load: Option<HostLoad>,
     pub generated_epoch: Option<i64>,
     pub today_ymd: String,
@@ -2913,18 +2978,20 @@ impl AppSnapshot {
                     } else {
                         r.state_badge().into_owned()
                     };
-                    p0.push(ActiveAlertItem {
-                        level: AlertLevel::P0,
-                        kind: if pm_bad {
-                            "premerge_conflict".to_string()
+                    p0.push(ActiveAlertItem::new_structured(
+                        AlertLevel::P0,
+                        if pm_bad {
+                            "premerge_conflict"
                         } else {
-                            "run_failure".to_string()
+                            "run_failure"
                         },
-                        label: "失败/冲突".to_string(),
-                        message: format!("{} {reason} → 按 2 查审查卡处理", r.display_name),
-                        target_tab: 2,
-                        target_id: Some(r.run.clone()),
-                    });
+                        "失败/冲突",
+                        format!("{} {reason}", r.display_name),
+                        Some("按 2 查审查卡处理".to_string()),
+                        true,
+                        2,
+                        Some(r.run.clone()),
+                    ));
                 } else {
                     let age = r.last_activity_seconds();
                     if age != u64::MAX
@@ -2942,14 +3009,16 @@ impl AppSnapshot {
                 if al.message.trim().is_empty() {
                     continue;
                 }
-                p0.push(ActiveAlertItem {
-                    level: AlertLevel::P0,
-                    kind: "table_alert".to_string(),
-                    label: format!("外挂表·{}", tbl.title),
-                    message: format!("{} → 按 2 查看", al.message.trim()),
-                    target_tab: 2,
-                    target_id: Some(tbl.alert_target_id()),
-                });
+                p0.push(ActiveAlertItem::new_structured(
+                    AlertLevel::P0,
+                    "table_alert",
+                    format!("外挂表·{}", tbl.title),
+                    al.message.trim(),
+                    Some("按 2 查看".to_string()),
+                    true,
+                    2,
+                    Some(tbl.alert_target_id()),
+                ));
             }
         }
 
@@ -2962,11 +3031,12 @@ impl AppSnapshot {
             .collect();
         auth_failed.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.id.cmp(&b.id)));
         if !auth_failed.is_empty() {
-            let (label, message) = if auth_failed.len() == 1 {
+            let (label, summary, action_hint) = if auth_failed.len() == 1 {
                 let id = &auth_failed[0].id;
                 (
                     "登录失效".to_string(),
-                    format!("agy 账号 {id} 登录已失效 → 运行 rway agy login {id}"),
+                    format!("agy 账号 {id} 登录已失效"),
+                    format!("运行 rway agy login {id}"),
                 )
             } else {
                 let ids: Vec<&str> = auth_failed.iter().map(|a| a.id.as_str()).collect();
@@ -2976,22 +3046,20 @@ impl AppSnapshot {
                     .collect();
                 (
                     format!("登录失效({})", ids.len()),
-                    format!(
-                        "{} 个 agy 账号（{}）登录已失效 → 运行 {}",
-                        ids.len(),
-                        ids.join("、"),
-                        cmds.join(" / ")
-                    ),
+                    format!("{} 个 agy 账号（{}）登录已失效", ids.len(), ids.join("、")),
+                    format!("运行 {}", cmds.join(" / ")),
                 )
             };
-            p0.push(ActiveAlertItem {
-                level: AlertLevel::P0,
-                kind: "auth_failed".to_string(),
+            p0.push(ActiveAlertItem::new_structured(
+                AlertLevel::P0,
+                "auth_failed",
                 label,
-                message,
-                target_tab: 3,
-                target_id: Some(auth_failed[0].id.clone()),
-            });
+                summary,
+                Some(action_hint),
+                false,
+                3,
+                Some(auth_failed[0].id.clone()),
+            ));
         }
 
         // P0: active agy account drift / identity mismatch only (advisory).
@@ -3000,23 +3068,27 @@ impl AppSnapshot {
         if let Some(active) = self.agy_accounts.accounts.iter().find(|a| a.active) {
             let short = mask_account_name(&active.id);
             if self.agy_accounts.live_drifted {
-                p0.push(ActiveAlertItem {
-                    level: AlertLevel::P0,
-                    kind: "quota_drift".to_string(),
-                    label: "额度·登录态漂移".to_string(),
-                    message: format!("★{short} 当前本机登录态与记录不一致 → 按 3 核对"),
-                    target_tab: 3,
-                    target_id: Some(active.id.clone()),
-                });
+                p0.push(ActiveAlertItem::new_structured(
+                    AlertLevel::P0,
+                    "quota_drift",
+                    "额度·登录态漂移",
+                    format!("★{short} 当前本机登录态与记录不一致"),
+                    Some("按 3 核对".to_string()),
+                    true,
+                    3,
+                    Some(active.id.clone()),
+                ));
             } else if active.quota.as_ref().is_some_and(|q| q.identity_mismatch) {
-                p0.push(ActiveAlertItem {
-                    level: AlertLevel::P0,
-                    kind: "quota_drift".to_string(),
-                    label: "额度·身份不匹配".to_string(),
-                    message: format!("★{short} 额度缓存账号身份不匹配 → 按 3 核对"),
-                    target_tab: 3,
-                    target_id: Some(active.id.clone()),
-                });
+                p0.push(ActiveAlertItem::new_structured(
+                    AlertLevel::P0,
+                    "quota_drift",
+                    "额度·身份不匹配",
+                    format!("★{short} 额度缓存账号身份不匹配"),
+                    Some("按 3 核对".to_string()),
+                    true,
+                    3,
+                    Some(active.id.clone()),
+                ));
             }
         }
 
@@ -3062,14 +3134,16 @@ impl AppSnapshot {
             } else {
                 format!("已等 {}", format_duration(Some(*waited as u64)))
             };
-            p1.push(ActiveAlertItem {
-                level: AlertLevel::P1,
-                kind: "owner_blocked".to_string(),
-                label: "等你拍板".to_string(),
-                message: format!("[{}] {}（{detail}）→ 按 2 处理", top.id, top.display_title()),
-                target_tab: 2,
-                target_id: Some(top.id.clone()),
-            });
+            p1.push(ActiveAlertItem::new_structured(
+                AlertLevel::P1,
+                "owner_blocked",
+                "等你拍板",
+                format!("[{}] {}（{detail}）", top.id, top.display_title()),
+                Some("按 2 处理".to_string()),
+                true,
+                2,
+                Some(top.id.clone()),
+            ));
         }
 
         // P1: controller stalled runs.
@@ -3092,54 +3166,62 @@ impl AppSnapshot {
             } else {
                 "待主控处理"
             };
-            p1.push(ActiveAlertItem {
-                level: AlertLevel::P1,
-                kind: "controller_stalled".to_string(),
-                label: format!("卡主控 {dur}"),
-                message: format!("{}{extra} {note} → 按 2", top.display_name),
-                target_tab: 2,
-                target_id: Some(top.run.clone()),
-            });
+            p1.push(ActiveAlertItem::new_structured(
+                AlertLevel::P1,
+                "controller_stalled",
+                format!("卡主控 {dur}"),
+                format!("{}{extra} {note}", top.display_name),
+                Some("按 2".to_string()),
+                true,
+                2,
+                Some(top.run.clone()),
+            ));
         }
 
         if let Some(ref dh) = self.disk_health {
             if dh.level == "critical" {
                 p0.insert(
                     0,
-                    ActiveAlertItem {
-                        level: AlertLevel::P0,
-                        kind: "disk_critical".to_string(),
-                        label: "磁盘临界".to_string(),
-                        message: "磁盘水位临界 → 运行 rway disk prune".to_string(),
-                        target_tab: 1,
-                        target_id: None,
-                    },
+                    ActiveAlertItem::new_structured(
+                        AlertLevel::P0,
+                        "disk_critical",
+                        "磁盘临界",
+                        "磁盘水位临界",
+                        Some("运行 rway disk prune".to_string()),
+                        false,
+                        1,
+                        None,
+                    ),
                 );
             } else if dh.level == "high" {
-                p1.push(ActiveAlertItem {
-                    level: AlertLevel::P1,
-                    kind: "disk_high".to_string(),
-                    label: "磁盘高水位".to_string(),
-                    message: "磁盘超过高水位 → 可运行 rway disk prune".to_string(),
-                    target_tab: 1,
-                    target_id: None,
-                });
+                p1.push(ActiveAlertItem::new_structured(
+                    AlertLevel::P1,
+                    "disk_high",
+                    "磁盘高水位",
+                    "磁盘超过高水位",
+                    Some("可运行 rway disk prune".to_string()),
+                    false,
+                    1,
+                    None,
+                ));
             }
             if let Some(top) = dh.stale_runs.first() {
-                p1.push(ActiveAlertItem {
-                    level: AlertLevel::P1,
-                    kind: "disk_stale_slot".to_string(),
-                    label: "长期占槽".to_string(),
-                    message: format!(
-                        "{}({}) 已 {}h 无进展占 {:.1} GiB → 检查 apply/clean（不自动删）",
+                p1.push(ActiveAlertItem::new_structured(
+                    AlertLevel::P1,
+                    "disk_stale_slot",
+                    "长期占槽",
+                    format!(
+                        "{}({}) 已 {}h 无进展占 {:.1} GiB",
                         top.name,
                         top.slot,
                         top.idle_hours,
                         top.bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     ),
-                    target_tab: 2,
-                    target_id: Some(top.run.clone()),
-                });
+                    Some("检查 apply/clean（不自动删）".to_string()),
+                    false,
+                    2,
+                    Some(top.run.clone()),
+                ));
             }
         }
 
@@ -3740,18 +3822,6 @@ pub fn parse_iso_utc_epoch(iso: &str) -> Option<i64> {
     Some(days * 86400 + h as i64 * 3600 + mi as i64 * 60 + sec as i64)
 }
 
-fn utc_epoch_to_local_tm(utc_secs: i64) -> Option<libc::tm> {
-    let t = utc_secs as libc::time_t;
-    unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            None
-        } else {
-            Some(tm)
-        }
-    }
-}
-
 /// Format an ISO-8601 UTC timestamp in local time:
 /// - today (`YYYY-MM-DD == today_ymd`): `HH:MM`
 /// - other day: `MM-DD HH:MM`
@@ -3761,23 +3831,14 @@ pub fn format_iso_local_short(iso: &str, today_ymd: &str) -> Option<String> {
         return None;
     }
     let ep = parse_iso_utc_epoch(s)?;
-    let tm = utc_epoch_to_local_tm(ep)?;
-    let ymd = format!(
-        "{:04}-{:02}-{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday
-    );
+    let ymd = crate::common::format_epoch(ep, true, "%Y-%m-%d");
+    if ymd.is_empty() {
+        return None;
+    }
     if !today_ymd.is_empty() && ymd == today_ymd {
-        Some(format!("{:02}:{:02}", tm.tm_hour, tm.tm_min))
+        Some(crate::common::format_epoch(ep, true, "%H:%M"))
     } else {
-        Some(format!(
-            "{:02}-{:02} {:02}:{:02}",
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min
-        ))
+        Some(crate::common::format_epoch(ep, true, "%m-%d %H:%M"))
     }
 }
 
@@ -3849,24 +3910,14 @@ pub fn format_iso_local_hms(iso: &str, today_ymd: &str) -> Option<String> {
         return None;
     }
     let ep = parse_iso_utc_epoch(s)?;
-    let tm = utc_epoch_to_local_tm(ep)?;
-    let ymd = format!(
-        "{:04}-{:02}-{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday
-    );
+    let ymd = crate::common::format_epoch(ep, true, "%Y-%m-%d");
+    if ymd.is_empty() {
+        return None;
+    }
     if !today_ymd.is_empty() && ymd == today_ymd {
-        Some(format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec))
+        Some(crate::common::format_epoch(ep, true, "%H:%M:%S"))
     } else {
-        Some(format!(
-            "{:02}-{:02} {:02}:{:02}:{:02}",
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec
-        ))
+        Some(crate::common::format_epoch(ep, true, "%m-%d %H:%M:%S"))
     }
 }
 
@@ -4046,19 +4097,9 @@ pub fn iso_to_local_ymd(iso: &str) -> Option<String> {
         }
         return None;
     }
-    let utc_secs = parse_iso_utc_epoch(s)? as libc::time_t;
-    unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&utc_secs, &mut tm).is_null() {
-            return Some(s[..10].to_string());
-        }
-        Some(format!(
-            "{:04}-{:02}-{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday
-        ))
-    }
+    let utc_secs = parse_iso_utc_epoch(s)?;
+    let ymd = crate::common::format_epoch(utc_secs, true, "%Y-%m-%d");
+    Some(if ymd.is_empty() { s[..10].to_string() } else { ymd })
 }
 
 pub fn format_duration(seconds: Option<u64>) -> String {
@@ -4195,7 +4236,7 @@ pub fn lane_meter_cells(running: usize, max_heavy: Option<usize>) -> (usize, usi
 #[cfg(test)]
 mod stage_tests {
     use super::*;
-    use crate::data::parse_status_jsonl;
+    use crate::tui::data::parse_status_jsonl;
     use std::path::Path;
 
     fn parse_one(json: &str) -> RunItem {

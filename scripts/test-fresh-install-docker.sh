@@ -20,7 +20,7 @@ usage() {
   cat >&2 <<'EOF'
 usage: test-fresh-install-docker.sh [--bin-dir DIR] [--image IMAGE] [--no-build]
 
-  --bin-dir DIR   Use prebuilt static Linux rway & rway-tui binaries from DIR
+  --bin-dir DIR   Use prebuilt static Linux rway binary from DIR
   --image IMAGE   Use an existing clean Docker image (must contain bash+git, no python3)
   --no-build      Reuse target/x86_64-unknown-linux-musl/release without running cargo build
 EOF
@@ -48,18 +48,16 @@ esac
 
 if [ -z "$BIN_DIR" ]; then
   BIN_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/$MUSL_TARGET/release"
-  if [ "$NO_BUILD" -eq 0 ] || [ ! -x "$BIN_DIR/rway" ] || [ ! -x "$BIN_DIR/rway-tui" ]; then
+  if [ "$NO_BUILD" -eq 0 ] || [ ! -x "$BIN_DIR/rway" ]; then
     echo "=== Building static musl release binaries ($MUSL_TARGET) ==="
     LINKER_VAR="CARGO_TARGET_$(echo "$MUSL_TARGET" | tr 'a-z-' 'A-Z_')_LINKER"
     (cd "$REPO_ROOT" && env "$LINKER_VAR=rust-lld" \
-      cargo build --release --locked -p rway -p rway-tui --target "$MUSL_TARGET")
+      cargo build --release --locked -p rway --target "$MUSL_TARGET")
   fi
 fi
 
 RWAY_BIN="$BIN_DIR/rway"
-TUI_BIN="$BIN_DIR/rway-tui"
 [ -x "$RWAY_BIN" ] || { echo "[FAIL] missing executable rway binary: $RWAY_BIN" >&2; exit 1; }
-[ -x "$TUI_BIN" ] || { echo "[FAIL] missing executable rway-tui binary: $TUI_BIN" >&2; exit 1; }
 
 if [ "$CUSTOM_IMAGE" -eq 0 ]; then
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
@@ -83,7 +81,6 @@ run_in_clean_container() {
   docker run --rm \
     -v "$REPO_ROOT:/src:ro" \
     -v "$RWAY_BIN:/bins/rway:ro" \
-    -v "$TUI_BIN:/bins/rway-tui:ro" \
     "$IMAGE" \
     bash -euo pipefail -c "$script"
   echo "  [PASS] $name"
@@ -104,8 +101,7 @@ run_in_clean_container "Scenario 1: blank container (no python3/agy/pi/claude)" 
   cp -R /src/skill/. /work/repo/skill/
   cp /src/scripts/install.sh /work/repo/scripts/install.sh
   cp /bins/rway /work/repo/skill/bin/rway
-  cp /bins/rway-tui /work/repo/skill/bin/rway-tui
-  chmod +x /work/repo/scripts/install.sh /work/repo/skill/bin/rway /work/repo/skill/bin/rway-tui
+  chmod +x /work/repo/scripts/install.sh /work/repo/skill/bin/rway
 
   out="$(RWAY_SKIP_BINARIES=1 /work/repo/scripts/install.sh 2>&1)"
   echo "$out"
@@ -159,8 +155,7 @@ run_in_clean_container "Scenario 1: blank container (no python3/agy/pi/claude)" 
   rm -rf /work/repo2/skill/bin
   cp /src/scripts/install.sh /work/repo2/scripts/install.sh
   cp /bins/rway /work/repo2/target/release/rway
-  cp /bins/rway-tui /work/repo2/target/release/rway-tui
-  chmod +x /work/repo2/scripts/install.sh /work/repo2/target/release/rway /work/repo2/target/release/rway-tui
+  chmod +x /work/repo2/scripts/install.sh /work/repo2/target/release/rway
   RWAY_SKIP_BINARIES=1 /work/repo2/scripts/install.sh --copy >/dev/null
   [ ! -e "$HOME/.rpi" ] || { echo "[FAIL] --copy created ~/.rpi"; exit 1; }
   [ -x "$HOME/.agents/skills/rway/bin/rway" ] || { echo "[FAIL] --copy did not bundle bin/rway"; exit 1; }
@@ -194,8 +189,7 @@ EOF
   cp -R /src/skill/. /work/repo/skill/
   cp /src/scripts/install.sh /work/repo/scripts/install.sh
   cp /bins/rway /work/repo/skill/bin/rway
-  cp /bins/rway-tui /work/repo/skill/bin/rway-tui
-  chmod +x /work/repo/scripts/install.sh /work/repo/skill/bin/rway /work/repo/skill/bin/rway-tui
+  chmod +x /work/repo/scripts/install.sh /work/repo/skill/bin/rway
 
   out="$(MOCK_AGY_AUTH=1 RWAY_SKIP_BINARIES=1 /work/repo/scripts/install.sh 2>&1)"
   echo "$out"
@@ -253,8 +247,7 @@ EOF
   cp -R /src/skill/. /work/repo/skill/
   cp /src/scripts/install.sh /work/repo/scripts/install.sh
   cp /bins/rway /work/repo/skill/bin/rway
-  cp /bins/rway-tui /work/repo/skill/bin/rway-tui
-  chmod +x /work/repo/scripts/install.sh /work/repo/skill/bin/rway /work/repo/skill/bin/rway-tui
+  chmod +x /work/repo/scripts/install.sh /work/repo/skill/bin/rway
 
   cat >"$HOME/.gemini/antigravity/antigravity-oauth-token" <<'\''EOF'\''
 {"auth_method":"consumer","id_token_email":"veteran@example.test","token":{"access_token":"FAKE-ACCESS-3","refresh_token":"FAKE-REFRESH-3","expiry":"2099-01-01T00:00:00Z","token_type":"Bearer"}}
@@ -353,8 +346,7 @@ EOF
   cp -R /src/skill/. /work/repo/skill/
   cp /src/scripts/install.sh /work/repo/scripts/install.sh
   cp /bins/rway /work/repo/skill/bin/rway
-  cp /bins/rway-tui /work/repo/skill/bin/rway-tui
-  chmod +x /work/repo/scripts/install.sh /work/repo/skill/bin/rway /work/repo/skill/bin/rway-tui
+  chmod +x /work/repo/scripts/install.sh /work/repo/skill/bin/rway
 
   RWAY_SKIP_BINARIES=1 /work/repo/scripts/install.sh >/dev/null
   PRE_CMD="$(grep -o "\"command\": \".*hook pre-tool-use.*\"" "$HOME/.gemini/config/hooks.json" | sed -e "s/^\"command\": \"//" -e "s/\"$//" -e "s/\\\\\"/\"/g" -e "s/\\\\\\\\/\\\\/g")"
@@ -404,8 +396,7 @@ run_in_clean_container "Scenario 6: legacy delegate migration & --copy uninstall
   rm -rf /work/repo/skill/bin
   cp /src/scripts/install.sh /work/repo/scripts/install.sh
   cp /bins/rway /work/repo/target/release/rway
-  cp /bins/rway-tui /work/repo/target/release/rway-tui
-  chmod +x /work/repo/scripts/install.sh /work/repo/target/release/rway /work/repo/target/release/rway-tui
+  chmod +x /work/repo/scripts/install.sh /work/repo/target/release/rway
 
   cat >"$HOME/.gemini/config/hooks.json" <<'\''EOF'\''
 {
@@ -496,8 +487,7 @@ run_in_clean_container "Scenario 7: idempotent reinstall & foreign ~/.local/bin/
   cp -R /src/skill/. /work/repo/skill/
   cp /src/scripts/install.sh /work/repo/scripts/install.sh
   cp /bins/rway /work/repo/skill/bin/rway
-  cp /bins/rway-tui /work/repo/skill/bin/rway-tui
-  chmod +x /work/repo/scripts/install.sh /work/repo/skill/bin/rway /work/repo/skill/bin/rway-tui
+  chmod +x /work/repo/scripts/install.sh /work/repo/skill/bin/rway
 
   RWAY_SKIP_BINARIES=1 /work/repo/scripts/install.sh >/dev/null
   run2="$(RWAY_SKIP_BINARIES=1 /work/repo/scripts/install.sh 2>&1)"

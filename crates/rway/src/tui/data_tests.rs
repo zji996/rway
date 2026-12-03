@@ -54,7 +54,7 @@ fn parse_snapshot_json_hydrates_repos_events_and_lane() {
 
 #[test]
 fn shared_pending_classification_fixture_matches_tui_groups() {
-    let fixture_raw = include_str!("../../../tests/fixtures/pending_classification.json");
+    let fixture_raw = include_str!("../../../../tests/fixtures/pending_classification.json");
     let doc: Value = serde_json::from_str(fixture_raw).expect("valid shared fixture json");
     let expected_count = doc["expectedPendingCount"].as_u64().unwrap() as usize;
     let mut expected_pending: Vec<String> = doc["expectedPendingRuns"]
@@ -279,7 +279,7 @@ fn parse_snapshot_json_hydrates_disk_health_and_overview_line() {
     assert_eq!(dh.overflow_slots.len(), 2);
     assert_eq!(dh.stale_runs.len(), 1);
     assert_eq!(dh.stale_runs[0].name, "old-task");
-    let (line, _) = crate::ui_overview::format_overview_disk_line(dh).expect("overview disk line");
+    let (line, _) = crate::tui::ui_overview::format_overview_disk_line(dh).expect("overview disk line");
     assert!(line.contains("主盘 87%"), "line={line}");
     assert!(line.contains("溢出盘 40%"), "line={line}");
     assert!(line.contains("溢出槽 2"), "line={line}");
@@ -717,4 +717,77 @@ fn parse_work_stale_defer_wake_on_status_and_event_badges() {
     );
     assert_eq!(snap.events[0].kind_badge(), "唤醒");
     assert_eq!(snap.events[1].kind_badge(), "到期");
+}
+
+#[test]
+fn resolve_non_tui_cli_never_returns_tui_symlink_with_or_without_siblings() {
+    use std::os::unix::fs::symlink;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = env::temp_dir().join(format!(
+        "rway-resolve-cli-test-{}-{nanos}",
+        std::process::id()
+    ));
+    let real_dir = root.join("real");
+    let sib_dir = root.join("with-siblings");
+    let solo_dir = root.join("standalone");
+    let raw_tui_dir = root.join("raw-tui-only");
+    for d in [&real_dir, &sib_dir, &solo_dir, &raw_tui_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let real_rway = real_dir.join("rway");
+    fs::write(&real_rway, "#!/bin/sh\nexit 0\n").unwrap();
+
+    // 1. Directory with siblings (`rway`, `delegate`, `rway-tui`, `delegate-tui`):
+    //    `rway-tui` prefers sibling `rway`; `delegate-tui` prefers sibling `delegate`.
+    let sib_rway = sib_dir.join("rway");
+    let sib_del = sib_dir.join("delegate");
+    let sib_rway_tui = sib_dir.join("rway-tui");
+    let sib_del_tui = sib_dir.join("delegate-tui");
+    symlink(&real_rway, &sib_rway).unwrap();
+    symlink("rway", &sib_del).unwrap();
+    symlink("rway", &sib_rway_tui).unwrap();
+    symlink("rway", &sib_del_tui).unwrap();
+
+    let r1 = resolve_non_tui_cli_from_self(&sib_rway_tui, None, "rway");
+    assert_eq!(r1, sib_rway);
+    assert!(!crate::common::invoked_as_tui(Some(r1.as_os_str())));
+
+    let r2 = resolve_non_tui_cli_from_self(&sib_del_tui, None, "delegate");
+    assert_eq!(r2, sib_del);
+    assert!(!crate::common::invoked_as_tui(Some(r2.as_os_str())));
+
+    // 2. Standalone symlink directory with NO sibling `rway`/`delegate`:
+    //    resolves canonical target `real/rway` and never returns `*-tui`.
+    let solo_rway_tui = solo_dir.join("rway-tui");
+    let solo_del_tui = solo_dir.join("delegate-tui");
+    symlink(&real_rway, &solo_rway_tui).unwrap();
+    symlink(&real_rway, &solo_del_tui).unwrap();
+    let canon_rway = fs::canonicalize(&real_rway).unwrap();
+
+    let r3 = resolve_non_tui_cli_from_self(&solo_rway_tui, None, "rway");
+    assert_eq!(r3, canon_rway);
+    assert!(!crate::common::invoked_as_tui(Some(r3.as_os_str())));
+
+    let r4 = resolve_non_tui_cli_from_self(&solo_del_tui, None, "delegate");
+    assert_eq!(r4, canon_rway);
+    assert!(!crate::common::invoked_as_tui(Some(r4.as_os_str())));
+
+    // 3. Regular file actually named `rway-tui` with no sibling and no non-TUI current_exe:
+    //    must NOT return `rway-tui`, falling back to `fallback_cli`.
+    let raw_tui = raw_tui_dir.join("rway-tui");
+    fs::write(&raw_tui, "#!/bin/sh\nexit 0\n").unwrap();
+    let r5 = resolve_non_tui_cli_from_self(&raw_tui, Some(&raw_tui), "rway");
+    assert_eq!(r5, PathBuf::from("rway"));
+    assert!(!crate::common::invoked_as_tui(Some(r5.as_os_str())));
+
+    // 4. Non-TUI self binary (`rway`) is returned directly.
+    let r6 = resolve_non_tui_cli_from_self(&real_rway, None, "rway");
+    assert_eq!(r6, real_rway);
+
+    let _ = fs::remove_dir_all(&root);
 }

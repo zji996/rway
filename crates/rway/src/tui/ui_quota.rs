@@ -6,19 +6,19 @@
 //! and `m` (host `~/.gemini` login), each with a confirm modal; `Enter` only shifts
 //! focus to detail and NEVER switches accounts.
 
-use crate::app::{App, FocusPane, Overlay};
-use crate::model::*;
-use crate::ui::{
+use crate::tui::app::{App, FocusPane, Overlay};
+use crate::tui::model::*;
+use crate::tui::ui::{
     bold_primary, format_tokens_short, muted, primary, push_indented_wrapped, push_wrapped,
     rounded_block, section_header, NARROW_BREAKPOINT, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
     STATUS_RUNNING,
 };
-use crate::ui_compute::{
+use crate::tui::ui_compute::{
     build_colab_detail_lines, build_gpu_detail_lines, compute_resource_panel_needed_height,
     render_compute_resource_panel,
 };
-use crate::ui_overview::summarize_7d_trend;
-use crate::width::{display_width, pad_left, pad_right, truncate, wrap_text};
+use crate::tui::ui_overview::summarize_7d_trend;
+use crate::tui::width::{display_width, pad_left, pad_right, truncate, wrap_text};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::bar;
@@ -2692,7 +2692,7 @@ pub(crate) fn format_running_agy_proc(p: &RunningAgyProc) -> String {
 #[cfg(test)]
 mod tests {
     use super::{format_eta_compact, format_eta_zh_phrase, pace_prefix};
-    use crate::model::QuotaWindowEstimate;
+    use crate::tui::model::QuotaWindowEstimate;
 
     #[test]
     fn pace_prefix_and_eta_interval_formatting() {

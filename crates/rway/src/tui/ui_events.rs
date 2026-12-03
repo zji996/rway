@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 //! `4 事件` — Event stream list and event detail pane.
 
-use crate::app::{App, FocusPane, Overlay};
-use crate::model::*;
-use crate::ui::{
+use crate::tui::app::{App, FocusPane, Overlay};
+use crate::tui::model::*;
+use crate::tui::ui::{
     bold_primary, muted, primary, push_indented_wrapped, push_wrapped, rounded_block,
     section_header, NARROW_BREAKPOINT, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
     STATUS_RUNNING,
 };
-use crate::width::{display_width, pad_right, truncate};
+use crate::tui::width::{display_width, pad_right, truncate};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};

@@ -163,6 +163,10 @@ fetch_skill() {
   for name in "${binaries[@]}"; do
     fetch_one_binary "$skill" "$dir" "$primary" "$name" "$version" "$target" || rc=1
   done
+  if [ "$rc" -eq 0 ] && [ "$primary" = "rway" ] && [ -z "$extras" ] && [ -x "$dir/bin/rway" ]; then
+    ln -sfn rway "$dir/bin/rway-tui"
+    rm -f -- "$dir/bin/.rway-tui.installed"
+  fi
   return "$rc"
 }
 

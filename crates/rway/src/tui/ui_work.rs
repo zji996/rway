@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 //! `2 工作` — Work tree, run sub-rows, detail panes, external tables, and work card overlay.
 
-use crate::app::{App, FocusPane, Overlay, WorkFilterMode, WorkFoldKind, WorkRow};
-use crate::data::read_work_brief_markdown;
-use crate::markdown::render_markdown;
-use crate::model::*;
-use crate::ui::{
+use crate::tui::app::{App, FocusPane, Overlay, WorkFilterMode, WorkFoldKind, WorkRow};
+use crate::tui::data::read_work_brief_markdown;
+use crate::tui::markdown::render_markdown;
+use crate::tui::model::*;
+use crate::tui::ui::{
     bold_primary, format_tokens_short, muted, primary, push_indented_wrapped, push_wrapped,
     rounded_block, run_glyph_color, section_header, COMPACT_BREAKPOINT, NARROW_BREAKPOINT,
     STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED, STATUS_RUNNING,
 };
-use crate::width::{display_width, pad_left, pad_right, truncate, wrap_text};
+use crate::tui::width::{display_width, pad_left, pad_right, truncate, wrap_text};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -4093,7 +4093,7 @@ fn build_work_card_lines(app: &App, item: &WorkItem, width: usize) -> Vec<Line<'
                     && w.state != "done"
                     && w.wait_on.iter().any(|c| {
                         c.strip_prefix("owner:").is_some_and(|raw| {
-                            let norm = crate::app::normalize_wid_for_match(raw);
+                            let norm = crate::tui::app::normalize_wid_for_match(raw);
                             norm == item.id || raw.trim().eq_ignore_ascii_case(&item.id)
                         })
                     })

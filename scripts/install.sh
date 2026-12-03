@@ -123,28 +123,6 @@ find_rway_bin() {
   return 1
 }
 
-find_rway_tui_bin() {
-  local cand
-  for cand in \
-    "${RWAY_TUI_BIN:-}" \
-    "${DELEGATE_TUI_BIN:-}" \
-    "$REPO_ROOT/skill/bin/rway-tui" \
-    "$REPO_ROOT/skill/bin/delegate-tui" \
-    "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/rway-tui" \
-    "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/rway-tui" \
-    "$HOME/.local/bin/rway-tui" \
-    "$HOME/.agents/skills/rway/bin/rway-tui" \
-    "$HOME/.claude/skills/rway/bin/rway-tui" \
-    "$HOME/.gemini/config/skills/rway/bin/rway-tui" \
-    "$(command -v rway-tui 2>/dev/null || true)"; do
-    if [ -n "$cand" ] && [ -x "$cand" ]; then
-      printf '%s\n' "$cand"
-      return 0
-    fi
-  done
-  return 1
-}
-
 usage() {
   cat >&2 <<'EOF'
 usage: install.sh [--copy] [--force] [--compat-delegate | --no-compat-delegate] [<skill>...]
@@ -262,19 +240,26 @@ owned_entries() {
 sync_bin_compat_links() {
   local bin_dir=$1
   [ -d "$bin_dir" ] || return 0
+  # Single static `rway` binary: `rway-tui` always symlinks to `rway` (argv[0] dispatch).
+  if [ -x "$bin_dir/rway" ] || [ -L "$bin_dir/rway" ]; then
+    ln -sfn rway "$bin_dir/rway-tui"
+    rm -f -- "$bin_dir/.rway-tui.installed"
+  fi
   if [ "$COMPAT_DELEGATE" -eq 1 ]; then
     if [ -x "$bin_dir/rway" ] || [ -L "$bin_dir/rway" ]; then
       ln -sfn rway "$bin_dir/delegate"
-    fi
-    if [ -x "$bin_dir/rway-tui" ] || [ -L "$bin_dir/rway-tui" ]; then
-      ln -sfn rway-tui "$bin_dir/delegate-tui"
+      ln -sfn rway "$bin_dir/delegate-tui"
     fi
   else
     if [ -L "$bin_dir/delegate" ] && [ "$(readlink "$bin_dir/delegate")" = "rway" ]; then
       rm -f -- "$bin_dir/delegate"
     fi
-    if [ -L "$bin_dir/delegate-tui" ] && [ "$(readlink "$bin_dir/delegate-tui")" = "rway-tui" ]; then
-      rm -f -- "$bin_dir/delegate-tui"
+    if [ -L "$bin_dir/delegate-tui" ]; then
+      local cur
+      cur="$(readlink "$bin_dir/delegate-tui")"
+      if [ "$cur" = "rway" ] || [ "$cur" = "rway-tui" ]; then
+        rm -f -- "$bin_dir/delegate-tui"
+      fi
     fi
   fi
 }
@@ -286,18 +271,6 @@ resolve_source_rway_bin() {
     printf '%s\n' "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/rway"
   elif [ -x "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/rway" ]; then
     printf '%s\n' "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/rway"
-  else
-    return 1
-  fi
-}
-
-resolve_source_rway_tui_bin() {
-  if [ -x "$REPO_ROOT/skill/bin/rway-tui" ]; then
-    printf '%s\n' "$REPO_ROOT/skill/bin/rway-tui"
-  elif [ -x "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/rway-tui" ]; then
-    printf '%s\n' "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/rway-tui"
-  elif [ -x "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/rway-tui" ]; then
-    printf '%s\n' "${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/rway-tui"
   else
     return 1
   fi
@@ -348,43 +321,52 @@ install_local_bin_link() {
   fi
 }
 
-install_local_bin_compat_link() {
+install_local_bin_alias_link() {
   local alias_name=$1 target_name=$2 dest="$HOME/.local/bin/$1" target_path="$HOME/.local/bin/$2"
-  if [ "$COMPAT_DELEGATE" -eq 1 ]; then
-    # Only create compat alias when the primary ~/.local/bin/<target_name> is a symlink managed by us
-    # (never point delegate -> foreign rway if ~/.local/bin/rway was skipped as an unmanaged binary).
-    if [ ! -L "$target_path" ] || ! owned_local_bin_target "$(readlink "$target_path")"; then
+  # Only create alias when ~/.local/bin/<target_name> is a symlink managed by us
+  # (never point rway-tui/delegate -> foreign rway if ~/.local/bin/rway was skipped as an unmanaged binary).
+  if [ ! -L "$target_path" ] || ! owned_local_bin_target "$(readlink "$target_path")"; then
+    return 0
+  fi
+  if [ -L "$dest" ]; then
+    local cur
+    cur="$(readlink "$dest")"
+    if [ "$cur" = "$target_name" ]; then
       return 0
     fi
+    if [ "$cur" = "rway" ] || [ "$cur" = "rway-tui" ] || owned_local_bin_target "$cur" || [ "$FORCE" -eq 1 ]; then
+      ln -sfn -- "$target_name" "$dest"
+      echo "  [Linked] $dest -> $target_name"
+    else
+      echo "  [WARN] $dest already links to $cur (skipped; use --force to point it to $target_name)" >&2
+    fi
+  elif [ -e "$dest" ]; then
+    echo "  [WARN] $dest already exists and is not a symlink managed by this repo (skipped)" >&2
+  else
+    ln -s -- "$target_name" "$dest"
+    echo "  [Linked] $dest -> $target_name"
+  fi
+}
+
+install_local_bin_compat_link() {
+  local alias_name=$1 target_name=$2 dest="$HOME/.local/bin/$1"
+  if [ "$COMPAT_DELEGATE" -eq 1 ]; then
+    install_local_bin_alias_link "$alias_name" "$target_name"
+  else
     if [ -L "$dest" ]; then
       local cur
       cur="$(readlink "$dest")"
-      if [ "$cur" = "$target_name" ]; then
-        return 0
+      if [ "$cur" = "$target_name" ] || [ "$cur" = "rway-tui" ]; then
+        rm -f -- "$dest"
+        echo "  [Removed] $dest (compat symlink disabled)"
       fi
-      if owned_local_bin_target "$cur" || [ "$FORCE" -eq 1 ]; then
-        ln -sfn -- "$target_name" "$dest"
-        echo "  [Linked] $dest -> $target_name"
-      else
-        echo "  [WARN] $dest already links to $cur (skipped; use --force to point it to $target_name)" >&2
-      fi
-    elif [ -e "$dest" ]; then
-      echo "  [WARN] $dest already exists and is not a symlink managed by this repo (skipped)" >&2
-    else
-      ln -s -- "$target_name" "$dest"
-      echo "  [Linked] $dest -> $target_name"
-    fi
-  else
-    if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$target_name" ]; then
-      rm -f -- "$dest"
-      echo "  [Removed] $dest (compat symlink disabled)"
     fi
   fi
 }
 
 uninstall_local_bin_links() {
   local dest cur
-  for dest in "$HOME/.local/bin/delegate" "$HOME/.local/bin/delegate-tui"; do
+  for dest in "$HOME/.local/bin/delegate" "$HOME/.local/bin/delegate-tui" "$HOME/.local/bin/rway-tui"; do
     if [ -L "$dest" ]; then
       cur="$(readlink "$dest")"
       if [ "$cur" = "rway" ] || [ "$cur" = "rway-tui" ] || owned_local_bin_target "$cur"; then
@@ -393,15 +375,14 @@ uninstall_local_bin_links() {
       fi
     fi
   done
-  for dest in "$HOME/.local/bin/rway" "$HOME/.local/bin/rway-tui"; do
-    if [ -L "$dest" ]; then
-      cur="$(readlink "$dest")"
-      if owned_local_bin_target "$cur"; then
-        rm -f -- "$dest"
-        echo "  [Removed] $dest"
-      fi
+  dest="$HOME/.local/bin/rway"
+  if [ -L "$dest" ]; then
+    cur="$(readlink "$dest")"
+    if owned_local_bin_target "$cur"; then
+      rm -f -- "$dest"
+      echo "  [Removed] $dest"
     fi
-  done
+  fi
 }
 
 # Normalize `delegate` alias to `rway` in single-skill rway repos.
@@ -757,23 +738,14 @@ replace_entry() {
       return 1
     fi
     if [ "$skill" = "rway" ]; then
-      # In --copy mode, bundle built binaries into the copied skill dir even when they only
-      # live under target/{release,debug}/, so deleting source build artifacts never breaks
+      # In --copy mode, bundle the single built `rway` binary into the copied skill dir even when
+      # it only lives under target/{release,debug}/, so deleting source build artifacts never breaks
       # `~/.local/bin/rway`, native hooks, or `--uninstall` on machines without python3/jq.
-      local src_rway src_tui
+      local src_rway
       if [ ! -x "$staging/new/bin/rway" ]; then
         src_rway="$(resolve_source_rway_bin || true)"
         if [ -n "$src_rway" ]; then
           if ! mkdir -p "$staging/new/bin" || ! cp -L -- "$src_rway" "$staging/new/bin/rway" || ! chmod 755 "$staging/new/bin/rway"; then
-            rm -rf -- "$staging"
-            return 1
-          fi
-        fi
-      fi
-      if [ ! -x "$staging/new/bin/rway-tui" ]; then
-        src_tui="$(resolve_source_rway_tui_bin || true)"
-        if [ -n "$src_tui" ]; then
-          if ! mkdir -p "$staging/new/bin" || ! cp -L -- "$src_tui" "$staging/new/bin/rway-tui" || ! chmod 755 "$staging/new/bin/rway-tui"; then
             rm -rf -- "$staging"
             return 1
           fi
@@ -860,29 +832,22 @@ done < <(owned_entries)
 for skill in "${SELECTED_SKILLS[@]}"; do
   if [ "$skill" = "rway" ] || [ "$skill" = "delegate" ]; then
     rway_local_src=""
-    tui_local_src=""
     if [ "$MODE" = copy ]; then
-      # In --copy mode, point ~/.local/bin/{rway,rway-tui} to the self-contained copied skill
-      # binaries so deleting the source repo or target/ artifacts leaves installed binaries intact.
+      # In --copy mode, point ~/.local/bin/rway to the self-contained copied skill binary
+      # so deleting the source repo or target/ artifacts leaves installed binaries intact.
       for cand_dir in "$HOME/.agents/skills" "$HOME/.claude/skills" "$HOME/.gemini/config/skills" "$HOME/.rpi/agent/skills"; do
         if [ -z "$rway_local_src" ] && [ -x "$cand_dir/rway/bin/rway" ]; then
           rway_local_src="$cand_dir/rway/bin/rway"
-        fi
-        if [ -z "$tui_local_src" ] && [ -x "$cand_dir/rway/bin/rway-tui" ]; then
-          tui_local_src="$cand_dir/rway/bin/rway-tui"
         fi
       done
     fi
     if [ -z "$rway_local_src" ]; then
       rway_local_src="$(resolve_source_rway_bin || true)"
     fi
-    if [ -z "$tui_local_src" ]; then
-      tui_local_src="$(resolve_source_rway_tui_bin || true)"
-    fi
     install_local_bin_link "rway" "$rway_local_src"
-    install_local_bin_link "rway-tui" "$tui_local_src"
+    install_local_bin_alias_link "rway-tui" "rway"
     install_local_bin_compat_link "delegate" "rway"
-    install_local_bin_compat_link "delegate-tui" "rway-tui"
+    install_local_bin_compat_link "delegate-tui" "rway"
 
     # When a supported controller config dir already existed (or any host config file carries
     # legacy delegate/claude-code-*.py hooks), wire/migrate its Stop & PreToolUse hooks

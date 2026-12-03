@@ -145,7 +145,8 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("PreToolUse", codex_doc["hooks"])
         self.assertIn("skills/rway/bin/rway", codex_doc["hooks"]["Stop"][0]["hooks"][0]["command"])
 
-        # Isolated rway repo with skill/bin/{rway,rway-tui}: unconditionally verify compat symlinks,
+        # Isolated single-binary rway repo with skill/bin/rway: unconditionally verify
+        # rway-tui -> rway, delegate -> rway, delegate-tui -> rway symlinks,
         # --copy isolation (source skill/bin untouched), --no-compat-delegate, and --uninstall.
         iso_repo = self.work / "iso-rway"
         (iso_repo / "scripts").mkdir(parents=True)
@@ -153,55 +154,56 @@ class ScriptTests(unittest.TestCase):
         (iso_repo / "skill/bin").mkdir(parents=True)
         (iso_repo / "skill/SKILL.md").write_text(
             "---\nname: rway\ndescription: 测试时使用。Use when testing.\n"
-            "metadata:\n  version: \"7.0.0\"\n  binary: rway\n  extra-binaries: [rway-tui]\n---\n",
+            "metadata:\n  version: \"7.0.0\"\n  binary: rway\n---\n",
             encoding="utf-8",
         )
-        for name in ("rway", "rway-tui"):
-            b = iso_repo / "skill/bin" / name
-            b.write_text("#!/bin/sh\nexit 0\n")
-            b.chmod(0o755)
+        b = iso_repo / "skill/bin/rway"
+        b.write_text("#!/bin/sh\nexit 0\n")
+        b.chmod(0o755)
 
         home_iso = self.work / "home-iso"
         iso_env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
         iso_env["HOME"] = str(home_iso)
         res_iso = self.run_script(iso_repo / "scripts/install.sh", env=iso_env)
         self.assertEqual(res_iso.returncode, 0, res_iso.stdout + res_iso.stderr)
+        self.assertEqual(os.readlink(iso_repo / "skill/bin/rway-tui"), "rway")
         self.assertEqual(os.readlink(iso_repo / "skill/bin/delegate"), "rway")
-        self.assertEqual(os.readlink(iso_repo / "skill/bin/delegate-tui"), "rway-tui")
+        self.assertEqual(os.readlink(iso_repo / "skill/bin/delegate-tui"), "rway")
         self.assertEqual(os.readlink(home_iso / ".local/bin/rway"), str(iso_repo / "skill/bin/rway"))
-        self.assertEqual(os.readlink(home_iso / ".local/bin/rway-tui"), str(iso_repo / "skill/bin/rway-tui"))
+        self.assertEqual(os.readlink(home_iso / ".local/bin/rway-tui"), "rway")
         self.assertEqual(os.readlink(home_iso / ".local/bin/delegate"), "rway")
-        self.assertEqual(os.readlink(home_iso / ".local/bin/delegate-tui"), "rway-tui")
+        self.assertEqual(os.readlink(home_iso / ".local/bin/delegate-tui"), "rway")
 
         # --copy --no-compat-delegate must NOT remove compat symlinks in source skill/bin,
-        # only in the copied skill dir and ~/.local/bin.
+        # only in the copied skill dir and ~/.local/bin (while keeping rway-tui -> rway).
         res_copy_no_compat = self.run_script(iso_repo / "scripts/install.sh", "--copy", "--no-compat-delegate", env=iso_env)
         self.assertEqual(res_copy_no_compat.returncode, 0, res_copy_no_compat.stdout + res_copy_no_compat.stderr)
         self.assertEqual(os.readlink(iso_repo / "skill/bin/delegate"), "rway")
-        self.assertEqual(os.readlink(iso_repo / "skill/bin/delegate-tui"), "rway-tui")
+        self.assertEqual(os.readlink(iso_repo / "skill/bin/delegate-tui"), "rway")
         copied_bin = home_iso / ".agents/skills/rway/bin"
         self.assertTrue((copied_bin / "rway").is_file())
-        self.assertTrue((copied_bin / "rway-tui").is_file())
+        self.assertEqual(os.readlink(copied_bin / "rway-tui"), "rway")
         self.assertFalse((copied_bin / "delegate").exists() or (copied_bin / "delegate").is_symlink())
         self.assertFalse((copied_bin / "delegate-tui").exists() or (copied_bin / "delegate-tui").is_symlink())
         self.assertTrue((home_iso / ".local/bin/rway").is_symlink())
-        self.assertTrue((home_iso / ".local/bin/rway-tui").is_symlink())
+        self.assertEqual(os.readlink(home_iso / ".local/bin/rway-tui"), "rway")
         self.assertFalse((home_iso / ".local/bin/delegate").is_symlink())
         self.assertFalse((home_iso / ".local/bin/delegate-tui").is_symlink())
 
-        # --link --no-compat-delegate removes source skill/bin compat symlinks while keeping rway/rway-tui.
+        # --link --no-compat-delegate removes source skill/bin compat symlinks while keeping rway and rway-tui -> rway.
         res_link_no_compat = self.run_script(iso_repo / "scripts/install.sh", "--no-compat-delegate", env=iso_env)
         self.assertEqual(res_link_no_compat.returncode, 0, res_link_no_compat.stdout + res_link_no_compat.stderr)
         self.assertTrue((iso_repo / "skill/bin/rway").is_file())
-        self.assertTrue((iso_repo / "skill/bin/rway-tui").is_file())
+        self.assertEqual(os.readlink(iso_repo / "skill/bin/rway-tui"), "rway")
         self.assertFalse((iso_repo / "skill/bin/delegate").is_symlink())
         self.assertFalse((iso_repo / "skill/bin/delegate-tui").is_symlink())
         self.assertTrue((home_iso / ".local/bin/rway").is_symlink())
-        self.assertTrue((home_iso / ".local/bin/rway-tui").is_symlink())
+        self.assertEqual(os.readlink(home_iso / ".local/bin/rway-tui"), "rway")
 
         # Re-enable compat symlinks, then verify --uninstall cleans all skill dirs & ~/.local/bin links.
         self.assertEqual(self.run_script(iso_repo / "scripts/install.sh", "--compat-delegate", env=iso_env).returncode, 0)
         self.assertEqual(os.readlink(home_iso / ".local/bin/delegate"), "rway")
+        self.assertEqual(os.readlink(home_iso / ".local/bin/delegate-tui"), "rway")
         res_un = self.run_script(iso_repo / "scripts/install.sh", "--uninstall", env=iso_env)
         self.assertEqual(res_un.returncode, 0, res_un.stdout + res_un.stderr)
         for name in ("rway", "rway-tui", "delegate", "delegate-tui"):
@@ -231,25 +233,24 @@ class ScriptTests(unittest.TestCase):
         (iso_repo / "skill").mkdir(parents=True)
         (iso_repo / "skill/SKILL.md").write_text(
             "---\nname: rway\ndescription: 测试时使用。Use when testing.\n"
-            "metadata:\n  version: \"7.0.0\"\n  binary: rway\n  extra-binaries: [rway-tui]\n---\n",
+            "metadata:\n  version: \"7.0.0\"\n  binary: rway\n---\n",
             encoding="utf-8",
         )
         ext_target = self.work / "shared-cargo-target"
         (ext_target / "debug").mkdir(parents=True)
-        for name in ("rway", "rway-tui"):
-            p = ext_target / "debug" / name
-            p.write_text("#!/bin/sh\nexit 0\n")
-            p.chmod(0o755)
+        p = ext_target / "debug/rway"
+        p.write_text("#!/bin/sh\nexit 0\n")
+        p.chmod(0o755)
 
         home = self.work / "home-ext-target"
         env = {**os.environ, "HOME": str(home), "CARGO_TARGET_DIR": str(ext_target)}
-        # 1. Install with only external CARGO_TARGET_DIR binaries -> links ~/.local/bin to CARGO_TARGET_DIR.
+        # 1. Install with only external CARGO_TARGET_DIR binary -> links ~/.local/bin/rway and alias symlinks.
         res1 = self.run_script(iso_repo / "scripts/install.sh", env=env)
         self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
         self.assertEqual(os.readlink(home / ".local/bin/rway"), str(ext_target / "debug/rway"))
-        self.assertEqual(os.readlink(home / ".local/bin/rway-tui"), str(ext_target / "debug/rway-tui"))
+        self.assertEqual(os.readlink(home / ".local/bin/rway-tui"), "rway")
         self.assertEqual(os.readlink(home / ".local/bin/delegate"), "rway")
-        self.assertEqual(os.readlink(home / ".local/bin/delegate-tui"), "rway-tui")
+        self.assertEqual(os.readlink(home / ".local/bin/delegate-tui"), "rway")
 
         # 2. --uninstall must clean external CARGO_TARGET_DIR links cleanly.
         res_un = self.run_script(iso_repo / "scripts/install.sh", "--uninstall", env=env)
@@ -257,18 +258,17 @@ class ScriptTests(unittest.TestCase):
         for name in ("rway", "rway-tui", "delegate", "delegate-tui"):
             self.assertFalse((home / ".local/bin" / name).is_symlink(), f"leftover ~/.local/bin/{name}")
 
-        # 3. Reinstall from CARGO_TARGET_DIR, then add skill/bin/{rway,rway-tui} and re-run without --force:
+        # 3. Reinstall from CARGO_TARGET_DIR, then add skill/bin/rway and re-run without --force:
         #    owned_local_bin_target must allow upgrading old CARGO_TARGET_DIR links to skill/bin/.
         self.assertEqual(self.run_script(iso_repo / "scripts/install.sh", env=env).returncode, 0)
         (iso_repo / "skill/bin").mkdir(parents=True)
-        for name in ("rway", "rway-tui"):
-            p = iso_repo / "skill/bin" / name
-            p.write_text("#!/bin/sh\nexit 0\n")
-            p.chmod(0o755)
+        p = iso_repo / "skill/bin/rway"
+        p.write_text("#!/bin/sh\nexit 0\n")
+        p.chmod(0o755)
         res_up = self.run_script(iso_repo / "scripts/install.sh", env=env)
         self.assertEqual(res_up.returncode, 0, res_up.stdout + res_up.stderr)
         self.assertEqual(os.readlink(home / ".local/bin/rway"), str(iso_repo / "skill/bin/rway"))
-        self.assertEqual(os.readlink(home / ".local/bin/rway-tui"), str(iso_repo / "skill/bin/rway-tui"))
+        self.assertEqual(os.readlink(home / ".local/bin/rway-tui"), "rway")
 
     def test_install_removes_redundant_links_and_uninstalls_only_owned(self):
         home = self.work / "home"
@@ -663,29 +663,27 @@ class ScriptTests(unittest.TestCase):
         skill = repo / "skill"
         skill.mkdir(parents=True)
         (repo / "Cargo.toml").write_text(
-            '[workspace]\nresolver = "2"\nmembers = ["crates/rway", "crates/rway-tui"]\n',
+            '[workspace]\nresolver = "2"\nmembers = ["crates/rway"]\n',
             encoding="utf-8",
         )
         (repo / "Cargo.lock").write_text(
             'version = 4\n\n'
-            '[[package]]\nname = "rway"\nversion = "7.0.0"\n\n'
-            '[[package]]\nname = "rway-tui"\nversion = "7.0.0"\n',
+            '[[package]]\nname = "rway"\nversion = "7.0.0"\n',
             encoding="utf-8",
         )
         (skill / "SKILL.md").write_text(
             '---\nname: rway\ndescription: 测试时使用。Use when testing.\n'
-            'metadata:\n  version: "7.0.0"\n  binary: rway\n  extra-binaries: [rway-tui]\n---\n',
+            'metadata:\n  version: "7.0.0"\n  binary: rway\n---\n',
             encoding="utf-8",
         )
-        for crate_name in ("rway", "rway-tui"):
-            cdir = repo / "crates" / crate_name
-            cdir.mkdir(parents=True)
-            (cdir / "Cargo.toml").write_text(
-                f'[package]\nname = "{crate_name}"\nversion = "7.0.0"\n',
-                encoding="utf-8",
-            )
+        cdir = repo / "crates/rway"
+        cdir.mkdir(parents=True)
+        (cdir / "Cargo.toml").write_text(
+            '[package]\nname = "rway"\nversion = "7.0.0"\n',
+            encoding="utf-8",
+        )
         (repo / "CHANGELOG.md").write_text(
-            "# Changelog\n\n## Unreleased\n\n- `rway`：根级 Workspace 发版回归测试。\n",
+            "# Changelog\n\n## Unreleased\n\n- `rway`：根级单二进制 Workspace 发版回归测试。\n",
             encoding="utf-8",
         )
         (repo / ".gitignore").write_text("target/\ndist/\nskill/bin/\n", encoding="utf-8")
@@ -727,25 +725,23 @@ class ScriptTests(unittest.TestCase):
             "RWAY_REQUIRE_VERIFIED": "1",
         }
 
-        # 1. bump updates skill/SKILL.md, both crates/*/Cargo.toml, unified root Cargo.lock, and CHANGELOG.md.
+        # 1. bump updates skill/SKILL.md, crates/rway/Cargo.toml, unified root Cargo.lock, and CHANGELOG.md.
         bumped = self.run_script(RELEASE, "bump", "rway", "minor", env=env)
         self.assertEqual(bumped.returncode, 0, bumped.stdout + bumped.stderr)
         self.assertIn("Bumped rway: 7.0.0 -> 7.1.0", bumped.stdout)
         self.assertIn('version: "7.1.0"', (skill / "SKILL.md").read_text(encoding="utf-8"))
         self.assertIn('version = "7.1.0"', (repo / "crates/rway/Cargo.toml").read_text(encoding="utf-8"))
-        self.assertIn('version = "7.1.0"', (repo / "crates/rway-tui/Cargo.toml").read_text(encoding="utf-8"))
         lock_text = (repo / "Cargo.lock").read_text(encoding="utf-8")
         self.assertIn('name = "rway"\nversion = "7.1.0"', lock_text)
-        self.assertIn('name = "rway-tui"\nversion = "7.1.0"', lock_text)
         self.assertRegex((repo / "CHANGELOG.md").read_text(encoding="utf-8"), r"## rway 7\.1\.0 - \d{4}-\d{2}-\d{2}")
 
-        # 2. build creates dist/rway-v7.1.0 and skill/bin.sha256 for both rway & rway-tui across targets.
+        # 2. build creates dist/rway-v7.1.0 and skill/bin.sha256 for single binary rway across targets.
         built = self.run_script(RELEASE, "build", "rway", env=env)
         self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
         sha_text = (skill / "bin.sha256").read_text(encoding="utf-8")
-        for binary in ("rway", "rway-tui"):
-            for target in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"):
-                self.assertIn(f"  {binary}-{target}", sha_text)
+        for target in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"):
+            self.assertIn(f"  rway-{target}", sha_text)
+        self.assertNotIn("rway-tui-", sha_text)
 
         # 3. commit & verify passes against unified root Cargo.lock and skill/bin.sha256.
         subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
@@ -753,14 +749,12 @@ class ScriptTests(unittest.TestCase):
         verified = self.run_script(RELEASE, "verify", "rway", env=env)
         self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
 
-        # 4. fetch-binary.sh --build (defaulting to single-skill rway with no positional arg) builds
-        #    and verifies both rway and rway-tui from root workspace.
+        # 4. fetch-binary.sh --build installs single binary rway and links rway-tui -> rway.
         fetched = self.run_script(FETCH, "--build", env=env)
         self.assertEqual(fetched.returncode, 0, fetched.stdout + fetched.stderr)
         self.assertTrue((skill / "bin/rway").read_bytes().startswith(b"ws-rway-"))
-        self.assertTrue((skill / "bin/rway-tui").read_bytes().startswith(b"ws-rway-tui-"))
+        self.assertEqual(os.readlink(skill / "bin/rway-tui"), "rway")
         self.assertTrue((skill / "bin/.rway.installed").read_text().startswith("source-verified 7.1.0 "))
-        self.assertTrue((skill / "bin/.rway-tui.installed").read_text().startswith("source-verified 7.1.0 "))
 
     def test_bootstrap_clones_with_fallback_then_updates(self):
         upstream = self.work / "upstream"

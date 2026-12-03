@@ -291,8 +291,8 @@ fn first_run_inactive_slots_auto_focus_quota_and_double_enter_switches() {
 
 #[test]
 fn gpu_state_sync_preserves_across_collect_snapshot_probe_error_and_clamps_overlay() {
-    use crate::colab::ColabState;
-    use crate::gpu::{GpuDevice, GpuNodeState, GpuState};
+    use crate::tui::colab::ColabState;
+    use crate::tui::gpu::{GpuDevice, GpuNodeState, GpuState};
 
     let mk_dev = |id: &str| GpuDevice {
         id: id.to_string(),
@@ -421,4 +421,236 @@ fn gpu_state_sync_preserves_across_collect_snapshot_probe_error_and_clamps_overl
         AppAction::Redraw
     );
     assert_eq!(app.overlay, Overlay::None);
+}
+
+#[test]
+fn work_tab_hides_empty_and_historical_redundant_fold_buckets_by_default() {
+    let raw = r#"{
+        "schemaVersion": 1,
+        "generatedAt": "2026-12-04T03:00:00Z",
+        "repos": [{
+            "path": "/tmp/demo",
+            "runsDir": "/tmp/demo/.local/run/delegate",
+            "runs": [{
+                "run": "20261203-080000-old-scout",
+                "name": "old-scout",
+                "state": "delivered",
+                "mode": "read-only",
+                "resultReadAt": "2026-12-03T08:05:00Z"
+            }],
+            "cleanedNotes": []
+        }],
+        "work": [{
+            "id": "W001",
+            "title": "核心工作项",
+            "state": "ready",
+            "repo": "/tmp/demo",
+            "repoName": "demo"
+        }],
+        "merges": [{
+            "mergeRun": "20261201-100000-merge",
+            "name": "merge",
+            "repo": "/tmp/demo",
+            "state": "delivered",
+            "applied": true
+        }],
+        "candidates": [{
+            "id": "r-picked",
+            "repo": "/tmp/demo",
+            "repoName": "demo",
+            "title": "已挑候选",
+            "pickedAt": "2026-12-03T10:00:00Z"
+        }],
+        "dagQueue": [{
+            "name": "q-done",
+            "repo": "/tmp/demo",
+            "status": "dispatched",
+            "dispatchedAt": "2026-12-04T02:00:00Z"
+        }],
+        "events": [],
+        "lane": {}
+    }"#;
+    let snap = crate::tui::data::parse_snapshot_json(raw, None, Some(Path::new("/tmp/demo")))
+        .expect("parse fixture snapshot");
+
+    let mut app = App::new(snap, PathBuf::from("rway"), PathBuf::from("/tmp/demo"), 5);
+    app.tab = ViewTab::Work;
+    app.rebuild_work_rows(None);
+
+    let fold_kinds: Vec<WorkFoldKind> = app
+        .work_rows
+        .iter()
+        .filter_map(|r| match r {
+            WorkRow::FoldToggle { kind, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        fold_kinds.is_empty(),
+        "default Work view must hide historical/empty Candidates/Merges/DAG/Unregistered folds, got {fold_kinds:?}"
+    );
+
+    // Under --all (`show_all = true`), historical folds become accessible.
+    app.show_all = true;
+    app.rebuild_work_rows(None);
+    let all_kinds: Vec<WorkFoldKind> = app
+        .work_rows
+        .iter()
+        .filter_map(|r| match r {
+            WorkRow::FoldToggle { kind, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    assert!(all_kinds.contains(&WorkFoldKind::Candidates), "{all_kinds:?}");
+    assert!(all_kinds.contains(&WorkFoldKind::Merges), "{all_kinds:?}");
+    assert!(all_kinds.contains(&WorkFoldKind::DagQueueHistory), "{all_kinds:?}");
+    assert!(all_kinds.contains(&WorkFoldKind::Unregistered), "{all_kinds:?}");
+}
+
+#[test]
+fn work_run_sub_stop_and_clean_use_confirm_modal_and_emit_direct_actions() {
+    let raw = r#"{
+        "schemaVersion": 1,
+        "generatedAt": "2026-12-04T03:00:00Z",
+        "repos": [{
+            "path": "/tmp/demo",
+            "runsDir": "/tmp/demo/.local/run/delegate",
+            "runs": [
+                {
+                    "run": "20261204-010000-live",
+                    "name": "live",
+                    "state": "running",
+                    "mode": "write"
+                },
+                {
+                    "run": "20261204-020000-pend",
+                    "name": "pend",
+                    "state": "delivered",
+                    "mode": "write",
+                    "applied": false,
+                    "hasWorktree": true
+                }
+            ],
+            "cleanedNotes": []
+        }],
+        "work": [{
+            "id": "W010",
+            "title": "测试直跑",
+            "state": "active",
+            "repo": "/tmp/demo",
+            "repoName": "demo",
+            "runs": ["20261204-010000-live", "20261204-020000-pend"]
+        }],
+        "events": [],
+        "lane": {}
+    }"#;
+    let snap = crate::tui::data::parse_snapshot_json(raw, None, Some(Path::new("/tmp/demo")))
+        .expect("parse fixture snapshot");
+
+    let mut app = App::new(snap, PathBuf::from("rway"), PathBuf::from("/tmp/demo"), 5);
+    app.tab = ViewTab::Work;
+    app.work_item_expanded.insert("W010".to_string(), true);
+    app.rebuild_work_rows(None);
+
+    // Select first RunSub (`live`) -> `s` opens ConfirmRunOp::Stop, Enter emits StopRun
+    let live_idx = app
+        .work_rows
+        .iter()
+        .position(|r| match r {
+            WorkRow::RunSub { repo_idx, run_idx, .. } => {
+                app.snapshot.repos[*repo_idx].runs[*run_idx].run == "20261204-010000-live"
+            }
+            _ => false,
+        })
+        .expect("live RunSub");
+    app.selected_work_row = Some(live_idx);
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.overlay,
+        Overlay::ConfirmRunOp {
+            kind: RunOpKind::Stop,
+            ref run_id,
+            ..
+        } if run_id == "20261204-010000-live"
+    ));
+    // `c` inside modal copies command without executing
+    assert!(matches!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)),
+        AppAction::CopyClipboard(ref cmd) if cmd.contains("stop 20261204-010000-live")
+    ));
+    // Reopen `s` and confirm with Enter -> emits StopRun
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::StopRun {
+            repo_path: PathBuf::from("/tmp/demo"),
+            run_id: "20261204-010000-live".to_string(),
+        }
+    );
+    assert_eq!(app.overlay, Overlay::None);
+
+    // Select second RunSub (`pend`, unapplied Pending) -> `c` opens ConfirmRunOp::Clean { force: true }
+    let pend_idx = app
+        .work_rows
+        .iter()
+        .position(|r| match r {
+            WorkRow::RunSub { repo_idx, run_idx, .. } => {
+                app.snapshot.repos[*repo_idx].runs[*run_idx].run == "20261204-020000-pend"
+            }
+            _ => false,
+        })
+        .expect("pend RunSub");
+    app.selected_work_row = Some(pend_idx);
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.overlay,
+        Overlay::ConfirmRunOp {
+            kind: RunOpKind::Clean { force: true },
+            ref run_id,
+            ..
+        } if run_id == "20261204-020000-pend"
+    ));
+    // Confirm with `y` -> emits CleanRun { force: true }
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+        AppAction::CleanRun {
+            repo_path: PathBuf::from("/tmp/demo"),
+            run_id: "20261204-020000-pend".to_string(),
+            force: true,
+        }
+    );
+    assert_eq!(app.overlay, Overlay::None);
+}
+
+#[test]
+fn structured_active_alert_item_renders_cleanly_across_tabs_without_string_slicing() {
+    let nav_alert = ActiveAlertItem::new_structured(
+        AlertLevel::P0,
+        "premerge_conflict",
+        "失败/冲突",
+        "demo-run 预合并冲突",
+        Some("按 2 查审查卡处理".to_string()),
+        true,
+        2,
+        Some("r1".to_string()),
+    );
+    assert_eq!(nav_alert.summary, "demo-run 预合并冲突");
+    assert_eq!(nav_alert.action_hint.as_deref(), Some("按 2 查审查卡处理"));
+    // Cross-tab (Overview = 1) keeps full summary + action_hint
+    assert_eq!(nav_alert.render_for_tab(1), "demo-run 预合并冲突 → 按 2 查审查卡处理");
+    // Same-tab (Work = 2) with target_id renders structured locate hint
+    assert_eq!(nav_alert.render_for_tab(2), "demo-run 预合并冲突（按 2 定位）");
+
+    let cmd_alert = ActiveAlertItem::new_structured(
+        AlertLevel::P1,
+        "disk_high",
+        "磁盘高水位",
+        "磁盘超过高水位",
+        Some("可运行 rway disk prune".to_string()),
+        false,
+        1,
+        None,
+    );
+    // Non-navigation action hint stays visible even on its target tab (Overview = 1)
+    assert_eq!(cmd_alert.render_for_tab(1), "磁盘超过高水位 → 可运行 rway disk prune");
 }

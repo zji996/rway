@@ -9,24 +9,24 @@
 //! Wide (`>= 110`): 53% left (①②③) + 47% right (④⑤) with dynamic height donation.
 //! Narrow (`< 110`): single-column scrollable stream in priority order.
 
-use crate::app::{App, OverviewAttentionEntry, OverviewFocus, Overlay, WorkRow};
-use crate::model::*;
-use crate::ui::{
+use crate::tui::app::{App, OverviewAttentionEntry, OverviewFocus, Overlay, WorkRow};
+use crate::tui::model::*;
+use crate::tui::ui::{
     bold_primary, format_tokens_short, muted, primary, rounded_block, run_glyph_color,
     short_repo_display, NARROW_BREAKPOINT, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
     STATUS_RUNNING,
 };
-use crate::ui_compute::{
+use crate::tui::ui_compute::{
     build_colab_detail_lines, build_gpu_detail_lines, compute_resource_panel_needed_height,
     render_compute_resource_panel,
 };
-use crate::ui_quota::{
+use crate::tui::ui_quota::{
     build_horiz_bar, evaluate_window_outcome, format_eta_compact, format_quota_updated,
     format_reset_countdown_zh, inline_spark_text, quota_bar_color, render_quota_bar_spans,
     short_pool_name, WindowEstimateOutcome,
 };
-use crate::ui_work::{format_tree_prefix_wide, merge_work_live_and_eta, work_item_glyph_color};
-use crate::width::{display_width, pad_left, pad_right, truncate};
+use crate::tui::ui_work::{format_tree_prefix_wide, merge_work_live_and_eta, work_item_glyph_color};
+use crate::tui::width::{display_width, pad_left, pad_right, truncate};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -2482,7 +2482,7 @@ mod tests {
         build_change_footer_line, build_compact_repo_line, build_line_stats_lines,
         build_size_gate_line, find_entry_depletion_note, format_lines_k, STATUS_PENDING,
     };
-    use crate::model::*;
+    use crate::tui::model::*;
 
     #[test]
     fn find_entry_depletion_note_does_not_duplicate_imminent_wording() {

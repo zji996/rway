@@ -1,7 +1,7 @@
-use crate::colab::{format_idle_reason_detail, ColabState};
-use crate::data::extract_result_excerpt;
-use crate::gpu::GpuState;
-use crate::model::*;
+use crate::tui::colab::{format_idle_reason_detail, ColabState};
+use crate::tui::data::extract_result_excerpt;
+use crate::tui::gpu::GpuState;
+use crate::tui::model::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -212,6 +212,29 @@ impl WriteAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOpKind {
+    Stop,
+    Clean { force: bool },
+}
+
+impl RunOpKind {
+    pub fn title(self) -> &'static str {
+        match self {
+            RunOpKind::Stop => "确认停止任务 (stop)",
+            RunOpKind::Clean { force: true } => "确认强制清理任务 (clean --force)",
+            RunOpKind::Clean { force: false } => "确认清理任务 (clean)",
+        }
+    }
+
+    pub fn verb(self) -> &'static str {
+        match self {
+            RunOpKind::Stop => "停止",
+            RunOpKind::Clean { .. } => "清理",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Overlay {
     None,
@@ -229,6 +252,15 @@ pub enum Overlay {
     },
     CommandModal {
         action_label: String,
+        command: String,
+        note: String,
+    },
+    ConfirmRunOp {
+        kind: RunOpKind,
+        run_id: String,
+        run_name: String,
+        repo_path: PathBuf,
+        state_label: String,
         command: String,
         note: String,
     },
@@ -285,6 +317,8 @@ pub enum AppAction {
     RefreshColab,
     RefreshGpu,
     StopColab(Option<String>),
+    StopRun { repo_path: PathBuf, run_id: String },
+    CleanRun { repo_path: PathBuf, run_id: String, force: bool },
     Quit,
     QuitAndPrint(String),
 }
@@ -498,7 +532,7 @@ impl App {
         dedicated: bool,
     ) {
         self.gpu_refreshing = false;
-        let (dirty, toast) = crate::gpu::merge_gpu_refresh(
+        let (dirty, toast) = crate::tui::gpu::merge_gpu_refresh(
             &mut self.gpu,
             state,
             error,
@@ -529,7 +563,7 @@ impl App {
         if let Some(ref snap_gpu) = incoming.gpus {
             self.set_gpu_state(Some(snap_gpu.clone()));
         } else if incoming.alerts_from_snapshot
-            && !crate::gpu::gpu_status_override_set()
+            && !crate::tui::gpu::gpu_status_override_set()
             && self.gpu.as_ref().is_some_and(GpuState::is_managed_table)
         {
             self.set_gpu_state(None);
@@ -1016,7 +1050,7 @@ impl App {
     /// Resolve the repository lane key for `self.cwd` (following linked worktrees back to their
     /// primary repository root, with a fallback to matching a known `snapshot.repos` path).
     pub fn cwd_repo_key(&self) -> Option<String> {
-        if let Some(root) = crate::data::find_primary_repo_root(&self.cwd) {
+        if let Some(root) = crate::tui::data::find_primary_repo_root(&self.cwd) {
             let key = Self::repo_lane_key(&root.to_string_lossy());
             if !key.is_empty() {
                 return Some(key);
@@ -1635,12 +1669,16 @@ impl App {
             }
         }
 
-        // 4. Folded Radar Candidates (侦察候选) section — completely hidden when 0!
+        // 4. Folded Radar Candidates (侦察候选) section — hidden when 0 or no open candidates (unless --all / filtering)
         let lane_candidates: Vec<usize> = self
             .filtered_candidates
             .iter()
             .copied()
-            .filter(|&ci| self.matches_work_repo_lane(&self.snapshot.candidates[ci].repo_label))
+            .filter(|&ci| {
+                let c = &self.snapshot.candidates[ci];
+                self.matches_work_repo_lane(&c.repo_label)
+                    && (self.show_all || filtering || c.picked_at.trim().is_empty())
+            })
             .collect();
         if mode == WorkFilterMode::All && !lane_candidates.is_empty() {
             let expanded = self.work_candidates_expanded || filtering;
@@ -1745,37 +1783,43 @@ impl App {
                         .then_with(|| a.run.cmp(&b.run))
                 });
                 let total_unreg = active_unreg.len() + history_unreg.len();
-                let has_active_unreg = active_unreg.iter().any(|&(ri, rj)| {
-                    matches!(
-                        self.snapshot.repos[ri].runs[rj].group,
-                        GroupKind::Running | GroupKind::Queued
-                    )
-                });
-                let expanded = if filtering || mode == WorkFilterMode::RunningOnly {
-                    true
-                } else if let Some(explicit) = self.work_unregistered_expanded {
-                    explicit
-                } else {
-                    has_active_unreg || !has_any_work_rows
-                };
-                rows.push(WorkRow::FoldToggle {
-                    kind: WorkFoldKind::Unregistered,
-                    count: total_unreg,
-                    expanded,
-                });
-                if expanded {
-                    if !active_unreg.is_empty() {
-                        self.push_run_sub_rows(None, &active_unreg, 0, &[], &mut rows);
-                    }
-                    if !history_unreg.is_empty() {
-                        let hist_expanded = filtering || self.work_unregistered_history_expanded;
-                        rows.push(WorkRow::FoldToggle {
-                            kind: WorkFoldKind::UnregisteredHistory,
-                            count: history_unreg.len(),
-                            expanded: hist_expanded,
-                        });
-                        if hist_expanded {
-                            self.push_run_sub_rows(None, &history_unreg, 0, &[], &mut rows);
+                let show_unreg = !active_unreg.is_empty()
+                    || !has_any_work_rows
+                    || self.show_all
+                    || filtering;
+                if show_unreg {
+                    let has_active_unreg = active_unreg.iter().any(|&(ri, rj)| {
+                        matches!(
+                            self.snapshot.repos[ri].runs[rj].group,
+                            GroupKind::Running | GroupKind::Queued
+                        )
+                    });
+                    let expanded = if filtering || mode == WorkFilterMode::RunningOnly {
+                        true
+                    } else if let Some(explicit) = self.work_unregistered_expanded {
+                        explicit
+                    } else {
+                        has_active_unreg || !has_any_work_rows
+                    };
+                    rows.push(WorkRow::FoldToggle {
+                        kind: WorkFoldKind::Unregistered,
+                        count: total_unreg,
+                        expanded,
+                    });
+                    if expanded {
+                        if !active_unreg.is_empty() {
+                            self.push_run_sub_rows(None, &active_unreg, 0, &[], &mut rows);
+                        }
+                        if !history_unreg.is_empty() {
+                            let hist_expanded = filtering || self.work_unregistered_history_expanded;
+                            rows.push(WorkRow::FoldToggle {
+                                kind: WorkFoldKind::UnregisteredHistory,
+                                count: history_unreg.len(),
+                                expanded: hist_expanded,
+                            });
+                            if hist_expanded {
+                                self.push_run_sub_rows(None, &history_unreg, 0, &[], &mut rows);
+                            }
                         }
                     }
                 }
@@ -1808,6 +1852,8 @@ impl App {
                     active_queue.push(i);
                 }
             }
+            // In default view (`!show_all && !filtering`), hide historical-only dispatched queue;
+            // only surface active queue entries, reserving `DagQueueHistory` for `--all` or search.
             let visible_queue: Vec<usize> = if mode == WorkFilterMode::RunningOnly {
                 active_queue.clone()
             } else if self.show_all || filtering {
@@ -1816,10 +1862,8 @@ impl App {
                     .chain(dispatched_queue.iter())
                     .copied()
                     .collect()
-            } else if !active_queue.is_empty() {
-                active_queue.clone()
             } else {
-                dispatched_queue.clone()
+                active_queue.clone()
             };
             if !visible_queue.is_empty() {
                 let kind = if active_queue.is_empty() {
@@ -1842,12 +1886,17 @@ impl App {
             }
         }
 
-        // 9. Optional Merges (合入批次) section — hidden when 0
+        // 9. Optional Merges (合入批次) section — hidden when 0 or only historical/applied merges (unless --all / filtering)
         let lane_merges: Vec<usize> = self
             .filtered_merges
             .iter()
             .copied()
-            .filter(|&idx| self.matches_work_repo_lane(&self.snapshot.merges[idx].repo_label))
+            .filter(|&idx| {
+                let m = &self.snapshot.merges[idx];
+                let actionable = !m.applied && !matches!(m.state.as_str(), "cleaned" | "cancelled");
+                self.matches_work_repo_lane(&m.repo_label)
+                    && (self.show_all || filtering || actionable)
+            })
             .collect();
         if mode == WorkFilterMode::All && !lane_merges.is_empty() {
             let expanded = self.work_merges_expanded || filtering;
@@ -2456,7 +2505,7 @@ impl App {
         let key = run.cache_key();
         if !self.card_cache.contains_key(&key) {
             let runs_dir = repo.effective_runs_dir();
-            let loaded = crate::data::read_run_card_json(&runs_dir, &run.run);
+            let loaded = crate::tui::data::read_run_card_json(&runs_dir, &run.run);
             self.card_cache.insert(key.clone(), loaded);
         }
         self.card_cache.get(&key).and_then(|o| o.as_ref())
@@ -3031,6 +3080,35 @@ impl App {
         self.dirty = true;
     }
 
+    pub fn open_run_op_modal(&mut self, action: WriteAction) {
+        let Some(run) = self.selected_run().cloned() else {
+            self.set_toast("请先展开并选中一条运行子行");
+            return;
+        };
+        let kind = match action {
+            WriteAction::Stop => RunOpKind::Stop,
+            WriteAction::Clean => {
+                let force = !run.applied && matches!(run.group, GroupKind::Pending);
+                RunOpKind::Clean { force }
+            }
+            _ => {
+                self.open_command_modal(action);
+                return;
+            }
+        };
+        let (command, note) = build_write_command(&self.delegate_bin, &self.cwd, &run, action);
+        self.overlay = Overlay::ConfirmRunOp {
+            kind,
+            run_id: run.run.clone(),
+            run_name: run.display_name.clone(),
+            repo_path: run.repo_path.clone(),
+            state_label: run.state_badge().into_owned(),
+            command,
+            note,
+        };
+        self.dirty = true;
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> AppAction {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return AppAction::Quit;
@@ -3043,8 +3121,8 @@ impl App {
         match &mut self.overlay {
             Overlay::None => self.handle_main_key(key),
             Overlay::GpuDetail { selected, scroll } => {
-                use crate::gpu::GpuDetailKeyOutcome;
-                match crate::gpu::step_gpu_detail_key(self.gpu.as_ref(), selected, scroll, key.code) {
+                use crate::tui::gpu::GpuDetailKeyOutcome;
+                match crate::tui::gpu::step_gpu_detail_key(self.gpu.as_ref(), selected, scroll, key.code) {
                     GpuDetailKeyOutcome::Close => {
                         self.overlay = Overlay::None;
                         self.dirty = true;
@@ -3085,6 +3163,46 @@ impl App {
                         AppAction::CopyClipboard(cmd_clone)
                     }
                     KeyCode::Char('o') => AppAction::QuitAndPrint(cmd_clone),
+                    _ => AppAction::None,
+                }
+            }
+            Overlay::ConfirmRunOp {
+                kind,
+                run_id,
+                repo_path,
+                command,
+                ..
+            } => {
+                let kind = *kind;
+                let run_id = run_id.clone();
+                let repo_path = repo_path.clone();
+                let cmd_clone = command.clone();
+                match key.code {
+                    KeyCode::Esc
+                    | KeyCode::Char('n')
+                    | KeyCode::Char('N')
+                    | KeyCode::Char('q') => {
+                        self.overlay = Overlay::None;
+                        self.dirty = true;
+                        AppAction::Redraw
+                    }
+                    KeyCode::Char('c') => {
+                        self.overlay = Overlay::None;
+                        self.dirty = true;
+                        AppAction::CopyClipboard(cmd_clone)
+                    }
+                    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        self.overlay = Overlay::None;
+                        self.dirty = true;
+                        match kind {
+                            RunOpKind::Stop => AppAction::StopRun { repo_path, run_id },
+                            RunOpKind::Clean { force } => AppAction::CleanRun {
+                                repo_path,
+                                run_id,
+                                force,
+                            },
+                        }
+                    }
                     _ => AppAction::None,
                 }
             }
@@ -4303,11 +4421,11 @@ impl App {
                     AppAction::Redraw
                 }
                 KeyCode::Char('c') => {
-                    self.open_command_modal(WriteAction::Clean);
+                    self.open_run_op_modal(WriteAction::Clean);
                     AppAction::Redraw
                 }
                 KeyCode::Char('s') => {
-                    self.open_command_modal(WriteAction::Stop);
+                    self.open_run_op_modal(WriteAction::Stop);
                     AppAction::Redraw
                 }
                 KeyCode::Char('p') => {
@@ -5161,15 +5279,7 @@ fn format_repo_cmd(cwd: &Path, repo: &Path, cmd: &str) -> String {
     }
 }
 
-pub fn shell_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'=' | b'+'))
-    {
-        return s.to_string();
-    }
-    format!("'{}'", s.replace('\'', "'\"'\"'"))
-}
+pub use crate::common::shell_quote;
 
 /// Copy text using OSC 52 plus best-effort local clipboard tool (`wl-copy`/`xclip`/`xsel`).
 pub fn copy_to_clipboard(text: &str) -> String {

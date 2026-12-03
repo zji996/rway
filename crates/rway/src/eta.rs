@@ -1094,7 +1094,7 @@ impl LiveContext {
 /// When `>= 2` unapplied runs in the same repo have `premerge` failure or `accept`
 /// `failureAttribution.outsideRunFiles` / `mainlineBlock.blockingFiles` pointing to
 /// the same file outside the run's own changes, group them into a `MainlineBlockCluster`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub fn detect_mainline_block_clusters(run_dirs: &[PathBuf]) -> HashMap<String, Vec<MainlineBlockCluster>> {
     detect_mainline_block_clusters_with_statuses(run_dirs, &HashMap::new())
 }

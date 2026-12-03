@@ -1,9 +1,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rway_tui::app::{App, Overlay, WriteAction};
-use rway_tui::data::{parse_lane_json, parse_status_jsonl, parse_status_jsonl_at};
-use rway_tui::model::*;
-use rway_tui::ui;
-use rway_tui::width::display_width;
+use rway::tui::app::{App, Overlay, WriteAction};
+use rway::tui::data::{parse_lane_json, parse_status_jsonl, parse_status_jsonl_at};
+use rway::tui::model::*;
+use rway::tui::ui;
+use rway::tui::width::display_width;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use std::path::{Path, PathBuf};
@@ -96,7 +96,7 @@ fn render_to_string(app: &mut App, width: u16, height: u16) -> String {
 
 #[test]
 fn snapshot_wide_screen_renders_rounded_borders_bars_relative_time_and_lane_meter() {
-    use rway_tui::app::ViewTab;
+    use rway::tui::app::ViewTab;
 
     let mut app = make_sample_app();
     // Default tab is Overview (`1 总览`); jumping to a run switches to Work (`2 工作`).
@@ -220,7 +220,7 @@ fn snapshot_empty_state_is_minimal_and_tiny_terminal_does_not_panic() {
         ..AppSnapshot::default()
     };
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("."), 5);
-    app.tab = rway_tui::app::ViewTab::Work;
+    app.tab = rway::tui::app::ViewTab::Work;
     let empty = render_to_string(&mut app, 80, 24);
     assert!(empty.contains("当前无开放工作项"), "{empty}");
     // No decorative filler in empty detail pane
@@ -232,7 +232,7 @@ fn snapshot_empty_state_is_minimal_and_tiny_terminal_does_not_panic() {
 
 #[test]
 fn snapshot_events_tab_liveness_activity_and_dag_queue() {
-    use rway_tui::data::{parse_dag_queue_jsonl, parse_events_jsonl};
+    use rway::tui::data::{parse_dag_queue_jsonl, parse_events_jsonl};
     let raw_runs = r#"
 {"run":"20261123-090000-live","name":"事件流实现","state":"running","mode":"write","modelName":"neon","elapsedSeconds":180,"ageSeconds":180,"activity":{"kind":"running_command","cmd":"cargo test -p delegate","elapsedSeconds":45,"label":"在跑命令：cargo test -p delegate（45秒）"}}
 {"run":"20261123-090100-warn","name":"卡住观察","state":"running","mode":"write","modelName":"sol","elapsedSeconds":900,"ageSeconds":900,"activity":{"kind":"thinking","label":"在思考（卡住提醒：已 15 分）"},"stallWarning":{"kind":"idle","seconds":900,"detail":"已 900 秒无新动作"}}
@@ -283,7 +283,7 @@ fn snapshot_events_tab_liveness_activity_and_dag_queue() {
 
 #[test]
 fn snapshot_review_states_and_review_events() {
-    use rway_tui::data::parse_events_jsonl;
+    use rway::tui::data::parse_events_jsonl;
     let raw_runs = r#"
 {"run":"20261123-100000-r-ing","name":"审中任务","state":"running","mode":"write","modelName":"neon","elapsedSeconds":60,"ageSeconds":60,"review":{"status":"reviewing","round":1,"reworkRounds":0}}
 {"run":"20261123-100100-r-rw","name":"返工任务","state":"running","mode":"write","modelName":"neon","elapsedSeconds":120,"ageSeconds":120,"review":{"status":"reworking","verdict":"REWORK","round":2,"reworkRounds":2,"needsAttention":false}}
@@ -325,7 +325,7 @@ fn snapshot_review_states_and_review_events() {
 
 #[test]
 fn snapshot_merges_and_candidates_tabs_and_events() {
-    use rway_tui::data::{parse_candidates_jsonl, parse_events_jsonl, parse_merges_jsonl};
+    use rway::tui::data::{parse_candidates_jsonl, parse_events_jsonl, parse_merges_jsonl};
     let raw_merges = r#"
 {"mergeRun":"20261123-110000-merge","name":"merge","repo":"/home/dev/demo-api","baseHead":"1111111abcdef","head":"2222222abcdef","state":"delivered","startedAt":"2026-11-23T11:00:00Z","finishedAt":"2026-11-23T11:02:00Z","mergedCount":1,"skippedCount":1,"autoMergeCount":1,"allAutoMerge":true,"applied":false,"reportPath":"/tmp/merge-report.md","mergeAccept":{"command":"cargo test","ok":true,"skipped":false},"items":[{"run":"20261123-100000-docs","name":"docs","status":"MERGED","commit":"2222222abcdef","title":"docs: update guide","acceptOk":true,"autoMerge":true,"reason":""},{"run":"20261123-100500-conflict","name":"conflict","status":"SKIPPED","commit":"","title":"","acceptOk":null,"autoMerge":false,"reason":"语义冲突 / 冲突标记：src/lib.rs"}]}
 "#;
@@ -397,7 +397,7 @@ fn snapshot_merges_and_candidates_tabs_and_events() {
 }
 
 fn make_work_sample_app(card_path: Option<&Path>) -> App {
-    use rway_tui::data::parse_work_jsonl;
+    use rway::tui::data::parse_work_jsonl;
 
     let raw_runs = r#"
 {"run":"20261123-100000-r33","name":"6.33 快修","workId":"W033","state":"running","mode":"write","modelName":"neon","elapsedSeconds":720,"ageSeconds":720,"activity":{"kind":"running_command","cmd":"scripts/verify.sh","elapsedSeconds":30,"label":"在跑命令"}}
@@ -442,7 +442,7 @@ fn make_work_sample_app(card_path: Option<&Path>) -> App {
 
 #[test]
 fn work_view_renders_grouping_dependency_chains_live_status_at_120_80_50_and_empty() {
-    use rway_tui::app::ViewTab;
+    use rway::tui::app::ViewTab;
 
     let mut app = make_work_sample_app(None);
     // Default view is Overview (`1 总览`); press `2` to enter Work (`2 工作`)
@@ -547,7 +547,7 @@ fn work_view_renders_grouping_dependency_chains_live_status_at_120_80_50_and_emp
 
 #[test]
 fn work_card_markdown_rendering_and_bidirectional_run_linkage() {
-    use rway_tui::app::ViewTab;
+    use rway::tui::app::ViewTab;
 
     // Create a temporary owner direction card markdown file
     let tmp = std::env::temp_dir().join(format!(
@@ -610,7 +610,7 @@ fn work_card_markdown_rendering_and_bidirectional_run_linkage() {
 
 #[test]
 fn premerge_status_renders_in_run_rows_detail_and_work_live_column() {
-    use rway_tui::data::parse_work_jsonl;
+    use rway::tui::data::parse_work_jsonl;
 
     let raw_runs = [
         r#"{"run":"20261123-100001-ready","name":"ready-task","state":"delivered","mode":"write","model":"p/write","ageSeconds":40,"elapsedSeconds":20,"changes":{"files":2,"added":10,"deleted":2},"accept":{"ok":true,"command":"cargo test"},"premerge":{"status":"ready","baseHead":"abcdef1234567890","baseShort":"abcdef1","changedCount":2},"workId":"W101"}"#,
@@ -661,8 +661,8 @@ fn premerge_status_renders_in_run_rows_detail_and_work_live_column() {
 
 #[test]
 fn snapshot_accounts_tab_active_marker_and_inplace_confirm_modal() {
-    use rway_tui::app::{AppAction, ViewTab};
-    use rway_tui::data::parse_agy_accounts_json;
+    use rway::tui::app::{AppAction, ViewTab};
+    use rway::tui::data::parse_agy_accounts_json;
 
     let raw_accounts = r#"{
         "root": "/tmp/fake-home/.config/delegate/agy-accounts",
@@ -767,8 +767,8 @@ fn snapshot_accounts_tab_active_marker_and_inplace_confirm_modal() {
 
 #[test]
 fn snapshot_accounts_tab_shows_5h_7d_usage_and_manual_quota_estimates() {
-    use rway_tui::app::ViewTab;
-    use rway_tui::data::parse_agy_accounts_json;
+    use rway::tui::app::ViewTab;
+    use rway::tui::data::parse_agy_accounts_json;
 
     let raw_accounts = r#"{
         "root": "/tmp/fake-home/.config/delegate/agy-accounts",
@@ -866,7 +866,7 @@ fn snapshot_accounts_tab_shows_5h_7d_usage_and_manual_quota_estimates() {
 }
 
 fn make_rich_quota_and_charts_app() -> App {
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::data::parse_snapshot_json;
 
     let raw = r#"{
         "schemaVersion": 1,
@@ -1112,7 +1112,7 @@ fn assert_lines_fit_width(screen: &str, max_width: usize) {
 
 #[test]
 fn snapshot_overview_and_accounts_real_quota_charts_120x40_and_80x24() {
-    use rway_tui::app::ViewTab;
+    use rway::tui::app::ViewTab;
 
     let mut app = make_rich_quota_and_charts_app();
 
@@ -1218,8 +1218,8 @@ fn snapshot_overview_and_accounts_real_quota_charts_120x40_and_80x24() {
 
 #[test]
 fn quota_estimate_reports_depletion_when_earlier_than_reset() {
-    use rway_tui::app::ViewTab;
-    use rway_tui::model::QuotaEtaStatus;
+    use rway::tui::app::ViewTab;
+    use rway::tui::model::QuotaEtaStatus;
 
     let mut app = make_rich_quota_and_charts_app();
     // Make fiveHour run out in 90 minutes (before 2h30m reset) and weekly in 3 days (before 6d9h reset).
@@ -1272,8 +1272,8 @@ fn quota_estimate_reports_depletion_when_earlier_than_reset() {
 
 #[test]
 fn work_view_renders_stale_badges_colors_missing_brief_and_top_bar_count() {
-    use rway_tui::app::ViewTab;
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::app::ViewTab;
+    use rway::tui::data::parse_snapshot_json;
     use ratatui::style::Color;
 
     // generatedAt = 2026-11-24T12:00:00Z
@@ -1458,8 +1458,8 @@ fn work_view_renders_stale_badges_colors_missing_brief_and_top_bar_count() {
 
 #[test]
 fn accounts_default_masked_and_toggle_full_with_i_while_y_copies_full_id() {
-    use rway_tui::app::{AppAction, ViewTab};
-    use rway_tui::data::parse_agy_accounts_json;
+    use rway::tui::app::{AppAction, ViewTab};
+    use rway::tui::data::parse_agy_accounts_json;
 
     let raw_accounts = r#"{
         "root": "/tmp/fake-home/.config/delegate/agy-accounts",
@@ -1566,8 +1566,8 @@ fn accounts_default_masked_and_toggle_full_with_i_while_y_copies_full_id() {
 
 #[test]
 fn quota_row_has_space_between_bar_and_text_and_never_overflows_at_80_and_120_cols() {
-    use rway_tui::app::ViewTab;
-    use rway_tui::data::parse_agy_accounts_json;
+    use rway::tui::app::ViewTab;
+    use rway::tui::data::parse_agy_accounts_json;
 
     let raw_accounts = r#"{
         "root": "/tmp/fake-home/.config/delegate/agy-accounts",
@@ -1640,7 +1640,7 @@ fn quota_row_has_space_between_bar_and_text_and_never_overflows_at_80_and_120_co
 
 #[test]
 fn runs_time_uses_finished_at_and_model_shows_alias_dot_thinking() {
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::data::parse_snapshot_json;
 
     let raw = r#"{
         "schemaVersion": 1,
@@ -1698,7 +1698,7 @@ fn runs_time_uses_finished_at_and_model_shows_alias_dot_thinking() {
 
 #[test]
 fn work_owner_missing_advice_tag_and_waiting_work_section_on_q_card() {
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::data::parse_snapshot_json;
 
     let raw = r#"{
         "schemaVersion": 1,
@@ -1765,7 +1765,7 @@ fn work_owner_missing_advice_tag_and_waiting_work_section_on_q_card() {
     let snap = parse_snapshot_json(raw, None, None).unwrap();
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/repo/demo"), 2);
 
-    app.tab = rway_tui::app::ViewTab::Work;
+    app.tab = rway::tui::app::ViewTab::Work;
     let list_screen = render_to_string(&mut app, 150, 24);
     let q01_line = list_screen
         .lines()
@@ -1797,7 +1797,7 @@ fn work_owner_missing_advice_tag_and_waiting_work_section_on_q_card() {
 
 #[test]
 fn tui_eta_overview_runs_work_and_compact_phone_6col_badges() {
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::data::parse_snapshot_json;
 
     let raw = r#"{
         "schemaVersion": 1,
@@ -1991,9 +1991,9 @@ fn tui_eta_overview_runs_work_and_compact_phone_6col_badges() {
 
 #[test]
 fn tui_polish_1125_fixes_collected_time_narrow_names_tier_dedup_local_time_lane_fold_and_procs() {
-    use rway_tui::app::ViewTab;
-    use rway_tui::data::parse_snapshot_json;
-    use rway_tui::model::shorten_running_cmd;
+    use rway::tui::app::ViewTab;
+    use rway::tui::data::parse_snapshot_json;
+    use rway::tui::model::shorten_running_cmd;
 
     // 1. Unit assertions for running-command shortening (Item 3) & UTF-8 safety
     assert_eq!(
@@ -2006,7 +2006,7 @@ fn tui_polish_1125_fixes_collected_time_narrow_names_tier_dedup_local_time_lane_
     );
     assert_eq!(shorten_running_cmd("SCRATCH=/home/user/.gemini/foo"), "");
     assert_eq!(
-        rway_tui::model::parse_iso_utc_epoch("2026-11-25T05:18:中文"),
+        rway::tui::model::parse_iso_utc_epoch("2026-11-25T05:18:中文"),
         None
     );
 
@@ -2237,7 +2237,7 @@ fn quota_identity_mismatch_marks_unupdated_in_overview_and_accounts() {
 
 #[test]
 fn tui_1126_fixes_ephemeral_work_rework_charts_quota_alert_and_stale_folding() {
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::data::parse_snapshot_json;
 
     let snap_json = r#"{
         "schemaVersion": 1,
@@ -2384,9 +2384,9 @@ fn tui_1126_fixes_ephemeral_work_rework_charts_quota_alert_and_stale_folding() {
     assert!(work.contains("等 W119 关闭 (~04:40)"), "wait text must be merged into one phrase:\n{work}");
     assert!(!work.contains("等 W119 关闭 等W119"), "duplicate wait phrase:\n{work}");
     assert!(work.contains("活跃链预计 04:40"), "advancing ETA missing:\n{work}");
-    assert!(work.contains("历史已派 1 条"), "dispatched-only queue should label 历史已派 and fold by default:\n{work}");
+    assert!(!work.contains("历史已派 1 条"), "dispatched-only queue should be hidden in default view:\n{work}");
     assert!(!work.contains("续派队列 1 条"), "dispatched-only queue must not be labeled 续派队列:\n{work}");
-    assert!(!work.contains("已派 agy-usage"), "dispatched entry should be hidden while folded:\n{work}");
+    assert!(!work.contains("已派 agy-usage"), "dispatched entry should be hidden in default view:\n{work}");
 
     // With show_all = true (`--all`), dispatched queue expands and stale unregistered run is also present.
     app.show_all = true;
@@ -2413,7 +2413,7 @@ fn tui_1126_fixes_ephemeral_work_rework_charts_quota_alert_and_stale_folding() {
 
 #[test]
 fn overview_five_cards_dynamic_height_and_recent_deliveries_180x50_and_100x30() {
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::data::parse_snapshot_json;
 
     // 1. Empty attention & empty running -> both compress to 3 lines, donating height to work chains & recentDeliveries
     let mut work_items = Vec::new();
@@ -2492,7 +2492,7 @@ fn overview_five_cards_dynamic_height_and_recent_deliveries_180x50_and_100x30() 
 
 #[test]
 fn global_alert_strip_silent_when_healthy_and_visible_across_all_4_tabs_on_p0_p1() {
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::data::parse_snapshot_json;
 
     // 1. Healthy state -> 0-row alert strip on all 4 tabs
     let healthy_raw = r#"{
@@ -2701,7 +2701,7 @@ fn global_alert_strip_silent_when_healthy_and_visible_across_all_4_tabs_on_p0_p1
 
 #[test]
 fn work_run_sub_renders_l1_card_risk_section_and_l0_fallback() {
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::data::parse_snapshot_json;
 
     let tmp_dir = std::env::temp_dir().join(format!(
         "delegate-tui-l1-card-test-{}",
@@ -2917,7 +2917,7 @@ fn remote_exec_cross_repo_and_reply_chain_at_80_and_120_cols() {
         "events": [],
         "work": []
     }"#;
-    let snap = rway_tui::data::parse_snapshot_json(
+    let snap = rway::tui::data::parse_snapshot_json(
         snap_raw,
         Some(Path::new("/home/dev")),
         Some(Path::new("/home/dev/main-app")),
@@ -3028,7 +3028,7 @@ fn idle_remote_exec_does_not_shadow_review_or_activity_and_narrow_preserves_host
         "events": [],
         "work": []
     }"#;
-    let snap = rway_tui::data::parse_snapshot_json(
+    let snap = rway::tui::data::parse_snapshot_json(
         snap_raw,
         Some(Path::new("/home/dev")),
         Some(Path::new("/home/dev/rl-sim")),
@@ -3063,7 +3063,7 @@ fn idle_remote_exec_does_not_shadow_review_or_activity_and_narrow_preserves_host
 
 #[test]
 fn runs_detail_renders_agy_account_switch_notice() {
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::data::parse_snapshot_json;
 
     let raw = r#"{
         "seq": 10,
@@ -3109,7 +3109,7 @@ fn runs_detail_renders_agy_account_switch_notice() {
 
 #[test]
 fn runs_detail_and_quota_tab_render_auto_switch_and_handoff_lines() {
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::data::parse_snapshot_json;
 
     let raw = r#"{
         "seq": 11,
@@ -3257,7 +3257,7 @@ fn runs_detail_and_quota_tab_render_auto_switch_and_handoff_lines() {
 
     // Pressing `u` or `a` on the `auto` row when already in auto mode toasts without opening modal.
     app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
-    assert_eq!(app.overlay, rway_tui::app::Overlay::None);
+    assert_eq!(app.overlay, rway::tui::app::Overlay::None);
     assert_eq!(
         app.toast.as_ref().map(|(m, _)| m.as_str()),
         Some("委派当前已是 auto 负载均衡")
@@ -3271,14 +3271,14 @@ fn runs_detail_and_quota_tab_render_auto_switch_and_handoff_lines() {
     let act = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
     assert_eq!(
         act,
-        rway_tui::app::AppAction::SwitchAgyAccount("alpha".to_string())
+        rway::tui::app::AppAction::SwitchAgyAccount("alpha".to_string())
     );
 }
 
 #[test]
 fn overview_renders_line_stats_card_wide_and_narrow_and_survives_snapshot_refresh() {
-    use rway_tui::app::ViewTab;
-    use rway_tui::data::parse_line_stats_json;
+    use rway::tui::app::ViewTab;
+    use rway::tui::data::parse_line_stats_json;
 
     let raw = r#"{
         "windows": [
@@ -3348,8 +3348,8 @@ fn overview_renders_line_stats_card_wide_and_narrow_and_survives_snapshot_refres
 
 #[test]
 fn overview_renders_code_size_card_gate_states_under_over_and_unconfigured() {
-    use rway_tui::app::ViewTab;
-    use rway_tui::data::parse_line_stats_json;
+    use rway::tui::app::ViewTab;
+    use rway::tui::data::parse_line_stats_json;
 
     let mut app = make_sample_app();
 
@@ -3478,8 +3478,8 @@ fn overview_renders_code_size_card_gate_states_under_over_and_unconfigured() {
 
 #[test]
 fn quota_tab_and_pulse_render_rate_shift_fact_line_without_alert() {
-    use rway_tui::app::{AppAction, ViewTab};
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::app::{AppAction, ViewTab};
+    use rway::tui::data::parse_snapshot_json;
 
     let make_snap = |shifts_json: &str, multi_account: bool| {
         let accounts_json = if multi_account {
@@ -3733,8 +3733,8 @@ fn quota_tab_and_pulse_render_rate_shift_fact_line_without_alert() {
 
 #[test]
 fn w320_merged_work_default_expand_unregistered_filter_and_run_actions() {
-    use rway_tui::app::{AppAction, Overlay, ViewTab, WorkFilterMode, WorkRow};
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::app::{AppAction, Overlay, ViewTab, WorkFilterMode, WorkRow};
+    use rway::tui::data::parse_snapshot_json;
 
     let raw = r#"{
         "schemaVersion": 1,
@@ -3925,12 +3925,32 @@ fn w320_merged_work_default_expand_unregistered_filter_and_run_actions() {
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
         AppAction::OpenDiffStat
     );
-    // s -> stop CommandModal
+    // s -> stop ConfirmRunOp modal (in-TUI direct confirm)
     app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
-    assert!(matches!(app.overlay, Overlay::CommandModal { .. }));
+    assert!(matches!(
+        app.overlay,
+        Overlay::ConfirmRunOp {
+            kind: rway::tui::app::RunOpKind::Stop,
+            ..
+        }
+    ));
+    let stop_modal = render_to_string(&mut app, 120, 32);
+    assert!(stop_modal.contains("确认停止任务") && stop_modal.contains("Enter/y 确认停止"), "{stop_modal}");
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    // a / c / p -> apply / clean / reply CommandModal
-    for key in ['a', 'c', 'p'] {
+    // c -> clean ConfirmRunOp modal (in-TUI direct confirm)
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.overlay,
+        Overlay::ConfirmRunOp {
+            kind: rway::tui::app::RunOpKind::Clean { .. },
+            ..
+        }
+    ));
+    let clean_modal = render_to_string(&mut app, 120, 32);
+    assert!(clean_modal.contains("确认") && clean_modal.contains("清理任务"), "{clean_modal}");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    // a / p -> apply / reply CommandModal
+    for key in ['a', 'p'] {
         app.handle_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
         assert!(matches!(app.overlay, Overlay::CommandModal { .. }), "key '{key}' should open CommandModal on RunSub");
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -3952,7 +3972,7 @@ fn w320_merged_work_default_expand_unregistered_filter_and_run_actions() {
     let done_fold_idx = app
         .work_rows
         .iter()
-        .position(|r| matches!(r, WorkRow::FoldToggle { kind: rway_tui::app::WorkFoldKind::Done, .. }))
+        .position(|r| matches!(r, WorkRow::FoldToggle { kind: rway::tui::app::WorkFoldKind::Done, .. }))
         .expect("Done fold present");
     app.selected_work_row = Some(done_fold_idx);
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // expand Done fold
@@ -3974,7 +3994,7 @@ fn w320_merged_work_default_expand_unregistered_filter_and_run_actions() {
     let unreg_idx = app
         .work_rows
         .iter()
-        .position(|r| matches!(r, WorkRow::FoldToggle { kind: rway_tui::app::WorkFoldKind::Unregistered, .. }))
+        .position(|r| matches!(r, WorkRow::FoldToggle { kind: rway::tui::app::WorkFoldKind::Unregistered, .. }))
         .expect("Unregistered fold present");
     app.selected_work_row = Some(unreg_idx);
     app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
@@ -3982,7 +4002,7 @@ fn w320_merged_work_default_expand_unregistered_filter_and_run_actions() {
     assert!(unreg_expanded.contains("临时基准检查"), "expanding Unregistered fold must show ad-hoc run:\n{unreg_expanded}");
 
     // 8. Detail-pane focus + Left returns focus to List WITHOUT jumping/collapsing left selection.
-    use rway_tui::app::FocusPane;
+    use rway::tui::app::FocusPane;
     assert!(app.jump_to_run_by_id("20261130-022000-w100-write"));
     let _ = render_to_string(&mut app, 150, 32); // populate last_terminal_width >= 110
     app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
@@ -4009,7 +4029,7 @@ fn w320_merged_work_default_expand_unregistered_filter_and_run_actions() {
 
 #[test]
 fn w320_rework_overview_4_tab_hints_active_pool_and_historical_applied_round() {
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::data::parse_snapshot_json;
 
     let raw = r#"{
         "schemaVersion": 1,
@@ -4132,8 +4152,8 @@ fn w320_rework_overview_4_tab_hints_active_pool_and_historical_applied_round() {
 
 #[test]
 fn colab_capsule_detail_card_confirm_modal_and_silent_hidden_p7() {
-    use rway_tui::app::{AppAction, ViewTab};
-    use rway_tui::colab::{ColabIdleAlert, ColabIdleReason, ColabSession, ColabState};
+    use rway::tui::app::{AppAction, ViewTab};
+    use rway::tui::colab::{ColabIdleAlert, ColabIdleReason, ColabSession, ColabState};
 
     let mut app = make_sample_app();
     assert!(app.colab.is_none());
@@ -4320,11 +4340,11 @@ fn colab_capsule_detail_card_confirm_modal_and_silent_hidden_p7() {
 
 #[test]
 fn colab_multi_session_stop_modal_targets_alerting_session_and_top_bar_fits_medium_widths() {
-    use rway_tui::app::AppAction;
-    use rway_tui::colab::{ColabIdleAlert, ColabIdleReason, ColabSession, ColabState};
+    use rway::tui::app::AppAction;
+    use rway::tui::colab::{ColabIdleAlert, ColabIdleReason, ColabSession, ColabState};
 
     let mut app = make_sample_app();
-    app.tab = rway_tui::app::ViewTab::Work;
+    app.tab = rway::tui::app::ViewTab::Work;
     let now = current_utc_epoch();
 
     // 1. Multi-session: sessions[0] is healthy (`train-a` L4), sessions[1] is alerting (`train-b` A100).
@@ -4447,7 +4467,7 @@ fn colab_multi_session_stop_modal_targets_alerting_session_and_top_bar_fits_medi
 
 #[test]
 fn colab_idle_capsule_fits_110_115_120_and_160_cols_with_account_and_merged_today() {
-    use rway_tui::colab::ColabState;
+    use rway::tui::colab::ColabState;
 
     let snap_raw = r#"{
         "schemaVersion": 1,
@@ -4489,7 +4509,7 @@ fn colab_idle_capsule_fits_110_115_120_and_160_cols_with_account_and_merged_toda
         "merges": [],
         "candidates": []
     }"#;
-    let snap = rway_tui::data::parse_snapshot_json(
+    let snap = rway::tui::data::parse_snapshot_json(
         snap_raw,
         Some(Path::new("/home/dev")),
         Some(Path::new("/home/dev/demo-api")),
@@ -4567,7 +4587,7 @@ fn colab_idle_capsule_fits_110_115_120_and_160_cols_with_account_and_merged_toda
 
 #[test]
 fn unregistered_runs_prioritize_active_and_fold_converged_history_with_space_and_jump() {
-    use rway_tui::app::{WorkFoldKind, WorkRow};
+    use rway::tui::app::{WorkFoldKind, WorkRow};
 
     let mut runs_json = Vec::new();
     // 12 early-morning converged runs (applied / adopted scout / collected / superseded parent)
@@ -4603,14 +4623,14 @@ fn unregistered_runs_prioritize_active_and_fold_converged_history_with_space_and
         r#"{{"schemaVersion":1,"generatedEpoch":1796052900,"repos":[{{"path":"/home/dev/app","runs":[{}]}}],"work":[],"events":[],"lane":{{}},"dagQueue":[],"merges":[],"candidates":[]}}"#,
         runs_json.join(",")
     );
-    let snap = rway_tui::data::parse_snapshot_json(
+    let snap = rway::tui::data::parse_snapshot_json(
         &snap_raw,
         Some(Path::new("/home/dev")),
         Some(Path::new("/home/dev/app")),
     )
     .expect("snapshot parses");
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/app"), 5);
-    app.tab = rway_tui::app::ViewTab::Work;
+    app.tab = rway::tui::app::ViewTab::Work;
 
     // Work first screen (120x24): running runs at very top, pending below them, all 12 converged
     // historical runs collapsed under `▸ 历史已收敛 12 条（Space 展开）` (not crowding first screen).
@@ -4680,7 +4700,7 @@ fn unregistered_runs_prioritize_active_and_fold_converged_history_with_space_and
 
 #[test]
 fn deferred_and_candidates_fold_labels_drop_expand_hint_when_expanded() {
-    use rway_tui::app::{WorkFoldKind, WorkRow};
+    use rway::tui::app::{WorkFoldKind, WorkRow};
 
     let snap_raw = r#"{
         "schemaVersion": 1,
@@ -4722,14 +4742,14 @@ fn deferred_and_candidates_fold_labels_drop_expand_hint_when_expanded() {
         "dagQueue": [],
         "merges": []
     }"#;
-    let snap = rway_tui::data::parse_snapshot_json(
+    let snap = rway::tui::data::parse_snapshot_json(
         snap_raw,
         Some(Path::new("/home/dev")),
         Some(Path::new("/home/dev/app")),
     )
     .expect("snapshot parses");
     let mut app = App::new(snap, PathBuf::from("delegate"), PathBuf::from("/home/dev/app"), 5);
-    app.tab = rway_tui::app::ViewTab::Work;
+    app.tab = rway::tui::app::ViewTab::Work;
 
     // 1. Collapsed `暂缓 1 条`: left shows `▸ 暂缓 1 条（最早 17:42 · Space 展开）`
     let def_idx = app
@@ -4798,9 +4818,9 @@ fn deferred_and_candidates_fold_labels_drop_expand_hint_when_expanded() {
 
 #[test]
 fn seven_second_opinion_fixes_semantics_alignment_alerts_folds_and_dates() {
-    use rway_tui::app::{ViewTab, WorkFoldKind, WorkRow};
-    use rway_tui::model::format_run_start_clock;
-    use rway_tui::width::display_width;
+    use rway::tui::app::{ViewTab, WorkFoldKind, WorkRow};
+    use rway::tui::model::format_run_start_clock;
+    use rway::tui::width::display_width;
 
     // 7a. Unit-level check on 5-col start clock: same-day HH:MM vs cross-day MM-DD.
     assert_eq!(
@@ -4929,7 +4949,7 @@ fn seven_second_opinion_fixes_semantics_alignment_alerts_folds_and_dates() {
         "merges": []
     }"#;
 
-    let mut snap = rway_tui::data::parse_snapshot_json(
+    let mut snap = rway::tui::data::parse_snapshot_json(
         snap_raw,
         Some(Path::new("/home/dev")),
         Some(Path::new("/home/dev/app")),
@@ -5101,8 +5121,8 @@ fn seven_second_opinion_fixes_semantics_alignment_alerts_folds_and_dates() {
 
 #[test]
 fn dump_html_cli_and_all_tabs_render_self_contained_dark_html() {
-    use rway_tui::app::ViewTab;
-    use rway_tui::dump_html::render_app_to_html;
+    use rway::tui::app::ViewTab;
+    use rway::tui::dump_html::render_app_to_html;
     use std::process::Command;
 
     // 1. Library rendering across all 4 tabs
@@ -5130,9 +5150,10 @@ fn dump_html_cli_and_all_tabs_render_self_contained_dark_html() {
     )
     .expect("write snapshot fixture");
 
-    let bin = env!("CARGO_BIN_EXE_rway-tui");
+    let bin = env!("CARGO_BIN_EXE_rway");
     let output = Command::new(bin)
         .args([
+            "tui",
             "--dump-html",
             "100x30",
             "--tab",
@@ -5143,18 +5164,20 @@ fn dump_html_cli_and_all_tabs_render_self_contained_dark_html() {
             out_path.to_str().unwrap(),
         ])
         .output()
-        .expect("run delegate-tui --dump-html");
+        .expect("run rway tui --dump-html");
     assert!(
         output.status.success(),
-        "delegate-tui --dump-html failed: {}",
+        "rway tui --dump-html failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let html = std::fs::read_to_string(&out_path).expect("read dumped html");
     assert!(html.contains("<pre class=\"tui-screen\" data-cols=\"100\" data-rows=\"30\">"));
     assert!(html.contains("rway") || html.contains("delegate"));
 
-    // Also test stdout mode (without --out)
-    let out_stdout = Command::new(bin)
+    // Also test argv[0] == rway-tui compat symlink + stdout mode (without --out)
+    let tui_link = tmp.join("rway-tui");
+    std::os::unix::fs::symlink(bin, &tui_link).expect("create rway-tui symlink");
+    let out_stdout = Command::new(&tui_link)
         .args([
             "--dump-html",
             "80x24",
@@ -5164,22 +5187,61 @@ fn dump_html_cli_and_all_tabs_render_self_contained_dark_html() {
             snap_path.to_str().unwrap(),
         ])
         .output()
-        .expect("run delegate-tui --dump-html to stdout");
+        .expect("run rway-tui symlink --dump-html");
     assert!(
         out_stdout.status.success(),
-        "stdout mode failed: {}",
+        "rway-tui symlink --dump-html failed: {}",
         String::from_utf8_lossy(&out_stdout.stderr)
     );
     let stdout_html = String::from_utf8_lossy(&out_stdout.stdout);
     assert!(stdout_html.contains("<pre class=\"tui-screen\" data-cols=\"80\" data-rows=\"24\">"));
+
+    // Regression: resolve_non_tui_cli_from_self on standalone `rway-tui` / `delegate-tui` symlinks
+    // (no sibling `rway` in `tmp`) must resolve to a non-TUI CLI binary whose `--help` / subcommands
+    // do NOT re-enter TUI mode.
+    let del_tui_link = tmp.join("delegate-tui");
+    std::os::unix::fs::symlink(bin, &del_tui_link).expect("create delegate-tui symlink");
+    for (link, fallback) in [(&tui_link, "rway"), (&del_tui_link, "delegate")] {
+        let resolved = rway::tui::data::resolve_non_tui_cli_from_self(link, None, fallback);
+        let name = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(
+            name != "rway-tui" && name != "delegate-tui",
+            "resolved CLI binary from {} must not be a TUI alias: {}",
+            link.display(),
+            resolved.display()
+        );
+        let help_out = Command::new(&resolved)
+            .arg("--help")
+            .output()
+            .expect("run resolved CLI --help");
+        assert!(
+            help_out.status.success(),
+            "resolved CLI --help failed: {}",
+            String::from_utf8_lossy(&help_out.stderr)
+        );
+        let help_stdout = String::from_utf8_lossy(&help_out.stdout);
+        assert!(
+            help_stdout.contains("Usage: rway") || help_stdout.contains("Usage: delegate"),
+            "resolved CLI must dispatch normal CLI help, not TUI help:\n{help_stdout}"
+        );
+        let lane_out = Command::new(&resolved)
+            .args(["lane", "--json"])
+            .output()
+            .expect("run resolved CLI lane --json");
+        assert!(
+            lane_out.status.success(),
+            "resolved CLI lane --json failed (must not re-enter TUI): {}",
+            String::from_utf8_lossy(&lane_out.stderr)
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn board_ux_owner_pinned_section_repo_lane_filter_and_stage_tags() {
-    use rway_tui::app::{FocusPane, Overlay, ViewTab};
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::app::{FocusPane, Overlay, ViewTab};
+    use rway::tui::data::parse_snapshot_json;
 
     let raw = r#"{
         "schemaVersion": 1,
@@ -5303,9 +5365,9 @@ fn board_ux_owner_pinned_section_repo_lane_filter_and_stage_tags() {
 
 #[test]
 fn gpu_and_colab_side_by_side_compute_card_and_wide_top_bar_capsule() {
-    use rway_tui::app::ViewTab;
-    use rway_tui::colab::ColabState;
-    use rway_tui::gpu::{GpuDevice, GpuState};
+    use rway::tui::app::ViewTab;
+    use rway::tui::colab::ColabState;
+    use rway::tui::gpu::{GpuDevice, GpuState};
     use std::process::Command;
 
     let mut app = make_work_sample_app(None);
@@ -5413,10 +5475,11 @@ fn gpu_and_colab_side_by_side_compute_card_and_wide_top_bar_capsule() {
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_rway-tui");
+    let bin = env!("CARGO_BIN_EXE_rway");
     let out = Command::new(bin)
         .env("DELEGATE_GPU_STATUS_FILE", &gpu_path)
         .args([
+            "tui",
             "--dump-html",
             "120x38",
             "--tab",
@@ -5440,6 +5503,7 @@ fn gpu_and_colab_side_by_side_compute_card_and_wide_top_bar_capsule() {
     let out_isolated = Command::new(bin)
         .env_remove("DELEGATE_GPU_STATUS_FILE")
         .args([
+            "tui",
             "--dump-html",
             "120x38",
             "--tab",
@@ -5461,9 +5525,9 @@ fn gpu_and_colab_side_by_side_compute_card_and_wide_top_bar_capsule() {
 #[test]
 fn gpu_managed_node_table_and_g_key_l2_modal_across_widths() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use rway_tui::app::{AppAction, Overlay, ViewTab};
-    use rway_tui::colab::{ColabAccountState, ColabState};
-    use rway_tui::gpu::parse_gpu_status_json;
+    use rway::tui::app::{AppAction, Overlay, ViewTab};
+    use rway::tui::colab::{ColabAccountState, ColabState};
+    use rway::tui::gpu::parse_gpu_status_json;
 
     let mut app = make_work_sample_app(None);
     app.tab = ViewTab::Overview;
@@ -5624,8 +5688,8 @@ fn gpu_managed_node_table_and_g_key_l2_modal_across_widths() {
 
 #[test]
 fn overview_4_quadrant_cross_repo_zero_contradiction_quota_titles_and_events_hint() {
-    use rway_tui::app::ViewTab;
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::app::ViewTab;
+    use rway::tui::data::parse_snapshot_json;
 
     let raw = r#"{
         "schemaVersion": 1,
@@ -5935,7 +5999,7 @@ fn global_repo_scope_decouples_overview_work_events_and_keeps_resources_shared()
     }"#;
 
     let snap =
-        rway_tui::data::parse_snapshot_json(raw, None, None).expect("parse multi-repo snapshot");
+        rway::tui::data::parse_snapshot_json(raw, None, None).expect("parse multi-repo snapshot");
     // cwd inside `pi-rust` so `cwd_repo_key()` == Some("pi-rust") and it is sorted first!
     let mut app = App::new(
         snap,
@@ -6132,7 +6196,7 @@ fn quota_running_agy_procs_enriches_repo_corrects_roles_and_shows_overflow_hint(
         "merges": []
     }"#;
 
-    let snap = rway_tui::data::parse_snapshot_json(raw, None, None)
+    let snap = rway::tui::data::parse_snapshot_json(raw, None, None)
         .expect("parse quota procs snapshot");
     // Dual-layer enrichment verification on model data
     let procs = &snap.agy_accounts.running_agy;
@@ -6208,7 +6272,7 @@ fn quota_running_agy_procs_enriches_repo_corrects_roles_and_shows_overflow_hint(
 
 #[test]
 fn external_tables_overview_work_details_and_three_widths() {
-    use rway_tui::app::{ViewTab, WorkFoldKind, WorkRow};
+    use rway::tui::app::{ViewTab, WorkFoldKind, WorkRow};
 
     let snap_raw = r###"{
         "schemaVersion": 1,
@@ -6373,7 +6437,7 @@ fn external_tables_overview_work_details_and_three_widths() {
         ]
     }"###;
 
-    let snap = rway_tui::data::parse_snapshot_json(
+    let snap = rway::tui::data::parse_snapshot_json(
         snap_raw,
         Some(Path::new("/home/dev")),
         Some(Path::new("/home/dev/norvane")),
@@ -6530,7 +6594,7 @@ fn external_tables_overview_work_details_and_three_widths() {
 
 #[test]
 fn external_tables_normal_only_and_empty_quiet_zero_noise() {
-    use rway_tui::app::ViewTab;
+    use rway::tui::app::ViewTab;
 
     // Case A: Empty quiet table -> zero noise in Overview AND Work
     let empty_raw = r#"{
@@ -6574,7 +6638,7 @@ fn external_tables_normal_only_and_empty_quiet_zero_noise() {
         },
         "alerts": []
     }"#;
-    let snap_empty = rway_tui::data::parse_snapshot_json(
+    let snap_empty = rway::tui::data::parse_snapshot_json(
         empty_raw,
         Some(Path::new("/home/dev")),
         Some(Path::new("/home/dev/norvane")),
@@ -6658,7 +6722,7 @@ fn external_tables_normal_only_and_empty_quiet_zero_noise() {
         },
         "alerts": []
     }"#;
-    let snap_norm = rway_tui::data::parse_snapshot_json(
+    let snap_norm = rway::tui::data::parse_snapshot_json(
         normal_raw,
         Some(Path::new("/home/dev")),
         Some(Path::new("/home/dev/norvane")),
@@ -6693,7 +6757,7 @@ fn external_tables_normal_only_and_empty_quiet_zero_noise() {
 
 #[test]
 fn overview_attention_card_scrolls_2line_table_alerts_and_reveals_trailing_pending_run() {
-    use rway_tui::app::{OverviewFocus, ViewTab};
+    use rway::tui::app::{OverviewFocus, ViewTab};
 
     // Populate enough active work items & running runs so `120x38` constrains the attention card
     // height (`inner_h = 4`), then place 2 two-line TableAlerts (4 visual lines) + 1 PendingRun
@@ -6797,7 +6861,7 @@ fn overview_attention_card_scrolls_2line_table_alerts_and_reveals_trailing_pendi
         ]
     }"#;
 
-    let snap = rway_tui::data::parse_snapshot_json(
+    let snap = rway::tui::data::parse_snapshot_json(
         snap_raw,
         Some(Path::new("/home/dev")),
         Some(Path::new("/home/dev/norvane")),
@@ -6858,9 +6922,9 @@ fn overview_attention_card_scrolls_2line_table_alerts_and_reveals_trailing_pendi
 
 #[test]
 fn auth_failed_backup_and_colab_render_in_topbar_overview_and_quota_and_clear() {
-    use rway_tui::app::ViewTab;
-    use rway_tui::colab::ColabState;
-    use rway_tui::model::AccountRow;
+    use rway::tui::app::ViewTab;
+    use rway::tui::colab::ColabState;
+    use rway::tui::model::AccountRow;
 
     let snap_raw = r#"{
         "schemaVersion": 1,
@@ -6938,7 +7002,7 @@ fn auth_failed_backup_and_colab_render_in_topbar_overview_and_quota_and_clear() 
         ]
     }"#;
 
-    let snap = rway_tui::data::parse_snapshot_json(
+    let snap = rway::tui::data::parse_snapshot_json(
         snap_raw,
         Some(Path::new("/home/dev")),
         Some(Path::new("/home/dev/proj")),
@@ -7025,9 +7089,9 @@ fn auth_failed_backup_and_colab_render_in_topbar_overview_and_quota_and_clear() 
 
 #[test]
 fn w450_work_tab_six_display_and_metric_fixes() {
-    use rway_tui::app::ViewTab;
-    use rway_tui::data::parse_snapshot_json;
-    use rway_tui::model::format_iso_local_short;
+    use rway::tui::app::ViewTab;
+    use rway::tui::data::parse_snapshot_json;
+    use rway::tui::model::format_iso_local_short;
 
     let snap_raw = r#"{
         "schemaVersion": 1,
@@ -7293,8 +7357,8 @@ fn w450_work_tab_six_display_and_metric_fixes() {
 
 #[test]
 fn colab_multi_account_concurrency_renders_in_topbar_and_quota_card_without_breaking_single() {
-    use rway_tui::app::ViewTab;
-    use rway_tui::colab::{ColabAccountState, ColabSession, ColabState};
+    use rway::tui::app::ViewTab;
+    use rway::tui::colab::{ColabAccountState, ColabSession, ColabState};
 
     let mut app = make_sample_app();
     app.tab = ViewTab::Quota;
@@ -7391,7 +7455,7 @@ fn colab_multi_account_concurrency_renders_in_topbar_and_quota_card_without_brea
 
 #[test]
 fn auto_mode_load_balance_clarity_in_overview_quota_and_narrow() {
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::data::parse_snapshot_json;
 
     let raw = r#"{
         "generatedAt": "2026-12-02T04:00:00Z",
@@ -7655,8 +7719,8 @@ fn auto_mode_load_balance_clarity_in_overview_quota_and_narrow() {
 
 #[test]
 fn two_layer_live_slot_and_quota_keybindings_wide_and_narrow() {
-    use rway_tui::app::{AppAction, Overlay, ViewTab};
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::app::{AppAction, Overlay, ViewTab};
+    use rway::tui::data::parse_snapshot_json;
 
     // 1. Fixed delegation (`active: "alpha"`) while host login is `liveSlot: "nova"` (orthogonal!)
     //    plus 1 bare host agy process (`run` omitted) and 1 delegate overlay process (`run: "r-1"`).
@@ -7901,8 +7965,8 @@ fn two_layer_live_slot_and_quota_keybindings_wide_and_narrow() {
 
 #[test]
 fn pending_host_login_renders_badges_headers_details_and_no_bare_modal() {
-    use rway_tui::app::{AppAction, ViewTab};
-    use rway_tui::data::parse_snapshot_json;
+    use rway::tui::app::{AppAction, ViewTab};
+    use rway::tui::data::parse_snapshot_json;
 
     let raw = r#"{
         "schemaVersion": 1,
@@ -8015,9 +8079,9 @@ fn pending_host_login_renders_badges_headers_details_and_no_bare_modal() {
 
 #[test]
 fn snapshot_first_run_untracked_host_and_inactive_slots_render_cleanly_at_80_120_160() {
-    use rway_tui::app::{AppAction, Overlay, ViewTab};
-    use rway_tui::data::parse_agy_accounts_json;
-    use rway_tui::model::AppSnapshot;
+    use rway::tui::app::{AppAction, Overlay, ViewTab};
+    use rway::tui::data::parse_agy_accounts_json;
+    use rway::tui::model::AppSnapshot;
 
     // Case 1: Empty pool with untracked live ~/.gemini login -> auto-focuses 3 额度 and shows [待启用] row.
     let raw_untracked = serde_json::json!({

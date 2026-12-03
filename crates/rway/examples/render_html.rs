@@ -1,7 +1,7 @@
-use rway_tui::app::App;
-use rway_tui::data::{discover_repos, home_dir, DelegateClient};
-use rway_tui::ui;
-use rway_tui::width::display_width;
+use rway::tui::app::App;
+use rway::tui::data::{discover_repos, home_dir, DelegateClient};
+use rway::tui::ui;
+use rway::tui::width::display_width;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
