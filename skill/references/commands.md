@@ -4,6 +4,7 @@
 
 | 命令 | 作用 |
 |---|---|
+| `init [--auto\|--yes\|--preset agy\|--reset-preset\|--dry-run\|--json]` | 首次上手一键初始化：自动探测并收编本机已登录 `agy`（支持 `~/.gemini` 文件与桌面钥匙串/Keychain/ADC `mode="host"` 双轨直通），按需写入推荐路由预设 `config.json` 与 `fit.json`（不覆盖已有配置） |
 | `start [选项] [任务说明]` | 后台启动，立即返回一行状态；派发前预检路径与符号印 stderr，`--no-brief-check` 可关；`--worktree` 写任务默认先派只读探路出地图（`--no-scout`、`.delegate.json` `"scoutFirst": false` 例外），未传 `--map`/`--no-scout` 时会按路径重叠提醒近 6h 同仓可复用地图或运行中探路（仅提醒不自动跳过）；`--map <run-id\|文件>` 直接复用既有侦察/审查结果、共享等待同仓运行中/排队中的只读 `scout`/`review`/`探路-*`（1 路画图→N 路写手共享，目标失败/取消/空结果时写手失败关闭）或复用本地地图文件并跳过自起探路（开工检基线漂移并提示变动文件；多写手改同区域时用，各写手改的区域差别大或前一个写手会大改后一个要动的代码时别用、各自侦察更准），`queue add` 透传 `--no-scout` 与 `--map` |
 | `run [选项] [--max <时长>]` | 启动并等到结论 |
 | `reply <run> [消息] [--now] [--wait] [--fresh] [--sync\|--sync=agent\|--no-sync] [--allow <path>] [--when-done]` | 续接最新一轮会话后台启动（运行中默认直接追加：Pi 支持 RPC `steer` 时轮中即注入，否则同 `agy` 本轮末同会话合并接着答，收尾后退回新 round，`status`/`card`/TUI 显「已追加 N 条，待投递 M 条」，`stop` 取消待投递并报告丢弃条数与 `appends.json` 路径，`--when-done` 兼容）；`--now` 立即停掉运行中的当前轮、将未投递追加按原顺序与本条合成一条在同会话同工作树续下一轮（保留改动，用于方向变化需立即停手，代价为当前步作废；可配 `--wait`，与 `--when-done` 互斥，对已结束 run 等同普通 reply 并提示，状态/`card`/TUI 标明被 `--now` 打断）；`--wait` 等到结论。写入 worktree 续做默认三方同步到当前源快照（保池槽 `target/`，冲突时保旧基线并在 stderr 列重叠文件）；`--no-sync` 跳过、`--sync` 遇冲突拒收、`--sync=agent` 留文本标记交同事先解（未清标记拒收；子模块 gitlink 冲突默认取主干、`.delegate.json` 生成文件冲突提示重生，其余二进制/结构冲突仍拒收）。`--allow` 在保护范围内按链开放路径；`--fresh` 开新会话。验收/证据默认沿用，可覆盖或关闭 |

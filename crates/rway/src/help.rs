@@ -301,7 +301,15 @@ fn brand_help(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-fn options(rows: &[(&str, &str)]) {
+fn write_line(out: &mut impl std::io::Write, line: &str) -> bool {
+    match writeln!(out, "{line}") {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => false,
+        Err(_) => false,
+    }
+}
+
+fn options(out: &mut impl std::io::Write, rows: &[(&str, &str)]) -> bool {
     for (name, description) in rows {
         let name = brand_help(name);
         let description = brand_help(description);
@@ -309,61 +317,107 @@ fn options(rows: &[(&str, &str)]) {
         let indent = " ".repeat(29);
         for word in description.split_whitespace() {
             if line.len() + word.len() + 1 > 100 && line.len() > indent.len() {
-                println!("{}", line.trim_end());
+                if !write_line(out, line.trim_end()) {
+                    return false;
+                }
                 line = indent.clone();
             }
             line.push_str(word);
             line.push(' ');
         }
-        println!("{}", line.trim_end());
+        if !write_line(out, line.trim_end()) {
+            return false;
+        }
     }
+    true
 }
 
 pub fn print(command: Option<&str>) -> bool {
     let cli = crate::common::cli_name();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
     let Some(command) = command else {
-        println!("Usage: {cli} [-h] [--version] <command> [options]\n");
-        println!("Background multi-agent delegation orchestrator (compat alias: delegate): dispatch verifiable scout/review/write tasks to Pi or agy colleagues and review by results.\n");
-        println!("Commands:");
-        options(COMMANDS);
-        println!("\nOptions:");
-        options(&[
-            ("-h, --help", "Show this help."),
-            ("--version", "Show the Cargo package version."),
-        ]);
-        println!("Capacity: maxActive=32 and repoMaxActive=0 (unlimited) are runaway guards; model maxActive, maxHeavy (default: max(2, (available_threads - 2) / 12), memory/IO guard) and available memory are the actual throttles; local CPU concurrency uses a shared jobserver FIFO (<state>/jobserver.fifo, budget - maxHeavy tokens) with an in-process per-command proxy FIFO dynamically fair-sharing by seniority (weights 1, 1/2, 1/4…, floor 2; override cap with heavyJobs). Shortages queue without a timeout or new worktree/pool claim. status shows queue reason/ahead/since; queued runs have no runtime elapsed. stop cancels. Lost supervisors/reboots leave crashed runs, like deferred runs; no automatic recovery.");
-        println!("\nStates: waiting | running | delivered (accept passed) | answered (no --accept) | rejected (accept failed or protected path changed) | malformed (empty or leaked tool call after reruns) | failed | timeout | stalled | killed | stopped | crashed | needs-redispatch (legacy --after run from 6.21.x).");
-        println!(
-            "An interrupted upstream (cut stream, TLS/EOF/reset or timed-out connection, 502/503/504, a 429 Pi did not retry) is not the task failing: the run waits 15s/45s/120s, checks the model through `probe`'s path, and continues the same session up to 3 times (DELEGATE_RESUME_BACKOFF, `0` off); `status --json` reports `resumes` and `transientError`. Auth failures, 400s and missing models are not retried."
-        );
-        println!(
-            "Exit: 0 delivered/answered, 1 other finished/failed, 2 usage, 3 conflict or unresolved conflict markers, 75 still running at --max, 76 already covered by another waiter (with --exclusive), 77 agentDeny shim refusal."
-        );
-        println!(".delegate.json agentDeny: argv prefixes by default; exact: true matches the whole argv. No global-option normalization. Acceptance/evidence/setup/apply use remote-only shims when enabled; caller lane stays local. Shims have no environment bypass.");
+        if !write_line(&mut out, &format!("Usage: {cli} [-h] [--version] <command> [options]\n")) {
+            return true;
+        }
+        if !write_line(&mut out, "Background multi-agent delegation orchestrator (compat alias: delegate): dispatch verifiable scout/review/write tasks to Pi or agy colleagues and review by results.\n") {
+            return true;
+        }
+        if !write_line(&mut out, "Commands:") || !options(&mut out, COMMANDS) {
+            return true;
+        }
+        if !write_line(&mut out, "\nOptions:")
+            || !options(
+                &mut out,
+                &[
+                    ("-h, --help", "Show this help."),
+                    ("--version", "Show the Cargo package version."),
+                ],
+            )
+        {
+            return true;
+        }
+        if !write_line(&mut out, "Capacity: maxActive=32 and repoMaxActive=0 (unlimited) are runaway guards; model maxActive, maxHeavy (default: max(2, (available_threads - 2) / 12), memory/IO guard) and available memory are the actual throttles; local CPU concurrency uses a shared jobserver FIFO (<state>/jobserver.fifo, budget - maxHeavy tokens) with an in-process per-command proxy FIFO dynamically fair-sharing by seniority (weights 1, 1/2, 1/4…, floor 2; override cap with heavyJobs). Shortages queue without a timeout or new worktree/pool claim. status shows queue reason/ahead/since; queued runs have no runtime elapsed. stop cancels. Lost supervisors/reboots leave crashed runs, like deferred runs; no automatic recovery.") {
+            return true;
+        }
+        if !write_line(&mut out, "\nStates: waiting | running | delivered (accept passed) | answered (no --accept) | rejected (accept failed or protected path changed) | malformed (empty or leaked tool call after reruns) | failed | timeout | stalled | killed | stopped | crashed | needs-redispatch (legacy --after run from 6.21.x).") {
+            return true;
+        }
+        if !write_line(
+            &mut out,
+            "An interrupted upstream (cut stream, TLS/EOF/reset or timed-out connection, 502/503/504, a 429 Pi did not retry) is not the task failing: the run waits 15s/45s/120s, checks the model through `probe`'s path, and continues the same session up to 3 times (DELEGATE_RESUME_BACKOFF, `0` off); `status --json` reports `resumes` and `transientError`. Auth failures, 400s and missing models are not retried.",
+        ) {
+            return true;
+        }
+        if !write_line(
+            &mut out,
+            "Exit: 0 delivered/answered, 1 other finished/failed, 2 usage, 3 conflict or unresolved conflict markers, 75 still running at --max, 76 already covered by another waiter (with --exclusive), 77 agentDeny shim refusal.",
+        ) {
+            return true;
+        }
+        if !write_line(&mut out, ".delegate.json agentDeny: argv prefixes by default; exact: true matches the whole argv. No global-option normalization. Acceptance/evidence/setup/apply use remote-only shims when enabled; caller lane stays local. Shims have no environment bypass.") {
+            return true;
+        }
         let cwd = std::env::current_dir().unwrap_or_default();
         match crate::config::load(crate::common::git_top(&cwd).as_deref()) {
-            Ok(config) => println!("Remote: {} (user remote.host; --no-remote or DELEGATE_REMOTE=0 disables; remote.light routes light commands to an independent remote light lane; remote check probes)", config.value["remote"]),
+            Ok(config) => {
+                if !write_line(&mut out, &format!("Remote: {} (user remote.host; --no-remote or DELEGATE_REMOTE=0 disables; remote.light routes light commands to an independent remote light lane; remote check probes)", config.value["remote"])) {
+                    return true;
+                }
+            }
             Err(error) => eprintln!("{cli} config: {error}"),
         }
-        println!("Runs: $DELEGATE_RUNS or <git root of cwd>/.local/run/delegate (old .local/run/pi runs remain readable).");
+        let _ = write_line(&mut out, "Runs: $DELEGATE_RUNS or <git root of cwd>/.local/run/delegate (old .local/run/pi runs remain readable).");
         return true;
     };
     let Some((usage, description, rows)) = command_spec(command) else {
         return false;
     };
-    println!("Usage: {cli} {command} {}\n", brand_help(usage));
-    println!("{}\n", brand_help(description));
-    println!("Options:");
-    options(&[("-h, --help", "Show this help.")]);
-    options(rows);
-    if matches!(command, "start" | "run" | "reply" | "stop") {
-        options(&[(
-            "--json",
-            "Print complete JSON fields instead of concise status lines.",
-        )]);
+    if !write_line(&mut out, &format!("Usage: {cli} {command} {}\n", brand_help(usage))) {
+        return true;
+    }
+    if !write_line(&mut out, &format!("{}\n", brand_help(description))) {
+        return true;
+    }
+    if !write_line(&mut out, "Options:")
+        || !options(&mut out, &[("-h, --help", "Show this help.")])
+        || !options(&mut out, rows)
+    {
+        return true;
+    }
+    if matches!(command, "start" | "run" | "reply" | "stop")
+        && !options(
+            &mut out,
+            &[(
+                "--json",
+                "Print complete JSON fields instead of concise status lines.",
+            )],
+        )
+    {
+        return true;
     }
     if matches!(command, "run" | "reply" | "wait") {
-        options(COLLECT);
+        let _ = options(&mut out, COLLECT);
     }
     true
 }

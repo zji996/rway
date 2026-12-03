@@ -213,15 +213,58 @@ pub fn write_agy_preset(
     })
 }
 
-fn detect_installed_hosts(home_dir: &Path) -> Vec<&'static str> {
+fn has_non_skills_entries(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        if entry.file_name() != "skills" {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_real_gemini_state(home_dir: &Path, agy_available: bool) -> bool {
+    if agy_available || home_dir.join(".gemini/config/hooks.json").is_file() {
+        return true;
+    }
+    let gemini = home_dir.join(".gemini");
+    let Ok(rd) = fs::read_dir(&gemini) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        if entry.file_name() == "config" {
+            if has_non_skills_entries(&gemini.join("config")) {
+                return true;
+            }
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn has_real_claude_state(home_dir: &Path) -> bool {
+    home_dir.join(".claude/settings.json").is_file()
+        || home_dir.join(".claude.json").is_file()
+        || agents::agent_available("claude")
+        || has_non_skills_entries(&home_dir.join(".claude"))
+}
+
+fn has_real_codex_state(home_dir: &Path) -> bool {
+    agents::agent_available("codex") || has_non_skills_entries(&home_dir.join(".codex"))
+}
+
+fn detect_installed_hosts(home_dir: &Path, agy_available: bool) -> Vec<&'static str> {
     let mut hosts = Vec::new();
-    if agy_accounts::resolve_agy_bin(None).is_ok() || home_dir.join(".gemini").is_dir() {
+    if has_real_gemini_state(home_dir, agy_available) {
         hosts.push("agy");
     }
-    if home_dir.join(".claude").is_dir() {
+    if has_real_claude_state(home_dir) {
         hosts.push("claude");
     }
-    if home_dir.join(".codex").is_dir() {
+    if has_real_codex_state(home_dir) {
         hosts.push("codex");
     }
     hosts
@@ -319,7 +362,7 @@ pub fn command(args: &[String]) -> Res<i32> {
     let accounts_meta = root.join("accounts.json");
     let agy_bin = agy_accounts::resolve_agy_bin(agy_bin_override).ok();
     let agy_available = agy_bin.is_some();
-    let hosts = detect_installed_hosts(&home_dir);
+    let hosts = detect_installed_hosts(&home_dir, agy_available);
     let has_agy_swap_vault = home_dir.join(".gemini/agy-swap/vault.json").is_file();
 
     let mut probed_models: Option<Vec<AgyModelEntry>> = None;
@@ -599,25 +642,78 @@ pub fn command(args: &[String]) -> Res<i32> {
     };
     let policy_line = match preset_report.config_action {
         "written" | "reset" => {
-            "write=neon / scout=neon-med / auto-review=hydrogen / design=carbon（已写入推荐预设）"
+            "write=neon / scout=neon-med / auto-review=hydrogen / design=carbon（已写入推荐预设）".to_string()
         }
-        "dry_run" => "将写入推荐预设（write=neon / scout=neon-med / auto-review=hydrogen / design=carbon）",
-        "kept" => "保留已有用户配置（未覆盖）",
-        _ => "暂未写入（可运行 `rway init --preset agy`）",
+        "dry_run" => {
+            "将写入推荐预设（write=neon / scout=neon-med / auto-review=hydrogen / design=carbon）".to_string()
+        }
+        "kept" => "保留已有用户配置（未覆盖）".to_string(),
+        _ => format!("暂未写入（可运行 `{cli} init --preset agy`）"),
     };
 
-    println!("[rway init] 宿主环境：{hosts_line}");
-    println!("[rway init] agy 账号：{acct_line}");
-    println!("[rway init] 默认策略：{policy_line}");
+    println!("[{cli} init] 宿主环境：{hosts_line}");
+    println!("[{cli} init] agy 账号：{acct_line}");
+    println!("[{cli} init] 默认策略：{policy_line}");
     if agy_swap_hint {
-        println!("[rway init] 发现 agy-swap 多号存量，可一键导入：{cli} init --import-agy-swap");
+        println!("[{cli} init] 发现 agy-swap 多号存量，可一键导入：{cli} init --import-agy-swap");
     }
-    if account_status == "needs_login" {
-        println!("下一步：运行 `{cli} init` 完成首次 agy 登录（1 步激活）。");
-    } else if probe_ok == Some(true) {
-        println!("✓ 首条通路验证通过 · 打开面板：`{cli} tui` · 首条任务：`{cli} start --accept \"<测试命令>\" \"<目标>\"`");
-    } else {
-        println!("就绪：打开面板 `{cli} tui` · 首条任务 `{cli} start --accept \"<测试命令>\" \"<目标>\"`");
+    match account_status {
+        "needs_login" => {
+            println!("下一步：运行 `{cli} init` 完成首次 agy 登录（1 步激活）。");
+        }
+        "needs_select" => {
+            println!("下一步：运行 `{cli} agy account use` 选中要启用的 agy 账号。");
+        }
+        "no_backend" => {
+            println!("下一步：安装 `agy` 后运行 `{cli} init`（或配置其他后端 `{cli} tiers`）。");
+        }
+        "pi_fallback" if preset_report.config_action != "kept" => {
+            println!("下一步：运行 `{cli} tiers` 配置分档，或安装 `agy` 后运行 `{cli} init`。");
+        }
+        "login_failed" => {
+            println!("下一步：登录未完成，稍后重试 `{cli} init` 或 `{cli} agy account add`。");
+        }
+        "dry_run" | "dry_run_host" => {
+            println!("预览模式（--dry-run），未修改任何文件。");
+        }
+        _ if probe_ok == Some(true) => {
+            println!("✓ 首条通路验证通过 · 打开面板：`{cli} tui` · 首条任务：`{cli} start --accept \"<测试命令>\" \"<目标>\"`");
+        }
+        _ => {
+            println!("就绪：打开面板 `{cli} tui` · 首条任务 `{cli} start --accept \"<测试命令>\" \"<目标>\"`");
+        }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_installed_hosts_ignores_skills_only_dirs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-init-hosts-test-{}-{}",
+            std::process::id(),
+            crate::common::epoch()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".claude/skills/rway")).unwrap();
+        fs::create_dir_all(tmp.join(".gemini/config/skills/rway")).unwrap();
+        fs::create_dir_all(tmp.join(".codex/skills/rway")).unwrap();
+
+        // Only skills/ directories exist: should not report agy (with agy_available=false)
+        assert!(!has_real_gemini_state(&tmp, false));
+        assert!(!has_non_skills_entries(&tmp.join(".claude")));
+        assert!(!has_non_skills_entries(&tmp.join(".codex")));
+
+        // Real host config files immediately count as installed
+        fs::write(tmp.join(".gemini/config/hooks.json"), "{}\n").unwrap();
+        assert!(has_real_gemini_state(&tmp, false));
+        fs::write(tmp.join(".claude/settings.json"), "{}\n").unwrap();
+        assert!(has_non_skills_entries(&tmp.join(".claude")));
+        assert!(has_real_gemini_state(&tmp, true));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

@@ -615,6 +615,67 @@ class P0HooksHardeningTests(unittest.TestCase):
         self.assertIn("[WARN]", res_warn.stderr)
         self.assertIn(".local/bin/rway", res_warn.stderr)
         self.assertEqual(os.readlink(home_warn / ".local/bin/rway"), str(foreign))
+        self.assertFalse(
+            (home_warn / ".local/bin/delegate").exists() or (home_warn / ".local/bin/delegate").is_symlink(),
+            "must not symlink ~/.local/bin/delegate to an unmanaged foreign ~/.local/bin/rway",
+        )
+
+    def test_8_copy_from_target_release_delete_target_uninstall_without_python_or_jq(self):
+        iso = self._make_isolated_repo("copy-target-only-repo", with_bin=False)
+        (iso / "target/release").mkdir(parents=True)
+        shutil.copy2(self.rway_bin, iso / "target/release/rway")
+        (iso / "target/release/rway").chmod(0o755)
+
+        home = self.work / "home-copy-target-nopy"
+        agy_cfg = home / ".gemini/config/hooks.json"
+        agy_cfg.parent.mkdir(parents=True, exist_ok=True)
+        agy_cfg.write_text(
+            json.dumps({"user-keep": {"Stop": [{"type": "command", "command": "echo keep-me"}]}}),
+            encoding="utf-8",
+        )
+
+        # Build a minimal PATH containing ONLY standard POSIX utilities (no python3, no jq!)
+        no_py_dir = self.work / "posix-only-bin"
+        no_py_dir.mkdir(exist_ok=True)
+        for tool in ("sh", "bash", "echo", "awk", "sed", "grep", "xargs", "mktemp", "cp", "mv", "rm", "ln", "mkdir", "chmod", "dirname", "basename", "readlink", "head", "find", "cat", "cmp", "tr"):
+            src = shutil.which(tool)
+            if src and not (no_py_dir / tool).exists():
+                (no_py_dir / tool).symlink_to(src)
+        env = self._base_install_env(home, extra={"PATH": str(no_py_dir)})
+
+        r_inst = subprocess.run(
+            ["bash", str(iso / "scripts/install.sh"), "--copy"],
+            cwd=self.work,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(r_inst.returncode, 0, r_inst.stdout + r_inst.stderr)
+        self.assertTrue((home / ".agents/skills/rway/bin/rway").is_file())
+        self.assertEqual(
+            os.readlink(home / ".local/bin/rway"),
+            str(home / ".agents/skills/rway/bin/rway"),
+        )
+        self.assertIn("hook pre-tool-use --format agy", agy_cfg.read_text(encoding="utf-8"))
+
+        # Delete source target/release completely before uninstalling with zero python3/jq
+        shutil.rmtree(iso / "target")
+        r_un = subprocess.run(
+            ["bash", str(iso / "scripts/install.sh"), "--uninstall"],
+            cwd=self.work,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(r_un.returncode, 0, r_un.stdout + r_un.stderr)
+        self.assertNotIn("[WARN]", r_un.stderr)
+        ag = json.loads(agy_cfg.read_text(encoding="utf-8"))
+        self.assertNotIn("rway", ag)
+        self.assertEqual(ag["user-keep"]["Stop"][0]["command"], "echo keep-me")
+        self.assertFalse((home / ".local/bin/rway").exists() or (home / ".local/bin/rway").is_symlink())
+        self.assertFalse((home / ".local/bin/delegate").exists() or (home / ".local/bin/delegate").is_symlink())
 
     # 7. source_guard CLI end-to-end: allows git -C / --no-optional-locks / --no-pager / cat-file, refuses writes with 77
     def test_7_source_guard_cli_git_global_options_allow_and_write_refuse_77(self):

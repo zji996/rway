@@ -199,6 +199,17 @@ pub fn select_account_for_new_session_with_totals_in(
         .unwrap_or_default();
     all_ids.sort();
 
+    if is_host_mode_state(state) {
+        return AutoSwitchDecision {
+            selected_id: Some(HOST_ACCOUNT_ID.to_string()),
+            current_before: Some(HOST_ACCOUNT_ID.to_string()),
+            pool,
+            pointer_changed: false,
+            switched: None,
+            reason: "当前为 host 直通模式（直接使用本机 agy 登录凭据）".to_string(),
+        };
+    }
+
     if !is_auto_mode_state(state) {
         let reason = format!(
             "当前为固定号模式（{}），不自动切号",
@@ -1433,13 +1444,21 @@ pub fn build_pick_report_with_totals_in(
     let quota_updated_ep = quota_cache["updatedEpoch"].as_i64().unwrap_or(0);
     let quota_age_secs = (quota_updated_ep > 0).then(|| (now_ep - quota_updated_ep).max(0));
     let auto_mode = is_auto_mode_state(state);
+    let host_mode = is_host_mode_state(state);
+    let mode_str = if auto_mode {
+        AUTO_ACCOUNT_ID
+    } else if host_mode {
+        HOST_ACCOUNT_ID
+    } else {
+        "fixed"
+    };
     let mut auto_cfg_json = cfg.to_json();
     auto_cfg_json["enabled"] = json!(auto_mode);
-    auto_cfg_json["mode"] = json!(if auto_mode { "auto" } else { "fixed" });
+    auto_cfg_json["mode"] = json!(mode_str);
 
     let mut out = json!({
         "ok": true,
-        "mode": if auto_mode { "auto" } else { "fixed" },
+        "mode": mode_str,
         "autoSwitch": auto_cfg_json,
         "active": active_id,
         "poolCurrent": Value::Object(pool_cur_json),

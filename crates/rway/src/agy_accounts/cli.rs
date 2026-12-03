@@ -403,9 +403,9 @@ fn format_model_catalog_status_line(item: &Value) -> String {
 }
 
 pub(super) fn cmd_list(args: &[String]) -> Res<i32> {
-    let usage = "delegate agy account list [--quota|--quota-if-stale] [--models] [--agy-bin PATH] [--json]";
+    let usage = format!("{} agy account list [--quota|--quota-if-stale] [--models] [--agy-bin PATH] [--json]", crate::common::cli_name());
     let (pos, flags, kv) = parse_simple(
-        usage,
+        &usage,
         args,
         &["--json", "--quota", "--quota-if-stale", "--models"],
         &["--agy-bin"],
@@ -414,7 +414,7 @@ pub(super) fn cmd_list(args: &[String]) -> Res<i32> {
         return Err(unrecognized_arg(
             &pos.join(" "),
             &["--json", "--quota", "--quota-if-stale", "--models", "--agy-bin"],
-            usage,
+            &usage,
         ));
     }
     if has(&flags, "--quota") {
@@ -540,9 +540,9 @@ pub(super) fn cmd_list(args: &[String]) -> Res<i32> {
 }
 
 pub(super) fn cmd_status(args: &[String]) -> Res<i32> {
-    let usage = "delegate agy account status [--quota|--quota-if-stale] [--models] [--agy-bin PATH] [--json]";
+    let usage = format!("{} agy account status [--quota|--quota-if-stale] [--models] [--agy-bin PATH] [--json]", crate::common::cli_name());
     let (pos, flags, kv) = parse_simple(
-        usage,
+        &usage,
         args,
         &["--json", "--quota", "--quota-if-stale", "--models"],
         &["--agy-bin"],
@@ -551,7 +551,7 @@ pub(super) fn cmd_status(args: &[String]) -> Res<i32> {
         return Err(unrecognized_arg(
             &pos.join(" "),
             &["--json", "--quota", "--quota-if-stale", "--models", "--agy-bin"],
-            usage,
+            &usage,
         ));
     }
     if has(&flags, "--quota") {
@@ -826,8 +826,9 @@ fn cmd_use_interactive() -> Res<i32> {
 
 
 pub(super) fn cmd_use(args: &[String]) -> Res<i32> {
+    let usage = format!("{} agy account use [<id|auto|host>] [--force] [--json]", crate::common::cli_name());
     let (pos, flags, _) = parse_simple(
-        "delegate agy account use [<id|auto|host>] [--force] [--json]",
+        &usage,
         args,
         &["--force", "--json"],
         &[],
@@ -1202,14 +1203,14 @@ pub(super) fn cmd_note(args: &[String]) -> Res<i32> {
 
 
 pub(super) fn cmd_pick(args: &[String]) -> Res<i32> {
-    let usage = "delegate agy account pick [--model <alias>] [--thinking <level>] [--json]";
+    let usage = format!("{} agy account pick [--model <alias>] [--thinking <level>] [--json]", crate::common::cli_name());
     let (pos, flags, kv) =
-        parse_simple(usage, args, &["--json"], &["--model", "--thinking"])?;
+        parse_simple(&usage, args, &["--json"], &["--model", "--thinking"])?;
     if !pos.is_empty() {
         return Err(unrecognized_arg(
             &pos.join(" "),
             &["--json", "--model", "--thinking"],
-            usage,
+            &usage,
         ));
     }
     let json_out = has(&flags, "--json");
@@ -1265,6 +1266,7 @@ pub(super) fn cmd_pick(args: &[String]) -> Res<i32> {
     }
 
     let is_auto = s(&report, "mode") == AUTO_ACCOUNT_ID;
+    let is_host = s(&report, "mode") == HOST_ACCOUNT_ID;
     let active = report["active"].as_str().unwrap_or("none");
     let status_lbl = if is_auto {
         format!(
@@ -1274,6 +1276,11 @@ pub(super) fn cmd_pick(args: &[String]) -> Res<i32> {
             cfg.refresh_minutes,
             cfg.per_run_reserve_pct,
             LOAD_BALANCE_FIVE_HOUR_GAP_PCT,
+        )
+    } else if is_host {
+        format!(
+            "host（本机默认凭据直通；执行 `{cli} agy account add <id>` 可接入多号池）",
+            cli = crate::common::cli_name()
         )
     } else {
         format!("固定号（{active}；执行 `{cli} agy account use auto` 开启自动选号）", cli = crate::common::cli_name())
@@ -1288,10 +1295,14 @@ pub(super) fn cmd_pick(args: &[String]) -> Res<i32> {
     } else {
         format!("{cache_at}（{cache_age}）")
     };
-    println!(
-        "{}",
-        format_pick_header_line(is_auto, &status_lbl, active, &cache_info)
-    );
+    if is_host {
+        println!("模式：{status_lbl} · 缓存：{cache_info}");
+    } else {
+        println!(
+            "{}",
+            format_pick_header_line(is_auto, &status_lbl, active, &cache_info)
+        );
+    }
 
     if let Some(raw_m) = model_input {
         let sel = report["selected"].as_str().unwrap_or("none");
@@ -1315,7 +1326,11 @@ pub(super) fn cmd_pick(args: &[String]) -> Res<i32> {
 
     if let Some(accounts) = report["accounts"].as_array() {
         if accounts.is_empty() {
-            println!("  （未配置 agy 账号槽位）");
+            if is_host {
+                println!("  （当前使用 host 本机默认凭据直通，未建立独立槽位）");
+            } else {
+                println!("  （未配置 agy 账号槽位）");
+            }
         } else {
             for acct in accounts {
                 let id = s(acct, "id");

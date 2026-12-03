@@ -121,9 +121,9 @@ or a marker line in a log file."
     )
 }
 
-fn prune_reason(call: &str) -> String {
+fn prune_reason(call: &str, cli: &str) -> String {
     format!(
-        "`{call}` immediately deletes unreachable Git objects that uncleaned delegate runs depend on \
+        "`{call}` immediately deletes unreachable Git objects that uncleaned {cli} runs depend on \
 (needed by diff/apply); pinned refs under `refs/delegate/` make plain `git gc` safe, and \
 to clear git's `run 'git prune'` notice you can just remove `.git/gc.log` instead."
     )
@@ -1618,7 +1618,7 @@ pub fn evaluate_pre_tool_with(
 
     if let Some(prune_call) = dangerous_git_prune(&command, cwd) {
         return PreToolDecision::Deny {
-            reason: prune_reason(&prune_call),
+            reason: prune_reason(&prune_call, cli),
         };
     }
 

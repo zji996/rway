@@ -656,6 +656,95 @@ class RwayInitOnboardingTests(unittest.TestCase):
         self.assertIn("下一步：运行 `rway init` 完成首次 agy 登录", res_b.stdout)
         self.assertNotIn("就绪：", res_b.stdout)
 
+    def test_w537_blank_machine_init_hosts_tiers_broken_pipe_and_host_pick(self):
+        # 1. Blank machine with only install.sh-created skills/ dirs: no false hosts, no false "就绪"
+        env_blank = self._clean_env(path_dirs=["/usr/bin", "/bin"])
+        inst = subprocess.run(
+            ["bash", str(INSTALL_SH)],
+            env=env_blank,
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(inst.returncode, 0, inst.stdout + inst.stderr)
+        self.assertIn("宿主环境：未检测到宿主目录", inst.stdout)
+        self.assertNotIn("就绪：", inst.stdout)
+        self.assertIn("下一步：安装 `agy` 后运行 `rway init`", inst.stdout)
+
+        # 2. `rway hosts`, `rway tiers`, and `rway init --auto --json` on blank machine (clear guidance, no Python errors)
+        hosts_res = self._run_rway("hosts", env=env_blank)
+        self.assertEqual(hosts_res.returncode, 0, hosts_res.stderr)
+        self.assertIn("Antigravity CLI (agy)", hosts_res.stdout)
+        tiers_res = self._run_rway("tiers", env=env_blank)
+        self.assertEqual(tiers_res.returncode, 1)
+        self.assertIn("tiers --preset agy", tiers_res.stdout + tiers_res.stderr)
+        self.assertNotIn("Traceback", tiers_res.stdout + tiers_res.stderr)
+        init_json = self._run_rway("init", "--auto", "--json", env=env_blank)
+        self.assertEqual(init_json.returncode, 0, init_json.stderr)
+        ij = json.loads(init_json.stdout)
+        self.assertTrue(ij["ok"])
+        self.assertEqual(ij["hosts"], [])
+        self.assertEqual(ij["account"]["status"], "no_backend")
+
+        # 3. `rway --help` piped to early-closing consumer must NOT panic with BrokenPipe
+        p = subprocess.Popen(
+            [str(RWAY_BIN_PATH), "--help"],
+            env=env_blank,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert p.stdout is not None and p.stderr is not None
+        first_line = p.stdout.readline()
+        self.assertIn(b"Usage: rway", first_line)
+        p.stdout.close()
+        err_bytes = p.stderr.read()
+        p.wait(timeout=10)
+        self.assertEqual(err_bytes, b"", f"unexpected stderr on BrokenPipe: {err_bytes!r}")
+
+        # 4. Multi-slot unactivated `rway init --auto` prints needs_select next step (not "就绪")
+        home_multi = self.tmp / "home-multi-unactive"
+        for slot in ("a1", "a2"):
+            sdir = home_multi / f".config/delegate/agy-accounts/{slot}"
+            sdir.mkdir(parents=True)
+            (sdir / "antigravity-oauth-token").write_text(
+                json.dumps({"id_token_email": f"{slot}@example.test", "token": {"access_token": "A", "refresh_token": "R"}}),
+                encoding="utf-8",
+            )
+        (home_multi / ".config/delegate/agy-accounts/accounts.json").write_text(
+            json.dumps({"schemaVersion": 1, "mode": "fixed", "active": None, "accounts": {"a1": {"id": "a1"}, "a2": {"id": "a2"}}}),
+            encoding="utf-8",
+        )
+        fake_agy = _write_fake_agy(self.tmp / "bin-w537/agy")
+        env_multi = {
+            **self._clean_env(path_dirs=[str(fake_agy.parent), "/usr/bin", "/bin"]),
+            "HOME": str(home_multi),
+            "XDG_CONFIG_HOME": str(home_multi / ".config"),
+            "XDG_STATE_HOME": str(home_multi / ".local/state"),
+            "XDG_CACHE_HOME": str(home_multi / ".cache"),
+        }
+        res_multi = self._run_rway("init", "--auto", env=env_multi)
+        self.assertEqual(res_multi.returncode, 0, res_multi.stderr)
+        self.assertIn("下一步：运行 `rway agy account use` 选中要启用的 agy 账号", res_multi.stdout)
+        self.assertNotIn("就绪：", res_multi.stdout)
+
+        # 5. `mode="host"` -> `rway agy account pick` reports host mode (not `固定号（none）`)
+        home_host = self.tmp / "home-host-pick"
+        home_host.mkdir()
+        env_host = {
+            **self._clean_env(path_dirs=[str(fake_agy.parent), "/usr/bin", "/bin"]),
+            "HOME": str(home_host),
+            "XDG_CONFIG_HOME": str(home_host / ".config"),
+            "XDG_STATE_HOME": str(home_host / ".local/state"),
+            "XDG_CACHE_HOME": str(home_host / ".cache"),
+        }
+        self.assertEqual(self._run_rway("init", "--auto", env=env_host).returncode, 0)
+        pick_res = self._run_rway("agy", "account", "pick", env=env_host)
+        self.assertEqual(pick_res.returncode, 0, pick_res.stderr)
+        self.assertIn("模式：host（本机默认凭据直通", pick_res.stdout)
+        self.assertIn("新会话选号 [Gemini]：host", pick_res.stdout)
+        self.assertNotIn("固定号（none", pick_res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
