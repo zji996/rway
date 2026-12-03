@@ -108,11 +108,17 @@ fetch_one_binary() {
     }
     return 0
   fi
-  if [ -x "$bin" ] && [ -f "$marker" ] &&
+  if [ -n "$expected" ] && [ -x "$bin" ] && [ -f "$marker" ] &&
       { [ "$(cat "$marker")" = "$version $expected" ] ||
         [ "$(cat "$marker")" = "source-verified $version $expected" ]; } \
       && [ "$(sha256_of "$bin")" = "$expected" ]; then
     echo "  [Up to date] $bin ($name $version, $target)"
+    return 0
+  fi
+  if [ -z "$expected" ] && [ "${RWAY_REQUIRE_VERIFIED:-${AIA_SKILLS_REQUIRE_VERIFIED:-}}" != 1 ] \
+      && [ -x "$bin" ] && [ -f "$marker" ] \
+      && [ "$(cat "$marker")" = "source-unverified $(sha256_of "$bin")" ]; then
+    echo "  [Up to date] $bin ($name $version, local/synced)"
     return 0
   fi
   if [ -n "$expected" ]; then
