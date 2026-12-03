@@ -262,7 +262,7 @@ EOF
 
   export PATH="$HOME/.local/bin:$PATH"
   tiers_out="$(rway tiers)"
-  printf "%s\n" "$tiers_out" | grep -q "write: neon → agy/gemini-4-neon" || { echo "[FAIL] write tier not agy"; exit 1; }
+  printf "%s\n" "$tiers_out" | grep -q "write: neon-med → agy/gemini-4-neon" || { echo "[FAIL] write tier not agy"; exit 1; }
   if printf "%s\n" "$tiers_out" | grep -q "Pi 里还有"; then
     echo "[FAIL] should not nag about Pi models when Pi is absent" >&2
     exit 1
