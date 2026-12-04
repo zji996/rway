@@ -3,6 +3,7 @@ name = "rway"
 version = "7.0.0"
 edition = "2021"
 rust-version = "1.89"
+license = "AGPL-3.0-only"
 
 [dependencies]
 crossterm = "0.29"

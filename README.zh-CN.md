@@ -14,7 +14,7 @@
   <img alt="Version" src="https://img.shields.io/badge/version-7.0.0-F59E0B?style=flat-square" />
   <img alt="Rust" src="https://img.shields.io/badge/rust-static%20musl-0F172A?style=flat-square&logo=rust" />
   <img alt="Platform" src="https://img.shields.io/badge/linux-x86__64%20%7C%20aarch64-38BDF8?style=flat-square" />
-  <img alt="License" src="https://img.shields.io/badge/license-MIT-34D399?style=flat-square" />
+  <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0--only-34D399?style=flat-square" />
 </p>
 
 ---
@@ -148,4 +148,4 @@ rway install-hooks --host agy      # 安装 Antigravity Stop 钩子
 
 ## 开源协议
 
-MIT — 详见 [LICENSE](LICENSE)。
+AGPL-3.0-only（自 v7.1.0 起生效）— 详见 [LICENSE](LICENSE)。商业双许可请联系 AIA Tech Co.。
