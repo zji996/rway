@@ -2358,6 +2358,17 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
         )? {
             extra["reviewConfig"] = rc;
         }
+        let cur_model = o.model.as_deref().unwrap_or("");
+        if crate::agy::is_agy(cur_model) {
+            if let Some(esc) = crate::supervise::resolve_rework_escalation_target(
+                &config.value,
+                cur_model,
+                o.thinking.as_deref().unwrap_or(""),
+                &[],
+            ) {
+                extra["reworkEscalation"] = esc;
+            }
+        }
     }
     let remote_off =
         o.no_remote || setting_opt("REMOTE").as_deref() == Some("0");
@@ -3203,6 +3214,122 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
             o.thinking = Some(level.into());
         }
     }
+    let mut reply_escalated_from: Option<String> = None;
+    let mut reply_fresh_compact = false;
+    let mut reply_rework_reason: Option<&'static str> = None;
+    let mut reply_compact_notice: Option<String> = None;
+    {
+        let cur_model = o.model.as_deref().unwrap_or("");
+        let cur_thinking = o.thinking.as_deref().unwrap_or("");
+        let is_agy_writer = crate::agy::is_agy(cur_model) || o.agent == crate::agy::BIN;
+        let esc_target = if is_agy_writer && !o.read_only {
+            crate::supervise::resolve_rework_escalation_target(
+                &config.value,
+                cur_model,
+                cur_thinking,
+                &[],
+            )
+        } else {
+            None
+        };
+        let parent_state_str = {
+            let st = s(&summary, "state");
+            if !st.is_empty() {
+                st.to_string()
+            } else {
+                runs::state(&parent)
+            }
+        };
+        let prior_reworks = rework_count(&parent);
+        let elapsed_since_parent = iso_epoch(s(&summary, "finishedAt"))
+            .map(|fin| (epoch() - fin as f64).max(0.0))
+            .unwrap_or(0.0);
+        let reply_plan = crate::supervise::decide_reply_rework_plan(
+            is_agy_writer,
+            !o.read_only,
+            switching,
+            o.fresh,
+            o.agent_pinned,
+            esc_target.is_some(),
+            &parent_state_str,
+            prior_reworks,
+            elapsed_since_parent,
+        );
+        if reply_plan.escalate {
+            if let Some(ref tgt) = esc_target {
+                reply_escalated_from = Some(cur_model.to_string());
+                o.model = Some(s(tgt, "model").to_string());
+                o.model_name = Some(s(tgt, "modelName").to_string());
+                o.thinking = tgt["thinking"].as_str().map(str::to_string);
+                o.agent = crate::agy::colleague(o.model.as_deref().unwrap_or("")).into();
+                missing_tools(&o.agent)?;
+            }
+        }
+        if reply_plan.fresh_compact {
+            o.fresh = true;
+            session = None;
+            reply_fresh_compact = true;
+            reply_rework_reason = Some(reply_plan.reason);
+            let parent_workdir = {
+                let wt_p = PathBuf::from(s(&meta["worktree"], "path"));
+                if wt_p.is_dir() {
+                    wt_p
+                } else {
+                    PathBuf::from(s(&meta, "workdir"))
+                }
+            };
+            let accept_log_path = parent.join("accept.log");
+            let verdict_path = {
+                let rev = json(parent.join("review.json"));
+                let vf = s(&rev, "verdictFile");
+                if !vf.is_empty() {
+                    let p = PathBuf::from(vf);
+                    p.is_file().then_some(p)
+                } else {
+                    None
+                }
+            };
+            let reason_label = match reply_plan.reason {
+                "reply_cold_cache_escalate" => format!(
+                    "距上次结束已超过 {}s（冷缓存 >300s）并自动升档",
+                    elapsed_since_parent.round() as i64
+                ),
+                "reply_repeat_failure_escalate" => {
+                    "二次失败自动升档（跨档位 KV 缓存失效）".to_string()
+                }
+                _ => format!(
+                    "距上次结束已超过 {}s（冷缓存 >300s）",
+                    elapsed_since_parent.round() as i64
+                ),
+            };
+            prompt = crate::supervise::build_compact_rework_prompt(
+                &parent,
+                &parent_workdir,
+                None,
+                verdict_path.as_deref(),
+                Some(&raw_prompt),
+                (parent_state_str == "rejected" && accept_log_path.is_file())
+                    .then_some(accept_log_path.as_path()),
+                &reason_label,
+            );
+            reply_compact_notice = Some(if let Some(ref from_m) = reply_escalated_from {
+                format!(
+                    "{cli}: {reason_label}（{from_m} -> {} / {}），已开紧凑新会话续做",
+                    o.model_name
+                        .as_deref()
+                        .or(o.model.as_deref())
+                        .unwrap_or("default"),
+                    o.thinking.as_deref().unwrap_or("default"),
+                    cli = crate::common::cli_name()
+                )
+            } else {
+                format!(
+                    "{cli}: {reason_label}，已开紧凑新会话续做",
+                    cli = crate::common::cli_name()
+                )
+            });
+        }
+    }
     let mut sticky_model_missing: Option<(String, String, String)> = None;
     if crate::agy::is_agy(o.model.as_deref().unwrap_or("")) {
         let target_model = o.model.as_deref().unwrap_or("");
@@ -3262,6 +3389,9 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     } else {
         rework_gate(&parent, &meta, &o, &raw_prompt, &config.value)?
     };
+    if let Some(ref notice) = reply_compact_notice {
+        eprintln!("{notice}");
+    }
     if o.sync && !meta["worktree"].is_object() {
         return Err("--sync requires a worktree conversation".into());
     }
@@ -3538,6 +3668,28 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
                 "model": eff_model,
             });
         }
+    }
+    if !o.read_only {
+        let cur_model = o.model.as_deref().unwrap_or("");
+        if crate::agy::is_agy(cur_model) {
+            if let Some(esc) = crate::supervise::resolve_rework_escalation_target(
+                &config.value,
+                cur_model,
+                o.thinking.as_deref().unwrap_or(""),
+                &[],
+            ) {
+                extra["reworkEscalation"] = esc;
+            }
+        }
+    }
+    if reply_fresh_compact {
+        extra["freshAgySession"] = json!(true);
+    }
+    if let Some(ref from_m) = reply_escalated_from {
+        extra["escalatedFrom"] = json!(from_m);
+    }
+    if let Some(reason) = reply_rework_reason {
+        extra["reworkPlan"] = json!(reason);
     }
     if o.fresh {
         extra["agentDeny"] = config.value["agentDeny"].clone();
@@ -4804,6 +4956,7 @@ pub fn launch(
         "riskRules",
         "diffCategories",
         "reviewConfig",
+        "reworkEscalation",
         "resources",
         "remote",
         "remoteOff",
@@ -4817,6 +4970,15 @@ pub fn launch(
         "agy",
     ] {
         meta[key] = extra[key].clone();
+    }
+    if b(extra, "freshAgySession") {
+        meta["freshAgySession"] = json!(true);
+    }
+    if !s(extra, "escalatedFrom").is_empty() {
+        meta["escalatedFrom"] = extra["escalatedFrom"].clone();
+    }
+    if !s(extra, "reworkPlan").is_empty() {
+        meta["reworkPlan"] = extra["reworkPlan"].clone();
     }
     if o.review_full {
         meta["reviewFull"] = json!(true);

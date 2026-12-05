@@ -4159,6 +4159,7 @@ pub fn run_accept_and_review(
     let mut rounds_history: Vec<Value> = Vec::new();
     let mut round: u64 = 1;
     let mut rework_rounds: u64 = 0;
+    let mut author_finished_at: f64 = epoch();
     let mut prev_reviewed_tree: Option<String> = inherited_review
         .as_ref()
         .map(|inh| inh.reviewed_tree.clone());
@@ -6488,7 +6489,78 @@ pub fn run_accept_and_review(
             prev_verdict_text = Some(round_raw_answer);
         }
 
-        let Some(mut author_next) = supervise::continuation_with_file(meta, run, &verdict_file) else {
+        // Preserve previous round's result before rework overwrites `result.md` (compression as index)
+        // so compact fresh-session rework prompts can index `round-N-result.md` directly.
+        let prev_max = crate::runs::max_round_result_num(run);
+        let prev_round_num = if prev_max > 0 { prev_max } else { round as usize };
+        let prev_round_result = run.join(format!("round-{prev_round_num}-result.md"));
+        if !prev_round_result.is_file() {
+            let prev_text = if !answer.trim().is_empty() {
+                format!("{}\n", answer.trim_end_matches('\n'))
+            } else {
+                read(run.join("result.md"))
+            };
+            if !prev_text.trim().is_empty() {
+                write(&prev_round_result, prev_text)?;
+            }
+        }
+
+        let elapsed_since_author = (epoch() - author_finished_at).max(0.0);
+        let author_is_agy =
+            crate::agy::is_agy(s(meta, "model")) || s(meta, "agent") == crate::agy::BIN;
+        let esc_target = supervise::active_rework_escalation_target(meta);
+        let rework_plan = supervise::decide_review_rework_plan(
+            author_is_agy,
+            crate::runs::agent_pinned(meta),
+            esc_target.is_some(),
+            elapsed_since_author,
+            rework_rounds,
+        );
+        let escalated_from_model = if rework_plan.escalate {
+            Some(s(meta, "model").to_string())
+        } else {
+            None
+        };
+        let author_prompt_file = if rework_plan.fresh_compact {
+            let reason_label = match rework_plan.reason {
+                "rework_cold_cache_escalate" => format!(
+                    "审查返工自动升档且距上轮结束已超过 {}s（冷缓存）",
+                    elapsed_since_author.round() as i64
+                ),
+                "rework_escalate" => "审查返工自动升档（跨档位 KV 缓存失效）".to_string(),
+                _ => format!(
+                    "距上轮写手结束已超过 {}s（冷缓存 >300s）",
+                    elapsed_since_author.round() as i64
+                ),
+            };
+            let author_workdir = {
+                let wd = PathBuf::from(s(meta, "workdir"));
+                if wd.is_dir() { wd } else { top.clone() }
+            };
+            let compact_text = supervise::build_compact_rework_prompt(
+                run,
+                &author_workdir,
+                prev_round_result.is_file().then_some(prev_round_result.as_path()),
+                Some(&verdict_file),
+                None,
+                None,
+                &reason_label,
+            );
+            let compact_path = review_root.join(format!("round-{round}-rework-prompt.md"));
+            write(&compact_path, compact_text)?;
+            compact_path
+        } else {
+            verdict_file.clone()
+        };
+
+        let Some(mut author_next) = supervise::apply_rework_plan_to_author_meta(
+            meta,
+            run,
+            &rework_plan,
+            esc_target.as_ref(),
+            &author_prompt_file,
+        )?
+        else {
             let err = "author has no saved session to continue for rework";
             let now = iso();
             let mut final_doc = json!({
@@ -6539,27 +6611,24 @@ pub fn run_accept_and_review(
             break;
         };
 
-        // Preserve previous round's result before rework overwrites `result.md` (compression as index).
-        let prev_max = crate::runs::max_round_result_num(run);
-        let prev_round_num = if prev_max > 0 { prev_max } else { round as usize };
-        let prev_round_result = run.join(format!("round-{prev_round_num}-result.md"));
-        if !prev_round_result.is_file() {
-            let prev_text = if !answer.trim().is_empty() {
-                format!("{}\n", answer.trim_end_matches('\n'))
-            } else {
-                read(run.join("result.md"))
-            };
-            if !prev_text.trim().is_empty() {
-                write(&prev_round_result, prev_text)?;
-            }
-        }
-
         let mut rework_ev = json!({
             "e": "review_rework",
             "round": round,
             "reworkRounds": rework_rounds,
             "verdictFile": verdict_file.to_string_lossy(),
+            "escalated": rework_plan.escalate,
+            "freshCompact": rework_plan.fresh_compact,
+            "reworkReason": rework_plan.reason,
+            "elapsedSinceAuthorSecs": elapsed_since_author.round() as i64,
         });
+        if let Some(ref from_m) = escalated_from_model {
+            rework_ev["escalatedFrom"] = json!(from_m);
+            rework_ev["escalatedTo"] = json!(s(&author_next, "model"));
+            rework_ev["escalatedThinking"] = author_next["thinking"].clone();
+        }
+        if rework_plan.fresh_compact {
+            rework_ev["reworkPromptFile"] = json!(author_prompt_file.to_string_lossy());
+        }
         if prev_round_result.is_file() {
             rework_ev["prevResultFile"] = json!(prev_round_result.to_string_lossy());
         }
@@ -6613,6 +6682,7 @@ pub fn run_accept_and_review(
         *policy_refused = recovered.refused;
         *policy_rewrite_attempted |= recovered.rewrite_attempted;
         *attempts = next_attempts;
+        author_finished_at = epoch();
         if !*policy_refused && !author_answer.trim().is_empty() {
             *answer = author_answer;
             let formatted = format!("{}\n", answer.trim_end_matches('\n'));

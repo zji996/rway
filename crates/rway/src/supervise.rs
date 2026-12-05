@@ -1381,6 +1381,581 @@ pub(crate) fn build_writer_handoff_prompt(
     format!("{}\n", sections.join("\n\n"))
 }
 
+/// Hot KV-cache window for fast `accept` retry staying on the same session/tier (seconds).
+pub(crate) const HOT_CACHE_MAX_SECS: f64 = 240.0;
+/// Cold KV-cache TTL threshold: past 300s, resuming `--conversation` misses KV cache and
+/// re-ingests full history, so reopen a fresh compact session instead.
+pub(crate) const COLD_CACHE_TTL_SECS: f64 = 300.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReworkPlan {
+    /// Escalate model/thinking to the configured higher-tier non-carbon target.
+    pub escalate: bool,
+    /// Open a fresh compact session (`freshAgySession: true`, `fork: null`) instead of
+    /// resuming the previous `--conversation`.
+    pub fresh_compact: bool,
+    /// Machine-readable reason tag for events/logs/tests.
+    pub reason: &'static str,
+}
+
+/// Decide escalation & session-reopen strategy for automatic reviewer `REWORK` inside supervisor.
+///
+/// P18 empirical probe (`agy 1.5.25`): resuming `--conversation` across `medium -> high` yields
+/// `delta cache_read_tokens = 0` (full KV-cache miss). Therefore both cold cache (`>300s`) and
+/// tier escalation reopen a fresh compact session; non-`agy` (Pi) runs keep legacy continuation.
+pub(crate) fn decide_review_rework_plan(
+    is_agy: bool,
+    agent_pinned: bool,
+    has_escalation_target: bool,
+    elapsed_since_author_secs: f64,
+    _rework_rounds: u64,
+) -> ReworkPlan {
+    if !is_agy {
+        return ReworkPlan {
+            escalate: false,
+            fresh_compact: false,
+            reason: "non_agy",
+        };
+    }
+    let cold_cache = elapsed_since_author_secs > COLD_CACHE_TTL_SECS;
+    let escalate = !agent_pinned && has_escalation_target;
+    let fresh_compact = cold_cache || escalate;
+    let reason = match (escalate, cold_cache) {
+        (true, true) => "rework_cold_cache_escalate",
+        (true, false) => "rework_escalate",
+        (false, true) => "cold_cache_compact",
+        (false, false) => "same_session",
+    };
+    ReworkPlan {
+        escalate,
+        fresh_compact,
+        reason,
+    }
+}
+
+/// Decide escalation & session-reopen strategy for `rway reply` continuing a finished/rejected run:
+/// - First `accept` failure (`rejected`, `prior_reworks == 0`) within hot cache (`<240s`):
+///   stay on the same model and session (no escalation, preserve KV cache).
+/// - Repeat failure (`rejected` with `prior_reworks >= 1`) or cold cache (`>300s`):
+///   escalate to the configured higher non-carbon tier (unless `--model` pinned) and reopen a
+///   fresh compact session.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_reply_rework_plan(
+    is_agy: bool,
+    is_write: bool,
+    switching: bool,
+    already_fresh: bool,
+    agent_pinned: bool,
+    has_escalation_target: bool,
+    parent_state: &str,
+    prior_reworks: u64,
+    elapsed_since_parent_secs: f64,
+) -> ReworkPlan {
+    if !is_agy || !is_write || switching || already_fresh {
+        return ReworkPlan {
+            escalate: false,
+            fresh_compact: false,
+            reason: "skip",
+        };
+    }
+    let cold_cache = elapsed_since_parent_secs > COLD_CACHE_TTL_SECS;
+    let hot_cache = elapsed_since_parent_secs < HOT_CACHE_MAX_SECS;
+    let is_rejected = parent_state == "rejected";
+
+    if is_rejected && prior_reworks == 0 && hot_cache {
+        return ReworkPlan {
+            escalate: false,
+            fresh_compact: false,
+            reason: "accept_hot_stay",
+        };
+    }
+
+    let repeat_failure = is_rejected && prior_reworks >= 1;
+    if repeat_failure || cold_cache {
+        let escalate = !agent_pinned && has_escalation_target;
+        let fresh_compact = cold_cache || escalate;
+        let reason = match (escalate, cold_cache) {
+            (true, true) => "reply_cold_cache_escalate",
+            (true, false) => "reply_repeat_failure_escalate",
+            (false, true) => "reply_cold_cache_compact",
+            (false, false) => "same_session",
+        };
+        return ReworkPlan {
+            escalate,
+            fresh_compact,
+            reason,
+        };
+    }
+
+    ReworkPlan {
+        escalate: false,
+        fresh_compact: false,
+        reason: "same_session",
+    }
+}
+
+fn thinking_rank(level: &str) -> u8 {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "off" | "minimal" => 1,
+        "low" => 2,
+        "medium" => 3,
+        "high" => 4,
+        "xhigh" => 5,
+        "max" => 6,
+        _ => 0,
+    }
+}
+
+fn cost_rank(cost: &str) -> Option<u8> {
+    match cost.trim().to_ascii_lowercase().as_str() {
+        "low" => Some(1),
+        "main" => Some(2),
+        "high" => Some(3),
+        _ => None,
+    }
+}
+
+fn alias_cost_rank(config: &Value, raw_alias: &str) -> Option<u8> {
+    let entry = config.get("models")?.get(raw_alias)?;
+    cost_rank(s(entry, "cost"))
+}
+
+fn model_cost_rank(
+    config: &Value,
+    model_id: &str,
+    listed: &[crate::models::PiModel],
+) -> Option<u8> {
+    let aliases = config.get("models").and_then(Value::as_object)?;
+    let mut best: Option<u8> = None;
+    for (key, entry) in aliases {
+        let Ok(resolved) = crate::models::resolve_model(key, config, listed) else {
+            continue;
+        };
+        if resolved != model_id {
+            continue;
+        }
+        if let Some(rank) = cost_rank(s(entry, "cost")) {
+            best = Some(best.map_or(rank, |prev| prev.max(rank)));
+        }
+    }
+    best
+}
+
+/// Pure, I/O-free resolved specification for a rework escalation target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReworkEscalationSpec {
+    pub model: String,
+    pub model_name: String,
+    pub thinking: Option<String>,
+    pub agent: &'static str,
+}
+
+/// True when `target` is a valid non-carbon escalation strictly above `(current_model, current_thinking)`.
+/// Never escalates out of (or downgrades from) a `carbon` model.
+pub(crate) fn is_strictly_higher_target(
+    current_model: &str,
+    current_thinking: &str,
+    target_model: &str,
+    target_thinking: &str,
+) -> bool {
+    if target_model.is_empty()
+        || crate::review::is_carbon_model(current_model)
+        || crate::review::is_carbon_model(target_model)
+    {
+        return false;
+    }
+    if target_model == current_model {
+        thinking_rank(target_thinking) > thinking_rank(current_thinking)
+    } else {
+        true
+    }
+}
+
+/// Pure configuration-level resolution of the higher-tier rework escalation target (no external
+/// binary I/O), without hardcoding private model names.
+///
+/// Priority:
+/// 1. `config.classModels.hard` (e.g. `recommended-agy.json`: `build: neon-med` -> `hard: neon`)
+/// 2. Any alias in `config.models` sharing the same resolved model ID as `current_model` with a
+///    strictly higher thinking rank.
+///
+/// Safety guards:
+/// - Never escalates when `current_model` is already a `carbon` model, and never selects `carbon`.
+/// - Cross-model candidates (`target_model != current_model`) are allowed ONLY when config `cost`
+///   proves the target is strictly higher than the current model (`low < main < high`), preventing
+///   silent downgrades (e.g. `opus`/`sonnet` `cost: "high"` -> `neon` `cost: "main"`).
+pub(crate) fn resolve_rework_escalation_spec(
+    config: &Value,
+    current_model: &str,
+    current_thinking: &str,
+    listed: &[crate::models::PiModel],
+) -> Option<ReworkEscalationSpec> {
+    if current_model.is_empty() || crate::review::is_carbon_model(current_model) {
+        return None;
+    }
+    let current_cost = model_cost_rank(config, current_model, listed);
+    let try_alias = |raw_alias: &str| -> Option<ReworkEscalationSpec> {
+        let resolved = crate::models::resolve_model(raw_alias, config, listed).ok()?;
+        let think = crate::models::thinking(None, &json!(raw_alias), config)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if !is_strictly_higher_target(current_model, current_thinking, &resolved, &think) {
+            return None;
+        }
+        if resolved != current_model {
+            let target_cost = alias_cost_rank(config, raw_alias)
+                .or_else(|| model_cost_rank(config, &resolved, listed));
+            match (current_cost, target_cost) {
+                (Some(cur), Some(tgt)) if tgt > cur => {}
+                _ => return None,
+            }
+        }
+        let col = crate::agy::colleague(&resolved);
+        let alias = crate::models::selected_alias(raw_alias, config).to_string();
+        Some(ReworkEscalationSpec {
+            model: resolved,
+            model_name: alias,
+            thinking: (!think.is_empty()).then_some(think),
+            agent: col,
+        })
+    };
+
+    if let Some(hard_alias) = config
+        .get("classModels")
+        .and_then(|c| c.get("hard"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(spec) = try_alias(hard_alias) {
+            return Some(spec);
+        }
+    }
+
+    // Fallback: deterministic scan of `config.models` for an alias on the same base model with
+    // strictly higher thinking (e.g. `<alias>-med` -> `<alias>` at `high`).
+    let aliases = config.get("models").and_then(Value::as_object)?;
+    let mut keys: Vec<&String> = aliases.keys().collect();
+    keys.sort();
+    let mut best: Option<(u8, ReworkEscalationSpec)> = None;
+    for key in keys {
+        let Ok(resolved) = crate::models::resolve_model(key, config, listed) else {
+            continue;
+        };
+        if resolved != current_model || crate::review::is_carbon_model(&resolved) {
+            continue;
+        }
+        let think = crate::models::thinking(None, &json!(key), config)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let rank = thinking_rank(&think);
+        if rank <= thinking_rank(current_thinking) {
+            continue;
+        }
+        let prefer = best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank);
+        if prefer {
+            if let Some(spec) = try_alias(key) {
+                best = Some((rank, spec));
+            }
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+/// Resolve the higher-tier rework escalation target from config and attach colleague binary
+/// identity for snapshot into `meta["reworkEscalation"]`.
+pub(crate) fn resolve_rework_escalation_target(
+    config: &Value,
+    current_model: &str,
+    current_thinking: &str,
+    listed: &[crate::models::PiModel],
+) -> Option<Value> {
+    let spec = resolve_rework_escalation_spec(config, current_model, current_thinking, listed)?;
+    let (bin, ver) = agents::agent_identity(spec.agent).ok()?;
+    Some(json!({
+        "model": spec.model,
+        "modelName": spec.model_name,
+        "thinking": spec.thinking.map(|t| json!(t)).unwrap_or(Value::Null),
+        "agent": spec.agent,
+        "agentBin": bin,
+        "agentVersion": ver,
+    }))
+}
+
+/// Return the snapshotted `meta["reworkEscalation"]` target if it is still strictly higher than
+/// the author's current `(model, thinking)`.
+pub(crate) fn active_rework_escalation_target(meta: &Value) -> Option<Value> {
+    let target = meta.get("reworkEscalation").filter(|v| v.is_object())?;
+    let cur_model = s(meta, "model");
+    let cur_thinking = s(meta, "thinking");
+    let tgt_model = s(target, "model");
+    let tgt_thinking = s(target, "thinking");
+    if is_strictly_higher_target(cur_model, cur_thinking, tgt_model, tgt_thinking) {
+        Some(target.clone())
+    } else {
+        None
+    }
+}
+
+fn collect_git_diff_stat(workdir: &Path) -> String {
+    let try_cmd = |args: &[&str]| -> Option<String> {
+        let out = git(workdir, args).ok()?;
+        let txt = String::from_utf8_lossy(&out).trim().to_string();
+        if txt.is_empty() { None } else { Some(txt) }
+    };
+    let raw = try_cmd(&["diff", "--stat", "HEAD"])
+        .or_else(|| try_cmd(&["diff", "--stat"]))
+        .or_else(|| try_cmd(&["status", "--short"]))
+        .unwrap_or_default();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    let max_lines = 60usize;
+    if lines.len() <= max_lines {
+        raw
+    } else {
+        format!(
+            "{}\n…（共 {} 行，请运行 `git diff --stat` 查看完整列表）",
+            lines[..max_lines].join("\n"),
+            lines.len()
+        )
+    }
+}
+
+fn clip_tail(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let skip = total - max_chars;
+    let tail: String = text.chars().skip(skip).collect();
+    format!("…（前略 {} 字）\n{}", skip, tail.trim_start())
+}
+
+/// Build a P11 compact-as-index rework prompt for reopening a fresh `agy` session after tier
+/// escalation or cold cache (`>300s`).
+///
+/// Injects:
+/// - Compact task brief (with original path index)
+/// - `round-N-result.md` (previous author summary + path index)
+/// - `git diff --stat` (workspace change summary, without inlining full diffs)
+/// - `verdict.md` (and/or `accept.log` tail + controller reply message)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_compact_rework_prompt(
+    run: &Path,
+    workdir: &Path,
+    prev_round_result: Option<&Path>,
+    verdict_file: Option<&Path>,
+    extra_reply: Option<&str>,
+    accept_log: Option<&Path>,
+    reason_label: &str,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    sections.push(format!(
+        "（本轮返工因 {reason_label} 已开启紧凑新会话，避免冷缓存重灌历史上下文。当前 worktree 保留着前几轮的所有改动，请先核对下方摘要与 `git diff`，仅针对问题精准修复，不要推翻已完成的正确改动。）"
+    ));
+
+    // 1. Original task brief (index + compact snippet).
+    let raw_brief_path = run.join("raw-brief.md");
+    let prompt_path = run.join("prompt.md");
+    let (brief_path, brief_text) = if raw_brief_path.is_file() {
+        let t = read(&raw_brief_path);
+        if !t.trim().is_empty() {
+            (raw_brief_path, t)
+        } else {
+            (prompt_path.clone(), read(&prompt_path))
+        }
+    } else {
+        (prompt_path.clone(), read(&prompt_path))
+    };
+    if !brief_text.trim().is_empty() {
+        let trimmed = brief_text.trim();
+        let body = if trimmed.chars().count() > 2000 {
+            format!(
+                "{}\n\n（原文较长已截断，完整任务说明见 `{}`）",
+                clip(trimmed, 2000),
+                brief_path.display()
+            )
+        } else {
+            trimmed.to_string()
+        };
+        sections.push(format!(
+            "## 原始任务说明（原文：`{}`）\n\n{}",
+            brief_path.display(),
+            body
+        ));
+    }
+
+    // 2. Delivered in-run appends (must not be lost across session reopen).
+    let delivered = crate::pending_reply::delivered_in_run_items(run);
+    if !delivered.is_empty() {
+        let mut lines = Vec::new();
+        for item in &delivered {
+            lines.push(format!(
+                "### 追加 #{}（{}）\n\n{}",
+                item.seq,
+                item.queued_at,
+                item.message.trim()
+            ));
+        }
+        if let Some(note) = crate::pending_reply::merge_git_ignored_notes(&delivered) {
+            lines.push(note);
+        }
+        sections.push(format!(
+            "## 运行期间已消费的追加指令（必须一并落实）\n\n{}",
+            lines.join("\n\n")
+        ));
+    }
+
+    // 3. Previous round result (`round-N-result.md` or fallback `result.md`) + path index.
+    let resolved_prev_result: Option<PathBuf> = prev_round_result
+        .filter(|p| p.is_file())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            let max_r = runs::max_round_result_num(run);
+            if max_r > 0 {
+                let p = run.join(format!("round-{max_r}-result.md"));
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            let fallback = run.join("result.md");
+            fallback.is_file().then_some(fallback)
+        });
+    if let Some(res_path) = resolved_prev_result {
+        let res_text = read(&res_path);
+        if !res_text.trim().is_empty() {
+            let trimmed = res_text.trim();
+            let body = if trimmed.chars().count() > 3000 {
+                format!(
+                    "{}\n\n（原文较长已截断，完整内容见 `{}`）",
+                    clip(trimmed, 3000),
+                    res_path.display()
+                )
+            } else {
+                trimmed.to_string()
+            };
+            sections.push(format!(
+                "## 上一轮答复（原文：`{}`）\n\n{}",
+                res_path.display(),
+                body
+            ));
+        }
+    }
+
+    let max_round = runs::max_round_result_num(run);
+    if max_round > 1 {
+        let mut refs = Vec::new();
+        for r in 1..=max_round {
+            let p = run.join(format!("round-{r}-result.md"));
+            if p.is_file() {
+                refs.push(format!("- `{}`", p.display()));
+            }
+        }
+        if !refs.is_empty() {
+            sections.push(format!(
+                "## 历史轮次答复索引（按需查看）\n\n{}",
+                refs.join("\n")
+            ));
+        }
+    }
+
+    // 4. Workspace `git diff --stat`.
+    let diff_stat = collect_git_diff_stat(workdir);
+    if diff_stat.is_empty() {
+        sections.push(
+            "## 当前工作区变更统计（`git diff --stat`）\n\n（当前无未提交改动，请先运行 `git status` / `git log -n 3` 确认状态）"
+                .to_string(),
+        );
+    } else {
+        sections.push(format!(
+            "## 当前工作区变更统计（`git diff --stat`，按需运行 `git diff <file>` 查看细节）\n\n```text\n{}\n```",
+            diff_stat
+        ));
+    }
+
+    // 5. Optional accept failure log tail (for `rejected` reply reopens).
+    if let Some(acc_path) = accept_log.filter(|p| p.is_file()) {
+        let acc_text = read(acc_path);
+        if !acc_text.trim().is_empty() {
+            sections.push(format!(
+                "## 上次验收日志摘要（完整日志：`{}`）\n\n```text\n{}\n```",
+                acc_path.display(),
+                clip_tail(acc_text.trim(), 2000)
+            ));
+        }
+    }
+
+    // 6. Reviewer verdict (`verdict.md`).
+    if let Some(vf) = verdict_file.filter(|p| p.is_file()) {
+        let verdict_text = read(vf);
+        if !verdict_text.trim().is_empty() {
+            sections.push(format!(
+                "## 本轮审查意见（原文：`{}`）\n\n{}",
+                vf.display(),
+                verdict_text.trim()
+            ));
+        }
+    }
+
+    // 7. Controller follow-up reply message (if any).
+    if let Some(reply_msg) = extra_reply.map(str::trim).filter(|m| !m.is_empty()) {
+        sections.push(format!("## 本次追加要求\n\n{reply_msg}"));
+    }
+
+    format!("{}\n", sections.join("\n\n"))
+}
+
+/// Apply `ReworkPlan` to build the author's next-round meta:
+/// - Same-session path: delegates to `continuation_with_file`.
+/// - Fresh compact / escalated path: updates `meta` if escalated, clears `fork`, sets
+///   `freshAgySession: true`, and points `agentPromptFile` at `prompt_file`.
+pub(crate) fn apply_rework_plan_to_author_meta(
+    meta: &mut Value,
+    run: &Path,
+    plan: &ReworkPlan,
+    target: Option<&Value>,
+    prompt_file: &Path,
+) -> Res<Option<Value>> {
+    if !plan.fresh_compact && !plan.escalate {
+        return Ok(continuation_with_file(meta, run, prompt_file));
+    }
+
+    if plan.escalate {
+        if let Some(tgt) = target {
+            meta["escalatedFrom"] = json!(model_label(meta));
+            meta["model"] = tgt["model"].clone();
+            meta["modelName"] = tgt["modelName"].clone();
+            meta["thinking"] = tgt["thinking"].clone();
+            if !s(tgt, "agent").is_empty() {
+                meta["agent"] = tgt["agent"].clone();
+            }
+            if !s(tgt, "agentBin").is_empty() {
+                meta["agentBin"] = tgt["agentBin"].clone();
+            }
+            if !s(tgt, "agentVersion").is_empty() {
+                meta["agentVersion"] = tgt["agentVersion"].clone();
+            }
+            sync_agy_account_fields(run, meta);
+            write_meta_preserving_caller_clearing(run, meta, &["agyAccount", "agyAccountSwitch"])?;
+        }
+    }
+
+    let mut next = meta.clone();
+    next["fork"] = Value::Null;
+    next["freshAgySession"] = json!(true);
+    next["agentPromptFile"] = json!(prompt_file);
+    if let Some(obj) = next.as_object_mut() {
+        obj.remove("preferredAgyAccount");
+        obj.remove("stickyModelMissing");
+        obj.remove("isAgy404Retry");
+        obj.remove("agyAccount");
+    }
+    Ok(Some(next))
+}
+
 /// Handle mid-run `agy` quota exhaustion inside the same supervisor process (at most once per run):
 /// - Writer (`mode == "write"`): opens a fresh session on another healthy slot with an index-style
 ///   handoff prompt (`prompt.md` + delivered `appends.json` + rework `verdict_file` + modified files index).
@@ -4512,6 +5087,361 @@ mod token_tests {
                 "case {tag} must not emit agy_404_auto_retry"
             );
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn decide_review_rework_plan_covers_hot_cold_pinned_and_non_agy() {
+        // Non-agy (Pi) always stays on legacy same-session continuation.
+        let pi = decide_review_rework_plan(false, false, true, 500.0, 2);
+        assert!(!pi.escalate && !pi.fresh_compact && pi.reason == "non_agy");
+
+        // agy REWORK with escalation target in hot cache: escalate + fresh compact (P18 cache miss).
+        let hot_esc = decide_review_rework_plan(true, false, true, 90.0, 1);
+        assert!(hot_esc.escalate && hot_esc.fresh_compact);
+        assert_eq!(hot_esc.reason, "rework_escalate");
+
+        // agy REWORK with escalation target in cold cache (>300s): escalate + fresh compact.
+        let cold_esc = decide_review_rework_plan(true, false, true, 360.0, 1);
+        assert!(cold_esc.escalate && cold_esc.fresh_compact);
+        assert_eq!(cold_esc.reason, "rework_cold_cache_escalate");
+
+        // agy pinned (--model) in hot cache: never override pinned model, keep same session.
+        let pinned_hot = decide_review_rework_plan(true, true, true, 120.0, 1);
+        assert!(!pinned_hot.escalate && !pinned_hot.fresh_compact);
+        assert_eq!(pinned_hot.reason, "same_session");
+
+        // agy pinned (--model) in cold cache (>300s): keep pinned model, reopen compact fresh session.
+        let pinned_cold = decide_review_rework_plan(true, true, true, 305.0, 1);
+        assert!(!pinned_cold.escalate && pinned_cold.fresh_compact);
+        assert_eq!(pinned_cold.reason, "cold_cache_compact");
+
+        // No higher target at exact 300s boundary: still same session.
+        let at_300 = decide_review_rework_plan(true, false, false, 300.0, 1);
+        assert!(!at_300.escalate && !at_300.fresh_compact);
+        assert_eq!(at_300.reason, "same_session");
+
+        // No higher target past 300s: cold cache compact reopen.
+        let past_300 = decide_review_rework_plan(true, false, false, 301.0, 1);
+        assert!(!past_300.escalate && past_300.fresh_compact);
+        assert_eq!(past_300.reason, "cold_cache_compact");
+    }
+
+    #[test]
+    fn decide_reply_rework_plan_covers_accept_hot_stay_repeat_and_cold_cache() {
+        // First accept failure (<240s hot cache): stay on same tier & same session.
+        let hot_stay =
+            decide_reply_rework_plan(true, true, false, false, false, true, "rejected", 0, 120.0);
+        assert!(!hot_stay.escalate && !hot_stay.fresh_compact);
+        assert_eq!(hot_stay.reason, "accept_hot_stay");
+
+        // Repeat failure (prior_reworks >= 1) even in hot cache: escalate + fresh compact.
+        let repeat =
+            decide_reply_rework_plan(true, true, false, false, false, true, "rejected", 1, 60.0);
+        assert!(repeat.escalate && repeat.fresh_compact);
+        assert_eq!(repeat.reason, "reply_repeat_failure_escalate");
+
+        // First accept failure past 300s cold cache: escalate + fresh compact.
+        let cold_rej =
+            decide_reply_rework_plan(true, true, false, false, false, true, "rejected", 0, 360.0);
+        assert!(cold_rej.escalate && cold_rej.fresh_compact);
+        assert_eq!(cold_rej.reason, "reply_cold_cache_escalate");
+
+        // Pinned model past 300s cold cache: do not escalate, still reopen compact fresh session.
+        let pinned_cold =
+            decide_reply_rework_plan(true, true, false, false, true, true, "rejected", 0, 360.0);
+        assert!(!pinned_cold.escalate && pinned_cold.fresh_compact);
+        assert_eq!(pinned_cold.reason, "reply_cold_cache_compact");
+
+        // Non-agy / read-only / explicit switching / already fresh: skip.
+        assert_eq!(
+            decide_reply_rework_plan(false, true, false, false, false, true, "rejected", 2, 500.0)
+                .reason,
+            "skip"
+        );
+        assert_eq!(
+            decide_reply_rework_plan(true, false, false, false, false, true, "rejected", 2, 500.0)
+                .reason,
+            "skip"
+        );
+        assert_eq!(
+            decide_reply_rework_plan(true, true, true, false, false, true, "rejected", 2, 500.0)
+                .reason,
+            "skip"
+        );
+        assert_eq!(
+            decide_reply_rework_plan(true, true, false, true, false, true, "rejected", 2, 500.0)
+                .reason,
+            "skip"
+        );
+    }
+
+    #[test]
+    fn resolve_rework_escalation_spec_covers_class_models_fallback_and_no_downgrade() {
+        let cfg = json!({
+            "models": {
+                "worker-med": {
+                    "model": "agy/demo-worker",
+                    "thinking": "medium",
+                    "cost": "main"
+                },
+                "worker-high": {
+                    "model": "agy/demo-worker",
+                    "thinking": "high",
+                    "cost": "main"
+                },
+                "worker-xhigh": {
+                    "model": "agy/demo-worker",
+                    "thinking": "xhigh",
+                    "cost": "main"
+                },
+                "lite": {
+                    "model": "agy/demo-lite",
+                    "thinking": "high",
+                    "cost": "low"
+                },
+                "flagship": {
+                    "model": "agy/demo-flagship",
+                    "thinking": "high",
+                    "cost": "high"
+                },
+                "carbon": {
+                    "model": "agy/gemini-4-carbon",
+                    "thinking": "medium",
+                    "cost": "high"
+                },
+                "untagged": {
+                    "model": "agy/demo-untagged",
+                    "thinking": "medium"
+                }
+            },
+            "classModels": {
+                "build": "worker-med",
+                "hard": "worker-high",
+                "design": "carbon"
+            }
+        });
+
+        // 1. `classModels.hard` hits directly (`medium -> high` on same base model).
+        let spec = resolve_rework_escalation_spec(&cfg, "agy/demo-worker", "medium", &[])
+            .expect("should escalate worker-med -> worker-high via classModels.hard");
+        assert_eq!(spec.model, "agy/demo-worker");
+        assert_eq!(spec.model_name, "worker-high");
+        assert_eq!(spec.thinking.as_deref(), Some("high"));
+        assert_eq!(spec.agent, "agy");
+
+        // 2. Without `classModels.hard`, falls back to scanning `config.models` for the smallest
+        //    strictly higher thinking alias on the same base model (`worker-high`, not `worker-xhigh`).
+        let mut cfg_no_hard = cfg.clone();
+        cfg_no_hard["classModels"] = json!({"build": "worker-med"});
+        let fallback_spec =
+            resolve_rework_escalation_spec(&cfg_no_hard, "agy/demo-worker", "medium", &[])
+                .expect("should fall back to config.models same-base higher thinking");
+        assert_eq!(fallback_spec.model_name, "worker-high");
+        assert_eq!(fallback_spec.thinking.as_deref(), Some("high"));
+
+        // 3. When `classModels.hard` is set to `carbon`, reject `carbon` and fall back to
+        //    `config.models` same-base higher thinking.
+        let mut cfg_carbon_hard = cfg.clone();
+        cfg_carbon_hard["classModels"]["hard"] = json!("carbon");
+        let after_carbon =
+            resolve_rework_escalation_spec(&cfg_carbon_hard, "agy/demo-worker", "medium", &[])
+                .expect("should reject carbon hard and fall back to worker-high");
+        assert_eq!(after_carbon.model_name, "worker-high");
+        assert_eq!(after_carbon.model, "agy/demo-worker");
+
+        // 4. Current model is `carbon` (e.g. `--class design`): NEVER downgrade to `classModels.hard`.
+        assert!(
+            resolve_rework_escalation_spec(&cfg, "agy/gemini-4-carbon", "medium", &[]).is_none(),
+            "carbon writer must never be downgraded to classModels.hard"
+        );
+        assert!(!is_strictly_higher_target(
+            "agy/gemini-4-carbon",
+            "medium",
+            "agy/demo-worker",
+            "high"
+        ));
+
+        // 5. Current model has higher `cost` (`high`, e.g. opus/sonnet) than `classModels.hard`
+        //    (`main`): NEVER downgrade cross-model.
+        assert!(
+            resolve_rework_escalation_spec(&cfg, "agy/demo-flagship", "high", &[]).is_none(),
+            "high-cost model must never be downgraded to main-cost classModels.hard"
+        );
+
+        // 6. Cross-model true escalation (`low` -> `main`): allowed.
+        let low_to_main = resolve_rework_escalation_spec(&cfg, "agy/demo-lite", "high", &[])
+            .expect("low-cost model should escalate to main-cost classModels.hard");
+        assert_eq!(low_to_main.model_name, "worker-high");
+        assert_eq!(low_to_main.model, "agy/demo-worker");
+
+        // 7. Current model has no `cost` metadata: refuse unproven cross-model switch.
+        assert!(
+            resolve_rework_escalation_spec(&cfg, "agy/demo-untagged", "medium", &[]).is_none(),
+            "cross-model switch without provable cost upgrade must be rejected"
+        );
+
+        // 8. `active_rework_escalation_target` filters already-escalated, carbon-source, and carbon-target.
+        let meta_med = json!({
+            "model": "agy/demo-worker",
+            "thinking": "medium",
+            "reworkEscalation": {
+                "model": "agy/demo-worker",
+                "modelName": "worker-high",
+                "thinking": "high",
+                "agent": "agy"
+            }
+        });
+        assert!(active_rework_escalation_target(&meta_med).is_some());
+
+        let meta_already_high = json!({
+            "model": "agy/demo-worker",
+            "thinking": "high",
+            "reworkEscalation": {
+                "model": "agy/demo-worker",
+                "modelName": "worker-high",
+                "thinking": "high",
+                "agent": "agy"
+            }
+        });
+        assert!(active_rework_escalation_target(&meta_already_high).is_none());
+
+        let meta_carbon_cur = json!({
+            "model": "agy/gemini-4-carbon",
+            "thinking": "medium",
+            "reworkEscalation": {
+                "model": "agy/demo-worker",
+                "modelName": "worker-high",
+                "thinking": "high",
+                "agent": "agy"
+            }
+        });
+        assert!(active_rework_escalation_target(&meta_carbon_cur).is_none());
+
+        let meta_carbon_tgt = json!({
+            "model": "agy/demo-worker",
+            "thinking": "medium",
+            "reworkEscalation": {
+                "model": "agy/gemini-4-carbon",
+                "modelName": "carbon",
+                "thinking": "high",
+                "agent": "agy"
+            }
+        });
+        assert!(active_rework_escalation_target(&meta_carbon_tgt).is_none());
+    }
+
+    #[test]
+    fn build_compact_rework_prompt_includes_round_result_diff_stat_and_verdict() {
+        let base = std::env::temp_dir().join(format!(
+            "rway-compact-rework-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let run = base.join("run");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(run.join("review")).unwrap();
+
+        assert!(git(&repo, &["init", "-q"]).is_ok());
+        assert!(git(&repo, &["config", "user.email", "test@example.com"]).is_ok());
+        assert!(git(&repo, &["config", "user.name", "Test"]).is_ok());
+        write(repo.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        assert!(git(&repo, &["add", "."]).is_ok());
+        assert!(git(&repo, &["commit", "-q", "-m", "init"]).is_ok());
+
+        // Make an uncommitted change so `git diff --stat HEAD` reports src/lib.rs.
+        write(repo.join("src/lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+
+        let brief_path = run.join("raw-brief.md");
+        let r1_path = run.join("round-1-result.md");
+        let verdict_path = run.join("review/round-1-verdict.md");
+        write(&brief_path, "实现目标功能并补齐测试\n").unwrap();
+        write(&r1_path, "第 1 轮已完成 src/lib.rs 基础修改。\n").unwrap();
+        write(&verdict_path, "REWORK\n1. src/lib.rs 缺少边界处理\n").unwrap();
+
+        let prompt = build_compact_rework_prompt(
+            &run,
+            &repo,
+            Some(&r1_path),
+            Some(&verdict_path),
+            None,
+            None,
+            "审查返工自动升档",
+        );
+
+        assert!(prompt.contains("审查返工自动升档"), "{prompt}");
+        assert!(prompt.contains(&brief_path.display().to_string()), "{prompt}");
+        assert!(prompt.contains(&r1_path.display().to_string()), "{prompt}");
+        assert!(prompt.contains("第 1 轮已完成 src/lib.rs 基础修改"), "{prompt}");
+        assert!(prompt.contains("src/lib.rs"), "{prompt}");
+        assert!(prompt.contains(&verdict_path.display().to_string()), "{prompt}");
+        assert!(prompt.contains("src/lib.rs 缺少边界处理"), "{prompt}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_rework_plan_sets_fresh_agy_session_and_clears_fork() {
+        let base = std::env::temp_dir().join(format!(
+            "rway-apply-rework-plan-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let run = base.join("run");
+        fs::create_dir_all(&run).unwrap();
+        let prompt_file = run.join("review/round-1-rework-prompt.md");
+        write(&prompt_file, "compact prompt\n").unwrap();
+
+        let mut meta = json!({
+            "run": "20261206-010000-demo",
+            "model": "agy/demo-model",
+            "modelName": "demo-med",
+            "thinking": "medium",
+            "agent": "agy",
+            "fork": "conv-old-123",
+            "agyAccount": "slot-1",
+            "preferredAgyAccount": "slot-1",
+        });
+        write_json(run.join("meta.json"), &meta).unwrap();
+
+        let target = json!({
+            "model": "agy/demo-model",
+            "modelName": "demo-high",
+            "thinking": "high",
+            "agent": "agy",
+            "agentBin": "/usr/bin/agy",
+            "agentVersion": "1.5.25",
+        });
+        let plan = ReworkPlan {
+            escalate: true,
+            fresh_compact: true,
+            reason: "rework_escalate",
+        };
+        let next = apply_rework_plan_to_author_meta(
+            &mut meta,
+            &run,
+            &plan,
+            Some(&target),
+            &prompt_file,
+        )
+        .unwrap()
+        .expect("fresh compact meta");
+
+        assert_eq!(next["model"], json!("agy/demo-model"));
+        assert_eq!(next["modelName"], json!("demo-high"));
+        assert_eq!(next["thinking"], json!("high"));
+        assert_eq!(next["fork"], Value::Null);
+        assert_eq!(next["freshAgySession"], json!(true));
+        assert_eq!(next["agentPromptFile"], json!(prompt_file));
+        assert!(next.get("agyAccount").is_none());
+        assert!(next.get("preferredAgyAccount").is_none());
+        assert_eq!(meta["escalatedFrom"], json!("agy/demo-model"));
+
+        let disk = json(run.join("meta.json"));
+        assert_eq!(disk["thinking"], json!("high"));
+        assert_eq!(disk["modelName"], json!("demo-high"));
 
         let _ = fs::remove_dir_all(&base);
     }

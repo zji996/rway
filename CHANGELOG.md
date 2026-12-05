@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `rway`：落地 W568（W566 Batch 3）——路由到 `cost:high` 模型（如 `carbon`）且未传 `--map`/`--image`/`--in`/`--no-scout` 的只读审阅自动前置 `scout`（默认 `neon-med`）探路出图，无 `--map` 且读文件超过 25 步的只读审阅在 `summary.json`/`card`/`wait`/`show` 给出温和提醒；升级探路模板为 `≤6 KB` 精确 `文件:行号` + 10–15 行待改函数签名/结构体定义原样摘录；复用地图存在基线漂移时自动注入 `git diff --stat` 摘要；将同仓热图复用窗口扩至 24h，高置信命中（已完成、精确路径重叠、无重叠漂移且漂移文件 `≤5`）直接自动复用免重跑探路并标明复用 run id。
+- `rway`：落地返工动态升档与超时冷缓存（`>300s`）紧凑新会话重开（W567）——基于 `agy` P18 实测（跨 `medium -> high` 续接 `--conversation` KV Cache 完全未命中），在 `supervise.rs`、`review.rs` 与 `launch.rs::reply` 落地：`accept` 首次失败且 `<240s` 热缓存留守原模型原会话续接；审查 `REWORK`、二次失败或距上次结束 `>300s` 冷缓存时自动复用 `classModels.hard` / 同底模高档配置升档（绝不自动选 `carbon`、`--model` 钉死不越权）并显式以 `freshAgySession: true` + `fork: null` 开启紧凑新会话，按 P11 压缩即索引注入 `round-N-result.md` + `git diff --stat` + `verdict.md`/验收摘要及原产物路径（仅作用于 `agy` 写手，保持 Pi 多轮与 `accept` 失败直接 `rejected` 契约向后兼容）。
 
 ## rway 7.1.0 - 2026-12-04
 
