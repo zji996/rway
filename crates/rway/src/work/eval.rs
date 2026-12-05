@@ -563,6 +563,13 @@ pub(super) fn evaluate_condition_with_prefetch_opts(
             Some(w) if w.state == "done" && w.closed_kind == "dropped" => {
                 (false, format!("工作项 {norm} 已放弃（需人工确认）"))
             }
+            Some(w) if w.goal.is_some() => {
+                if w.state == "done" {
+                    (true, format!("目标工作项 {norm} 已达标关闭"))
+                } else {
+                    (false, format!("等目标工作项 {norm} 探针达标关闭（当前 {}）", w.state))
+                }
+            }
             Some(w) if replied_auto_close_target(w).is_some() => {
                 let target_run = replied_auto_close_target(w).unwrap();
                 let applied_now = lookup_run_applied(&target_run, &w.repo);

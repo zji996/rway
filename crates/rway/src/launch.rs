@@ -2287,6 +2287,15 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
     if let Some(value) = config.value["defaults"].get("keepCommits") {
         defaults["keepCommits"] = value.clone();
     }
+    if !o.read_only {
+        if let Some(ref wi) = work_item {
+            for p in crate::work::inherited_goal_protect(wi, &state_dir()) {
+                if !o.protect.contains(&p) {
+                    o.protect.push(p);
+                }
+            }
+        }
+    }
     if !o.protect.is_empty() && repo.is_none() {
         return Err("--protect needs a git repository".into());
     }
@@ -3091,6 +3100,19 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
                 .collect()
         })
         .unwrap_or_default();
+    if !o.read_only {
+        if let Some(ref wid) = o.work {
+            let inherited = crate::work::inherited_goal_protect_for_id(wid, &state_dir());
+            if !inherited.is_empty() {
+                for p in inherited {
+                    if !o.protect.contains(&p) {
+                        o.protect.push(p);
+                    }
+                }
+                normalize_protect(&mut o.protect)?;
+            }
+        }
+    }
     o.protect_reasons = meta["protectReasons"]
         .as_object()
         .map(|reasons| {

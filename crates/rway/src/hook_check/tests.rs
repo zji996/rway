@@ -2566,3 +2566,102 @@ fn verbatim_head_detection_uses_pure_filesystem_without_git() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stop_hook_tier6_goal_idle_and_missing_brief_exemption() {
+    let dir = env::temp_dir().join(format!(
+        "delegate-hook-goal-idle-{}-{}",
+        std::process::id(),
+        now_ns()
+    ));
+    let state = dir.join("state");
+    let cache = dir.join("cache");
+    let repo = dir.join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let repo_str = fs::canonicalize(&repo)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let now = iso_epoch("2026-11-30T12:00:00Z").unwrap();
+    let two_hours_ago = format_epoch(now - 7200, false, "%Y-%m-%dT%H:%M:%SZ");
+    let caller = "agy:sess-goal";
+
+    let payload = json!({
+        "session_id": caller,
+        "cwd": repo_str,
+    });
+
+    // 1. Goal at round 0 without brief (older than 1h): exempt from `work_missing_brief` and no `goal_idle`.
+    let w_goal_r0 = json!({
+        "id": "W700",
+        "title": "Unstarted goal",
+        "repo": repo_str,
+        "state": "ready",
+        "caller": caller,
+        "createdAt": two_hours_ago,
+        "stateSince": two_hours_ago,
+        "goal": {
+            "targetProbe": "false",
+            "round": 0,
+            "stagnantRounds": 0,
+            "status": "active"
+        }
+    });
+    fs::write(state.join("work.jsonl"), format!("{w_goal_r0}\n")).unwrap();
+    let out_r0 = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+    assert!(
+        out_r0.items.is_empty(),
+        "round=0 goal should neither fire work_missing_brief nor goal_idle, got: {:?}",
+        out_r0.items.iter().map(|i| i.category).collect::<Vec<_>>()
+    );
+
+    // 2. Goal at round >= 1, not passed, no active/pending child: fires Tier 6 `goal_idle` with zero cooldown.
+    let w_goal_r1 = json!({
+        "id": "W700",
+        "title": "Running goal",
+        "repo": repo_str,
+        "state": "ready",
+        "caller": caller,
+        "createdAt": two_hours_ago,
+        "stateSince": two_hours_ago,
+        "goal": {
+            "targetProbe": "false",
+            "round": 1,
+            "stagnantRounds": 0,
+            "status": "active"
+        }
+    });
+    fs::write(state.join("work.jsonl"), format!("{w_goal_r1}\n")).unwrap();
+    let out_r1 = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+    assert_eq!(out_r1.items.len(), 1);
+    assert_eq!(out_r1.items[0].priority_tier, 6);
+    assert_eq!(out_r1.items[0].category, "goal_idle");
+    assert_eq!(out_r1.items[0].work_id_for_cooldown, None);
+
+    // 3. Adding an active child card suppresses `goal_idle`.
+    let w_child = json!({
+        "id": "W701",
+        "title": "Round 2 child",
+        "repo": repo_str,
+        "state": "active",
+        "parent": "W700",
+        "caller": caller,
+        "createdAt": two_hours_ago,
+        "stateSince": two_hours_ago
+    });
+    fs::write(
+        state.join("work.jsonl"),
+        format!("{w_goal_r1}\n{w_child}\n"),
+    )
+    .unwrap();
+    let out_busy = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+    assert!(
+        out_busy.items.iter().all(|i| i.category != "goal_idle"),
+        "active child should suppress goal_idle"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

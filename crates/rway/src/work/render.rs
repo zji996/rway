@@ -1137,6 +1137,12 @@ pub(super) fn render_card_with_eta(
             lines.push(format!("闭环：{}", owner_close_drop_hint(&item.id)));
         }
     }
+    if !item.parent.is_empty() {
+        lines.push(format!("所属目标：{}", item.parent));
+    }
+    if let Some(ref g) = item.goal {
+        lines.extend(render_goal_section(item, g, state));
+    }
     if !item.class.is_empty() {
         lines.push(format!("价值类别：{}", item.class));
     } else if item.is_missing_class() {

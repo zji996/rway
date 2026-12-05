@@ -371,6 +371,11 @@ pub(super) fn reopen_cmd(args: &[String]) -> Res<i32> {
         if !items[pos].verify_on.is_empty() {
             items[pos].needs_verify = true;
         }
+        if let Some(ref mut g) = items[pos].goal {
+            if g.status == "passed" {
+                g.status = "active".into();
+            }
+        }
         let init_state = if let Some(ow) = &items[pos].owner {
             if ow.kind == "direction" {
                 "active"

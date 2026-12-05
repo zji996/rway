@@ -869,7 +869,9 @@ pub fn on_runs_applied_with_options(
                 conflict_stays.push((w.clone(), er.rid.clone(), er.conflict_markers.clone()));
                 continue;
             }
-            w.applied = true;
+            if w.goal.is_none() {
+                w.applied = true;
+            }
             w.apply_conflicts.clear();
             w.defer_streak = 0;
             w.run_defers.remove(&er.rid);
@@ -902,6 +904,9 @@ pub fn on_runs_applied_with_options(
             if w.owner.is_some() {
                 block_reasons.push("所有者项需人工闭环".to_string());
             }
+            if w.goal.is_some() {
+                block_reasons.push("目标项需通过 work probe 验收闭环".to_string());
+            }
             if opts.keep_open {
                 block_reasons.push("指定了 apply --keep-open".to_string());
             }
@@ -927,7 +932,7 @@ pub fn on_runs_applied_with_options(
                 w.set_state("done", &now_iso);
                 closed.push(w.clone());
             } else {
-                if w.owner.is_none() {
+                if w.owner.is_none() && w.goal.is_none() {
                     w.set_state("verify", &now_iso);
                 }
                 let full_reasons = verify_reasons_with_extra(w, &block_reasons);
@@ -951,7 +956,9 @@ pub fn on_runs_applied_with_options(
                     let first_committed = effective_runs
                         .first()
                         .is_some_and(|e| e.committed);
-                    w.applied = true;
+                    if w.goal.is_none() {
+                        w.applied = true;
+                    }
                     w.apply_conflicts.clear();
                     w.defer_streak = 0;
                     w.clear_all_claims();

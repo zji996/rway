@@ -69,11 +69,13 @@ pub fn command(args: &[String]) -> Res<i32> {
         "claim" => claim_cmd(rest),
         "unclaim" => unclaim_cmd(rest),
         "ack-drop" => ack_drop_cmd(rest),
+        "probe" => probe_cmd(rest),
+        "amend" => amend_cmd(rest),
         "import-md" => import_md_cmd(rest),
         "import-dag" => import_dag_cmd(rest),
         other => {
             let mut msg = format!(
-                "unknown work subcommand: '{other}' (expected: list, show, add, ask, wait, close, reopen, drop, defer, wake, claim, unclaim, ack-drop, import-md, import-dag)"
+                "unknown work subcommand: '{other}' (expected: list, show, add, ask, wait, close, reopen, drop, defer, wake, claim, unclaim, ack-drop, probe, amend, import-md, import-dag)"
             );
             if matches!(other, "answer" | "decide" | "approve" | "reject") {
                 msg.push_str(&format!(
@@ -484,6 +486,9 @@ fn show_cmd(args: &[String]) -> Res<i32> {
             if let Some(sd) = detect_stale_defer(item, &items, now_epoch) {
                 obj["staleDefer"] = sd.to_json();
             }
+            if item.goal.is_some() {
+                obj["goalHistory"] = json!(read_probe_records(&state, &item.id));
+            }
             println!("{obj}");
         } else {
             println!("{}", render_card_with_eta(item, &items, &state, now_epoch, dag_eta.as_ref()));
@@ -639,6 +644,9 @@ pub(super) fn parse_wait_conditions(args: &[String], allow_clear: bool) -> Res<P
         };
         match key {
             "--json" => json_mode = true,
+            "--goal" => {
+                extra.entry("--goal".to_string()).or_default().push("1".to_string());
+            }
             "--auto" => wf.auto = true,
             "--no-auto" if allow_clear => wf.clear_auto = true,
             "--needs-verify" => wf.needs_verify = Some(true),
@@ -749,7 +757,11 @@ pub(super) fn parse_wait_conditions(args: &[String], allow_clear: bool) -> Res<P
             | "--rec"
             | "--if-undecided"
             | "--cost"
-            | "--drop-path" => {
+            | "--drop-path"
+            | "--target-probe"
+            | "--guard-probe"
+            | "--protect"
+            | "--parent" => {
                 let raw = take_val(key, &mut i)?;
                 extra.entry(key.to_string()).or_default().push(raw);
             }
@@ -783,6 +795,11 @@ pub(super) fn parse_wait_conditions(args: &[String], allow_clear: bool) -> Res<P
                     "--if-undecided",
                     "--cost",
                     "--drop-path",
+                    "--goal",
+                    "--target-probe",
+                    "--guard-probe",
+                    "--protect",
+                    "--parent",
                 ];
                 let usage = if allow_clear {
                     valid.extend_from_slice(&["--title", "--no-needs-verify", "--no-auto", "--clear"]);

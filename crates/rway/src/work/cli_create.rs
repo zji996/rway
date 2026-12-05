@@ -162,6 +162,67 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
         None
     };
 
+    let is_goal = extra.contains_key("--goal");
+    let target_probe_raw = extra
+        .get("--target-probe")
+        .and_then(|v| v.last())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let guard_probes: Vec<String> = extra
+        .get("--guard-probe")
+        .map(|v| {
+            v.iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut goal_protect: Vec<String> = extra
+        .get("--protect")
+        .map(|v| {
+            v.iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let parent_id = match extra.get("--parent").and_then(|v| v.last()) {
+        Some(raw) => {
+            let norm = normalize_work_id(raw)
+                .ok_or_else(|| format!("invalid work id in --parent: '{raw}'"))?;
+            Some(norm)
+        }
+        None => None,
+    };
+
+    let has_goal_flags =
+        is_goal || target_probe_raw.is_some() || !guard_probes.is_empty() || !goal_protect.is_empty();
+    let goal_spec = if has_goal_flags {
+        if !is_goal {
+            return Err("--target-probe / --guard-probe / --protect require --goal".into());
+        }
+        if owner_info.is_some() || needs_owner_kind.is_some() {
+            return Err("--goal cannot be combined with --owner-kind or --needs-owner".into());
+        }
+        if parent_id.is_some() {
+            return Err("--goal cannot be combined with --parent".into());
+        }
+        let target_probe = target_probe_raw
+            .ok_or("--goal requires --target-probe \"<cmd>\"")?;
+        if !goal_protect.is_empty() {
+            crate::launch::normalize_protect(&mut goal_protect)?;
+        }
+        Some(GoalSpec {
+            target_probe,
+            guard_probes,
+            protect: goal_protect,
+            status: "active".to_string(),
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+
     let explicit_repo = extra.get("--repo").and_then(|v| v.last());
     let repo_explicit = explicit_repo.is_some();
     let repo = match explicit_repo {
@@ -276,6 +337,16 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
         } else {
             next_id_locked(&state, &items)
         };
+        if let Some(ref pid) = parent_id {
+            let Some(parent_item) = items.iter().find(|w| w.id == *pid) else {
+                return Err(format!("parent work item '{pid}' not found"));
+            };
+            if parent_item.goal.is_none() {
+                return Err(format!(
+                    "parent work item '{pid}' is not a --goal item"
+                ));
+            }
+        }
         if has_work_cycle(&items, &id, &wait_on) {
             return Err("dependency cycle detected in --after-work / --after-applied".into());
         }
@@ -288,6 +359,8 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
             } else {
                 "attention"
             }
+        } else if goal_spec.is_some() {
+            "ready"
         } else if brief.trim().is_empty()
             && auto_dispatch.is_none()
             && (wf.verify_on.iter().any(|c| c.starts_with("human:"))
@@ -313,6 +386,8 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
             brief,
             owner: owner_info,
             owner_ref,
+            goal: goal_spec,
+            parent: parent_id.unwrap_or_default(),
             created_at: now_iso.clone(),
             updated_at: now_iso.clone(),
             state_since: now_iso.clone(),

@@ -163,6 +163,12 @@ pub(super) enum TemplateKind {
         wid: String,
         title: String,
     },
+    GoalIdle {
+        wid: String,
+        title: String,
+        round: u32,
+        status: String,
+    },
     WorkVerify {
         wid: String,
         title: String,
@@ -315,6 +321,10 @@ impl PendingItem {
                     "`{cli} work wait {wid} --brief <文件>`（无需派活则 `{cli} work close {wid} --evidence \"…\"`）", cli = crate::common::cli_name()
                 )
             }
+            TemplateKind::GoalIdle { wid, .. } => format!(
+                "`{cli} work show {wid}` 后派下一轮子卡（`--parent {wid}`），或 `{cli} work defer {wid} --until 4h --reason \"…\"`",
+                cli = crate::common::cli_name()
+            ),
             TemplateKind::WorkVerify { wid, .. } => {
                 format!("`{cli} work close {wid} --evidence \"…\"`", cli = crate::common::cli_name())
             }
@@ -430,6 +440,17 @@ impl PendingItem {
             TemplateKind::WorkMissingBrief { wid, title } => {
                 let t = clip_title(title, TITLE_MAX_CHARS);
                 format!("[{wid}] {t} 没有任务说明。下一步：{next}{more}")
+            }
+            TemplateKind::GoalIdle {
+                wid,
+                title,
+                round,
+                status,
+            } => {
+                let t = clip_title(title, TITLE_MAX_CHARS);
+                format!(
+                    "[{wid}] {t} 第 {round} 轮未达标（{status}）且无活跃子卡。下一步：{next}{more}"
+                )
             }
             TemplateKind::WorkVerify {
                 wid,
@@ -588,6 +609,7 @@ impl PendingItem {
         let obj = match &self.template {
             TemplateKind::WorkReady { wid, title, .. }
             | TemplateKind::WorkMissingBrief { wid, title }
+            | TemplateKind::GoalIdle { wid, title, .. }
             | TemplateKind::WorkVerify { wid, title, .. }
             | TemplateKind::WorkApplyConflict { wid, title, .. }
             | TemplateKind::WorkStaleDefer { wid, title, .. } => {
@@ -689,6 +711,7 @@ impl PendingItem {
             }),
             TemplateKind::WorkReady { wid, .. }
             | TemplateKind::WorkMissingBrief { wid, .. }
+            | TemplateKind::GoalIdle { wid, .. }
             | TemplateKind::WorkVerify { wid, .. }
             | TemplateKind::WorkApplyConflict { wid, .. }
             | TemplateKind::WorkStaleDefer { wid, .. } => json!({

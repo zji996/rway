@@ -66,6 +66,7 @@ pub(super) fn select_fill_candidates(
     let mut seen_repos: HashSet<String> = HashSet::new();
     for item in items {
         if item.owner.is_some()
+            || item.goal.is_some()
             || item.state != "ready"
             || item.brief.trim().is_empty()
             || !WORK_CLASSES.contains(&item.class.as_str())
@@ -711,7 +712,7 @@ pub(super) fn reconcile_all_locked_full_at_opts(
                         {
                             live_state = Some("attention".into());
                         } else if is_applied {
-                            if !item.applied {
+                            if !item.applied && item.goal.is_none() {
                                 item.applied = true;
                                 any_auto_closed = true;
                                 out.changed = true;
@@ -847,6 +848,43 @@ pub(super) fn reconcile_all_locked_full_at_opts(
                     }
                 }
                 continue;
+            }
+            if let Some(g) = &item.goal {
+                let has_active_child = snapshot
+                    .iter()
+                    .any(|w| w.parent == item.id && w.state == "active");
+                let target_st = if has_active_child {
+                    "active"
+                } else if g.status == "passed" {
+                    if item.has_open_closure() {
+                        "verify"
+                    } else {
+                        "done"
+                    }
+                } else if matches!(g.status.as_str(), "regressed" | "stagnant") {
+                    "attention"
+                } else {
+                    "ready"
+                };
+                if target_st == "done" {
+                    item.closed_kind = "auto".into();
+                    if item.close_evidence.is_empty() {
+                        item.close_evidence = format!("goal probe passed (round {})", g.round);
+                    }
+                    item.defer_streak = 0;
+                    item.clear_all_claims();
+                    if item.set_state("done", &now_iso) {
+                        out.changed = true;
+                        any_auto_closed = true;
+                    }
+                    continue;
+                }
+                if item.set_state(target_st, &now_iso) {
+                    out.changed = true;
+                }
+                if item.state != "verify" {
+                    continue;
+                }
             }
             if matches!(item.state.as_str(), "deferred" | "active" | "attention") {
                 let next_st = if live_zero_change_delivered

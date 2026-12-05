@@ -1071,7 +1071,19 @@ pub(super) fn evaluate_core(
             continue;
         }
         let is_apply_conflict = item.state == "attention" && !item.apply_conflicts.is_empty();
-        if !is_apply_conflict && !matches!(item.state.as_str(), "ready" | "verify" | "deferred") {
+        let is_goal_idle = item.goal.as_ref().is_some_and(|g| {
+            g.round >= 1
+                && g.status != "passed"
+                && matches!(item.state.as_str(), "ready" | "attention")
+                && !work_items.iter().any(|w| {
+                    w.parent == item.id
+                        && matches!(w.state.as_str(), "active" | "attention" | "verify")
+                })
+        });
+        if !is_apply_conflict
+            && !is_goal_idle
+            && !matches!(item.state.as_str(), "ready" | "verify" | "deferred")
+        {
             continue;
         }
         if out_items
@@ -1103,7 +1115,7 @@ pub(super) fn evaluate_core(
         };
         let created_age_secs = iso_epoch(created_raw).map_or(0, |ts| (now - ts).max(0));
 
-        if mode == EvalMode::Check && !is_apply_conflict {
+        if mode == EvalMode::Check && !is_apply_conflict && !is_goal_idle {
             if let Some(&last_rem) = remind_map.get(&item.id).and_then(|m| m.get(caller_key)) {
                 if (now - last_rem) < cooldown_secs {
                     continue;
@@ -1264,6 +1276,54 @@ pub(super) fn evaluate_core(
             continue;
         }
 
+        if is_goal_idle {
+            let is_own_item = !caller_id.is_empty() && item_caller == caller_id;
+            if !current_repo_str.is_empty()
+                && !item_is_current
+                && (current_only || (mode == EvalMode::Check && !is_own_item))
+            {
+                continue;
+            }
+            let mut is_orphan = false;
+            if item_caller.is_empty() && !allow_cross_session {
+                continue;
+            }
+            if !item_caller.is_empty() && item_caller != caller_id {
+                if !allow_cross_session || !liveness.can_takeover(item_caller, since_ts) {
+                    continue;
+                }
+                is_orphan = true;
+            }
+            if let Some(ref g) = item.goal {
+                out_items.push(PendingItem {
+                    priority_tier: 6,
+                    stall_score: 0,
+                    blocked_downstream: Vec::new(),
+                    wait_secs: age_secs,
+                    is_orphan,
+                    hook_kind: "work",
+                    category: "goal_idle",
+                    category_label: "目标空闲",
+                    target_id: item.id.clone(),
+                    display_name: title_raw.clone(),
+                    repo_root: item_repo_path,
+                    is_current: item_is_current,
+                    status_text: format!(
+                        "第 {} 轮未达标（{}），无活跃子卡",
+                        g.round, g.status
+                    ),
+                    work_id_for_cooldown: None,
+                    template: TemplateKind::GoalIdle {
+                        wid: item.id.clone(),
+                        title: title_raw,
+                        round: g.round,
+                        status: g.status.clone(),
+                    },
+                });
+            }
+            continue;
+        }
+
         // `ready` items: gated by `has_idle_slot`
         if !idle_slot {
             continue;
@@ -1300,7 +1360,7 @@ pub(super) fn evaluate_core(
             )
         } else {
             let brief = item.brief.trim();
-            if brief.is_empty() {
+            if brief.is_empty() && item.goal.is_none() {
                 // Requirement D: 1h grace period for missing-brief ready items!
                 (created_age_secs >= missing_brief_grace_secs || item.transient_woken.is_some())
                     .then(|| {
@@ -1310,7 +1370,9 @@ pub(super) fn evaluate_core(
                         };
                         ("work_missing_brief", "缺说明", created_age_secs, "没有任务说明".into(), tpl)
                     })
-            } else if age_secs >= ready_stale_secs || item.transient_woken.is_some() {
+            } else if item.goal.is_none()
+                && (age_secs >= ready_stale_secs || item.transient_woken.is_some())
+            {
                 let hours = (age_secs / 3600) as u64;
                 let st = if item.transient_woken.is_some() && hours == 0 {
                     "暂缓已唤醒待派".into()

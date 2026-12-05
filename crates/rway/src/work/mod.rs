@@ -729,6 +729,8 @@ pub struct WorkItem {
     pub followups: Vec<FollowupItem>,
     pub owner: Option<OwnerInfo>,
     pub owner_ref: String,
+    pub goal: Option<GoalSpec>,
+    pub parent: String,
     pub defer_reason: String,
     pub defer_until: String,
     pub defer_at: String,
@@ -784,6 +786,7 @@ impl WorkItem {
     /// verification or `needs_verify`, so it should enter and stay in `verify` once unblocked.
     pub fn enters_verify_without_runs(&self) -> bool {
         self.owner.is_none()
+            && self.goal.is_none()
             && self.brief.trim().is_empty()
             && self.auto_dispatch.is_none()
             && (self.has_human_verify() || self.needs_verify)
@@ -792,6 +795,7 @@ impl WorkItem {
     /// True when a non-owner work item has no brief, no auto_dispatch, and no runs yet.
     pub fn is_unbriefed_unrun(&self) -> bool {
         self.owner.is_none()
+            && self.goal.is_none()
             && self.brief.trim().is_empty()
             && self.auto_dispatch.is_none()
             && self.runs.is_empty()
@@ -1009,6 +1013,8 @@ impl WorkItem {
             followups,
             owner: OwnerInfo::from_value(&v["owner"]),
             owner_ref: s(v, "ownerRef").to_string(),
+            goal: GoalSpec::from_value(&v["goal"]),
+            parent: s(v, "parent").trim().to_string(),
             defer_reason: s(v, "deferReason").to_string(),
             defer_until: s(v, "deferUntil").to_string(),
             defer_at: s(v, "deferAt").to_string(),
@@ -1114,6 +1120,12 @@ impl WorkItem {
         if !self.owner_ref.is_empty() {
             obj["ownerRef"] = json!(self.owner_ref);
         }
+        if let Some(g) = &self.goal {
+            obj["goal"] = g.to_json();
+        }
+        if !self.parent.is_empty() {
+            obj["parent"] = json!(self.parent);
+        }
         if !self.defer_reason.is_empty() {
             obj["deferReason"] = json!(self.defer_reason);
         }
@@ -1201,6 +1213,7 @@ mod cli_state;
 mod defer;
 mod dispatch;
 mod eval;
+mod goal;
 mod hints;
 mod import;
 mod lifecycle;
@@ -1209,6 +1222,8 @@ mod reconcile;
 mod render;
 mod run_lookup;
 mod store;
+#[cfg(test)]
+mod goal_tests;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -1247,6 +1262,14 @@ use eval::{
     evaluate_condition_with_prefetch_opts, latest_live_run, latest_live_run_excluding,
     prefetch_reconcile_conditions, prefetch_reconcile_for_state, ReconcilePrefetch,
 };
+#[allow(unused_imports)]
+pub use goal::{
+    inherited_goal_protect, inherited_goal_protect_for_id, probe_log_path, GoalPrimarySummary,
+    GoalSpec,
+};
+use goal::{amend_cmd, probe_cmd, read_probe_records, render_goal_section};
+#[cfg(test)]
+use goal::{amend_goal_in_state, is_primary_improved, run_probe_in_state};
 pub use hints::{eta_hint_for_wait, hints_for_events, hints_for_merge, hints_for_wait};
 use import::{import_dag_cmd, import_md_cmd, tokenize_for_match};
 #[cfg(test)]
