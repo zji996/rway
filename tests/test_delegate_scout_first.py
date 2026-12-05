@@ -183,8 +183,10 @@ class DelegateScoutFirstTests(unittest.TestCase):
         self.assertEqual(scout_meta["model"], "p/scout-m")
         self.assertEqual(scout_meta["thinking"], "medium")
         scout_prompt = (self._run_dir(scout_run) / "prompt.md").read_text(encoding="utf-8")
-        self.assertIn("# 只读探路：为接手改代码的同事写一份交接笔记", scout_prompt)
-        self.assertIn("控制在 1500 字内", scout_prompt)
+        self.assertIn("# 只读探路：为接手同事生成签名锚点地图", scout_prompt)
+        self.assertIn("≤6 KB", scout_prompt)
+        self.assertIn("文件:行号", scout_prompt)
+        self.assertIn("10–15 行", scout_prompt)
         self.assertNotIn("## L0", scout_prompt)
         self.assertNotIn("## L1", scout_prompt)
         self.assertIn(brief, scout_prompt)
@@ -987,6 +989,93 @@ class DelegateScoutFirstTests(unittest.TestCase):
         self.assertIn(brief, seen_prompt)
         self.assertNotIn("## 探路交接笔记", seen_prompt)
         self.assertIn("探路失败时也要交给写手", seen_prompt)
+
+    def test_high_cost_review_auto_scouts_auto_reuses_and_warns_high_read_steps(self):
+        cfg_dir = Path(self.env["XDG_CONFIG_HOME"]) / "delegate"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "models": {
+                        "neon-med": {"model": "p/scout-m", "thinking": "medium", "cost": "main"},
+                        "carbon": {"model": "p/review-m", "thinking": "high", "cost": "high"},
+                        "write-m": {"model": "p/write-m", "thinking": "medium", "cost": "main"},
+                    },
+                    "tiers": {
+                        "scout": "neon-med",
+                        "review": "neon-med",
+                        "write": "write-m",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        for k in ("DELEGATE_SCOUT_MODEL", "DELEGATE_REVIEW_MODEL", "DELEGATE_WRITE_MODEL", "DELEGATE_THINKING"):
+            self.env.pop(k, None)
+
+        many_reads = [_pi_tool_start("read", {"path": f"src/file_{i}.rs"}) for i in range(26)]
+        self.fake_pi(
+            # 1st call: auto-launched neon-med scout for carbon review
+            [_pi_answer_with_usage(PROSE_MAP, inp=900, out=300), fixtures.SETTLED],
+            # 2nd call: carbon review receiving the scout map
+            [_pi_answer_with_usage("carbon review done with map", inp=2000, out=500), fixtures.SETTLED],
+            # 3rd call: second carbon review auto-reusing the 24h hot map (no scout call!)
+            [_pi_answer_with_usage("carbon review done via hot map", inp=1800, out=400), fixtures.SETTLED],
+            # 4th call: --no-scout carbon review doing 26 file reads -> triggers gentle reminder
+            [*many_reads, _pi_answer_with_usage("no-scout review done", inp=3000, out=600), fixtures.SETTLED],
+        )
+        repo = self._base_repo()
+
+        # 1. cost:high read-only review without --map/--no-scout automatically launches scout first
+        r1 = self.cli(
+            "start", "--read-only", "--model", "carbon", "--workdir", repo,
+            "审阅 `src/alpha.rs` 的并发安全性",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn("探路：先探路（", r1.stderr)
+        r1_id = json.loads(r1.stdout.splitlines()[0])["run"]
+        self.assertEqual(self.cli("wait", r1_id).returncode, 0)
+        r1_meta = json.loads((self._run_dir(r1_id) / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(r1_meta["mode"], "read-only")
+        self.assertTrue(r1_meta.get("scoutFirst"))
+        scout_id = r1_meta["scoutRun"]
+        scout_meta = json.loads((self._run_dir(scout_id) / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(scout_meta["model"], "p/scout-m")
+        r1_prompt = (self._run_dir(r1_id) / "prompt.md").read_text(encoding="utf-8")
+        self.assertIn("## 探路交接笔记", r1_prompt)
+        self.assertIn("`beta_fn` 调用 `alpha_fn`", r1_prompt)
+
+        # 2. Second cost:high review on overlapping file auto-reuses the 24h hot map (no new scout!)
+        r2 = self.cli(
+            "start", "--read-only", "--model", "carbon", "--workdir", repo,
+            "复核 `src/alpha.rs` 边界条件",
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("探路：自动复用热图（", r2.stderr)
+        self.assertNotIn("探路：先探路（", r2.stderr)
+        r2_id = json.loads(r2.stdout.splitlines()[0])["run"]
+        self.assertEqual(self.cli("wait", r2_id).returncode, 0)
+        r2_meta = json.loads((self._run_dir(r2_id) / "meta.json").read_text(encoding="utf-8"))
+        self.assertTrue(r2_meta.get("mapSource"))
+        self.assertFalse(r2_meta.get("scoutFirst", False))
+
+        # 3. --no-scout skips pre-scout; >25 file reads triggers gentle reminder in summary/card/show
+        r3 = self.cli(
+            "start", "--read-only", "--model", "carbon", "--no-scout", "--workdir", repo,
+            "跳过探路直接审阅 `src/alpha.rs`",
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertIn("探路：跳过（--no-scout）", r3.stderr)
+        r3_id = json.loads(r3.stdout.splitlines()[0])["run"]
+        self.assertEqual(self.cli("wait", r3_id).returncode, 0)
+        r3_sum = json.loads((self._run_dir(r3_id) / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(r3_sum["readSteps"], 26)
+        self.assertIn("26 步", r3_sum.get("noMapHighReadHint", ""))
+        self.assertIn("--map", r3_sum.get("noMapHighReadHint", ""))
+        show_out = self.cli("show", r3_id, human=True)
+        self.assertIn("提示：本次只读审阅未传 --map 且读文件 26 步", show_out.stdout)
+        card_out = self.cli("card", r3_id, human=True)
+        self.assertIn("提示：本次只读审阅未传 --map 且读文件 26 步", card_out.stdout)
 
 
 if __name__ == "__main__":

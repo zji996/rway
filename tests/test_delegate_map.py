@@ -253,6 +253,8 @@ class DelegateMapTests(unittest.TestCase):
         drift_prompt = (self._run_dir(w_drift) / "prompt.md").read_text(encoding="utf-8")
         self.assertIn("这些文件在地图之后改过，先核对再用；其余照用", drift_prompt)
         self.assertIn("`src/alpha.rs`", drift_prompt)
+        self.assertIn("git diff --stat", drift_prompt)
+        self.assertIn("src/alpha.rs |", drift_prompt)
         self.assertIn("refactor alpha return value", drift_prompt)
         self.assertNotIn("touch unrelated other", drift_prompt)
         # Drift section must sit below the map and before contract separator `---`
@@ -533,12 +535,11 @@ class DelegateMapTests(unittest.TestCase):
         self.fake_pi(
             # 1st call: standalone finished scout
             [_pi_answer_with_usage(SHARED_MAP, inp=1000, out=400), fixtures.SETTLED],
-            # 2nd & 3rd calls: write without --map still runs its own scout + writer
+            # 2nd call: write without --map auto-reuses the high-confidence 24h hot map (no scout!)
+            [_pi_answer_with_usage("auto-reused writer done", inp=1500, out=500), fixtures.SETTLED],
+            # 3rd call: long-running scout gated by `gate`
             [_pi_answer_with_usage(SHARED_MAP, inp=1000, out=400), fixtures.SETTLED],
-            [_pi_answer_with_usage("self writer done", inp=1500, out=500), fixtures.SETTLED],
-            # 4th call: long-running scout gated by `gate`
-            [_pi_answer_with_usage(SHARED_MAP, inp=1000, out=400), fixtures.SETTLED],
-            # 5th & 6th calls: two parallel writers sharing the 4th scout
+            # 4th & 5th calls: two parallel writers sharing the 3rd scout
             [_pi_answer_with_usage("shared writer 1 done", inp=1500, out=500), fixtures.SETTLED],
             [_pi_answer_with_usage("shared writer 2 done", inp=1500, out=500), fixtures.SETTLED],
             pre=(
@@ -565,16 +566,18 @@ class DelegateMapTests(unittest.TestCase):
         show_j = json.loads(self.cli("show", s1_id, "--json").stdout)
         self.assertEqual(show_j["next"].get("reuseMap"), f"delegate start --tier write --map {s1_id} ...")
 
-        # 2. Write start without --map/--no-scout prints preflight hint to stderr and does NOT skip scout
+        # 2. Write start without --map/--no-scout auto-reuses the high-confidence 24h hot map
         w_self_res = self.cli(
             "start", "--worktree", "--workdir", repo, "--accept", "true",
             "修改 `src/alpha.rs` 返回值",
         )
         self.assertEqual(w_self_res.returncode, 0, w_self_res.stderr)
-        self.assertIn(f"可复用地图：{s1_id}（重叠 1 路径，同 HEAD）· 下次可传 --map {s1_id} 省探路", w_self_res.stderr)
-        self.assertIn("探路：先探路", w_self_res.stderr)
+        self.assertIn(f"探路：自动复用热图（{s1_id}）", w_self_res.stderr)
+        self.assertNotIn("探路：先探路", w_self_res.stderr)
         w_self_id = json.loads(w_self_res.stdout.splitlines()[0])["run"]
         self.assertEqual(self.cli("wait", w_self_id).returncode, 0)
+        w_self_meta = json.loads((self._run_dir(w_self_id) / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(w_self_meta.get("mapSource"), s1_id)
 
         # 3. Start an active read-only scout and share it across 2 writers via `--map <active-scout>`
         s2_res = self.cli("start", "--tier", "scout", "--workdir", repo, "GATED-ACTIVE-SCOUT 检查 `src/beta.rs`")

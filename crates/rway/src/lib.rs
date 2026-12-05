@@ -336,6 +336,8 @@ fn format_status(status: serde_json::Value) -> String {
         "scoutBadAnchors",
         "scoutAnchorsTotal",
         "preEditSteps",
+        "readSteps",
+        "noMapHighReadHint",
         "cleanup",
         "warnings",
         "warning",

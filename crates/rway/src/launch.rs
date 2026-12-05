@@ -1857,6 +1857,37 @@ fn run_slug_for_name(name: &str) -> String {
     sanitize_run_slug(name)
 }
 
+fn should_scout_high_cost_review(o: &Options, in_run: Option<&Path>, config: &Value) -> bool {
+    if !o.read_only || o.tier.as_deref() == Some("scout") || !o.images.is_empty() || in_run.is_some()
+    {
+        return false;
+    }
+    let model_ref = o
+        .model_name
+        .as_deref()
+        .or(o.model.as_deref())
+        .unwrap_or("");
+    crate::models::model_cost(model_ref, config) == Some("high")
+}
+
+fn collect_reusable_map_runs(top: &Path) -> Vec<PathBuf> {
+    let mut cand_runs = runs::all_runs();
+    let top_runs_dir = top.join(".local/run/delegate");
+    if top_runs_dir.is_dir() && top_runs_dir != runs_root() {
+        let mut seen: std::collections::HashSet<PathBuf> = cand_runs
+            .iter()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .collect();
+        for r in runs::all_runs_in(&top_runs_dir) {
+            let canon = fs::canonicalize(&r).unwrap_or_else(|_| r.clone());
+            if seen.insert(canon) {
+                cand_runs.push(r);
+            }
+        }
+    }
+    cand_runs
+}
+
 fn launch_scout_for_write(
     write_o: &Options,
     raw_brief: &str,
@@ -2500,29 +2531,8 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
             None,
         )?;
     }
-    if o.map.is_none() && !o.read_only && !o.no_scout {
-        if let Some(top) = repo.as_deref() {
-            let mut cand_runs = runs::all_runs();
-            let top_runs_dir = top.join(".local/run/delegate");
-            if top_runs_dir.is_dir() && top_runs_dir != runs_root() {
-                let mut seen: std::collections::HashSet<PathBuf> = cand_runs
-                    .iter()
-                    .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-                    .collect();
-                for r in runs::all_runs_in(&top_runs_dir) {
-                    let canon = fs::canonicalize(&r).unwrap_or_else(|_| r.clone());
-                    if seen.insert(canon) {
-                        cand_runs.push(r);
-                    }
-                }
-            }
-            let candidates =
-                crate::scout_first::discover_reusable_maps(&prompt, top, &cand_runs);
-            for line in crate::scout_first::format_reusable_map_hints(&candidates) {
-                eprintln!("{cli}: {line}", cli = crate::common::cli_name());
-            }
-        }
-    }
+    let is_high_cost_review = should_scout_high_cost_review(&o, in_run.as_deref(), &config.value);
+    let wants_auto_scout = (!o.read_only && o.worktree) || is_high_cost_review;
     let mut scout_echo: Option<String> = None;
     if let Some(map_arg) = o.map.as_deref() {
         match resolve_reused_map(map_arg, &workdir, repo.as_deref())? {
@@ -2549,30 +2559,68 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
                 scout_echo = Some(format!("探路：共享等待地图（{}）", pending.source));
             }
         }
-    } else if !o.read_only && o.worktree {
+    } else if wants_auto_scout {
         if o.no_scout {
             scout_echo = Some("探路：跳过（--no-scout）".to_string());
         } else if !crate::config::scout_first_enabled(&config.value) {
             scout_echo = Some("探路：跳过（scoutFirst: false）".to_string());
         } else if let Some(top) = repo.as_deref() {
-            match launch_scout_for_write(&o, &prompt, &workdir, top, &config) {
-                Ok(scout_dir) => {
-                    let scout_id = scout_dir
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    extra["scoutFirst"] = json!(true);
-                    extra["scoutRun"] = json!(&scout_id);
-                    extra["scoutRunDir"] = json!(&scout_dir);
-                    extra["rawBrief"] = json!(&prompt);
-                    scout_echo = Some(format!("探路：先探路（{scout_id}）"));
+            let cand_runs = collect_reusable_map_runs(top);
+            let candidates =
+                crate::scout_first::discover_reusable_maps(&prompt, top, &cand_runs);
+            let mut auto_reused = false;
+            if let Some(best) = crate::scout_first::pick_auto_reusable_map(&candidates) {
+                if let Ok(ReusedMapResolution::Ready(resolved)) =
+                    resolve_reused_map(&best.map_arg, &workdir, repo.as_deref())
+                {
+                    extra["reusedMap"] = json!({
+                        "source": resolved.source,
+                        "sourceKind": resolved.kind,
+                        "baseCommit": resolved.base_commit,
+                        "text": resolved.text,
+                        "sourceRoots": resolved.source_roots,
+                        "autoReused": true,
+                    });
+                    scout_echo = Some(format!("探路：自动复用热图（{}）", resolved.source));
+                    auto_reused = true;
                 }
-                Err(err) => {
-                    eprintln!("{cli}: 探路启动失败（{err}），跳过探路直接派写手", cli = crate::common::cli_name());
-                    extra["scoutLaunchError"] = json!(err);
-                    scout_echo = Some("探路：跳过（探路启动失败）".to_string());
+            }
+            if !auto_reused {
+                for line in crate::scout_first::format_reusable_map_hints(&candidates) {
+                    eprintln!("{cli}: {line}", cli = crate::common::cli_name());
                 }
+                match launch_scout_for_write(&o, &prompt, &workdir, top, &config) {
+                    Ok(scout_dir) => {
+                        let scout_id = scout_dir
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        extra["scoutFirst"] = json!(true);
+                        extra["scoutRun"] = json!(&scout_id);
+                        extra["scoutRunDir"] = json!(&scout_dir);
+                        extra["rawBrief"] = json!(&prompt);
+                        scout_echo = Some(format!("探路：先探路（{scout_id}）"));
+                    }
+                    Err(err) => {
+                        let role_word = if o.read_only { "审阅" } else { "写手" };
+                        eprintln!(
+                            "{cli}: 探路启动失败（{err}），跳过探路直接派{role_word}",
+                            cli = crate::common::cli_name()
+                        );
+                        extra["scoutLaunchError"] = json!(err);
+                        scout_echo = Some("探路：跳过（探路启动失败）".to_string());
+                    }
+                }
+            }
+        }
+    } else if !o.read_only && !o.no_scout {
+        if let Some(top) = repo.as_deref() {
+            let cand_runs = collect_reusable_map_runs(top);
+            let candidates =
+                crate::scout_first::discover_reusable_maps(&prompt, top, &cand_runs);
+            for line in crate::scout_first::format_reusable_map_hints(&candidates) {
+                eprintln!("{cli}: {line}", cli = crate::common::cli_name());
             }
         }
     }
@@ -5754,5 +5802,56 @@ mod purpose_tests {
             "修复远端 ssh 停表误报"
         );
         assert_eq!(auto_card_title(None, Some("only-name"), "   "), "only-name");
+    }
+
+    #[test]
+    fn should_scout_high_cost_review_checks_tier_cost_images_and_in_run() {
+        let cfg = json!({
+            "models": {
+                "neon-med": {"model": "agy/gemini-4-neon", "thinking": "medium", "cost": "main"},
+                "carbon": {"model": "agy/gemini-4-carbon", "thinking": "medium", "cost": "high"},
+                "cheap": {"model": "p/scout-m", "cost": "low"}
+            }
+        });
+
+        let mut o = Options::new();
+        o.read_only = true;
+        o.tier = Some("review".into());
+        o.model_name = Some("carbon".into());
+        o.model = Some("agy/gemini-4-carbon".into());
+        assert!(should_scout_high_cost_review(&o, None, &cfg));
+
+        // --read-only with pinned --model carbon (tier = None) also triggers
+        let mut o_pinned = o.clone();
+        o_pinned.tier = None;
+        assert!(should_scout_high_cost_review(&o_pinned, None, &cfg));
+
+        // Explicit --tier scout does NOT trigger pre-scout
+        let mut o_scout = o.clone();
+        o_scout.tier = Some("scout".into());
+        assert!(!should_scout_high_cost_review(&o_scout, None, &cfg));
+
+        // Main/low cost review does NOT trigger pre-scout
+        let mut o_main = o.clone();
+        o_main.model_name = Some("neon-med".into());
+        o_main.model = Some("agy/gemini-4-neon".into());
+        assert!(!should_scout_high_cost_review(&o_main, None, &cfg));
+
+        // Images present -> does NOT trigger pre-scout
+        let mut o_img = o.clone();
+        o_img.images = vec!["screen.png".into()];
+        assert!(!should_scout_high_cost_review(&o_img, None, &cfg));
+
+        // --in RUN present -> does NOT trigger pre-scout
+        assert!(!should_scout_high_cost_review(
+            &o,
+            Some(Path::new("/tmp/upstream-run")),
+            &cfg
+        ));
+
+        // Write task -> handled by write branch, not high-cost review
+        let mut o_write = o.clone();
+        o_write.read_only = false;
+        assert!(!should_scout_high_cost_review(&o_write, None, &cfg));
     }
 }

@@ -2176,6 +2176,7 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         map_base_commit,
         map_drifted_files,
         workdir_fallback,
+        no_map_high_read_hint,
     ) = if let Some(ref dir) = disk_dir {
         let meta = json(dir.join("meta.json"));
         let sum = json(dir.join("summary.json"));
@@ -2217,6 +2218,7 @@ pub fn show_command(args: &[String]) -> Res<i32> {
             strings(&meta["scout"]["driftedPaths"])
         };
         let wf = s(&meta, "workdirFallback").to_string();
+        let high_read_hint = s(&sum, "noMapHighReadHint").to_string();
         (
             crate::worktree::display_info(dir, &meta),
             b(&sum, "interruptedByNow"),
@@ -2227,6 +2229,7 @@ pub fn show_command(args: &[String]) -> Res<i32> {
             mb,
             md,
             wf,
+            high_read_hint,
         )
     } else {
         (
@@ -2241,6 +2244,7 @@ pub fn show_command(args: &[String]) -> Res<i32> {
             hist.as_ref()
                 .map(|h| h.workdir_fallback.clone())
                 .unwrap_or_default(),
+            String::new(),
         )
     };
 
@@ -2601,6 +2605,9 @@ pub fn show_command(args: &[String]) -> Res<i32> {
         if !workdir_fallback.is_empty() {
             out["workdirFallback"] = json!(workdir_fallback);
         }
+        if !no_map_high_read_hint.is_empty() {
+            out["noMapHighReadHint"] = json!(no_map_high_read_hint);
+        }
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
         return Ok(0);
     }
@@ -2743,6 +2750,9 @@ pub fn show_command(args: &[String]) -> Res<i32> {
 
     if !accept_line.is_empty() {
         println!("验收：{accept_line}");
+    }
+    if !no_map_high_read_hint.is_empty() {
+        println!("提示：{no_map_high_read_hint}");
     }
 
     if is_replied {

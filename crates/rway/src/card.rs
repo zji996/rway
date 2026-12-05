@@ -5087,6 +5087,12 @@ pub fn compute_card(run: &Path, meta: &Value, sum: &Value, round_only: bool) -> 
     if let Some(steps) = sum["preEditSteps"].as_u64() {
         card_doc["preEditSteps"] = json!(steps);
     }
+    if let Some(steps) = sum["readSteps"].as_u64() {
+        card_doc["readSteps"] = json!(steps);
+    }
+    if let Some(hint) = sum["noMapHighReadHint"].as_str().filter(|v| !v.is_empty()) {
+        card_doc["noMapHighReadHint"] = json!(hint);
+    }
     let scout_src = if sum["scout"].is_object() {
         &sum["scout"]
     } else if meta["scout"].is_object() {
@@ -5599,6 +5605,9 @@ pub fn render_card_human(card: &Value) -> String {
         }
     } else if let Some(steps) = card["preEditSteps"].as_u64() {
         out.push(format!("首改前工具步数：{steps}"));
+    }
+    if let Some(hint) = card["noMapHighReadHint"].as_str().filter(|v| !v.is_empty()) {
+        out.push(format!("提示：{hint}"));
     }
     if rev_extra.is_object() && s(rev_extra, "status") == "skipped" {
         let skip_reason = s(rev_extra, "skipReason");

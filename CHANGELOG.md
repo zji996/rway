@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rway`：落地 W568（W566 Batch 3）——路由到 `cost:high` 模型（如 `carbon`）且未传 `--map`/`--image`/`--in`/`--no-scout` 的只读审阅自动前置 `scout`（默认 `neon-med`）探路出图，无 `--map` 且读文件超过 25 步的只读审阅在 `summary.json`/`card`/`wait`/`show` 给出温和提醒；升级探路模板为 `≤6 KB` 精确 `文件:行号` + 10–15 行待改函数签名/结构体定义原样摘录；复用地图存在基线漂移时自动注入 `git diff --stat` 摘要；将同仓热图复用窗口扩至 24h，高置信命中（已完成、精确路径重叠、无重叠漂移且漂移文件 `≤5`）直接自动复用免重跑探路并标明复用 run id。
+
 ## rway 7.1.0 - 2026-12-04
 
 - `rway` 7.1.0：单静态二进制合并 `rway-tui` 并入 `rway tui` 与 TUI `2 工作` 减负（W544）——将 `crates/rway-tui` 收口为 `crates/rway/src/tui/` 单静态二进制内置模块，`rway tui` 直接进程内启动且兼容 `argv[0]` 为 `rway-tui`/`delegate-tui` 的软链直入；复用 `crate::colab`、`crate::gpu`、`crate::inotify`、`crate::index::build_snapshot_value` 与 `crate::common` 路径/时间/引号原语，彻底消灭跨 crate 重复实现与 `tui/` 全部 `unsafe` 块（净删 ~2,000+ 行重复代码），同步更新 `skill/SKILL.md`、`scripts/{install,fetch-binary,tui-screenshot,test-fresh-install-docker}.sh` 仅构建分发单个 `rway` 二进制并自动创建 `rway-tui`/`delegate`/`delegate-tui` 软链；TUI `2 工作` 页默认隐藏空或仅含历史的冗余折叠桶（`DagQueueHistory`、已合入 `Merges`、已挑 `Candidates` 与纯历史 `Unregistered`，`--all`/搜索可查看），支持对运行子行 `s`/`c`（`stop`/`clean`）弹出二次确认框直接后台执行，并在 `pulse.rs`、`model.rs`、`data.rs` 与 `ui.rs` 将 `ActiveAlertItem` 结构化为 `summary`/`action_hint`/`hint_is_tab_nav` 字段、移除 `"→ 按 N"` 字符串裁剪。

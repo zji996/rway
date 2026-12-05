@@ -2184,10 +2184,15 @@ fn prepare_run_in_supervisor(run: &Path, meta: &mut Value) -> Res<()> {
                 if !drift.commits.is_empty() {
                     meta["scout"]["driftedCommits"] = json!(&drift.commits);
                 }
+                if !drift.diff_stat.is_empty() {
+                    meta["scout"]["driftedDiffStat"] = json!(&drift.diff_stat);
+                }
             }
-            if let Some(drift_note) =
-                crate::scout_first::format_map_drift_note(&drift.drifted_files, &drift.commits)
-            {
+            if let Some(drift_note) = crate::scout_first::format_map_drift_note(
+                &drift.drifted_files,
+                &drift.commits,
+                &drift.diff_stat,
+            ) {
                 let prompt_path = run.join("prompt.md");
                 let prompt_text = read(&prompt_path);
                 let map_end = meta["scoutMapEnd"].as_u64().map(|v| v as usize);
@@ -2769,9 +2774,15 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
                         meta["scoutMapPath"] = json!(&map_abs);
                         meta["phase"] = json!("finished");
                         write_meta_preserving_caller(run, meta)?;
+                        let role_word = if s(meta, "mode") == "read-only" {
+                            "审阅"
+                        } else {
+                            "写手"
+                        };
                         let q_text = format!(
-                            "{}\n\n回复后起写手：{cli} reply {run_id} \"<修正或决定>\"\n",
-                            note.trim(), cli = crate::common::cli_name()
+                            "{}\n\n回复后起{role_word}：{cli} reply {run_id} \"<修正或决定>\"\n",
+                            note.trim(),
+                            cli = crate::common::cli_name()
                         );
                         write(run.join("result.md"), &q_text)?;
                         let _ = crate::pending_reply::close_scouting_channel(run);
@@ -3194,6 +3205,21 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
     sum["files"] = json!(files);
     if s(&meta, "mode") == "write" {
         sum["preEditSteps"] = json!(crate::scout_first::compute_pre_edit_steps(&evs));
+    } else if s(&meta, "mode") == "read-only" {
+        let read_steps = crate::scout_first::compute_read_steps(&evs);
+        sum["readSteps"] = json!(read_steps);
+        let has_map = !s(&meta, "mapSource").is_empty()
+            || !s(&meta, "scoutRun").is_empty()
+            || b(&meta, "scoutFirst")
+            || meta["scout"].is_object();
+        let is_review = s(&meta, "tier") != "scout" && !b(&meta, "scoutForWrite");
+        if is_review && !has_map && read_steps > crate::scout_first::NO_MAP_HIGH_READ_STEPS_THRESHOLD
+        {
+            sum["noMapHighReadHint"] = json!(format!(
+                "本次只读审阅未传 --map 且读文件 {read_steps} 步（>{} 步），下次可先派 scout 探路或传 --map 减少重复扫盘",
+                crate::scout_first::NO_MAP_HIGH_READ_STEPS_THRESHOLD
+            ));
+        }
     }
     apply_scout_summary(&meta, &mut sum);
     sum["tokens"] = tokens;

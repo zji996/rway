@@ -11,12 +11,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const SCOUT_PROMPT_TEMPLATE: &str = "\
-# 只读探路：为接手改代码的同事写一份交接笔记
+# 只读探路：为接手同事生成签名锚点地图
 
-另一位同事将在新会话中完成下面的任务，看不到你读过的过程，只看你的回复。请只读查清现状，用自然语言把下面几件事交代清楚（可用几个简短小标题或列表，不必套固定格式，控制在 1500 字内）：
-- 要改哪些文件、在哪个函数或大致行段、各处为什么要动；
-- 相关的上下游调用、可照搬的现成写法、最快验证改动的测试命令、容易踩的坑（例如需同步改的旧测试）；
-- 如果发现任务说明的前提与代码实际矛盾、写手没法替主控拿主意，在开头直接向主控提问说明矛盾与你的倾向，并附上已查清的事实。
+另一位同事将在新会话中完成下面的任务，看不到你读过的过程，只看你的回复。请只读查清现状，避免散文式逻辑复述，输出紧凑的签名锚点索引（总长 ≤6 KB）：
+- 如果发现任务说明的前提与代码实际矛盾、接手同事没法替主控拿主意，在开头直接向主控提问说明矛盾与你的倾向，并附上已查清的事实；
+- 精确 `文件:行号` 锚点：列出每处待改/待审文件路径、精确行段与改动/关注要点；
+- 待改函数签名 / 结构体定义原样摘录：每处贴 10–15 行关键原文片段（含签名、字段与关键分支），帮接手同事减少首改前重复 `read_file`；
+- 相关的上下游调用、可照搬的现成写法、最快验证改动的测试命令与容易踩的坑（例如需同步改的旧测试）。
 
 ## 任务说明
 {{brief}}";
@@ -60,6 +61,14 @@ pub fn compute_pre_edit_steps(evs: &[Value]) -> u64 {
         }
     }
     steps
+}
+
+/// Threshold of file-read steps above which a map-less read-only review receives a gentle hint.
+pub const NO_MAP_HIGH_READ_STEPS_THRESHOLD: u64 = 25;
+
+/// Count file-read tool invocations (`"read"`) in a run's event stream.
+pub fn compute_read_steps(evs: &[Value]) -> u64 {
+    evs.iter().filter(|ev| s(ev, "e") == "read").count() as u64
 }
 
 /// Compute git blob SHA-1 (`sha1("blob <len>\0<bytes>")`) deterministically without spawning git.
@@ -236,6 +245,7 @@ pub struct MapDrift {
     pub mentioned_paths: Vec<String>,
     pub drifted_files: Vec<String>,
     pub commits: Vec<String>,
+    pub diff_stat: String,
 }
 
 /// Detect whether any repo-relative paths mentioned in a reused scout map changed between
@@ -276,6 +286,7 @@ pub fn detect_map_drift(
             mentioned_paths,
             drifted_files: Vec::new(),
             commits: Vec::new(),
+            diff_stat: String::new(),
         };
     }
 
@@ -310,7 +321,42 @@ pub fn detect_map_drift(
             mentioned_paths,
             drifted_files,
             commits: Vec::new(),
+            diff_stat: String::new(),
         };
+    }
+
+    let mut diff_stat = String::new();
+    {
+        let mut cmd = git_command();
+        cmd.arg("-C")
+            .arg(repo)
+            .args(["diff", "--stat", "--no-color", map_base_commit, target, "--"]);
+        for p in drifted_files.iter().take(200) {
+            cmd.arg(p);
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                let stat_lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+                const MAX_STAT_LINES: usize = 40;
+                if stat_lines.len() > MAX_STAT_LINES {
+                    let mut kept: Vec<String> = stat_lines[..MAX_STAT_LINES - 2]
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect();
+                    kept.push(format!(
+                        " ... ({} more lines omitted)",
+                        stat_lines.len() - (MAX_STAT_LINES - 1)
+                    ));
+                    if let Some(last) = stat_lines.last() {
+                        kept.push((*last).to_string());
+                    }
+                    diff_stat = kept.join("\n");
+                } else {
+                    diff_stat = stat_lines.join("\n");
+                }
+            }
+        }
     }
 
     let mut commits: Vec<String> = Vec::new();
@@ -339,10 +385,15 @@ pub fn detect_map_drift(
         mentioned_paths,
         drifted_files,
         commits,
+        diff_stat,
     }
 }
 
-pub fn format_map_drift_note(drifted_files: &[String], commits: &[String]) -> Option<String> {
+pub fn format_map_drift_note(
+    drifted_files: &[String],
+    commits: &[String],
+    diff_stat: &str,
+) -> Option<String> {
     if drifted_files.is_empty() {
         return None;
     }
@@ -359,6 +410,13 @@ pub fn format_map_drift_note(drifted_files: &[String], commits: &[String]) -> Op
         "这些文件在地图之后改过，先核对再用；其余照用：".to_string(),
         format!("- 变动文件：{files_body}"),
     ];
+    let stat_trimmed = diff_stat.trim();
+    if !stat_trimmed.is_empty() {
+        lines.push("- 路径漂移摘要（`git diff --stat`）：".to_string());
+        lines.push("```text".to_string());
+        lines.push(stat_trimmed.to_string());
+        lines.push("```".to_string());
+    }
     if !commits.is_empty() {
         lines.push("- 改动提交摘要：".to_string());
         for c in commits.iter().take(MAX_COMMITS) {
@@ -544,8 +602,8 @@ pub fn evaluate_map(
     }
 }
 
-/// Lookback window (6 hours) when scanning same-repo runs for reusable scout/review maps.
-pub const REUSABLE_MAP_WINDOW_SECS: i64 = 6 * 3600;
+/// Lookback window (24 hours) when scanning same-repo runs for reusable scout/review maps.
+pub const REUSABLE_MAP_WINDOW_SECS: i64 = 24 * 3600;
 /// Maximum number of reusable-map preflight hints emitted on stderr.
 pub const MAX_REUSABLE_MAP_HINTS: usize = 2;
 
@@ -634,6 +692,7 @@ pub struct ReusableMapCandidate {
     pub exact_overlap: usize,
     pub dir_overlap: usize,
     pub overlap_count: usize,
+    pub brief_file_count: usize,
     pub started_ns: u64,
 }
 
@@ -776,7 +835,7 @@ fn candidate_run_id(run_dir: &Path, meta: &Value) -> String {
     }
 }
 
-/// Pure-local, zero-model preflight scan of same-repo runs within the last 6 hours to find
+/// Pure-local, zero-model preflight scan of same-repo runs within the last 24 hours to find
 /// reusable completed maps (read-only `scout`/`review` results or produced `scout-map.md`)
 /// and active `scout`/`探路-*` runs whose paths significantly overlap `prompt`.
 /// Returns at most `MAX_REUSABLE_MAP_HINTS` (2) highest-ranked candidates.
@@ -851,6 +910,7 @@ pub fn discover_reusable_maps(
                 exact_overlap: overlap.exact_files.len(),
                 dir_overlap: overlap.dir_overlaps.len(),
                 overlap_count: overlap.overlap_count(),
+                brief_file_count: brief_fp.files.len(),
                 started_ns,
             });
         } else if matches!(st.as_str(), "delivered" | "answered") {
@@ -915,6 +975,7 @@ pub fn discover_reusable_maps(
                 exact_overlap: overlap.exact_files.len(),
                 dir_overlap: overlap.dir_overlaps.len(),
                 overlap_count: overlap.overlap_count(),
+                brief_file_count: brief_fp.files.len(),
                 started_ns,
             });
         }
@@ -1036,6 +1097,7 @@ pub fn discover_reusable_maps(
             exact_overlap: overlap.exact_files.len(),
             dir_overlap: overlap.dir_overlaps.len(),
             overlap_count: overlap.overlap_count(),
+            brief_file_count: brief_fp.files.len(),
             started_ns,
         });
     }
@@ -1061,6 +1123,28 @@ pub fn discover_reusable_maps(
     });
     results.truncate(MAX_REUSABLE_MAP_HINTS);
     results
+}
+
+/// Pick the best high-confidence reusable map candidate for automatic reuse without re-running scout.
+/// Requires a completed map covering at least half of the brief's exact files (`exact_overlap >= 1`
+/// and `exact_overlap * 2 >= brief_file_count`), with no drift on overlapping files and low overall
+/// drift (`drifted_count <= 5`). Running scouts, directory-only overlaps, low-coverage partial maps,
+/// and heavily drifted maps are not auto-reused (they remain stderr hints).
+pub fn pick_auto_reusable_map(
+    candidates: &[ReusableMapCandidate],
+) -> Option<&ReusableMapCandidate> {
+    candidates.iter().find(|c| {
+        c.exact_overlap >= 1
+            && (c.brief_file_count == 0 || c.exact_overlap * 2 >= c.brief_file_count)
+            && matches!(
+                c.kind,
+                ReusableMapKind::Finished {
+                    overlap_drifted: false,
+                    drifted_count,
+                    ..
+                } if drifted_count <= 5
+            )
+    })
 }
 
 pub fn format_reusable_map_hints(candidates: &[ReusableMapCandidate]) -> Vec<String> {
@@ -1124,8 +1208,10 @@ mod tests {
     #[test]
     fn scout_prompt_matches_verbatim_prose_handoff_spec() {
         let prompt = build_scout_prompt("修复某处竞态");
-        assert!(prompt.starts_with("# 只读探路：为接手改代码的同事写一份交接笔记\n"));
-        assert!(prompt.contains("控制在 1500 字内"));
+        assert!(prompt.starts_with("# 只读探路：为接手同事生成签名锚点地图\n"));
+        assert!(prompt.contains("≤6 KB"));
+        assert!(prompt.contains("文件:行号"));
+        assert!(prompt.contains("10–15 行"));
         assert!(prompt.contains("## 任务说明\n修复某处竞态"));
         assert!(!prompt.contains("## L0"));
         assert!(!prompt.contains("## L1"));
@@ -1506,7 +1592,7 @@ mod tests {
         let d0 = detect_map_drift(&repo, map_text, &[&repo], &scout_wt_base, &c1_tree, &c1);
         assert!(d0.drifted_files.is_empty());
         assert!(d0.commits.is_empty());
-        assert!(format_map_drift_note(&d0.drifted_files, &d0.commits).is_none());
+        assert!(format_map_drift_note(&d0.drifted_files, &d0.commits, &d0.diff_stat).is_none());
 
         // 2. Unrelated file changes -> still no drift
         fs::write(repo.join("src/other.rs"), "// touched other\n").unwrap();
@@ -1527,9 +1613,14 @@ mod tests {
         assert!(d2.commits[0].contains("update alpha implementation"));
         assert!(!d2.commits[0].contains("delegate: working tree"));
 
-        let note = format_map_drift_note(&d2.drifted_files, &d2.commits).unwrap();
+        assert!(d2.diff_stat.contains("src/alpha.rs"));
+        assert!(!d2.diff_stat.contains("src/other.rs"));
+
+        let note = format_map_drift_note(&d2.drifted_files, &d2.commits, &d2.diff_stat).unwrap();
         assert!(note.contains("这些文件在地图之后改过，先核对再用；其余照用"));
         assert!(note.contains("`src/alpha.rs`"));
+        assert!(note.contains("git diff --stat"));
+        assert!(note.contains("src/alpha.rs |"));
         assert!(note.contains("update alpha implementation"));
 
         let (composed, map_end) = build_writer_brief_with_end("任务说明", map_text, None);
@@ -1801,5 +1892,124 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compute_read_steps_counts_only_read_events() {
+        let evs = vec![
+            json!({"e": "read", "path": "a.rs"}),
+            json!({"e": "bash", "cmd": "rg foo"}),
+            json!({"e": "read", "path": "b.rs"}),
+            json!({"e": "tool", "name": "grep"}),
+            json!({"e": "read", "path": "c.rs"}),
+        ];
+        assert_eq!(compute_read_steps(&evs), 3);
+        assert_eq!(NO_MAP_HIGH_READ_STEPS_THRESHOLD, 25);
+        assert_eq!(REUSABLE_MAP_WINDOW_SECS, 24 * 3600);
+    }
+
+    #[test]
+    fn pick_auto_reusable_map_selects_only_high_confidence_finished_candidates() {
+        let running = ReusableMapCandidate {
+            run_id: "r-running".into(),
+            map_arg: "r-running".into(),
+            kind: ReusableMapKind::Running,
+            exact_overlap: 2,
+            dir_overlap: 2,
+            overlap_count: 2,
+            brief_file_count: 2,
+            started_ns: 500,
+        };
+        let dir_only = ReusableMapCandidate {
+            run_id: "r-dir".into(),
+            map_arg: "r-dir".into(),
+            kind: ReusableMapKind::Finished {
+                same_head: true,
+                drifted_count: 0,
+                overlap_drifted: false,
+            },
+            exact_overlap: 0,
+            dir_overlap: 2,
+            overlap_count: 2,
+            brief_file_count: 2,
+            started_ns: 400,
+        };
+        let overlap_drifted = ReusableMapCandidate {
+            run_id: "r-ov-drift".into(),
+            map_arg: "r-ov-drift".into(),
+            kind: ReusableMapKind::Finished {
+                same_head: false,
+                drifted_count: 1,
+                overlap_drifted: true,
+            },
+            exact_overlap: 2,
+            dir_overlap: 2,
+            overlap_count: 2,
+            brief_file_count: 2,
+            started_ns: 350,
+        };
+        let heavy_drift = ReusableMapCandidate {
+            run_id: "r-heavy".into(),
+            map_arg: "r-heavy".into(),
+            kind: ReusableMapKind::Finished {
+                same_head: false,
+                drifted_count: 6,
+                overlap_drifted: false,
+            },
+            exact_overlap: 2,
+            dir_overlap: 2,
+            overlap_count: 2,
+            brief_file_count: 2,
+            started_ns: 300,
+        };
+        let low_coverage = ReusableMapCandidate {
+            run_id: "r-partial".into(),
+            map_arg: "r-partial".into(),
+            kind: ReusableMapKind::Finished {
+                same_head: true,
+                drifted_count: 0,
+                overlap_drifted: false,
+            },
+            exact_overlap: 1,
+            dir_overlap: 1,
+            overlap_count: 1,
+            brief_file_count: 4,
+            started_ns: 250,
+        };
+        let good = ReusableMapCandidate {
+            run_id: "r-good".into(),
+            map_arg: "r-good".into(),
+            kind: ReusableMapKind::Finished {
+                same_head: false,
+                drifted_count: 2,
+                overlap_drifted: false,
+            },
+            exact_overlap: 1,
+            dir_overlap: 1,
+            overlap_count: 1,
+            brief_file_count: 2,
+            started_ns: 200,
+        };
+
+        assert!(pick_auto_reusable_map(&[
+            running.clone(),
+            dir_only.clone(),
+            overlap_drifted.clone(),
+            heavy_drift.clone(),
+            low_coverage.clone(),
+        ])
+        .is_none());
+
+        let all_candidates = [
+            running,
+            dir_only,
+            overlap_drifted,
+            heavy_drift,
+            low_coverage,
+            good,
+        ];
+        let picked = pick_auto_reusable_map(&all_candidates)
+            .expect("should pick high-confidence finished map");
+        assert_eq!(picked.run_id, "r-good");
     }
 }

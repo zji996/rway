@@ -296,10 +296,17 @@ class ScriptTests(unittest.TestCase):
         self.assertTrue(copy.is_dir() and not copy.is_symlink())
         marker = (copy / ".rway-install").read_text()
         self.assertIn(f"source={ROOT / 'skill'}", marker)
-        self.assertIn("version=7.0.0", marker)
+        skill_ver_match = re.search(
+            r'^\s*version:\s*"([^"]+)"',
+            (ROOT / "skill/SKILL.md").read_text(encoding="utf-8"),
+            re.M,
+        )
+        self.assertIsNotNone(skill_ver_match)
+        skill_ver = skill_ver_match.group(1)
+        self.assertIn(f"version={skill_ver}", marker)
         self.assertTrue((copy / "hooks/claude-code-stop.py").is_file())
         self.assertNotIn("outdated", self.run_script(INSTALL, "--status", env=env).stdout)
-        (copy / ".rway-install").write_text(marker.replace("version=7.0.0", "version=0.1.0"))
+        (copy / ".rway-install").write_text(marker.replace(f"version={skill_ver}", "version=0.1.0"))
         self.assertIn("outdated", self.run_script(INSTALL, "--status", env=env).stdout)
         self.assertEqual(self.run_script(INSTALL, "rway", env=env).returncode, 0)
         self.assertEqual(copy.resolve(), ROOT / "skill")

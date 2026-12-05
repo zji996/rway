@@ -1614,6 +1614,8 @@ fn status_with_opts_and_work(
             "mapDriftedFiles",
             "scout",
             "preEditSteps",
+            "readSteps",
+            "noMapHighReadHint",
             "agyAccount",
             "agyAccountSwitch",
             "reviewAgyAccountSwitch",

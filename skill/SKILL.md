@@ -36,7 +36,7 @@ $D colab status                                               # Colab 多账号�
 4. 主控亲自排查某条 run/工作项时用 `$D work claim <run|Wxx> --note "<在做什么>"` 暂标「主控处理中」（免 Stop 催促，合入/续作/结项或 `work unclaim` 自动清除）。
 5. 凡需所有者点头、动手、看卡或拍板的事（push、发版、花钱、方向取舍），**发问同时必先登记 `Qxx` 进所有者案头**（`$D work ask nod "问句" --rec "…" --if-undecided "…" --cost "…" [--blocks Wxx]`），绝不只留在聊天里或误用 `work defer`；所有者一答复立即 `work close/drop Qxx`，确保 `status`/`board --resume`/`work --owner` 永不漏项。
 6. 凡商定后续要做、分阶段延后（如 Phase 1/2/3、Gen-2）、或由侦察/审查拆出的下游工程任务，**当回合即用 `$D work add` 入表并串好前置依赖**（`--after-work` / `--after-applied` / `--after-delivered`），绝不只留在聊天里；拆分完成后再收尾当前母项。
-7. **大小分级与省额铁律**：同模块同类微修合并一卡派发，减少冷启动开销（跨模块独立改动禁拼单）；边界清楚的常规实现直接走默认 `neon-med`，`carbon` 仅用于显式指定的高杠杆审阅/架构定案（先探路定界再拆批派 `write` 档执行），绝不用 `carbon` 裸扫或按行数自动升审。
+7. **大小分级与省额铁律**：同模块同类微修合并一卡派发，减少冷启动开销（跨模块独立改动禁拼单）；边界清楚的常规实现直接走默认 `neon-med`，`carbon` 仅用于显式指定的高杠杆审阅/架构定案（只读审阅路由到 `cost:high` 模型且无 `--map`/`--image`/`--no-scout` 时自动先派 `scout` 探路并复用 24h 高置信热图，免裸扫；先探路定界再拆批派 `write` 档执行），绝不按行数自动升审。
 
 > 快照对象钉在 `refs/delegate/<run-id>/*`（`clean` 时移除），普通 `git gc` 安全；切勿执行 `git prune` 或 `git gc --prune=now|all`。
 
