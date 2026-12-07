@@ -413,9 +413,11 @@ class DelegateFillAndDagTests(unittest.TestCase):
 
         add_ev(450, "run-w2", "premerge_conflict", {"conflicts": ["README.md"]})
         add_ev(440, "run-w3", "premerge_conflict", {"conflicts": ["README.md"]})
-        add_ev(430, "run-w1", "rework_sent", {"round": 1})
-        add_ev(420, "run-w4", "rework_sent", {"round": 1})
-        add_ev(410, "run-w5", "rework_sent", {"round": 1})
+        add_ev(430, "run-w1", "rework_sent", {"round": 1, "reworkRounds": 1})
+        add_ev(425, "run-w1", "rework_sent", {"round": 2, "reworkRounds": 2})
+        add_ev(420, "run-w4", "rework_sent", {"round": 2, "reworkRounds": 2})
+        add_ev(410, "run-w5", "rework_sent", {"round": 2, "reworkRounds": 2})
+        add_ev(405, "run-w6", "rework_sent", {"round": 1, "reworkRounds": 1})
         add_ev(300, "run-w1", "lane_acquired", {"queuedSeconds": 30.0})
         add_ev(290, "run-w1", "lane_released", {"heldSeconds": 120.0})
         add_ev(250, "run-ro1", "delivered", {"mode": "read-only", "state": "answered"})
@@ -470,7 +472,8 @@ class DelegateFillAndDagTests(unittest.TestCase):
         self.assertEqual(st["writeDeliveries"], 10)
         self.assertEqual(st["fillDispatched"], 6)
         self.assertAlmostEqual(st["premergeConflictRate"], 0.2, places=4)
-        self.assertAlmostEqual(st["reworkRate"], 0.3, places=4)
+        self.assertAlmostEqual(st["autoReviewCatchRate"], 0.1, places=4)
+        self.assertAlmostEqual(st["multiReworkRate"], 0.3, places=4)
         self.assertEqual(st["peakUnmerged"], 6)
         self.assertAlmostEqual(st["laneQueueShare"], 0.2, places=4)
         self.assertAlmostEqual(st["agyWeeklyPctPer10Deliveries"], 5.0, places=2)
@@ -486,10 +489,63 @@ class DelegateFillAndDagTests(unittest.TestCase):
         h_res = self.cli("fill", "stats", "--since", "24h", cwd=repo, human=True)
         self.assertEqual(h_res.returncode, 0, h_res.stdout + h_res.stderr)
         self.assertIn("target=6", h_res.stdout)
+        self.assertIn("自动审查捕虫率", h_res.stdout)
+        self.assertIn("多轮返工率", h_res.stdout)
         self.assertIn("停止线：已触发", h_res.stdout)
         self.assertIn("不自动降档", h_res.stdout)
         self.assertIn("只读 run：2 次（占 agy 用量 5.0%）", h_res.stdout)
         self.assertEqual(cfg_path.read_text(encoding="utf-8"), orig_cfg)
+
+    def test_fill_stats_single_round_auto_review_does_not_trigger_stop_line(self):
+        repo = self.repo({"README.md": "hello\n"})
+        repo_s = str(repo.resolve())
+        sdir = self.state_dir()
+        sdir.mkdir(parents=True, exist_ok=True)
+
+        evs = []
+        seq = 1
+        for i in range(1, 11):
+            rid = f"run-s{i}"
+            evs.append({
+                "seq": seq,
+                "at": iso_ago(600 - i * 10),
+                "run": rid,
+                "repo": repo_s,
+                "kind": "delivered",
+                "payload": {"mode": "write", "state": "delivered", "files": 1},
+            })
+            seq += 1
+            evs.append({
+                "seq": seq,
+                "at": iso_ago(595 - i * 10),
+                "run": rid,
+                "repo": repo_s,
+                "kind": "applied",
+                "payload": {},
+            })
+            seq += 1
+        # 4 of 10 runs caught in 1 auto-review round (40% > 28.3%), 0 multi-round runs
+        for i in range(1, 5):
+            evs.append({
+                "seq": seq,
+                "at": iso_ago(300 - i * 5),
+                "run": f"run-s{i}",
+                "repo": repo_s,
+                "kind": "rework_sent",
+                "payload": {"round": 1, "reworkRounds": 1},
+            })
+            seq += 1
+        (sdir / "events.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in evs), encoding="utf-8"
+        )
+
+        j_res = self.cli("fill", "stats", "--since", "24h", "--json", cwd=repo, human=True)
+        self.assertEqual(j_res.returncode, 0, j_res.stdout + j_res.stderr)
+        st = json.loads(j_res.stdout)
+        self.assertAlmostEqual(st["autoReviewCatchRate"], 0.4, places=4)
+        self.assertAlmostEqual(st["multiReworkRate"], 0.0, places=4)
+        self.assertFalse(st["stopLines"]["rework"]["triggered"])
+        self.assertFalse(st["stopTriggered"])
 
 
 if __name__ == "__main__":

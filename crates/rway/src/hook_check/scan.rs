@@ -340,6 +340,7 @@ pub(super) fn overlay_index_meta(cand: &mut Value, idx_meta: &Value, rdir: Optio
         "continuedBy",
         "supersededBy",
         "scoutAdoptedBy",
+        "scoutRun",
         "workClosedAt",
     ] {
         let val = s(idx_meta, key).trim();
@@ -502,6 +503,7 @@ pub(super) fn read_run_snapshot(rdir: &Path, now: i64) -> Option<Value> {
         "continuedBy",
         "supersededBy",
         "scoutAdoptedBy",
+        "scoutRun",
         "workClosedAt",
         "startedAt",
         "workId",
@@ -640,7 +642,8 @@ pub(super) fn fetch_status(runs_dir: &Path, index_runs: &HashMap<String, Value>,
                         let need_meta = !b(&cand, "isMerge")
                             || s(&cand, "parent").trim().is_empty()
                             || s(&cand, "caller").trim().is_empty()
-                            || s(&cand, "workId").trim().is_empty();
+                            || s(&cand, "workId").trim().is_empty()
+                            || s(&cand, "scoutRun").trim().is_empty();
                         if need_meta {
                             let meta = json(rdir.join("meta.json"));
                             if meta.is_object() {
@@ -650,7 +653,7 @@ pub(super) fn fetch_status(runs_dir: &Path, index_runs: &HashMap<String, Value>,
                                         cand["merge"] = meta["merge"].clone();
                                     }
                                 }
-                                for key in ["parent", "caller", "workId"] {
+                                for key in ["parent", "caller", "workId", "scoutRun"] {
                                     let val = s(&meta, key).trim();
                                     if !val.is_empty() && s(&cand, key).trim().is_empty() {
                                         cand[key] = json!(val);
@@ -1168,9 +1171,9 @@ pub(crate) fn is_caller_alive_in(state: &Path, orig_caller: &str) -> bool {
 }
 
 pub(super) fn read_locked_inodes() -> Option<HashSet<(u32, u32, u64)>> {
-    let txt = fs::read_to_string("/proc/locks").ok()?;
+    let fh = fs::File::open("/proc/locks").ok()?;
     let mut inodes = HashSet::new();
-    for line in txt.lines() {
+    for line in BufReader::new(fh).lines().map_while(Result::ok) {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 6 || fields[1] == "->" {
             continue;

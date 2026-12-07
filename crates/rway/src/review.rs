@@ -2927,9 +2927,17 @@ pub fn review_env_error_retry_command(run_id: &str) -> String {
     format!("{cli} reply {run_id} --review-full '重跑审查'", cli = crate::common::cli_name())
 }
 
+/// Maximum wall-clock gap since the previous review round finished before KV cache is
+/// considered cold and incremental review should start a fresh compact session instead of
+/// continuing the previous reviewer conversation.
+pub(crate) const REVIEW_HOT_CACHE_MAX_SECS: f64 = 300.0;
+
 /// Whether the reviewer can safely continue the previous review session on `current_workdir`.
 ///
 /// - Different colleague drivers (`agy` vs Pi) can never share a session.
+/// - If more than `REVIEW_HOT_CACHE_MAX_SECS` (300s) have elapsed since the previous review
+///   round finished, the prompt KV cache has expired; start a fresh compact incremental session
+///   instead of re-paying the full prior conversation prefix.
 /// - `agy --conversation <id>` keeps the conversation's original Command Working Directory;
 ///   if `current_workdir` changed (e.g. a reply run using a new `review-ro/<run_id>` after the
 ///   parent run cleaned up its snapshot), continuing the old conversation causes `run_command`
@@ -2941,8 +2949,14 @@ pub(crate) fn can_continue_review_session(
     prev_continuation_is_agy: bool,
     prev_workdir: Option<&Path>,
     current_workdir: &Path,
+    elapsed_since_prev_review_secs: Option<f64>,
 ) -> bool {
     if prev_continuation_is_agy != is_agy_reviewer {
+        return false;
+    }
+    if elapsed_since_prev_review_secs
+        .is_some_and(|secs| !secs.is_finite() || secs > REVIEW_HOT_CACHE_MAX_SECS)
+    {
         return false;
     }
     if is_agy_reviewer {
@@ -3383,6 +3397,7 @@ struct InheritedReviewState {
     continuation: Option<String>,
     continuation_is_agy: bool,
     review_workdir: Option<PathBuf>,
+    review_finished_epoch: Option<f64>,
     agy_account: Option<String>,
 }
 
@@ -3506,6 +3521,12 @@ fn load_inherited_review(run: &Path, meta: &Value) -> Option<InheritedReviewStat
                 let wd = s(&rev, "reviewWorkdir");
                 (!wd.is_empty()).then(|| PathBuf::from(wd))
             };
+            let review_finished_epoch = rev["rounds"]
+                .as_array()
+                .and_then(|arr| arr.last())
+                .and_then(|r| iso_epoch(s(r, "finishedAt")))
+                .or_else(|| iso_epoch(s(&rev, "updatedAt")))
+                .map(|ts| ts as f64);
             let agy_account = {
                 let a = s(&anc_meta, "reviewAgyAccount");
                 if !a.is_empty() {
@@ -3524,6 +3545,7 @@ fn load_inherited_review(run: &Path, meta: &Value) -> Option<InheritedReviewStat
                 continuation,
                 continuation_is_agy,
                 review_workdir,
+                review_finished_epoch,
                 agy_account,
             });
         }
@@ -4183,6 +4205,9 @@ pub fn run_accept_and_review(
     let mut prev_review_workdir: Option<PathBuf> = inherited_review
         .as_ref()
         .and_then(|inh| inh.review_workdir.clone());
+    let mut prev_review_finished_epoch: Option<f64> = inherited_review
+        .as_ref()
+        .and_then(|inh| inh.review_finished_epoch);
     let mut passed_layers: BTreeMap<String, Value> = BTreeMap::new();
     let mut rework_delta_files: Option<Vec<String>> = None;
     let mut active_review_cfg = review_cfg.clone();
@@ -4819,12 +4844,15 @@ pub fn run_accept_and_review(
             }
         };
 
+        let elapsed_since_prev_review_secs =
+            prev_review_finished_epoch.map(|prev_ep| (epoch() - prev_ep).max(0.0));
         let can_continue = incremental
             && can_continue_review_session(
                 is_agy_reviewer,
                 prev_continuation_is_agy,
                 prev_review_workdir.as_deref(),
                 &reviewer_workdir,
+                elapsed_since_prev_review_secs,
             );
         let fork_target = if can_continue {
             match prev_review_continuation.as_deref() {
@@ -6444,6 +6472,7 @@ pub fn run_accept_and_review(
         }
         reworking_doc["reviewWorkdir"] = json!(reviewer_workdir.to_string_lossy());
         prev_review_workdir = Some(reviewer_workdir.clone());
+        prev_review_finished_epoch = Some(epoch());
         attach_review_model_fields(&mut reworking_doc, &active_review_cfg, active_fallback.as_ref());
         write_json(run.join("review.json"), &reworking_doc)?;
 
@@ -7819,12 +7848,18 @@ mod tests {
     fn can_continue_review_session_blocks_agy_across_changed_ro_workspace() {
         let ro1 = Path::new("/tmp/review-ro/run-1");
         let ro2 = Path::new("/tmp/review-ro/run-2");
-        assert!(can_continue_review_session(true, true, Some(ro1), ro1));
-        assert!(!can_continue_review_session(true, true, Some(ro1), ro2));
-        assert!(!can_continue_review_session(true, true, None, ro2));
-        assert!(can_continue_review_session(false, false, Some(ro1), ro2));
-        assert!(!can_continue_review_session(true, false, Some(ro1), ro1));
-        assert!(!can_continue_review_session(false, true, Some(ro1), ro1));
+        assert!(can_continue_review_session(true, true, Some(ro1), ro1, Some(60.0)));
+        assert!(can_continue_review_session(true, true, Some(ro1), ro1, Some(300.0)));
+        assert!(can_continue_review_session(true, true, Some(ro1), ro1, None));
+        assert!(!can_continue_review_session(true, true, Some(ro1), ro1, Some(300.1)));
+        assert!(!can_continue_review_session(true, true, Some(ro1), ro1, Some(600.0)));
+        assert!(!can_continue_review_session(true, true, Some(ro1), ro1, Some(f64::NAN)));
+        assert!(!can_continue_review_session(true, true, Some(ro1), ro2, Some(10.0)));
+        assert!(!can_continue_review_session(true, true, None, ro2, Some(10.0)));
+        assert!(can_continue_review_session(false, false, Some(ro1), ro2, Some(120.0)));
+        assert!(!can_continue_review_session(false, false, Some(ro1), ro2, Some(301.0)));
+        assert!(!can_continue_review_session(true, false, Some(ro1), ro1, Some(10.0)));
+        assert!(!can_continue_review_session(false, true, Some(ro1), ro1, Some(10.0)));
 
         let note_switched = format_review_workdir_note(true, ro2, Some(ro1), true);
         assert!(note_switched.contains("/tmp/review-ro/run-2"), "{note_switched}");

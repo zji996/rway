@@ -678,6 +678,132 @@ class DelegateStopHookReadStateTests(unittest.TestCase):
         self.assertEqual(set(remind_doc2["W002"].keys()), {chat_sid, third_sid})
         self.assertEqual(set(remind_doc2["W003"].keys()), {chat_sid, third_sid})
 
+    def test_f_wait_parent_covers_companion_scout_and_stale_work_events_dedup(self):
+        import fcntl
+
+        repo = self.repo({"a.txt": "v0\n"})
+        repo_s = str(repo.resolve())
+        sid = "sess-companion-f"
+        env = self.clean_caller_env({"CLAUDE_CODE_SESSION_ID": sid})
+        runs_dir = Path(self.env["DELEGATE_RUNS"]).resolve()
+        parent_id = "20261208-040000-parent-f"
+        scout_id = "20261208-040001-scout-f"
+        parent_dir = runs_dir / parent_id
+        scout_dir = runs_dir / scout_id
+        parent_dir.mkdir(parents=True, exist_ok=True)
+        scout_dir.mkdir(parents=True, exist_ok=True)
+
+        now_iso = iso_ago(0.05)
+        (parent_dir / "meta.json").write_text(
+            json.dumps({
+                "run": parent_id,
+                "name": "parent-f",
+                "mode": "write",
+                "top": repo_s,
+                "workdir": repo_s,
+                "caller": sid,
+                "startedAt": now_iso,
+                "scoutRun": scout_id,
+            }),
+            encoding="utf-8",
+        )
+        (parent_dir / "supervisor.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+        (parent_dir / "status.json").write_text(
+            json.dumps({"run": parent_id, "name": "parent-f", "state": "scouting", "mode": "write", "caller": sid}),
+            encoding="utf-8",
+        )
+
+        (scout_dir / "meta.json").write_text(
+            json.dumps({
+                "run": scout_id,
+                "name": "探路-parent-f",
+                "mode": "read-only",
+                "top": repo_s,
+                "workdir": repo_s,
+                "caller": sid,
+                "startedAt": now_iso,
+            }),
+            encoding="utf-8",
+        )
+        (scout_dir / "supervisor.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+        (scout_dir / "status.json").write_text(
+            json.dumps({"run": scout_id, "name": "探路-parent-f", "state": "running", "mode": "read-only", "caller": sid}),
+            encoding="utf-8",
+        )
+
+        # Hold flock on parent/waiter.lock to simulate active `rway wait <parent>` without locking scout
+        lock_fh = open(parent_dir / "waiter.lock", "w", encoding="utf-8")
+        self.addCleanup(lock_fh.close)
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # Write stale work events for missing W888 and dropped W889
+        sdir = self.state_dir()
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "work.jsonl").write_text(
+            json.dumps({
+                "id": "W889",
+                "title": "dropped item",
+                "repo": repo_s,
+                "state": "done",
+                "closedKind": "dropped",
+                "caller": sid,
+                "createdAt": iso_ago(10.0),
+                "stateSince": iso_ago(10.0),
+            }) + "\n",
+            encoding="utf-8",
+        )
+        (sdir / "events.jsonl").write_text(
+            "".join(
+                json.dumps(e) + "\n"
+                for e in [
+                    {"seq": 2, "at": now_iso, "run": "", "repo": repo_s, "kind": "work_ready", "payload": {"workId": "W888", "name": "missing"}},
+                    {"seq": 3, "at": now_iso, "run": "", "repo": repo_s, "kind": "work_stale", "payload": {"workId": "W889", "name": "dropped", "state": "dropped"}},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (sdir / "cursors.json").write_text(
+            json.dumps({"default": {"seq": 0}, "callers": {sid: {"seq": 1, "updatedAt": now_iso, "readRuns": {}}}}),
+            encoding="utf-8",
+        )
+
+        # Stop hook must NOT block: companion scout is transitively covered and W888/W889 events are stale
+        self.assertIsNone(self.run_stop_hook(repo, env, session_id=sid))
+
+        # Add stale ready W890 (>8h) plus matching unread work_ready event -> hook pending must dedup by wid
+        brief = repo / "w890.md"
+        brief.write_text("do w890\n", encoding="utf-8")
+        with open(sdir / "work.jsonl", "a", encoding="utf-8") as wf:
+            wf.write(
+                json.dumps({
+                    "id": "W890",
+                    "title": "stale ready item",
+                    "repo": repo_s,
+                    "state": "ready",
+                    "brief": str(brief),
+                    "caller": sid,
+                    "createdAt": iso_ago(10.0),
+                    "stateSince": iso_ago(10.0),
+                }) + "\n"
+            )
+        with open(sdir / "events.jsonl", "a", encoding="utf-8") as ef:
+            ef.write(
+                json.dumps({
+                    "seq": 4,
+                    "at": now_iso,
+                    "run": "",
+                    "repo": repo_s,
+                    "kind": "work_ready",
+                    "payload": {"workId": "W890", "name": "stale ready item"},
+                }) + "\n"
+            )
+        pending = self.run_delegate(["hook", "pending", "--json"], repo, env)
+        self.assertEqual(pending.returncode, 0, pending.stdout + pending.stderr)
+        doc = json.loads(pending.stdout)
+        w890_items = [it for it in doc.get("items", []) if it.get("target") == "W890"]
+        self.assertEqual(len(w890_items), 1, doc)
+        self.assertEqual(w890_items[0].get("hook"), "work", doc)
+
 
 if __name__ == "__main__":
     unittest.main()

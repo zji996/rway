@@ -2665,3 +2665,291 @@ fn stop_hook_tier6_goal_idle_and_missing_brief_exemption() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn waiter_on_parent_transitively_covers_companion_scout_and_suppresses_premature_delivery() {
+    let dir = env::temp_dir().join(format!(
+        "delegate-hook-companion-scout-{}-{}",
+        std::process::id(),
+        now_ns()
+    ));
+    let state = dir.join("state");
+    let cache = dir.join("cache");
+    let repo = dir.join("repo");
+    let runs_dir = repo.join(".local/run/delegate");
+    let parent_dir = runs_dir.join("20261208-040000-parent-w");
+    let scout_dir = runs_dir.join("20261208-040001-scout-companion");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&parent_dir).unwrap();
+    fs::create_dir_all(&scout_dir).unwrap();
+
+    let repo_str = fs::canonicalize(&repo)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let now = iso_epoch("2026-12-08T04:05:00Z").unwrap();
+    let started_at = "2026-12-08T04:00:00Z";
+    let caller = "agy:sess-companion";
+    let pid = std::process::id();
+
+    let parent_meta = json!({
+        "run": "20261208-040000-parent-w",
+        "name": "parent-w",
+        "mode": "write",
+        "top": repo_str,
+        "workdir": repo_str,
+        "caller": caller,
+        "startedAt": started_at,
+        "scoutRun": "20261208-040001-scout-companion",
+    });
+    let scout_meta = json!({
+        "run": "20261208-040001-scout-companion",
+        "name": "探路-parent-w",
+        "mode": "read-only",
+        "top": repo_str,
+        "workdir": repo_str,
+        "caller": caller,
+        "startedAt": started_at,
+    });
+    fs::write(parent_dir.join("meta.json"), parent_meta.to_string()).unwrap();
+    fs::write(parent_dir.join("supervisor.pid"), format!("{pid}\n")).unwrap();
+    fs::write(
+        parent_dir.join("status.json"),
+        json!({"run": "20261208-040000-parent-w", "name": "parent-w", "state": "scouting", "mode": "write", "caller": caller}).to_string(),
+    )
+    .unwrap();
+
+    fs::write(scout_dir.join("meta.json"), scout_meta.to_string()).unwrap();
+    fs::write(scout_dir.join("supervisor.pid"), format!("{pid}\n")).unwrap();
+    fs::write(
+        scout_dir.join("status.json"),
+        json!({"run": "20261208-040001-scout-companion", "name": "探路-parent-w", "state": "running", "mode": "read-only", "caller": caller}).to_string(),
+    )
+    .unwrap();
+
+    // Hold flock on parent's waiter.lock to simulate `rway wait parent-w` without locking scout.
+    let (_claimed, waiter_guard) =
+        crate::waiting::claim(std::slice::from_ref(&parent_dir), true)
+            .expect("acquire parent waiter lock");
+    let payload = json!({
+        "session_id": caller,
+        "cwd": repo_str,
+    });
+
+    // 1. Both parent and companion scout are live; only parent has waiter.lock -> scout is transitively covered.
+    let out_live = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+    assert!(
+        out_live.items.is_empty(),
+        "companion scout must be transitively covered by parent waiter, got: {:?}",
+        out_live
+            .items
+            .iter()
+            .map(|i| (i.category, &i.target_id))
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Companion scout delivers while parent is still `scouting` preparing to adopt the map ->
+    //    suppress premature `unread_delivery` for the companion scout.
+    let _ = fs::remove_file(scout_dir.join("supervisor.pid"));
+    fs::write(scout_dir.join("exit_code"), "0\n").unwrap();
+    fs::write(
+        scout_dir.join("summary.json"),
+        json!({"state": "answered", "finishedAt": "2026-12-08T04:02:00Z"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        scout_dir.join("status.json"),
+        json!({"run": "20261208-040001-scout-companion", "name": "探路-parent-w", "state": "answered", "mode": "read-only", "caller": caller}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        state.join("events.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "seq": 10,
+                "at": "2026-12-08T04:02:00Z",
+                "run": "20261208-040001-scout-companion",
+                "repo": repo_str,
+                "kind": "delivered",
+                "payload": {"name": "探路-parent-w", "mode": "read-only", "state": "answered"}
+            })
+        ),
+    )
+    .unwrap();
+    fs::write(
+        state.join("cursors.json"),
+        json!({"default": {"seq": 0}, "callers": {caller: {"seq": 5, "updatedAt": started_at, "readRuns": {}}}}).to_string(),
+    )
+    .unwrap();
+
+    let out_preparing = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+    assert!(
+        out_preparing
+            .items
+            .iter()
+            .all(|i| i.target_id != "20261208-040001-scout-companion"),
+        "companion scout delivery should be suppressed while parent is scouting, got: {:?}",
+        out_preparing
+            .items
+            .iter()
+            .map(|i| (i.category, &i.target_id))
+            .collect::<Vec<_>>()
+    );
+
+    // 3. Parent crashes and leaves active state without adopting scout ->
+    //    companion scout automatically resumes normal unread_delivery alert.
+    drop(waiter_guard);
+    let _ = fs::remove_file(parent_dir.join("supervisor.pid"));
+    fs::write(parent_dir.join("exit_code"), "1\n").unwrap();
+    fs::write(
+        parent_dir.join("summary.json"),
+        json!({"state": "failed", "finishedAt": "2026-12-08T04:03:00Z"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        parent_dir.join("status.json"),
+        json!({"run": "20261208-040000-parent-w", "name": "parent-w", "state": "failed", "mode": "write", "caller": caller}).to_string(),
+    )
+    .unwrap();
+
+    let out_parent_dead = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+    assert!(
+        out_parent_dead
+            .items
+            .iter()
+            .any(|i| i.category == "unread_delivery"
+                && i.target_id == "20261208-040001-scout-companion"),
+        "companion scout should resume unread_delivery once parent crashes, got: {:?}",
+        out_parent_dead
+            .items
+            .iter()
+            .map(|i| (i.category, &i.target_id))
+            .collect::<Vec<_>>()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_work_events_for_missing_or_dropped_items_are_ignored_and_wid_deduped() {
+    let dir = env::temp_dir().join(format!(
+        "delegate-hook-work-event-dedup-{}-{}",
+        std::process::id(),
+        now_ns()
+    ));
+    let state = dir.join("state");
+    let cache = dir.join("cache");
+    let repo = dir.join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let repo_str = fs::canonicalize(&repo)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let now = iso_epoch("2026-12-08T12:00:00Z").unwrap();
+    let ten_hours_ago = format_epoch(now - 10 * 3600, false, "%Y-%m-%dT%H:%M:%SZ");
+    let ten_mins_ago = format_epoch(now - 600, false, "%Y-%m-%dT%H:%M:%SZ");
+    let caller = "agy:sess-work-dedup";
+
+    let w_dropped = json!({
+        "id": "W902",
+        "title": "Dropped task",
+        "repo": repo_str,
+        "state": "done",
+        "closedKind": "dropped",
+        "caller": caller,
+        "createdAt": ten_hours_ago,
+        "stateSince": ten_hours_ago,
+    });
+    let w_stale_ready = json!({
+        "id": "W903",
+        "title": "Stale ready task",
+        "repo": repo_str,
+        "state": "ready",
+        "brief": "implement feature",
+        "caller": caller,
+        "createdAt": ten_hours_ago,
+        "stateSince": ten_hours_ago,
+    });
+    let w_fresh_ready = json!({
+        "id": "W904",
+        "title": "Fresh ready task",
+        "repo": repo_str,
+        "state": "ready",
+        "brief": "implement fresh feature",
+        "caller": caller,
+        "createdAt": ten_mins_ago,
+        "stateSince": ten_mins_ago,
+    });
+    fs::write(
+        state.join("work.jsonl"),
+        format!("{w_dropped}\n{w_stale_ready}\n{w_fresh_ready}\n"),
+    )
+    .unwrap();
+
+    // Events:
+    // - W901: missing from work.jsonl -> must be stale
+    // - W902: state == "dropped" -> must be stale
+    // - W903: ready >8h (already emitted by work table) -> must be deduped against work alert
+    // - W904: ready 10m (not emitted by work table) -> emits unread_event with work_id_for_cooldown=Some("W904")
+    let ev_lines = [
+        json!({"seq": 11, "at": ten_mins_ago, "run": "", "repo": repo_str, "kind": "work_ready", "payload": {"workId": "W901", "name": "Ghost task"}}),
+        json!({"seq": 12, "at": ten_mins_ago, "run": "", "repo": repo_str, "kind": "work_stale", "payload": {"workId": "W902", "name": "Dropped task", "state": "dropped"}}),
+        json!({"seq": 13, "at": ten_mins_ago, "run": "", "repo": repo_str, "kind": "work_ready", "payload": {"workId": "W903", "name": "Stale ready task"}}),
+        json!({"seq": 14, "at": ten_mins_ago, "run": "", "repo": repo_str, "kind": "work_ready", "payload": {"workId": "W904", "name": "Fresh ready task"}}),
+    ];
+    fs::write(
+        state.join("events.jsonl"),
+        ev_lines
+            .iter()
+            .map(|v| format!("{v}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    fs::write(
+        state.join("cursors.json"),
+        json!({"default": {"seq": 0}, "callers": {caller: {"seq": 10, "updatedAt": ten_mins_ago, "readRuns": {}}}}).to_string(),
+    )
+    .unwrap();
+
+    let payload = json!({
+        "session_id": caller,
+        "cwd": repo_str,
+    });
+    let out = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+
+    assert!(
+        out.items.iter().all(|i| i.target_id != "W901"),
+        "missing W901 event must be ignored as stale"
+    );
+    assert!(
+        out.items.iter().all(|i| i.target_id != "W902"),
+        "dropped W902 event must be ignored as stale"
+    );
+    let w903_items: Vec<_> = out.items.iter().filter(|i| i.target_id == "W903").collect();
+    assert_eq!(
+        w903_items.len(),
+        1,
+        "W903 must not emit duplicate work + unread_event alerts: {:?}",
+        w903_items
+            .iter()
+            .map(|i| (i.hook_kind, i.category))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(w903_items[0].hook_kind, "work");
+
+    let w904_items: Vec<_> = out.items.iter().filter(|i| i.target_id == "W904").collect();
+    assert_eq!(w904_items.len(), 1);
+    assert_eq!(w904_items[0].category, "unread_event");
+    assert_eq!(
+        w904_items[0].work_id_for_cooldown.as_deref(),
+        Some("W904")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

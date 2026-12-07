@@ -5,7 +5,7 @@
 use crate::common::*;
 use crate::config::{self, FillConfig};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -116,6 +116,10 @@ pub struct FillStats {
     pub premerge_conflict_rate: f64,
     pub rework_sent: usize,
     pub rework_rate: f64,
+    pub auto_review_catch_runs: usize,
+    pub auto_review_catch_rate: f64,
+    pub multi_rework_runs: usize,
+    pub multi_rework_rate: f64,
     pub peak_unmerged: usize,
     pub lane_queue_share: f64,
     pub lane_events: usize,
@@ -141,7 +145,10 @@ impl FillStats {
             ));
         }
         if self.rework_triggered {
-            out.push(format!("返工率 {:.1}% > 28.3%", self.rework_rate * 100.0));
+            out.push(format!(
+                "多轮返工率 {:.1}% > 28.3%",
+                self.multi_rework_rate * 100.0
+            ));
         }
         if self.unmerged_triggered {
             out.push(format!("已交付未合入峰值 {} > 5", self.peak_unmerged));
@@ -178,6 +185,10 @@ impl FillStats {
             "premergeConflictRate": round4(self.premerge_conflict_rate),
             "reworkSent": self.rework_sent,
             "reworkRate": round4(self.rework_rate),
+            "autoReviewCatchRuns": self.auto_review_catch_runs,
+            "autoReviewCatchRate": round4(self.auto_review_catch_rate),
+            "multiReworkRuns": self.multi_rework_runs,
+            "multiReworkRate": round4(self.multi_rework_rate),
             "peakUnmerged": self.peak_unmerged,
             "laneQueueShare": round4(self.lane_queue_share),
             "laneEvents": self.lane_events,
@@ -194,7 +205,7 @@ impl FillStats {
                     "triggered": self.conflict_triggered,
                 },
                 "rework": {
-                    "value": round4(self.rework_rate),
+                    "value": round4(self.multi_rework_rate),
                     "threshold": STOP_REWORK_RATE,
                     "triggered": self.rework_triggered,
                 },
@@ -252,9 +263,15 @@ impl FillStats {
             conflict_tag
         ));
         lines.push(format!(
-            "  返工率：{:.1}%（{}/{}，停止线 >28.3%）{}",
-            self.rework_rate * 100.0,
-            self.rework_sent,
+            "  自动审查捕虫率（1 轮收敛）：{:.1}%（{}/{}）",
+            self.auto_review_catch_rate * 100.0,
+            self.auto_review_catch_runs,
+            self.write_deliveries,
+        ));
+        lines.push(format!(
+            "  多轮返工率（≥2 轮震荡）：{:.1}%（{}/{}，停止线 >28.3%）{}",
+            self.multi_rework_rate * 100.0,
+            self.multi_rework_runs,
             self.write_deliveries,
             rework_tag
         ));
@@ -407,6 +424,8 @@ pub fn compute_fill_stats(
     let mut conflict_runs: HashSet<String> = HashSet::new();
     let mut premerge_ready_count: usize = 0;
     let mut rework_sent: usize = 0;
+    let mut rework_max_round_by_run: HashMap<String, u64> = HashMap::new();
+    let mut rework_events_by_run: HashMap<String, usize> = HashMap::new();
     let mut lane_queued_secs: f64 = 0.0;
     let mut lane_held_secs: f64 = 0.0;
     let mut lane_events: usize = 0;
@@ -507,6 +526,18 @@ pub fn compute_fill_stats(
             }
             "rework_sent" => {
                 rework_sent += 1;
+                let key = if run.is_empty() {
+                    format!("#rework-{idx}")
+                } else {
+                    run.to_string()
+                };
+                let ev_rounds = p["reworkRounds"]
+                    .as_u64()
+                    .or_else(|| p["round"].as_u64())
+                    .unwrap_or(1);
+                *rework_events_by_run.entry(key.clone()).or_insert(0) += 1;
+                let max_r = rework_max_round_by_run.entry(key).or_insert(0);
+                *max_r = (*max_r).max(ev_rounds);
             }
             "lane_acquired" => {
                 lane_queued_secs += p["queuedSeconds"].as_f64().unwrap_or(0.0).max(0.0);
@@ -559,8 +590,29 @@ pub fn compute_fill_stats(
     } else {
         0.0
     };
+    let mut auto_review_catch_runs: usize = 0;
+    let mut multi_rework_runs: usize = 0;
+    for (run_key, max_round) in &rework_max_round_by_run {
+        let ev_cnt = rework_events_by_run.get(run_key).copied().unwrap_or(0) as u64;
+        let effective_rounds = (*max_round).max(ev_cnt);
+        if effective_rounds >= 2 {
+            multi_rework_runs += 1;
+        } else if effective_rounds == 1 {
+            auto_review_catch_runs += 1;
+        }
+    }
     let rework_rate = if write_deliveries > 0 {
         rework_sent as f64 / write_deliveries as f64
+    } else {
+        0.0
+    };
+    let auto_review_catch_rate = if write_deliveries > 0 {
+        auto_review_catch_runs as f64 / write_deliveries as f64
+    } else {
+        0.0
+    };
+    let multi_rework_rate = if write_deliveries > 0 {
+        multi_rework_runs as f64 / write_deliveries as f64
     } else {
         0.0
     };
@@ -597,7 +649,7 @@ pub fn compute_fill_stats(
     };
 
     let conflict_triggered = premerge_conflict_rate > STOP_CONFLICT_RATE;
-    let rework_triggered = rework_rate > STOP_REWORK_RATE;
+    let rework_triggered = multi_rework_rate > STOP_REWORK_RATE;
     let unmerged_triggered = peak_unmerged > STOP_PEAK_UNMERGED;
     let lane_triggered = lane_queue_share > STOP_LANE_QUEUE_SHARE;
 
@@ -614,6 +666,10 @@ pub fn compute_fill_stats(
         premerge_conflict_rate,
         rework_sent,
         rework_rate,
+        auto_review_catch_runs,
+        auto_review_catch_rate,
+        multi_rework_runs,
+        multi_rework_rate,
         peak_unmerged,
         lane_queue_share,
         lane_events,
@@ -886,10 +942,12 @@ mod tests {
         // 2 premerge conflicts -> 2/10 = 20% (> 10%)
         push_ev(150, "w2", "premerge_conflict", json!({"conflicts": ["README.md"]}));
         push_ev(160, "w3", "premerge_conflict", json!({"conflicts": ["README.md"]}));
-        // 3 rework_sent -> 3/10 = 30% (> 28.3%)
-        push_ev(170, "w1", "rework_sent", json!({"round": 1}));
-        push_ev(175, "w4", "rework_sent", json!({"round": 1}));
-        push_ev(180, "w5", "rework_sent", json!({"round": 1}));
+        // 3 multi-round rework runs (reworkRounds >= 2) -> 3/10 = 30% (> 28.3%), plus 1 single-round catch (10%)
+        push_ev(170, "w1", "rework_sent", json!({"round": 1, "reworkRounds": 1}));
+        push_ev(172, "w1", "rework_sent", json!({"round": 2, "reworkRounds": 2}));
+        push_ev(175, "w4", "rework_sent", json!({"round": 2, "reworkRounds": 2}));
+        push_ev(180, "w5", "rework_sent", json!({"round": 2, "reworkRounds": 2}));
+        push_ev(182, "w6", "rework_sent", json!({"round": 1, "reworkRounds": 1}));
         // Lane: queued 40s, held 160s -> 40 / 200 = 20% (> 15%)
         push_ev(190, "w1", "lane_acquired", json!({"queuedSeconds": 40.0}));
         push_ev(195, "w1", "lane_released", json!({"heldSeconds": 160.0}));
@@ -941,8 +999,11 @@ mod tests {
         assert_eq!(stats.write_deliveries, 10);
         assert_eq!(stats.premerge_conflicts, 2);
         assert!((stats.premerge_conflict_rate - 0.20).abs() < 1e-6);
-        assert_eq!(stats.rework_sent, 3);
-        assert!((stats.rework_rate - 0.30).abs() < 1e-6);
+        assert_eq!(stats.rework_sent, 5);
+        assert_eq!(stats.auto_review_catch_runs, 1);
+        assert!((stats.auto_review_catch_rate - 0.10).abs() < 1e-6);
+        assert_eq!(stats.multi_rework_runs, 3);
+        assert!((stats.multi_rework_rate - 0.30).abs() < 1e-6);
         assert_eq!(stats.peak_unmerged, 6);
         assert!((stats.lane_queue_share - 0.20).abs() < 1e-6);
         assert!((stats.agy_weekly_pct_per_10.unwrap() - 4.0).abs() < 1e-6);
@@ -954,7 +1015,61 @@ mod tests {
         assert!(stats.lane_triggered);
         assert!(stats.stop_triggered());
         let human = stats.format_human();
+        assert!(human.contains("自动审查捕虫率"), "{human}");
+        assert!(human.contains("多轮返工率"), "{human}");
         assert!(human.contains("停止线：已触发"), "{human}");
         assert!(human.contains("不自动降档"), "{human}");
+    }
+
+    #[test]
+    fn single_round_auto_review_catch_does_not_trigger_rework_stop_line() {
+        let base_ep = 1_760_000_000i64;
+        let repo = "/tmp/demo-repo";
+        let mut evs = Vec::new();
+        let mut seq = 1u64;
+        let mut push_ev = |offset: i64, run: &str, kind: &str, payload: Value| {
+            evs.push(json!({
+                "seq": seq,
+                "at": iso_at(base_ep + offset),
+                "run": run,
+                "repo": repo,
+                "kind": kind,
+                "payload": payload,
+            }));
+            seq += 1;
+        };
+
+        // 10 write deliveries, 4 of them caught in 1 auto-review round (40% > 28.3%),
+        // but 0 multi-round (reworkRounds >= 2) runs -> must NOT trigger STOP_REWORK_RATE.
+        for i in 1..=10 {
+            let rid = format!("w{i}");
+            push_ev(i * 10, &rid, "delivered", json!({"mode": "write", "state": "delivered", "files": 1}));
+            push_ev(i * 10 + 5, &rid, "applied", json!({}));
+        }
+        for i in 1..=4 {
+            push_ev(200 + i, &format!("w{i}"), "rework_sent", json!({"round": 1, "reworkRounds": 1}));
+        }
+
+        let stats = compute_fill_stats(
+            &evs,
+            &[],
+            &Value::Null,
+            Some(repo),
+            "24h",
+            Some(86400),
+            base_ep,
+            None,
+        );
+        assert_eq!(stats.write_deliveries, 10);
+        assert_eq!(stats.auto_review_catch_runs, 4);
+        assert!((stats.auto_review_catch_rate - 0.40).abs() < 1e-6);
+        assert_eq!(stats.multi_rework_runs, 0);
+        assert!((stats.multi_rework_rate - 0.0).abs() < 1e-6);
+        assert!(!stats.rework_triggered);
+        assert!(!stats.stop_triggered());
+        let j = stats.to_json();
+        assert_eq!(j["autoReviewCatchRate"], json!(0.4));
+        assert_eq!(j["multiReworkRate"], json!(0.0));
+        assert_eq!(j["stopLines"]["rework"]["triggered"], json!(false));
     }
 }

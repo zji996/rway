@@ -70,17 +70,20 @@ pub(super) fn is_alert_event_stale(
         "work_ready" | "work_defer_expired" | "work_woken" | "work_stale"
     ) {
         let wid = s(pl, "workId").trim();
-        let Some(w) = (!wid.is_empty()).then(|| work_by_id.get(wid)).flatten() else {
+        if wid.is_empty() {
             return false;
+        }
+        let Some(w) = work_by_id.get(wid) else {
+            return true;
         };
         if w.active_claim(now).is_some() {
             return true;
         }
+        if matches!(w.state.as_str(), "done" | "dropped") || w.closed_kind == "dropped" {
+            return true;
+        }
         if kind == "work_ready" {
             return w.state != "ready" || w.applied;
-        }
-        if w.state == "done" {
-            return true;
         }
         if w.state == "deferred" && iso_epoch(w.defer_until.trim()).is_some_and(|ts| ts > now) {
             return true;
@@ -505,6 +508,14 @@ pub(super) fn evaluate_core(
     let mut pending_unmerged_candidates: Vec<PendingItem> = Vec::new();
     let mut pending_unread_fallback_runs: Vec<PendingItem> = Vec::new();
     let mut verbatim_head_cache: HashMap<String, bool> = HashMap::new();
+    let preparing_companion_scouts: HashSet<String> = all_runs_by_id
+        .values()
+        .filter(|obj| matches!(s(obj, "state"), "scouting" | "starting" | "running"))
+        .filter_map(|obj| {
+            let sr = s(obj, "scoutRun").trim();
+            (!sr.is_empty()).then(|| sr.to_string())
+        })
+        .collect();
 
     // ------------------------------------------------------------------
     // 1. Scan leaf runs across discovered repositories
@@ -830,6 +841,8 @@ pub(super) fn evaluate_core(
                 && !adopt_only
                 && !is_deferred_chain
                 && !is_claimed_chain
+                && !(preparing_companion_scouts.contains(&rid)
+                    && matches!(st.as_str(), "answered" | "delivered"))
                 && is_run_pending_actionable(
                     &st,
                     &run_mode,
@@ -878,168 +891,8 @@ pub(super) fn evaluate_core(
     }
 
     // ------------------------------------------------------------------
-    // 2. Unread alert events past caller's cursor (Tier 3)
-    // ------------------------------------------------------------------
-    collect_unread_events(
-        state,
-        cache,
-        cwd,
-        now,
-        orphan_secs,
-        mode,
-        current_only,
-        allow_cross_session,
-        &caller_id,
-        &cursors_doc,
-        &work_by_id,
-        &work_overlays,
-        &all_runs_by_id,
-        &replied_parents,
-        &mut liveness,
-        &mut covered_run_ids,
-        &mut adoptable_runs,
-        &mut adoptable_seen,
-        &mut verbatim_head_cache,
-        &mut out_items,
-    );
-
-    // Add Tier 5 unmerged runs that were NOT already emitted as Tier 2 or Tier 3 unread deliveries
-    for item in pending_unmerged_candidates {
-        if !covered_run_ids.contains(&item.target_id) {
-            covered_run_ids.insert(item.target_id.clone());
-            out_items.push(item);
-        }
-    }
-
-    // Include unread fallback runs not already covered by unread events:
-    // - In `hook pending` mode: all unread actionable runs.
-    // - In `hook check` (Stop hook) mode: `launch_failed` runs (even if launcher died before emitting an event).
-    for item in pending_unread_fallback_runs {
-        if (mode == EvalMode::Pending || item.category_label == "启动失败")
-            && !covered_run_ids.contains(&item.target_id)
-        {
-            covered_run_ids.insert(item.target_id.clone());
-            out_items.push(item);
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // 3. Uncovered live runs -> Tier 4 (`waiter`)
-    // ------------------------------------------------------------------
-    if !live_current.is_empty() || !live_other.is_empty() {
-        let waiters = active_waiters(&procs);
-        let mut uncovered: Vec<(String, String, bool, Option<PathBuf>, Value)> = Vec::new();
-        for (disp, rid, obj, rroot) in &live_current {
-            let rdir_str = s(obj, "dir");
-            let rdir = (!rdir_str.is_empty()).then(|| Path::new(rdir_str));
-            if !waiter_covers_run(
-                rdir,
-                rid,
-                obj,
-                rroot.as_deref(),
-                true,
-                &waiters,
-                locked_inodes.as_ref(),
-            ) {
-                uncovered.push((
-                    disp.clone(),
-                    rid.clone(),
-                    true,
-                    rdir.map(Path::to_path_buf),
-                    obj.clone(),
-                ));
-            }
-        }
-        for (disp, rid, obj, rroot) in &live_other {
-            let rdir_str = s(obj, "dir");
-            let rdir = (!rdir_str.is_empty()).then(|| Path::new(rdir_str));
-            if !waiter_covers_run(
-                rdir,
-                rid,
-                obj,
-                rroot.as_deref(),
-                false,
-                &waiters,
-                locked_inodes.as_ref(),
-            ) {
-                uncovered.push((
-                    disp.clone(),
-                    rid.clone(),
-                    false,
-                    rdir.map(Path::to_path_buf),
-                    obj.clone(),
-                ));
-            }
-        }
-        if !uncovered.is_empty() {
-            uncovered.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
-            let any_current = uncovered.iter().any(|(_, _, cur, _, _)| *cur);
-            let first_name = uncovered[0].0.clone();
-            let count = uncovered.len();
-            let run_ids: Vec<String> = uncovered
-                .iter()
-                .take(8)
-                .map(|(_, r, _, _, _)| r.clone())
-                .collect();
-            let target_id = uncovered[0].1.clone();
-            let fastest_eta = fastest_waiter_eta(state, now, &uncovered);
-            out_items.push(PendingItem {
-                priority_tier: 5,
-                stall_score: 0,
-                blocked_downstream: Vec::new(),
-                wait_secs: 0,
-                is_orphan: false,
-                hook_kind: "waiter",
-                category: "waiter",
-                category_label: "在跑无人等",
-                target_id,
-                display_name: first_name.clone(),
-                repo_root: None,
-                is_current: any_current,
-                status_text: format!("等 {count} 个委派在跑，没有挂等待"),
-                work_id_for_cooldown: None,
-                template: TemplateKind::Waiter {
-                    name: first_name,
-                    count,
-                    any_current,
-                    run_ids,
-                    fastest_eta,
-                },
-            });
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // 4. Adoptable runs from dead same-terminal/same-cwd session -> Tier 6
-    // ------------------------------------------------------------------
-    for (disp, rid, rroot, is_cur) in adoptable_runs {
-        if covered_run_ids.contains(&rid) {
-            continue;
-        }
-        out_items.push(PendingItem {
-            priority_tier: 7,
-            stall_score: 0,
-            blocked_downstream: Vec::new(),
-            wait_secs: 0,
-            is_orphan: true,
-            hook_kind: "adopt",
-            category: "adopt",
-            category_label: "待接手",
-            target_id: rid.clone(),
-            display_name: disp.clone(),
-            repo_root: rroot,
-            is_current: is_cur,
-            status_text: "原会话已失效，同终端/同目录可接手".to_string(),
-            work_id_for_cooldown: None,
-            template: TemplateKind::Adopt {
-                name: disp,
-                run: rid,
-            },
-        });
-    }
-
-    // ------------------------------------------------------------------
-    // 5. Work items:
+    // 2. Work items (evaluated before unread events so `covered_work_ids`
+    //    suppresses duplicate raw `work_*` events for the same `wid`):
     //    - Blocking `verify` (>= 30m, never gated by has_idle_slot, penetrates cross-repo/session) -> Tier 2
     //    - Non-blocking `verify` (>= 4h, never gated by has_idle_slot) -> Tier 7
     //    - `ready` with brief (>= 8h, gated by has_idle_slot) -> Tier 7
@@ -1409,6 +1262,172 @@ pub(super) fn evaluate_core(
                 template,
             });
         }
+    }
+
+    let mut covered_work_ids: HashSet<String> = out_items
+        .iter()
+        .filter_map(|p| {
+            p.work_id_for_cooldown
+                .clone()
+                .or_else(|| (p.hook_kind == "work" && !p.target_id.is_empty()).then(|| p.target_id.clone()))
+        })
+        .collect();
+
+    // ------------------------------------------------------------------
+    // 3. Unread alert events past caller's cursor (Tier 3)
+    // ------------------------------------------------------------------
+    collect_unread_events(
+        state,
+        cache,
+        cwd,
+        now,
+        orphan_secs,
+        mode,
+        current_only,
+        allow_cross_session,
+        &caller_id,
+        &cursors_doc,
+        &work_by_id,
+        &work_overlays,
+        &all_runs_by_id,
+        &replied_parents,
+        &preparing_companion_scouts,
+        &mut liveness,
+        &mut covered_run_ids,
+        &mut covered_work_ids,
+        &mut adoptable_runs,
+        &mut adoptable_seen,
+        &mut verbatim_head_cache,
+        &mut out_items,
+    );
+
+    // Add Tier 5 unmerged runs that were NOT already emitted as Tier 2 or Tier 3 unread deliveries
+    for item in pending_unmerged_candidates {
+        if !covered_run_ids.contains(&item.target_id) {
+            covered_run_ids.insert(item.target_id.clone());
+            out_items.push(item);
+        }
+    }
+
+    // Include unread fallback runs not already covered by unread events:
+    // - In `hook pending` mode: all unread actionable runs.
+    // - In `hook check` (Stop hook) mode: `launch_failed` runs (even if launcher died before emitting an event).
+    for item in pending_unread_fallback_runs {
+        if (mode == EvalMode::Pending || item.category_label == "启动失败")
+            && !covered_run_ids.contains(&item.target_id)
+        {
+            covered_run_ids.insert(item.target_id.clone());
+            out_items.push(item);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 4. Uncovered live runs -> Tier 4 (`waiter`)
+    //    Active parent runs covered by a waiter transitively cover their
+    //    companion `scoutRun` so `wait <parent>` does not trigger a false
+    //    waiter block on the companion scout run.
+    // ------------------------------------------------------------------
+    if !live_current.is_empty() || !live_other.is_empty() {
+        let waiters = active_waiters(&procs);
+        let mut covered_companion_scouts: HashSet<String> = HashSet::new();
+        let mut raw_uncovered: Vec<(String, String, bool, Option<PathBuf>, Value)> = Vec::new();
+        for (is_cur, list) in [(true, &live_current), (false, &live_other)] {
+            for (disp, rid, obj, rroot) in list {
+                let rdir_str = s(obj, "dir");
+                let rdir = (!rdir_str.is_empty()).then(|| Path::new(rdir_str));
+                if waiter_covers_run(
+                    rdir,
+                    rid,
+                    obj,
+                    rroot.as_deref(),
+                    is_cur,
+                    &waiters,
+                    locked_inodes.as_ref(),
+                ) {
+                    let sr = s(obj, "scoutRun").trim();
+                    if !sr.is_empty() {
+                        covered_companion_scouts.insert(sr.to_string());
+                    }
+                } else {
+                    raw_uncovered.push((
+                        disp.clone(),
+                        rid.clone(),
+                        is_cur,
+                        rdir.map(Path::to_path_buf),
+                        obj.clone(),
+                    ));
+                }
+            }
+        }
+        let mut uncovered: Vec<(String, String, bool, Option<PathBuf>, Value)> = raw_uncovered
+            .into_iter()
+            .filter(|(_, rid, _, _, _)| !covered_companion_scouts.contains(rid))
+            .collect();
+        if !uncovered.is_empty() {
+            uncovered.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+            let any_current = uncovered.iter().any(|(_, _, cur, _, _)| *cur);
+            let first_name = uncovered[0].0.clone();
+            let count = uncovered.len();
+            let run_ids: Vec<String> = uncovered
+                .iter()
+                .take(8)
+                .map(|(_, r, _, _, _)| r.clone())
+                .collect();
+            let target_id = uncovered[0].1.clone();
+            let fastest_eta = fastest_waiter_eta(state, now, &uncovered);
+            out_items.push(PendingItem {
+                priority_tier: 5,
+                stall_score: 0,
+                blocked_downstream: Vec::new(),
+                wait_secs: 0,
+                is_orphan: false,
+                hook_kind: "waiter",
+                category: "waiter",
+                category_label: "在跑无人等",
+                target_id,
+                display_name: first_name.clone(),
+                repo_root: None,
+                is_current: any_current,
+                status_text: format!("等 {count} 个委派在跑，没有挂等待"),
+                work_id_for_cooldown: None,
+                template: TemplateKind::Waiter {
+                    name: first_name,
+                    count,
+                    any_current,
+                    run_ids,
+                    fastest_eta,
+                },
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 5. Adoptable runs from dead same-terminal/same-cwd session -> Tier 6
+    // ------------------------------------------------------------------
+    for (disp, rid, rroot, is_cur) in adoptable_runs {
+        if covered_run_ids.contains(&rid) {
+            continue;
+        }
+        out_items.push(PendingItem {
+            priority_tier: 7,
+            stall_score: 0,
+            blocked_downstream: Vec::new(),
+            wait_secs: 0,
+            is_orphan: true,
+            hook_kind: "adopt",
+            category: "adopt",
+            category_label: "待接手",
+            target_id: rid.clone(),
+            display_name: disp.clone(),
+            repo_root: rroot,
+            is_current: is_cur,
+            status_text: "原会话已失效，同终端/同目录可接手".to_string(),
+            work_id_for_cooldown: None,
+            template: TemplateKind::Adopt {
+                name: disp,
+                run: rid,
+            },
+        });
     }
 
 
@@ -2020,18 +2039,15 @@ pub(super) fn collect_unread_events(
     work_overlays: &work::ActiveRunOverlays,
     all_runs_by_id: &HashMap<String, Value>,
     replied_parents: &HashSet<String>,
+    preparing_companion_scouts: &HashSet<String>,
     liveness: &mut CallerLivenessChecker,
     covered_run_ids: &mut HashSet<String>,
+    covered_work_ids: &mut HashSet<String>,
     adoptable_runs: &mut Vec<(String, String, Option<PathBuf>, bool)>,
     adoptable_seen: &mut HashSet<String>,
     verbatim_head_cache: &mut HashMap<String, bool>,
     out_items: &mut Vec<PendingItem>,
 ) {
-    let events_file = state.join("events.jsonl");
-    let Ok(fh) = OpenOptions::new().read(true).open(&events_file) else {
-        return;
-    };
-
     let has_caller_cursor = !caller_id.is_empty() && cursors_doc["callers"][caller_id].is_object();
     let is_new_caller = !caller_id.is_empty() && !has_caller_cursor;
     let entry = if has_caller_cursor {
@@ -2042,6 +2058,11 @@ pub(super) fn collect_unread_events(
         &Value::Null
     };
     let cursor_seq = entry["seq"].as_u64().unwrap_or(0);
+    let read_floor = if is_new_caller { 0 } else { cursor_seq };
+    let evs = crate::events::read_since_in(state, read_floor);
+    if evs.is_empty() {
+        return;
+    }
     let (new_caller_non_own_floor, new_caller_alert_floor) = if is_new_caller {
         new_caller_event_floors(cursors_doc, crate::events::latest_seq_in(state))
     } else {
@@ -2064,14 +2085,7 @@ pub(super) fn collect_unread_events(
     let mut candidates: Vec<(u64, Value, bool)> = Vec::new();
     let mut resolving = ResolvingSeqs::default();
 
-    for line in BufReader::new(fh).lines().map_while(Result::ok) {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let Ok(ev) = serde_json::from_str::<Value>(t) else {
-            continue;
-        };
+    for ev in evs {
         if !ev.is_object() {
             continue;
         }
@@ -2323,6 +2337,9 @@ pub(super) fn collect_unread_events(
         };
 
         if matches!(kind, "delivered" | "failed" | "rejected") && !rid.is_empty() {
+            if kind == "delivered" && preparing_companion_scouts.contains(&rid) {
+                continue;
+            }
             covered_run_ids.insert(rid.clone());
             out_items.push(PendingItem {
                 priority_tier: 4,
@@ -2374,6 +2391,9 @@ pub(super) fn collect_unread_events(
 
         // Other alert events (`work_ready`, `queue_paused`, `needs_attention`, `review_verdict`, ...)
         let wid = s(pl, "workId").trim();
+        if !wid.is_empty() && covered_work_ids.contains(wid) {
+            continue;
+        }
         if matches!(kind, "work_stale" | "work_defer_expired" | "work_woken") && !wid.is_empty() {
             if let Some(w) = work_by_id.get(wid) {
                 if w.state == "verify" && w.applied && w.apply_conflicts.is_empty() {
@@ -2381,6 +2401,7 @@ pub(super) fn collect_unread_events(
                     if !seen_event_keys.insert(dedup_key) {
                         continue;
                     }
+                    covered_work_ids.insert(w.id.clone());
                     let title_raw = if w.title.trim().is_empty() {
                         w.id.clone()
                     } else {
@@ -2443,6 +2464,9 @@ pub(super) fn collect_unread_events(
         } else {
             label.clone()
         };
+        if !wid.is_empty() {
+            covered_work_ids.insert(wid.to_string());
+        }
         out_items.push(PendingItem {
             priority_tier: 4,
             stall_score: 0,
@@ -2457,7 +2481,7 @@ pub(super) fn collect_unread_events(
             repo_root: ev_repo_path,
             is_current: ev_is_current,
             status_text: preview.clone(),
-            work_id_for_cooldown: None,
+            work_id_for_cooldown: (!wid.is_empty()).then(|| wid.to_string()),
             template: TemplateKind::UnreadEvent {
                 preview,
                 cursor_seq: seq.saturating_sub(1),

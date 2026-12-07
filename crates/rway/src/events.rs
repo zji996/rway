@@ -44,8 +44,13 @@ pub fn events_path() -> PathBuf {
 /// Rotate `<state>/events.jsonl` when it exceeds 8 MiB by archiving contiguous old events
 /// (> 14 days old and strictly earlier than all active read cursors) into
 /// `<state>/archive/events/events-<from_seq>-<to_seq>.jsonl.gz` (P11 lossless archive).
+/// When the 14-day threshold cannot roll any prefix out of an oversized (>8 MiB) log,
+/// falls back to keeping the recent 48h (and at least 2,000 tail events in the hot file).
 pub const EVENTS_ROTATE_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 pub const EVENTS_ARCHIVE_MIN_AGE_SECS: i64 = 14 * 86_400;
+pub const EVENTS_FALLBACK_MIN_AGE_SECS: i64 = 48 * 3600;
+pub const EVENTS_CURSOR_ACTIVE_WINDOW_SECS: i64 = 48 * 3600;
+pub const EVENTS_FALLBACK_KEEP_TAIL_LINES: usize = 2_000;
 
 pub fn events_archive_dir(state: &Path) -> PathBuf {
     state.join("archive").join("events")
@@ -144,14 +149,10 @@ fn min_active_cursor_seq(state: &Path, now_ep: i64, active_window_secs: i64) -> 
         if seq == 0 {
             return;
         }
-        let updated = s(entry, "updatedAt");
-        let is_active = if updated.is_empty() {
-            true
-        } else {
-            iso_epoch(updated)
-                .map(|ts| now_ep <= 0 || now_ep.saturating_sub(ts) <= active_window_secs)
-                .unwrap_or(true)
-        };
+        let updated = s(entry, "updatedAt").trim();
+        let is_active = !updated.is_empty()
+            && iso_epoch(updated)
+                .is_some_and(|ts| now_ep <= 0 || now_ep.saturating_sub(ts) <= active_window_secs);
         if is_active {
             min_seq = Some(min_seq.map_or(seq, |cur| cur.min(seq)));
         }
@@ -224,6 +225,22 @@ pub(crate) fn rotate_old_events_in_at(
     threshold_bytes: u64,
     min_age_secs: i64,
 ) -> Res<Option<PathBuf>> {
+    rotate_old_events_in_at_with_tail(
+        state,
+        now_ep,
+        threshold_bytes,
+        min_age_secs,
+        EVENTS_FALLBACK_KEEP_TAIL_LINES,
+    )
+}
+
+pub(crate) fn rotate_old_events_in_at_with_tail(
+    state: &Path,
+    now_ep: i64,
+    threshold_bytes: u64,
+    min_age_secs: i64,
+    fallback_keep_tail_lines: usize,
+) -> Res<Option<PathBuf>> {
     let events_file = state.join("events.jsonl");
     if fs::metadata(&events_file).map(|m| m.len()).unwrap_or(0) <= threshold_bytes {
         return Ok(None);
@@ -233,52 +250,73 @@ pub(crate) fn rotate_old_events_in_at(
         return Ok(None);
     }
 
-    let min_cursor = min_active_cursor_seq(state, now_ep, min_age_secs);
-    let cutoff_ep = now_ep.saturating_sub(min_age_secs);
+    let cursor_window = min_age_secs.min(EVENTS_CURSOR_ACTIVE_WINDOW_SECS);
+    let min_cursor = min_active_cursor_seq(state, now_ep, cursor_window);
     let f = OpenOptions::new()
         .read(true)
         .open(&events_file)
         .map_err(|e| e.to_string())?;
     let reader = BufReader::new(f);
 
-    let mut archive_buf = Vec::new();
-    let mut keep_buf = Vec::new();
-    let mut archiving = true;
-    let mut first_archived_seq: Option<u64> = None;
-    let mut last_archived_seq: u64 = 0;
-
+    let mut lines: Vec<String> = Vec::new();
     for line_res in reader.lines() {
         let line = line_res.map_err(|e| e.to_string())?;
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+        if !trimmed.is_empty() {
+            lines.push(trimmed.to_string());
         }
-        if archiving {
-            let eligible = serde_json::from_str::<Value>(trimmed).ok().and_then(|v| {
-                let seq = v["seq"].as_u64()?;
-                let ts = iso_epoch(s(&v, "at"))?;
-                let old_enough = ts < cutoff_ep;
-                let before_cursor = min_cursor.is_none_or(|c| seq < c);
-                (old_enough && before_cursor).then_some(seq)
-            });
-            if let Some(seq) = eligible {
-                if first_archived_seq.is_none() {
-                    first_archived_seq = Some(seq);
+    }
+
+    let find_archive_prefix =
+        |cutoff_ep: i64, max_archive_lines: usize| -> Option<(usize, u64, u64)> {
+            let mut first_seq: Option<u64> = None;
+            let mut last_seq: u64 = 0;
+            let mut count = 0usize;
+            for trimmed in lines.iter().take(max_archive_lines) {
+                let eligible = serde_json::from_str::<Value>(trimmed).ok().and_then(|v| {
+                    let seq = v["seq"].as_u64()?;
+                    let ts = iso_epoch(s(&v, "at"))?;
+                    let old_enough = ts < cutoff_ep;
+                    let before_cursor = min_cursor.is_none_or(|c| seq < c);
+                    (old_enough && before_cursor).then_some(seq)
+                });
+                let Some(seq) = eligible else {
+                    break;
+                };
+                if first_seq.is_none() {
+                    first_seq = Some(seq);
                 }
-                last_archived_seq = seq;
-                archive_buf.extend_from_slice(trimmed.as_bytes());
-                archive_buf.push(b'\n');
-                continue;
+                last_seq = seq;
+                count += 1;
             }
-            archiving = false;
+            first_seq.map(|from| (count, from, last_seq))
+        };
+
+    let cutoff_primary = now_ep.saturating_sub(min_age_secs);
+    let mut split = find_archive_prefix(cutoff_primary, lines.len());
+    if split.is_none() {
+        let fallback_age = min_age_secs.min(EVENTS_FALLBACK_MIN_AGE_SECS);
+        let cutoff_fallback = now_ep.saturating_sub(fallback_age);
+        let max_archive = lines.len().saturating_sub(fallback_keep_tail_lines);
+        if max_archive > 0 {
+            split = find_archive_prefix(cutoff_fallback, max_archive);
         }
+    }
+
+    let Some((archive_count, from_seq, last_archived_seq)) = split else {
+        return Ok(None);
+    };
+    let mut archive_buf = Vec::new();
+    for trimmed in &lines[..archive_count] {
+        archive_buf.extend_from_slice(trimmed.as_bytes());
+        archive_buf.push(b'\n');
+    }
+    let mut keep_buf = Vec::new();
+    for trimmed in &lines[archive_count..] {
         keep_buf.extend_from_slice(trimmed.as_bytes());
         keep_buf.push(b'\n');
     }
 
-    let Some(from_seq) = first_archived_seq else {
-        return Ok(None);
-    };
     let archive_path = write_archive_segment(
         &events_archive_dir(state),
         from_seq,
@@ -2616,7 +2654,7 @@ mod tests {
         // now = 2026-12-04T00:00:00Z; cutoff (14d) = 2026-11-20T00:00:00Z
         let now_ep = iso_epoch("2026-12-04T00:00:00Z").unwrap();
         let old_ts = "2026-11-01T00:00:00Z";
-        let recent_ts = "2026-12-01T00:00:00Z";
+        let recent_ts = "2026-12-03T00:00:00Z";
         let pad = "z".repeat(120);
 
         // seq 1..=20: old (>14d); seq 21..=30: recent (<14d)
@@ -2695,6 +2733,99 @@ mod tests {
         // Subsequent emit continues monotonically at seq 31.
         let next_seq = emit_in(&state, "r31", "/tmp/r", "started", json!({})).unwrap();
         assert_eq!(next_seq, 31);
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn rotate_old_events_falls_back_to_48h_keeps_tail_and_ignores_dead_cursors() {
+        let state = std::env::temp_dir().join(format!(
+            "rway-events-rotate-fallback-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&state).unwrap();
+
+        // now = 2026-12-08T00:00:00Z
+        // All events are within 7 days (< 14d), so the 14d primary pass rolls 0 lines.
+        // Fallback pass (48h cutoff = 2026-12-06T00:00:00Z) must roll old prefix while
+        // keeping at least `fallback_keep_tail_lines` tail events in the hot file.
+        let now_ep = iso_epoch("2026-12-08T00:00:00Z").unwrap();
+        let five_days_ago = "2026-12-03T00:00:00Z"; // >48h, <14d
+        let three_days_ago = "2026-12-05T00:00:00Z"; // >48h, <14d
+        let one_day_ago = "2026-12-07T00:00:00Z"; // <48h
+        let pad = "x".repeat(120);
+
+        // seq 1..=25: >48h & <14d; seq 26..=30: <48h (total 30 lines)
+        let mut lines = String::new();
+        for seq in 1..=30u64 {
+            let at = if seq <= 15 {
+                five_days_ago
+            } else if seq <= 25 {
+                three_days_ago
+            } else {
+                one_day_ago
+            };
+            lines.push_str(&format!(
+                "{{\"seq\":{seq},\"at\":\"{at}\",\"run\":\"r{seq}\",\"repo\":\"/tmp/r\",\"kind\":\"started\",\"payload\":{{\"pad\":\"{pad}\"}}}}\n"
+            ));
+        }
+        fs::write(state.join("events.jsonl"), &lines).unwrap();
+        fs::write(state.join("events.seq"), "30\n").unwrap();
+        // Dead cursors:
+        // - `sess-missing-ts`: missing `updatedAt` at seq=1 -> MUST be ignored!
+        // - `sess-dead-72h`: `updatedAt` 72h ago (>48h) at seq=2 -> MUST be ignored!
+        // - `sess-alive`: updated 24h ago at seq=28 -> active, allows archiving < 28.
+        fs::write(
+            state.join("cursors.json"),
+            json!({
+                "default": {"seq": 30, "updatedAt": one_day_ago, "readRuns": {}},
+                "callers": {
+                    "sess-missing-ts": {"seq": 1, "readRuns": {}},
+                    "sess-dead-72h": {"seq": 2, "updatedAt": three_days_ago, "readRuns": {}},
+                    "sess-alive": {"seq": 28, "updatedAt": one_day_ago, "readRuns": {}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Keep at least 10 tail lines -> max_archive = 30 - 10 = 20 -> seq 1..=20 archived,
+        // seq 21..=30 kept in hot file (even though 21..=25 are >48h, tail floor preserves them).
+        let archived = rotate_old_events_in_at_with_tail(
+            &state,
+            now_ep,
+            1024,
+            EVENTS_ARCHIVE_MIN_AGE_SECS,
+            10,
+        )
+        .unwrap()
+        .expect("fallback 48h pass should archive prefix");
+        let fname = archived.file_name().unwrap().to_str().unwrap();
+        assert!(
+            fname == "events-1-20.jsonl.gz" || fname == "events-1-20.jsonl",
+            "unexpected archive name: {fname}"
+        );
+
+        let active_raw = fs::read_to_string(state.join("events.jsonl")).unwrap();
+        let active_seqs: Vec<u64> = active_raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter_map(|v| v["seq"].as_u64())
+            .collect();
+        assert_eq!(active_seqs, (21..=30).collect::<Vec<u64>>());
+
+        // Lossless read-back across archive + hot file
+        let since_0: Vec<u64> = read_since_in(&state, 0)
+            .into_iter()
+            .filter_map(|v| v["seq"].as_u64())
+            .collect();
+        assert_eq!(since_0, (1..=30).collect::<Vec<u64>>());
+        let since_10: Vec<u64> = read_since_in(&state, 10)
+            .into_iter()
+            .filter_map(|v| v["seq"].as_u64())
+            .collect();
+        assert_eq!(since_10, (11..=30).collect::<Vec<u64>>());
 
         let _ = fs::remove_dir_all(&state);
     }
