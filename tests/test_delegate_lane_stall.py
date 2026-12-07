@@ -210,6 +210,137 @@ class DelegateLaneStallTests(unittest.TestCase):
         self.assertNotIn("疑似卡住", r_out.stderr)
         self.assertFalse((run_dir / "stall-warning.json").exists())
 
+    def test_lane_short_lived_child_workers_do_not_false_positive(self):
+        repo = self.repo({"seed.txt": "seed\n"})
+        self._seed_lane_history(repo, f"{repo.name}: bash", [10.0, 20.0, 30.0])
+        self.env["DELEGATE_STALL_IDLE"] = "0"
+        self.env["DELEGATE_STALL_COMMAND"] = "0"
+        self.env["DELEGATE_LANE_STALL_MULTIPLIER"] = "0.015"
+        self.env["DELEGATE_LANE_STALL_WINDOW"] = "0.35"
+
+        run_dir = self.work / "fake-run-tree"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "meta.json").write_text(
+            json.dumps({"run": "fake-run-tree", "name": "workers", "workdir": str(repo)}),
+            encoding="utf-8",
+        )
+        env = dict(self.env)
+        env["DELEGATE_RUN_DIR"] = str(run_dir)
+
+        # Top-level bash sits in do_wait with ~0 CPU while spawning short-lived CPU-burning
+        # workers that repeatedly exit (like Playwright specs or Cargo rustc invocations).
+        worker_sh = repo / "workers.sh"
+        worker_sh.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "for i in 1 2 3 4 5; do\n"
+            "  python3 -c 'import time; end=time.monotonic()+0.28; x=0\n"
+            "while time.monotonic()<end: x=(x+1)&0xffff'\n"
+            "done\n",
+            encoding="utf-8",
+        )
+        r = subprocess.run(
+            [str(fixtures.DELEGATE), "lane", f"bash {worker_sh}"],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("疑似卡住", r.stderr)
+        self.assertFalse((run_dir / "stall-warning.json").exists())
+
+    def test_wait_ignore_stall_does_not_interrupt_any_or_since(self):
+        repo = self.repo({"seed.txt": "seed\n"})
+        self._seed_lane_history(repo, f"{repo.name}: python3 blocked.py", [10.0, 20.0, 30.0])
+        self.env["DELEGATE_STALL_IDLE"] = "0"
+        self.env["DELEGATE_STALL_COMMAND"] = "0"
+        self.env["DELEGATE_LANE_STALL_MULTIPLIER"] = "0.015"
+        self.env["DELEGATE_LANE_STALL_WINDOW"] = "0.35"
+        self.env["DELEGATE_POLL"] = "0.05"
+
+        fifo = self.work / "block-ignore.fifo"
+        os.mkfifo(fifo)
+        fifo_w = os.open(fifo, os.O_RDWR)
+        self.addCleanup(lambda: os.close(fifo_w))
+
+        lane_done = self.work / "lane-ignore.done"
+        blocked_script = repo / "blocked.py"
+        blocked_script.write_text(
+            "import sys\n"
+            "with open(sys.argv[1], 'rb', buffering=0) as f:\n"
+            "    f.read(1)\n",
+            encoding="utf-8",
+        )
+        lane_cmd = (
+            f"({shlex.quote(str(fixtures.DELEGATE))} lane "
+            f"{shlex.quote(f'python3 {blocked_script} {fifo}')} "
+            f"2>/dev/null; echo $? > {shlex.quote(str(lane_done))}) &"
+        )
+        bash_ev = {
+            "type": "tool_execution_start",
+            "toolName": "bash",
+            "args": {"command": f"delegate lane 'python3 {blocked_script}'"},
+        }
+        pre_script = (
+            f"printf '%s\\n' {shlex.quote(json.dumps(bash_ev))}; "
+            f"{lane_cmd}"
+        )
+        state, gate = self.start_gated(
+            "--workdir", repo, "--name", "ignore-stall-run", "task",
+            attempts=([fixtures.answer("done after ignore"), fixtures.SETTLED],),
+            pre=pre_script,
+        )
+        run_dir = Path(state["dir"])
+        run_id = state["run"]
+
+        # Wait until stall-warning.json is actually written by lane.
+        self.until(
+            lambda: (run_dir / "stall-warning.json").is_file(),
+            "lane writes stall-warning.json",
+        )
+
+        # 1) `wait --any --ignore-stall --max 0.6` must NOT return early on stall_warning;
+        #    it must keep waiting until --max times out (exit 75).
+        t0 = time.monotonic()
+        wait_ign = self.cli(
+            "wait", "--any", "--ignore-stall", "--max", "0.6", run_id, human=True
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(wait_ign.returncode, 75, wait_ign.stdout + wait_ign.stderr)
+        self.assertGreaterEqual(elapsed, 0.5, f"returned too early: {elapsed:.2f}s")
+        self.assertNotIn("⚠ 疑似卡住", wait_ign.stdout)
+
+        # 2) `wait --since <before_stall> --ignore-stall --max 0.5 <run>` must skip the
+        #    stall_warning event and wait until --max times out instead of returning early.
+        events_path = Path(self.env["XDG_STATE_HOME"]) / "delegate" / "events.jsonl"
+        self.wait_text(events_path, '"stall_warning"', "machine events records stall_warning")
+        stall_seqs = [
+            json.loads(line)["seq"]
+            for line in events_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+            and json.loads(line).get("kind") == "stall_warning"
+            and json.loads(line).get("run") == run_id
+        ]
+        self.assertTrue(stall_seqs, "expected stall_warning seq in machine events")
+        since_before_stall = max(0, stall_seqs[-1] - 1)
+        t1 = time.monotonic()
+        wait_since_ign = self.cli(
+            "wait", "--since", str(since_before_stall), "--ignore-stall", "--max", "0.5", run_id
+        )
+        elapsed_since = time.monotonic() - t1
+        self.assertEqual(wait_since_ign.returncode, 75, wait_since_ign.stdout + wait_since_ign.stderr)
+        self.assertGreaterEqual(elapsed_since, 0.4, f"--since returned too early: {elapsed_since:.2f}s")
+        self.assertNotIn('"stall_warning"', wait_since_ign.stdout)
+
+        # Unblock FIFO and finish cleanly.
+        os.write(fifo_w, b"x")
+        self.until(lambda: lane_done.exists(), "lane exits after FIFO unblock")
+        gate.touch()
+        settled = self.outcome(self.cli("wait", "--ignore-stall", run_id))
+        self.assertEqual(settled["state"], "answered")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -358,3 +358,121 @@ fn goal_probe_non_json_exit_code_and_verify_on_and_min_direction() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn goal_probe_with_open_children_stays_active_until_children_close() {
+    let dir = temp_goal_dir("open-children");
+    let state = dir.join("state");
+    let repo = dir.join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let c0 = init_git_repo(&repo);
+    fs::write(
+        repo.join("score.json"),
+        r#"{"passed":true,"primary":{"name":"pass_rate","value":1.0,"target":1.0,"dir":"max"}}"#,
+    )
+    .unwrap();
+
+    let w_goal = WorkItem {
+        id: "W400".into(),
+        title: "Goal with business children".into(),
+        repo: repo.to_string_lossy().into_owned(),
+        state: "ready".into(),
+        goal: Some(GoalSpec {
+            target_probe: "cat score.json".into(),
+            guard_probes: vec!["true".into()],
+            status: "active".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let w_open_ready = WorkItem {
+        id: "W401".into(),
+        title: "Open child ready".into(),
+        repo: repo.to_string_lossy().into_owned(),
+        parent: "W400".into(),
+        state: "ready".into(),
+        ..Default::default()
+    };
+    let w_open_verify = WorkItem {
+        id: "W402".into(),
+        title: "Open child verify".into(),
+        repo: repo.to_string_lossy().into_owned(),
+        parent: "W400".into(),
+        state: "verify".into(),
+        ..Default::default()
+    };
+    let w_done = WorkItem {
+        id: "W403".into(),
+        title: "Closed child".into(),
+        repo: repo.to_string_lossy().into_owned(),
+        parent: "W400".into(),
+        state: "done".into(),
+        ..Default::default()
+    };
+    let w_dropped = WorkItem {
+        id: "W404".into(),
+        title: "Dropped child".into(),
+        repo: repo.to_string_lossy().into_owned(),
+        parent: "W400".into(),
+        state: "done".into(),
+        closed_kind: "dropped".into(),
+        ..Default::default()
+    };
+    save_raw(&state, &[w_goal, w_open_ready, w_open_verify, w_done, w_dropped]).unwrap();
+
+    // 1) Probe passes while W401/W402 are still open -> records passed + best, stays `active`.
+    let (item1, rec1) = run_probe_in_state(&state, "W400", "", "").unwrap();
+    assert_eq!(rec1["passed"], true);
+    assert_eq!(rec1["status"], "active");
+    let open_ids: Vec<String> = rec1["openChildren"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(open_ids, vec!["W401", "W402"]);
+    let g1 = item1.goal.as_ref().unwrap();
+    assert_eq!(g1.round, 1);
+    assert_eq!(g1.status, "active");
+    assert_eq!(g1.best_primary, Some(1.0));
+    assert_eq!(g1.best_commit, c0);
+    assert_eq!(item1.state, "active", "must stay active while direct children are open");
+
+    let notice = super::goal::format_open_children_probe_notice(&open_ids).unwrap();
+    assert_eq!(
+        notice,
+        "探针通过，但仍有 2 张子卡未闭环（W401, W402），待子卡收口后再结项"
+    );
+    let many: Vec<String> = (1..=6).map(|n| format!("W50{n}")).collect();
+    let notice_many = super::goal::format_open_children_probe_notice(&many).unwrap();
+    assert_eq!(
+        notice_many,
+        "探针通过，但仍有 6 张子卡未闭环（W501, W502, W503, W504, W505 等），待子卡收口后再结项"
+    );
+
+    // Reconcile must keep W400 active (neither auto-close to done nor demote to ready).
+    let mut loaded = load_raw(&state);
+    reconcile_all_locked(&state, &mut loaded);
+    let g_after_reconcile = loaded.iter().find(|w| w.id == "W400").unwrap();
+    assert_eq!(g_after_reconcile.state, "active");
+
+    // 2) Close W401 (done) and drop W402 (dropped), then run probe again -> auto-closes to `done`.
+    for w in &mut loaded {
+        if w.id == "W401" {
+            w.state = "done".into();
+        } else if w.id == "W402" {
+            w.state = "done".into();
+            w.closed_kind = "dropped".into();
+        }
+    }
+    save_raw(&state, &loaded).unwrap();
+
+    let (item2, rec2) = run_probe_in_state(&state, "W400", "", "").unwrap();
+    assert_eq!(rec2["passed"], true);
+    assert!(rec2.get("openChildren").is_none());
+    assert_eq!(item2.goal.as_ref().unwrap().status, "passed");
+    assert_eq!(item2.state, "done", "must auto-close once all direct children are closed/dropped");
+
+    let _ = fs::remove_dir_all(&dir);
+}

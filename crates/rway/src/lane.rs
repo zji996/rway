@@ -2062,17 +2062,27 @@ pub(crate) fn lane_stall_threshold_secs(
 }
 
 #[derive(Debug, Clone)]
-struct DeepestProc {
-    pid: u32,
-    comm: String,
-    wchan: String,
+pub(crate) struct DeepestProc {
+    pub(crate) pid: u32,
+    pub(crate) comm: String,
+    pub(crate) wchan: String,
 }
 
 #[derive(Debug, Clone)]
-struct ProcessTreeSample {
-    total_cpu_ticks: u64,
-    deepest: DeepestProc,
-    has_ssh: bool,
+pub(crate) struct ProcessTreeSample {
+    pub(crate) total_cpu_ticks: u64,
+    pub(crate) pid_ticks: HashMap<u32, u64>,
+    pub(crate) deepest: DeepestProc,
+    pub(crate) has_ssh: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ProcStatInfo {
+    state: char,
+    ppid: u32,
+    pgrp: u32,
+    total_ticks: u64,
+    comm: String,
 }
 
 fn clk_tck() -> f64 {
@@ -2080,7 +2090,7 @@ fn clk_tck() -> f64 {
     if v > 0 { v as f64 } else { 100.0 }
 }
 
-fn parse_proc_stat_cpu(txt: &str) -> Option<(char, u32, u64, String)> {
+fn parse_proc_stat_cpu(txt: &str) -> Option<ProcStatInfo> {
     let lparen = txt.find('(')?;
     let rparen = txt.rfind(')')?;
     if rparen <= lparen {
@@ -2090,19 +2100,21 @@ fn parse_proc_stat_cpu(txt: &str) -> Option<(char, u32, u64, String)> {
     let fields: Vec<&str> = txt.get(rparen + 2..)?.split_whitespace().collect();
     let state = fields.first()?.chars().next()?;
     let ppid = fields.get(1)?.parse::<u32>().ok()?;
+    let pgrp = fields.get(2)?.parse::<u32>().ok()?;
     let utime = fields.get(11)?.parse::<u64>().ok()?;
     let stime = fields.get(12)?.parse::<u64>().ok()?;
     let cutime = fields.get(13)?.parse::<u64>().unwrap_or(0);
     let cstime = fields.get(14)?.parse::<u64>().unwrap_or(0);
-    Some((
+    Some(ProcStatInfo {
         state,
         ppid,
-        utime
+        pgrp,
+        total_ticks: utime
             .saturating_add(stime)
             .saturating_add(cutime)
             .saturating_add(cstime),
         comm,
-    ))
+    })
 }
 
 fn read_proc_comm_wchan(pid: u32) -> (String, String) {
@@ -2142,9 +2154,80 @@ fn read_proc_comm_wchan(pid: u32) -> (String, String) {
     )
 }
 
-fn inspect_process_tree(root_pid: u32) -> Option<ProcessTreeSample> {
-    let mut info: HashMap<u32, (char, u64, String)> = HashMap::new();
+fn build_process_tree_sample<F>(
+    root_pid: u32,
+    exclude_root_cpu: bool,
+    info: &HashMap<u32, ProcStatInfo>,
+    read_comm_wchan: F,
+) -> Option<ProcessTreeSample>
+where
+    F: FnOnce(u32) -> (String, String),
+{
+    let root = info.get(&root_pid)?;
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&pid, stat) in info {
+        children.entry(stat.ppid).or_default().push(pid);
+    }
+
+    let match_pgrp = (root.pgrp == root_pid && root.pgrp > 1).then_some(root.pgrp);
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(root_pid);
+    queue.push_back((root_pid, 0usize));
+
+    if let Some(pgid) = match_pgrp {
+        for (&pid, stat) in info {
+            if stat.pgrp == pgid && visited.insert(pid) {
+                queue.push_back((pid, 1usize));
+            }
+        }
+    }
+
+    let mut total_cpu_ticks = 0u64;
+    let mut pid_ticks = HashMap::new();
+    let mut has_ssh = false;
+    let mut best: Option<(bool, usize, bool, u32)> = None;
+    while let Some((pid, depth)) = queue.pop_front() {
+        if let Some(stat) = info.get(&pid) {
+            if !exclude_root_cpu || pid != root_pid {
+                total_cpu_ticks = total_cpu_ticks.saturating_add(stat.total_ticks);
+                pid_ticks.insert(pid, stat.total_ticks);
+            }
+            let non_zombie = stat.state != 'Z';
+            if non_zombie && is_ssh_comm(&stat.comm) {
+                has_ssh = true;
+            }
+            let blocked = matches!(stat.state, 'S' | 'D');
+            let key = (non_zombie, depth, blocked, pid);
+            if best.is_none_or(|b| key > b) {
+                best = Some(key);
+            }
+        }
+        if let Some(kids) = children.get(&pid) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    queue.push_back((kid, depth + 1));
+                }
+            }
+        }
+    }
+    let deepest_pid = best.map(|b| b.3).unwrap_or(root_pid);
+    let (comm, wchan) = read_comm_wchan(deepest_pid);
+    has_ssh |= is_ssh_comm(&comm);
+    Some(ProcessTreeSample {
+        total_cpu_ticks,
+        pid_ticks,
+        deepest: DeepestProc {
+            pid: deepest_pid,
+            comm,
+            wchan,
+        },
+        has_ssh,
+    })
+}
+
+fn inspect_process_tree_inner(root_pid: u32, exclude_root_cpu: bool) -> Option<ProcessTreeSample> {
+    let mut info: HashMap<u32, ProcStatInfo> = HashMap::new();
     let Ok(rd) = fs::read_dir("/proc") else {
         return None;
     };
@@ -2158,51 +2241,133 @@ fn inspect_process_tree(root_pid: u32) -> Option<ProcessTreeSample> {
         let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
             continue;
         };
-        let Some((state, ppid, ticks, comm)) = parse_proc_stat_cpu(&stat) else {
+        let Some(parsed) = parse_proc_stat_cpu(&stat) else {
             continue;
         };
-        info.insert(pid, (state, ticks, comm));
-        children.entry(ppid).or_default().push(pid);
+        info.insert(pid, parsed);
     }
-    if !info.contains_key(&root_pid) {
-        return None;
-    }
-    let mut total_cpu_ticks = 0u64;
-    let mut has_ssh = false;
-    let mut best: Option<(bool, usize, bool, u32)> = None;
-    let mut queue = VecDeque::new();
-    queue.push_back((root_pid, 0usize));
-    while let Some((pid, depth)) = queue.pop_front() {
-        if let Some((state, ticks, comm)) = info.get(&pid) {
-            total_cpu_ticks = total_cpu_ticks.saturating_add(*ticks);
-            let non_zombie = *state != 'Z';
-            if non_zombie && is_ssh_comm(comm) {
-                has_ssh = true;
-            }
-            let blocked = matches!(*state, 'S' | 'D');
-            let key = (non_zombie, depth, blocked, pid);
-            if best.is_none_or(|b| key > b) {
-                best = Some(key);
-            }
+    build_process_tree_sample(root_pid, exclude_root_cpu, &info, read_proc_comm_wchan)
+}
+
+pub(crate) fn inspect_process_tree(root_pid: u32) -> Option<ProcessTreeSample> {
+    inspect_process_tree_inner(root_pid, false)
+}
+
+fn advance_cumulative_ticks(
+    cumulative: &mut u64,
+    prev_pid_ticks: &mut HashMap<u32, u64>,
+    initialized: bool,
+    sample: &ProcessTreeSample,
+) {
+    if !initialized {
+        if !sample.pid_ticks.is_empty() {
+            *prev_pid_ticks = sample.pid_ticks.clone();
         }
-        if let Some(kids) = children.get(&pid) {
-            for &kid in kids {
-                queue.push_back((kid, depth + 1));
-            }
+        *cumulative = sample.total_cpu_ticks;
+        return;
+    }
+    if !sample.pid_ticks.is_empty() {
+        let mut delta = 0u64;
+        for (&pid, &ticks) in &sample.pid_ticks {
+            let prev = prev_pid_ticks.get(&pid).copied().unwrap_or(0);
+            delta = delta.saturating_add(ticks.saturating_sub(prev));
+        }
+        *cumulative = cumulative.saturating_add(delta);
+        *prev_pid_ticks = sample.pid_ticks.clone();
+    } else {
+        let delta = sample.total_cpu_ticks.saturating_sub(*cumulative);
+        *cumulative = cumulative.saturating_add(delta);
+    }
+}
+
+/// Monotonic process-tree CPU progress tracker reusable across `lane`, `accept`/`generate`,
+/// and agent `command` stall monitors.
+pub(crate) struct ProcessTreeCpuTracker {
+    clk_tck: f64,
+    window_secs: f64,
+    sample_interval: Duration,
+    exclude_root_cpu: bool,
+    last_sample: Option<Instant>,
+    initialized: bool,
+    cumulative_cpu_ticks: u64,
+    prev_pid_ticks: HashMap<u32, u64>,
+    history: VecDeque<(Instant, u64)>,
+}
+
+impl ProcessTreeCpuTracker {
+    pub(crate) fn new(window_secs: f64) -> Self {
+        Self::with_options(window_secs, false)
+    }
+
+    pub(crate) fn descendants_only(window_secs: f64) -> Self {
+        Self::with_options(window_secs, true)
+    }
+
+    fn with_options(window_secs: f64, exclude_root_cpu: bool) -> Self {
+        let window = window_secs.clamp(0.25, 30.0);
+        let sample_interval = Duration::from_secs_f64((window / 4.0).clamp(0.05, 1.5));
+        Self {
+            clk_tck: clk_tck(),
+            window_secs: window,
+            sample_interval,
+            exclude_root_cpu,
+            last_sample: None,
+            initialized: false,
+            cumulative_cpu_ticks: 0,
+            prev_pid_ticks: HashMap::new(),
+            history: VecDeque::new(),
         }
     }
-    let deepest_pid = best.map(|b| b.3).unwrap_or(root_pid);
-    let (comm, wchan) = read_proc_comm_wchan(deepest_pid);
-    has_ssh |= is_ssh_comm(&comm);
-    Some(ProcessTreeSample {
-        total_cpu_ticks,
-        deepest: DeepestProc {
-            pid: deepest_pid,
-            comm,
-            wchan,
-        },
-        has_ssh,
-    })
+
+    pub(crate) fn reset(&mut self) {
+        self.last_sample = None;
+        self.initialized = false;
+        self.cumulative_cpu_ticks = 0;
+        self.prev_pid_ticks.clear();
+        self.history.clear();
+    }
+
+    pub(crate) fn observe_ratio(&mut self, now: Instant, sample: &ProcessTreeSample) -> Option<f64> {
+        advance_cumulative_ticks(
+            &mut self.cumulative_cpu_ticks,
+            &mut self.prev_pid_ticks,
+            self.initialized,
+            sample,
+        );
+        self.initialized = true;
+        self.history.push_back((now, self.cumulative_cpu_ticks));
+        while self.history.len() > 2
+            && now.duration_since(self.history[1].0).as_secs_f64() >= self.window_secs
+        {
+            self.history.pop_front();
+        }
+        let &(old_at, old_ticks) = self.history.front()?;
+        let window_elapsed = now.duration_since(old_at).as_secs_f64();
+        if window_elapsed < self.window_secs || window_elapsed <= 0.0 {
+            return None;
+        }
+        let cpu_delta_secs =
+            self.cumulative_cpu_ticks.saturating_sub(old_ticks) as f64 / self.clk_tck;
+        Some(cpu_delta_secs / window_elapsed)
+    }
+
+    /// Sample the process tree rooted at `root_pid` (rate-limited by `sample_interval`).
+    /// Returns `Some(true)` if the process tree had meaningful CPU progress over the recent
+    /// window (`>= min_ratio`), `Some(false)` if CPU is low, or `None` when
+    /// skipped due to rate limit, insufficient window, or missing process.
+    pub(crate) fn poll_has_cpu_progress(&mut self, root_pid: u32, min_ratio: f64) -> Option<bool> {
+        let now = Instant::now();
+        if self
+            .last_sample
+            .is_some_and(|t| now.duration_since(t) < self.sample_interval)
+        {
+            return None;
+        }
+        self.last_sample = Some(now);
+        let sample = inspect_process_tree_inner(root_pid, self.exclude_root_cpu)?;
+        let ratio = self.observe_ratio(now, &sample)?;
+        Some(ratio >= min_ratio)
+    }
 }
 
 struct LaneStallMonitor {
@@ -2213,6 +2378,9 @@ struct LaneStallMonitor {
     sample_interval: Duration,
     clk_tck: f64,
     last_sample: Instant,
+    cpu_initialized: bool,
+    cumulative_cpu_ticks: u64,
+    prev_pid_ticks: HashMap<u32, u64>,
     history: VecDeque<(Instant, u64, Option<u64>)>,
     warned: bool,
     in_remote_context: bool,
@@ -2248,9 +2416,19 @@ impl LaneStallMonitor {
         let active = run_dir.and_then(crate::cmd_out::read_active_bytes);
         let mut history = VecDeque::new();
         let mut initial_has_ssh = false;
+        let mut cpu_initialized = false;
+        let mut cumulative_cpu_ticks = 0u64;
+        let mut prev_pid_ticks = HashMap::new();
         if let Some(sample) = inspect_process_tree(root_pid) {
             initial_has_ssh = sample.has_ssh;
-            history.push_back((now, sample.total_cpu_ticks, active));
+            advance_cumulative_ticks(
+                &mut cumulative_cpu_ticks,
+                &mut prev_pid_ticks,
+                false,
+                &sample,
+            );
+            cpu_initialized = true;
+            history.push_back((now, cumulative_cpu_ticks, active));
         }
         let remote_log_fp = run_dir.and_then(|r| file_fingerprint(&r.join("remote-output.log")));
         let remote_active_fp = run_dir.and_then(|r| file_fingerprint(&r.join("remote-active.json")));
@@ -2271,6 +2449,9 @@ impl LaneStallMonitor {
             sample_interval,
             clk_tck: clk_tck(),
             last_sample: now,
+            cpu_initialized,
+            cumulative_cpu_ticks,
+            prev_pid_ticks,
             history,
             warned: false,
             in_remote_context,
@@ -2375,17 +2556,25 @@ impl LaneStallMonitor {
             return;
         }
 
+        advance_cumulative_ticks(
+            &mut self.cumulative_cpu_ticks,
+            &mut self.prev_pid_ticks,
+            self.cpu_initialized,
+            sample,
+        );
+        self.cpu_initialized = true;
+
         if self.in_remote_context {
             self.in_remote_context = false;
             self.history.clear();
             self.history
-                .push_back((now, sample.total_cpu_ticks, active_bytes));
+                .push_back((now, self.cumulative_cpu_ticks, active_bytes));
             self.clear_warning();
             return;
         }
 
         self.history
-            .push_back((now, sample.total_cpu_ticks, active_bytes));
+            .push_back((now, self.cumulative_cpu_ticks, active_bytes));
         while self.history.len() > 2
             && now.duration_since(self.history[1].0).as_secs_f64() >= self.window_secs
         {
@@ -2399,7 +2588,7 @@ impl LaneStallMonitor {
             return;
         }
         let cpu_delta_secs =
-            sample.total_cpu_ticks.saturating_sub(old_ticks) as f64 / self.clk_tck;
+            self.cumulative_cpu_ticks.saturating_sub(old_ticks) as f64 / self.clk_tck;
         let cpu_low = (cpu_delta_secs / window_elapsed) < LANE_STALL_CPU_RATIO_LIMIT;
         let active_unchanged = match (old_active, active_bytes) {
             (Some(old), Some(cur)) => old == cur,
@@ -2845,12 +3034,13 @@ mod tests {
         assert!(!command_looks_remote("pytest tests/test_ssh.py"));
         assert!(!command_looks_remote("echo ssh"));
 
-        let parsed = parse_proc_stat_cpu("1234 (ssh) S 100 100 100 0 -1 4194304 1 0 0 0 5 2 0 0 20 0 1 0 0 0 0")
+        let parsed = parse_proc_stat_cpu("1234 (ssh) S 100 200 100 0 -1 4194304 1 0 0 0 5 2 0 0 20 0 1 0 0 0 0")
             .expect("parse ssh proc stat");
-        assert_eq!(parsed.0, 'S');
-        assert_eq!(parsed.1, 100);
-        assert_eq!(parsed.2, 7);
-        assert_eq!(parsed.3, "ssh");
+        assert_eq!(parsed.state, 'S');
+        assert_eq!(parsed.ppid, 100);
+        assert_eq!(parsed.pgrp, 200);
+        assert_eq!(parsed.total_ticks, 7);
+        assert_eq!(parsed.comm, "ssh");
 
         let t0 = Instant::now();
         let make_monitor = |run_dir: PathBuf, remote_silent: Option<f64>, cmd: &str| LaneStallMonitor {
@@ -2861,6 +3051,9 @@ mod tests {
             sample_interval: Duration::from_secs(1),
             clk_tck: 100.0,
             last_sample: t0,
+            cpu_initialized: true,
+            cumulative_cpu_ticks: 100,
+            prev_pid_ticks: HashMap::from([(4242, 100), (5151, 100)]),
             history: VecDeque::from([(t0, 100u64, None)]),
             warned: false,
             in_remote_context: false,
@@ -2879,6 +3072,7 @@ mod tests {
 
         let ssh_sample = ProcessTreeSample {
             total_cpu_ticks: 100, // 0% CPU delta!
+            pid_ticks: HashMap::from([(4242, 100)]),
             deepest: DeepestProc {
                 pid: 4242,
                 comm: "ssh".into(),
@@ -2923,6 +3117,7 @@ mod tests {
         fs::create_dir_all(&run2).unwrap();
         let local_sample = ProcessTreeSample {
             total_cpu_ticks: 100,
+            pid_ticks: HashMap::from([(5151, 100)]),
             deepest: DeepestProc {
                 pid: 5151,
                 comm: "python3".into(),
@@ -2937,6 +3132,162 @@ mod tests {
         assert_eq!(s(&lsw, "kind"), "lane");
         assert!(!b(&lsw, "remote"));
         assert_eq!(s(&lsw, "wchan"), "pipe_read");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_tree_includes_pgrp_and_tracks_short_lived_children_monotonically() {
+        // 1) Process tree includes direct descendants AND reparented same-pgrp members + their kids,
+        //    while excluding unrelated processes in other process groups.
+        let mut procs = HashMap::new();
+        // Root bash process (leader of pgrp 1000) waiting in do_wait with 10 ticks.
+        procs.insert(
+            1000,
+            ProcStatInfo {
+                state: 'S',
+                ppid: 1,
+                pgrp: 1000,
+                total_ticks: 10,
+                comm: "bash".into(),
+            },
+        );
+        // Direct child (playwright runner).
+        procs.insert(
+            1001,
+            ProcStatInfo {
+                state: 'S',
+                ppid: 1000,
+                pgrp: 1000,
+                total_ticks: 50,
+                comm: "node".into(),
+            },
+        );
+        // Reparented orphan (ppid=1) still in pgrp 1000 (e.g. chrome-headless worker).
+        procs.insert(
+            2000,
+            ProcStatInfo {
+                state: 'R',
+                ppid: 1,
+                pgrp: 1000,
+                total_ticks: 400,
+                comm: "chrome".into(),
+            },
+        );
+        // Descendant of the reparented pgrp member (even if it changed pgrp).
+        procs.insert(
+            2001,
+            ProcStatInfo {
+                state: 'R',
+                ppid: 2000,
+                pgrp: 2001,
+                total_ticks: 300,
+                comm: "chrome-worker".into(),
+            },
+        );
+        // Unrelated process in another pgrp.
+        procs.insert(
+            9999,
+            ProcStatInfo {
+                state: 'R',
+                ppid: 1,
+                pgrp: 9999,
+                total_ticks: 99999,
+                comm: "other".into(),
+            },
+        );
+
+        let sample = build_process_tree_sample(1000, false, &procs, |pid| {
+            let comm = procs.get(&pid).map(|p| p.comm.clone()).unwrap_or_default();
+            (comm, "do_wait".into())
+        })
+        .expect("build tree");
+        assert_eq!(sample.total_cpu_ticks, 10 + 50 + 400 + 300);
+        assert_eq!(sample.pid_ticks.len(), 4);
+        assert!(!sample.pid_ticks.contains_key(&9999));
+
+        // 2) Short-lived workers (Playwright/rustc) exiting across samples must NOT cause
+        //    total CPU delta to drop to 0 and trigger a false-positive stall warning.
+        let t0 = Instant::now();
+        let dir = std::env::temp_dir().join(format!(
+            "rway-lane-tree-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut mon = LaneStallMonitor {
+            started: t0,
+            threshold_secs: 10.0,
+            window_secs: 5.0,
+            remote_silent_threshold_secs: None,
+            sample_interval: Duration::from_secs(1),
+            clk_tck: 100.0,
+            last_sample: t0,
+            cpu_initialized: true,
+            cumulative_cpu_ticks: 510,
+            prev_pid_ticks: HashMap::from([(1000, 10), (2000, 500)]),
+            history: VecDeque::from([(t0, 510u64, None)]),
+            warned: false,
+            in_remote_context: false,
+            command_is_remote: false,
+            remote_last_progress_at: t0,
+            remote_log_fp: None,
+            remote_active_fp: None,
+            stderr_log_fp: None,
+            last_active_bytes: None,
+            run_dir: Some(dir.clone()),
+            run_id: "test-playwright".into(),
+            repo: "/tmp/repo".into(),
+            run_name: "playwright".into(),
+            command: "npx playwright test".into(),
+        };
+
+        // Worker 2000 (500 ticks) exits; new worker 2002 spawns with 80 ticks.
+        // Raw total_cpu_ticks DROPPED from 510 -> 90, yet real CPU delta is +80 ticks (>1% over 6s)!
+        let s1 = ProcessTreeSample {
+            total_cpu_ticks: 90,
+            pid_ticks: HashMap::from([(1000, 10), (2002, 80)]),
+            deepest: DeepestProc {
+                pid: 1000,
+                comm: "bash".into(),
+                wchan: "do_wait".into(),
+            },
+            has_ssh: false,
+        };
+        mon.observe_sample(t0 + Duration::from_secs(12), &s1, false, None, false);
+        assert!(
+            !mon.warned,
+            "exiting short-lived worker replaced by active worker must not false-positive"
+        );
+        assert!(!dir.join("stall-warning.json").exists());
+
+        // 3) ProcessTreeCpuTracker reports progress when descendants burn CPU, and low when idle.
+        let mut tracker = ProcessTreeCpuTracker::new(2.0);
+        let base = ProcessTreeSample {
+            total_cpu_ticks: 100,
+            pid_ticks: HashMap::from([(1000, 100)]),
+            deepest: s1.deepest.clone(),
+            has_ssh: false,
+        };
+        assert_eq!(tracker.observe_ratio(t0, &base), None);
+        let active = ProcessTreeSample {
+            total_cpu_ticks: 150,
+            pid_ticks: HashMap::from([(1000, 100), (2005, 50)]),
+            deepest: s1.deepest.clone(),
+            has_ssh: false,
+        };
+        let ratio = tracker
+            .observe_ratio(t0 + Duration::from_secs(3), &active)
+            .expect("window elapsed");
+        assert!(ratio >= LANE_STALL_CPU_RATIO_LIMIT, "ratio={ratio}");
+
+        // Now completely idle for >2s window -> ratio drops to 0.
+        let ratio_idle = tracker
+            .observe_ratio(t0 + Duration::from_secs(6), &active)
+            .expect("idle window elapsed");
+        assert!(ratio_idle < LANE_STALL_CPU_RATIO_LIMIT, "ratio_idle={ratio_idle}");
 
         let _ = fs::remove_dir_all(&dir);
     }

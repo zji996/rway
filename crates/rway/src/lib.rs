@@ -1243,6 +1243,7 @@ fn wait_each(
     full: bool,
     show_result: bool,
     exclusive: bool,
+    ignore_stall: bool,
     next: &str,
 ) -> i32 {
     let initial = list.clone();
@@ -1469,20 +1470,22 @@ fn wait_each(
         if pending.is_empty() {
             break;
         }
-        let mut stall_emitted = false;
-        for run in &pending {
-            if runs::active(&runs::state(run)) {
-                if let Some(sw) = check_new_stall_warning(run, machine, &mut reported_stalls) {
-                    println!("{}", format_wait_stall_warning(run, &sw, next));
-                    stall_emitted = true;
-                    if !stream {
-                        break;
+        if !ignore_stall {
+            let mut stall_emitted = false;
+            for run in &pending {
+                if runs::active(&runs::state(run)) {
+                    if let Some(sw) = check_new_stall_warning(run, machine, &mut reported_stalls) {
+                        println!("{}", format_wait_stall_warning(run, &sw, next));
+                        stall_emitted = true;
+                        if !stream {
+                            break;
+                        }
                     }
                 }
             }
-        }
-        if stall_emitted && !stream {
-            break;
+            if stall_emitted && !stream {
+                break;
+            }
         }
         let left = max.map(|m| m - begin.elapsed().as_secs_f64());
         if left.is_some_and(|l| l <= 0.0) {
@@ -4014,6 +4017,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                     "--until-all",
                     "--stream",
                     "--exclusive",
+                    "--ignore-stall",
                     "--json",
                 ],
                 &["--max", "--since"],
@@ -4022,12 +4026,13 @@ fn main_inner(args: &[String]) -> Res<i32> {
             if has(&flags, "--json") {
                 output::enable_json();
             }
+            let ignore_stall = has(&flags, "--ignore-stall");
             let mut max = value(&kv, "--max").map(seconds).transpose()?;
             if let Some(raw_since) = value(&kv, "--since") {
                 let since = raw_since
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --since sequence number: {raw_since}"))?;
-                return events::wait_since(since, &pos, max);
+                return events::wait_since(since, &pos, max, ignore_stall);
             }
             if has(&flags, "--machine") && !pos.is_empty() {
                 return Err("--machine does not take run arguments".into());
@@ -4091,6 +4096,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                     has(&flags, "--full"),
                     !has(&flags, "--no-result"),
                     exclusive,
+                    ignore_stall,
                     &std::iter::once(script().to_string_lossy().into_owned())
                         .chain(std::iter::once("wait".into()))
                         .chain(rest.iter().cloned())

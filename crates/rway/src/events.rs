@@ -2083,8 +2083,13 @@ pub fn command(args: &[String]) -> Res<i32> {
     Ok(0)
 }
 
-/// Cursor-based wait: `delegate wait --since SEQ [runs...] [--max DURATION] [--json]`
-pub fn wait_since(since: u64, run_filter: &[String], max: Option<f64>) -> Res<i32> {
+/// Cursor-based wait: `delegate wait --since SEQ [runs...] [--max DURATION] [--ignore-stall] [--json]`
+pub fn wait_since(
+    since: u64,
+    run_filter: &[String],
+    max: Option<f64>,
+    ignore_stall: bool,
+) -> Res<i32> {
     let mut resolved_runs: Vec<(String, PathBuf)> = Vec::new();
     for r in run_filter {
         let p = runs::resolve_head(r)?;
@@ -2094,6 +2099,9 @@ pub fn wait_since(since: u64, run_filter: &[String], max: Option<f64>) -> Res<i3
     let resolved_ids: HashSet<String> = resolved_runs.iter().map(|(id, _)| id.clone()).collect();
 
     let matches_filter = |ev: &Value| -> bool {
+        if ignore_stall && s(ev, "kind") == "stall_warning" {
+            return false;
+        }
         if resolved_ids.is_empty() {
             return true;
         }

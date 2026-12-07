@@ -853,16 +853,23 @@ pub(super) fn reconcile_all_locked_full_at_opts(
                 let has_active_child = snapshot
                     .iter()
                     .any(|w| w.parent == item.id && w.state == "active");
+                let has_open_child = snapshot
+                    .iter()
+                    .any(|w| super::goal::is_open_direct_child(w, &item.id));
                 let target_st = if has_active_child {
                     "active"
                 } else if g.status == "passed" {
-                    if item.has_open_closure() {
+                    if has_open_child {
+                        "active"
+                    } else if item.has_open_closure() {
                         "verify"
                     } else {
                         "done"
                     }
                 } else if matches!(g.status.as_str(), "regressed" | "stagnant") {
                     "attention"
+                } else if has_open_child && item.state == "active" {
+                    "active"
                 } else {
                     "ready"
                 };

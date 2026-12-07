@@ -2544,6 +2544,10 @@ pub fn run_agent_cancellable(
         let stderr_log_path = runpath.join("stderr.log");
         let mut last_clock = 0.0_f64;
         let mut grace_marked = false;
+        let mut cmd_cpu_tracker = stall_command.map(|limit| {
+            crate::lane::ProcessTreeCpuTracker::descendants_only((limit / 4.0).clamp(0.25, 5.0))
+        });
+        let mut cmd_cpu_active = false;
         loop {
             if state.finished {
                 break;
@@ -2568,13 +2572,23 @@ pub fn run_agent_cancellable(
                     file_output_advanced(&remote_log_path, &mut state.command_remote_log);
                 let stderr_grew =
                     file_output_advanced(&stderr_log_path, &mut state.command_stderr_log);
-                if remote_grew || stderr_grew {
+                let cpu_active = cmd_cpu_tracker
+                    .as_mut()
+                    .and_then(|t| t.poll_has_cpu_progress(pid as u32, 0.15))
+                    .unwrap_or(false);
+                cmd_cpu_active = true;
+                if remote_grew || stderr_grew || cpu_active {
                     state.command_output_at = Some(Instant::now());
                     state.command_output_queued = queued;
                     if state.command_warned_at.take().is_some() {
                         clear_stall_warning_for_kind(&runpath, "command");
                     }
                 }
+            } else if cmd_cpu_active {
+                if let Some(ref mut t) = cmd_cpu_tracker {
+                    t.reset();
+                }
+                cmd_cpu_active = false;
             }
             let command_idle = state
                 .command_output_at

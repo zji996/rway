@@ -1751,6 +1751,8 @@ fn run_shell_inner(
     let mut queued_at_last_output = 0.0_f64;
     let mut last_warn_at: Option<std::time::Instant> = None;
     let mut warned_stall = false;
+    let mut cpu_tracker = stall_limit
+        .map(|limit| crate::lane::ProcessTreeCpuTracker::new((limit / 4.0).clamp(0.25, 5.0)));
     let mut child = c.spawn().map_err(|e| e.to_string())?;
     let pid = child.id() as i32;
     if let Some(h) = holder {
@@ -1797,7 +1799,11 @@ fn run_shell_inner(
         if let Some(kind) = stall_kind {
             let log_grew = file_handle_output_advanced(log, &mut last_log_fp);
             let remote_grew = file_output_advanced(&remote_log_path, &mut last_remote_log_fp);
-            if log_grew || remote_grew {
+            let cpu_active = cpu_tracker
+                .as_mut()
+                .and_then(|t| t.poll_has_cpu_progress(pid as u32, 0.15))
+                .unwrap_or(false);
+            if log_grew || remote_grew || cpu_active {
                 last_output_at = std::time::Instant::now();
                 queued_at_last_output = queued;
                 if warned_stall {

@@ -293,6 +293,30 @@ fn git_head_commit(cwd: &Path) -> String {
         .unwrap_or_default()
 }
 
+pub(super) fn is_open_direct_child(item: &WorkItem, goal_id: &str) -> bool {
+    item.parent == goal_id
+        && item.state != "done"
+        && item.state != "dropped"
+        && item.closed_kind != "dropped"
+}
+
+pub(super) fn format_open_children_probe_notice(open_children: &[String]) -> Option<String> {
+    if open_children.is_empty() {
+        return None;
+    }
+    const MAX_LISTED: usize = 5;
+    let preview = if open_children.len() > MAX_LISTED {
+        format!("{} 等", open_children[..MAX_LISTED].join(", "))
+    } else {
+        open_children.join(", ")
+    };
+    Some(format!(
+        "探针通过，但仍有 {} 张子卡未闭环（{}），待子卡收口后再结项",
+        open_children.len(),
+        preview
+    ))
+}
+
 pub(super) fn run_probe_in_state(
     state: &Path,
     wid: &str,
@@ -343,9 +367,15 @@ pub(super) fn run_probe_in_state(
         .iter()
         .position(|w| w.id == norm)
         .ok_or_else(|| format!("work item '{norm}' not found"))?;
+    let open_children: Vec<String> = items
+        .iter()
+        .filter(|w| is_open_direct_child(w, &norm))
+        .map(|w| w.id.clone())
+        .collect();
     let (record, updated_item) = {
         let item = &mut items[pos];
         let has_open_closure = item.has_open_closure();
+        let blocked_by_open_children = overall_passed && !open_children.is_empty();
         let (round, status) = {
             let g = item
                 .goal
@@ -372,10 +402,14 @@ pub(super) fn run_probe_in_state(
                 }
 
                 if overall_passed {
-                    g.status = "passed".to_string();
                     g.stagnant_rounds = 0;
                     if g.best_commit.is_empty() && !commit.is_empty() {
                         g.best_commit = commit.clone();
+                    }
+                    if blocked_by_open_children {
+                        g.status = "active".to_string();
+                    } else {
+                        g.status = "passed".to_string();
                     }
                 } else if g.stagnant_rounds >= 3 {
                     g.status = "stagnant".to_string();
@@ -387,24 +421,28 @@ pub(super) fn run_probe_in_state(
             (g.round, g.status.clone())
         };
 
-        match status.as_str() {
-            "regressed" | "stagnant" => {
-                item.set_state("attention", &now_iso);
-            }
-            "passed" => {
-                if has_open_closure {
-                    item.set_state("verify", &now_iso);
-                } else {
-                    item.closed_kind = "auto".into();
-                    item.close_evidence = format!("goal probe passed (round {round})");
-                    item.defer_streak = 0;
-                    item.clear_all_claims();
-                    item.set_state("done", &now_iso);
+        if blocked_by_open_children {
+            item.set_state("active", &now_iso);
+        } else {
+            match status.as_str() {
+                "regressed" | "stagnant" => {
+                    item.set_state("attention", &now_iso);
                 }
-            }
-            _ => {
-                if matches!(item.state.as_str(), "attention" | "deferred") {
-                    item.set_state("ready", &now_iso);
+                "passed" => {
+                    if has_open_closure {
+                        item.set_state("verify", &now_iso);
+                    } else {
+                        item.closed_kind = "auto".into();
+                        item.close_evidence = format!("goal probe passed (round {round})");
+                        item.defer_streak = 0;
+                        item.clear_all_claims();
+                        item.set_state("done", &now_iso);
+                    }
+                }
+                _ => {
+                    if matches!(item.state.as_str(), "attention" | "deferred") {
+                        item.set_state("ready", &now_iso);
+                    }
                 }
             }
         }
@@ -452,6 +490,9 @@ pub(super) fn run_probe_in_state(
         }
         if !target_out.artifacts.is_empty() {
             rec["artifacts"] = json!(target_out.artifacts);
+        }
+        if blocked_by_open_children {
+            rec["openChildren"] = json!(open_children);
         }
         append_probe_record(state, &norm, &rec)?;
         (rec, item.clone())
@@ -540,6 +581,17 @@ pub(super) fn probe_cmd(args: &[String]) -> Res<i32> {
             "[{}] probe r{} · goal={} · state={}{}",
             item.id, g.round, g.status, item.state, primary_str
         );
+        let open_children: Vec<String> = rec["openChildren"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(notice) = format_open_children_probe_notice(&open_children) {
+            println!("{notice}");
+        }
     }
     Ok(0)
 }

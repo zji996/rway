@@ -496,6 +496,7 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--no-result", "Print only the outcome line."),
             ("--any", "Return once any selected run finishes or asks a question (the default for no arguments and named runs); lists every run settled since the previous wait (full answer for the first, one-line summary + result command for the rest)."),
             ("--until-all", "Wait until every selected run finishes before returning; Alias of --all for waiting semantics."),
+            ("--ignore-stall", "Do not return early on stall_warning events; keep waiting until a run finishes, asks a question, or --max times out."),
             ("--stream", "Print one outcome line per run as each finishes (answers are read with wait <run>) and exit when none is left; without run arguments it also picks up runs this caller starts meanwhile. For hosts that turn each output line into a notification."),
         ]),
         "events" => ("[--since SEQ] [--follow] [--rebuild] [--json]", "Show, follow, or rebuild the machine-wide append-only event stream (<state_dir>/events.jsonl). Human-readable non-follow reads advance the caller cursor in cursors.json; --json and --follow leave it unchanged.", &[
