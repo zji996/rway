@@ -768,6 +768,12 @@ pub(super) fn amend_cmd(args: &[String]) -> Res<i32> {
                 saw_no_private = true;
                 private = Some(false);
             }
+            "--note" => {
+                return Err(format!(
+                    "work amend does not accept --note; use '{cli} note <Wxx> \"...\"' to add a followup note, or '--reason' to amend contract fields",
+                    cli = crate::common::cli_name()
+                ));
+            }
             other if other.starts_with('-') => {
                 return Err(unrecognized_arg(
                     a,

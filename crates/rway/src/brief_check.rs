@@ -190,19 +190,15 @@ const COMMON_LOWERCASE_WORDS: &[&str] = &[
     "write", "yaml", "yield", "zero",
 ];
 
-const COMMON_UPPERCASE_TOKENS: &[&str] = &[
-    "ASCII", "FAIL", "FALSE", "FIXME", "HEAD", "HTML", "HTTP", "HTTPS", "INFO", "JSON", "NONE",
-    "NULL", "PASS", "STDERR", "STDIN", "STDOUT", "TODO", "TOML", "TRUE", "UTF8", "WARN", "YAML",
-];
-
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Extracted {
     pub paths: Vec<String>,
     pub symbols: Vec<String>,
 }
 
-/// Extract inline backtick-enclosed spans from Markdown, skipping fenced code blocks.
-fn extract_backtick_spans(prompt: &str) -> Vec<&str> {
+/// Extract inline backtick-enclosed spans from Markdown along with their source lines,
+/// skipping fenced code blocks.
+fn extract_backtick_spans_with_lines(prompt: &str) -> Vec<(&str, &str)> {
     let mut spans = Vec::new();
     let mut fence: Option<(char, usize)> = None;
 
@@ -261,7 +257,7 @@ fn extract_backtick_spans(prompt: &str) -> Vec<&str> {
             if let Some((close_start, close_end)) = found {
                 let inner = line[content_start..close_start].trim();
                 if !inner.is_empty() {
-                    spans.push(inner);
+                    spans.push((inner, line));
                 }
                 i = close_end;
             }
@@ -995,12 +991,17 @@ fn is_ascii_ident(s: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Parse a non-path backtick span as a code identifier (`foo_bar`, `FooBar`, `Foo::bar` -> last segment).
+/// Parse a non-path backtick span as a code identifier (`foo_bar`, `FooBar`, `Foo::bar`, `fn_call()`).
+/// Requires structural code features (`::`, trailing `()`, `_`, or mixed-case `CamelCase`),
+/// excluding bare lowercase prose words (`alpha`, `beta`, `single`, `summary`, `layer`)
+/// and all-uppercase IDs/constants (`W719`, `P0`, `PASS`, `HEAD`, `JSON`).
 fn parse_symbol(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.chars().any(char::is_whitespace) {
         return None;
     }
+    let has_call_parens = raw.ends_with("()");
     let s = raw.strip_suffix("()").unwrap_or(raw);
+    let has_scope = s.contains("::");
     let s = s.strip_prefix("::").unwrap_or(s);
     if s.is_empty() {
         return None;
@@ -1013,17 +1014,79 @@ fn parse_symbol(raw: &str) -> Option<String> {
     if last.len() < 4 || !last.bytes().any(|b| b.is_ascii_alphabetic()) {
         return None;
     }
-    if last.bytes().all(|b| b.is_ascii_lowercase()) && COMMON_LOWERCASE_WORDS.contains(&last) {
+    let has_underscore = last.contains('_') || s.contains('_');
+    let has_lower = last.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = last.bytes().any(|b| b.is_ascii_uppercase());
+    let is_camel_case = has_lower && has_upper;
+    if !(has_scope || has_call_parens || has_underscore || is_camel_case) {
         return None;
     }
     if last
         .bytes()
         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        && COMMON_UPPERCASE_TOKENS.contains(&last)
     {
         return None;
     }
+    if last.bytes().all(|b| b.is_ascii_lowercase()) && COMMON_LOWERCASE_WORDS.contains(&last) {
+        return None;
+    }
     Some(last.to_string())
+}
+
+fn line_has_create_intent(line: &str) -> bool {
+    if line.contains("新建") || line.contains("新增") || line.contains("创建") {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("new file") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| matches!(w, "create" | "creates" | "creating"))
+}
+
+fn tracked_basenames(repo_root: &Path) -> HashSet<String> {
+    let Ok(out) = crate::common::git_command()
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-files", "-z"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return HashSet::new();
+    };
+    if !out.status.success() {
+        return HashSet::new();
+    }
+    out.stdout
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| {
+            let s = String::from_utf8_lossy(part);
+            Path::new(s.as_ref())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn is_non_path_slash_phrase(p: &str, repo_root: &Path) -> bool {
+    if !p.contains('/') {
+        return false;
+    }
+    let trimmed = p.trim_end_matches('/');
+    let mut segments = trimmed.split('/');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let last = trimmed.rsplit('/').next().unwrap_or(first);
+    let has_known_ext = last.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.trim_start_matches('.').is_empty() && is_known_extension(ext)
+    });
+    !has_known_ext && !repo_root.join(first).is_dir()
 }
 
 /// Extract deduplicated repo-relative paths and candidate symbols from a brief.
@@ -1033,7 +1096,7 @@ pub fn extract(prompt: &str) -> Extracted {
     let mut symbols = Vec::new();
     let mut seen_symbols = HashSet::new();
 
-    for span in extract_backtick_spans(prompt) {
+    for (span, _line) in extract_backtick_spans_with_lines(prompt) {
         if let Some(p) = parse_repo_path(span) {
             if seen_paths.insert(p.clone()) {
                 paths.push(p);
@@ -1051,12 +1114,34 @@ pub fn extract(prompt: &str) -> Extracted {
 /// Run static read-only brief checks in `repo_root` and return diagnostic lines.
 pub fn check(prompt: &str, repo_root: &Path) -> Vec<String> {
     let extracted = extract(prompt);
+    let mut create_intent_paths = HashSet::new();
+    for (span, line) in extract_backtick_spans_with_lines(prompt) {
+        if line_has_create_intent(line) {
+            if let Some(p) = parse_repo_path(span) {
+                create_intent_paths.insert(p);
+            }
+        }
+    }
+
     let mut lines = Vec::new();
+    let mut tracked_names: Option<HashSet<String>> = None;
 
     for p in &extracted.paths {
-        if !repo_root.join(p).exists() {
-            lines.push(format!("brief: missing path {p}"));
+        if repo_root.join(p).exists() {
+            continue;
         }
+        if create_intent_paths.contains(p) {
+            continue;
+        }
+        if !p.contains('/') {
+            let names = tracked_names.get_or_insert_with(|| tracked_basenames(repo_root));
+            if names.contains(p) {
+                continue;
+            }
+        } else if is_non_path_slash_phrase(p, repo_root) {
+            continue;
+        }
+        lines.push(format!("brief: missing path {p}"));
     }
 
     let brief_paths = extracted.paths.len();
@@ -1108,9 +1193,24 @@ pub fn check(prompt: &str, repo_root: &Path) -> Vec<String> {
     lines
 }
 
+pub const MAX_REPORT_LINES: usize = 5;
+
+pub fn format_report_lines(diagnostics: &[String], max_lines: usize) -> Vec<String> {
+    if diagnostics.len() <= max_lines {
+        return diagnostics.to_vec();
+    }
+    let mut out = diagnostics[..max_lines].to_vec();
+    let hidden = diagnostics.len() - max_lines;
+    out.push(format!(
+        "brief: ... and {hidden} more (pass --no-brief-check to silence)"
+    ));
+    out
+}
+
 /// Run the static brief preflight check and print diagnostics to stderr only.
 pub fn run_and_report(prompt: &str, repo_root: &Path) {
-    for line in check(prompt, repo_root) {
+    let diagnostics = check(prompt, repo_root);
+    for line in format_report_lines(&diagnostics, MAX_REPORT_LINES) {
         eprintln!("{line}");
     }
 }
@@ -1225,8 +1325,9 @@ mod tests {
     fn extract_symbols_handles_snake_camel_scoped_and_filters_common_words() {
         let prompt = "\
 检查 `foo_bar`、`FooBar`、`Foo::bar`、`Foo::handle_request`、`Foo::reconcile`、\
-`Foo::start`、`briefCheck`、`parse_launch()`、`frobnicate`。\n\
-过滤 `start`、`reply`、`stderr`、`false`、`true`、`PASS`、`HEAD`、`JSON`、`abc`。\n";
+`Foo::start`、`briefCheck`、`parse_launch()`、`frobnicate()`。\n\
+过滤 `frobnicate`、`alpha`、`beta`、`single`、`summary`、`layer`、`W719`、`P0`、\
+`start`、`reply`、`stderr`、`false`、`true`、`PASS`、`HEAD`、`JSON`、`abc`。\n";
         let ex = extract(prompt);
         assert!(ex.paths.is_empty(), "unexpected paths: {:?}", ex.paths);
         assert_eq!(
@@ -1365,6 +1466,58 @@ let ignored = \"src/in_fence.rs\";
                 src.join(".local/plan/in_wt.md").display()
             )
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_skips_tracked_short_names_slash_phrases_and_create_intent_and_caps_report() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-brief-denoise-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("crates/rway/src")).unwrap();
+        std::fs::write(dir.join("crates/rway/src/disk.rs"), "pub fn check_disk() {}\n").unwrap();
+
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["add", "crates/rway/src/disk.rs"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let prompt = "\
+核对 `disk.rs`、`alpha/beta`、`files/`、`alpha`、`beta`、`single`、`summary`、`layer`、`W719`、`P0`。\n\
+新建 `crates/rway/src/new_mod.rs` 并 create `src/brand_new.rs`，以及 new file `docs/guide.md`。\n\
+确认 `ghost.toml` 和 `crates/missing_dir/` 仍告警。\n";
+        let diags = check(prompt, &dir);
+        assert_eq!(
+            diags,
+            vec![
+                "brief: missing path ghost.toml",
+                "brief: missing path crates/missing_dir/",
+            ]
+        );
+
+        let many: Vec<String> = (1..=8).map(|i| format!("brief: missing path src/m{i}.rs")).collect();
+        let capped = format_report_lines(&many, MAX_REPORT_LINES);
+        assert_eq!(capped.len(), 6);
+        assert_eq!(
+            capped.last().unwrap(),
+            "brief: ... and 3 more (pass --no-brief-check to silence)"
+        );
+        assert_eq!(format_report_lines(&many[..5], MAX_REPORT_LINES).len(), 5);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

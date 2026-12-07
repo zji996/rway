@@ -16,7 +16,7 @@ pub const SCOUT_PROMPT_TEMPLATE: &str = "\
 另一位同事将在新会话中完成下面的任务，看不到你读过的过程，只看你的回复。请只读查清现状，避免散文式逻辑复述，输出紧凑的签名锚点索引（总长 ≤6 KB）：
 - 如果发现任务说明的前提与代码实际矛盾、接手同事没法替主控拿主意，在开头直接向主控提问说明矛盾与你的倾向，并附上已查清的事实；
 - 精确 `文件:行号` 锚点：列出每处待改/待审文件路径、精确行段与改动/关注要点；
-- 待改函数签名 / 结构体定义原样摘录：每处贴 10–15 行关键原文片段（含签名、字段与关键分支），帮接手同事减少首改前重复 `read_file`；
+- 待改函数签名 / 结构体定义原样摘录：仅贴待改函数签名与关键分支（每处 ≤6 行），帮接手同事减少首改前重复 `read_file`；
 - 相关的上下游调用、可照搬的现成写法、最快验证改动的测试命令与容易踩的坑（例如需同步改的旧测试）。
 
 ## 任务说明
@@ -28,6 +28,58 @@ pub fn build_scout_prompt(raw_brief: &str) -> String {
     SCOUT_PROMPT_TEMPLATE.replace("{{brief}}", raw_brief)
 }
 
+/// Hard byte cap for injecting `scout-map.md` into writer / `--fresh` reply prompts.
+/// Disk `run/scout-map.md` is always written losslessly; only the injected view is capped.
+pub const SCOUT_MAP_INJECT_MAX_BYTES: usize = 6144;
+
+const MISSING_PATHS_FOOTNOTE_MARKER: &str =
+    "\n\n注：探路提及的以下路径在基线中尚不存在（可能是待新建文件或路径笔误）：";
+
+/// Truncate a scout handoff note to at most `SCOUT_MAP_INJECT_MAX_BYTES` on a UTF-8 line
+/// boundary, appending a deterministic absolute-path pointer back to `<run_dir>/scout-map.md`
+/// when truncated (while preserving any trailing host-generated missing-paths footnote).
+pub fn truncate_scout_map_for_prompt(note: &str, map_path: Option<&Path>) -> String {
+    let trimmed = note.trim();
+    let total_bytes = trimmed.len();
+    if total_bytes <= SCOUT_MAP_INJECT_MAX_BYTES {
+        return trimmed.to_string();
+    }
+    let (body, preserved_footnote) = match trimmed.rfind(MISSING_PATHS_FOOTNOTE_MARKER) {
+        Some(idx) => (&trimmed[..idx], Some(trimmed[idx + 2..].trim())),
+        None => (trimmed, None),
+    };
+    let path_str = map_path
+        .map(|p| {
+            fs::canonicalize(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .display()
+                .to_string()
+        })
+        .unwrap_or_else(|| "scout-map.md".to_string());
+    let pointer = format!(
+        "[探路笔记共 {total_bytes} 字节，已按 6 KB 截断；完整原文可按需检索：{path_str}]"
+    );
+    let tail = match preserved_footnote {
+        Some(fn_note) => format!("{pointer}\n\n{fn_note}"),
+        None => pointer,
+    };
+    let budget = SCOUT_MAP_INJECT_MAX_BYTES.saturating_sub(tail.len() + 2);
+    let mut cut = budget.min(body.len());
+    while cut > 0 && !body.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let slice = &body[..cut];
+    let head = match slice.rfind('\n') {
+        Some(nl) if nl > 0 => slice[..nl].trim_end(),
+        _ => slice.trim_end(),
+    };
+    if head.is_empty() {
+        tail
+    } else {
+        format!("{head}\n\n{tail}")
+    }
+}
+
 /// Build the writer prompt combining the original brief, the prose scout handoff note
 /// (which may already end with a factual missing-paths footnote), and an optional controller reply.
 /// Returns `(composed_prompt, map_end_byte_offset)` where `map_end_byte_offset` points to the exact
@@ -36,12 +88,14 @@ pub fn build_writer_brief_with_end(
     raw_brief: &str,
     note: &str,
     controller_reply: Option<&str>,
+    map_path: Option<&Path>,
 ) -> (String, usize) {
+    let injected = truncate_scout_map_for_prompt(note, map_path);
     let mut out = format!(
         "{}{}{}",
         raw_brief.trim_end(),
         WRITER_APPENDIX_HEADER,
-        note.trim()
+        injected
     );
     let map_end = out.len();
     if let Some(reply) = controller_reply.map(str::trim).filter(|r| !r.is_empty()) {
@@ -1211,7 +1265,7 @@ mod tests {
         assert!(prompt.starts_with("# 只读探路：为接手同事生成签名锚点地图\n"));
         assert!(prompt.contains("≤6 KB"));
         assert!(prompt.contains("文件:行号"));
-        assert!(prompt.contains("10–15 行"));
+        assert!(prompt.contains("≤6 行"));
         assert!(prompt.contains("## 任务说明\n修复某处竞态"));
         assert!(!prompt.contains("## L0"));
         assert!(!prompt.contains("## L1"));
@@ -1523,6 +1577,7 @@ mod tests {
             "任务说明",
             "第一段\n\n---\n\n第二段",
             Some("主控答复内容"),
+            None,
         );
         let full = format!("{composed}\n\n---\n合同内容\n");
         let changed_note = format_changed_paths_note(&["src/alpha.rs".into()]).unwrap();
@@ -1623,7 +1678,7 @@ mod tests {
         assert!(note.contains("src/alpha.rs |"));
         assert!(note.contains("update alpha implementation"));
 
-        let (composed, map_end) = build_writer_brief_with_end("任务说明", map_text, None);
+        let (composed, map_end) = build_writer_brief_with_end("任务说明", map_text, None, None);
         let full = format!("{composed}\n\n---\n合同\n");
         let (updated, delta) = insert_note_at(&full, Some(map_end), &note);
         assert!(delta > 0);
@@ -2011,5 +2066,45 @@ mod tests {
         let picked = pick_auto_reusable_map(&all_candidates)
             .expect("should pick high-confidence finished map");
         assert_eq!(picked.run_id, "r-good");
+    }
+
+    #[test]
+    fn truncate_scout_map_for_prompt_enforces_6kb_cap_and_appends_absolute_path_index() {
+        let dir = temp_dir("scout-map-trunc");
+        let map_path = dir.join("scout-map.md");
+        // Build a ~20 KB UTF-8 note with Chinese characters and newlines
+        let line = "行内容：检查 `crates/rway/src/launch.rs:100` 的关键分支与调用方。\n";
+        let big_note = line.repeat(300);
+        assert!(big_note.len() > 20_000, "len={}", big_note.len());
+        fs::write(&map_path, &big_note).unwrap();
+
+        let (composed, map_end) =
+            build_writer_brief_with_end("任务说明", &big_note, None, Some(&map_path));
+        let injected = &composed[("任务说明".len() + WRITER_APPENDIX_HEADER.len())..map_end];
+        assert!(
+            injected.len() <= SCOUT_MAP_INJECT_MAX_BYTES,
+            "injected len {} exceeded {}",
+            injected.len(),
+            SCOUT_MAP_INJECT_MAX_BYTES
+        );
+        let canon = fs::canonicalize(&map_path).unwrap();
+        let expected_footer = format!(
+            "[探路笔记共 {} 字节，已按 6 KB 截断；完整原文可按需检索：{}]",
+            big_note.trim().len(),
+            canon.display()
+        );
+        assert!(
+            injected.ends_with(&expected_footer),
+            "missing footer in: {}",
+            &injected[injected.len().saturating_sub(250)..]
+        );
+        // Disk file remains 100% lossless
+        assert_eq!(fs::read_to_string(&map_path).unwrap(), big_note);
+
+        // Short notes pass through unchanged without footer
+        let short = "简短探路笔记";
+        assert_eq!(truncate_scout_map_for_prompt(short, Some(&map_path)), short);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

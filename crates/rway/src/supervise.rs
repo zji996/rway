@@ -3497,10 +3497,21 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
         ))
     };
     if let Some(note) = accepted_note {
+        let map_path = run.join("scout-map.md");
         let (mut composed, map_end) = if let Some(idx) = split {
-            crate::scout_first::build_writer_brief_with_end(&prompt_md[..idx], &note, None)
+            crate::scout_first::build_writer_brief_with_end(
+                &prompt_md[..idx],
+                &note,
+                None,
+                Some(&map_path),
+            )
         } else {
-            crate::scout_first::build_writer_brief_with_end(&orig_brief_owned, &note, None)
+            crate::scout_first::build_writer_brief_with_end(
+                &orig_brief_owned,
+                &note,
+                None,
+                Some(&map_path),
+            )
         };
         if let Some(ref block) = append_block {
             composed.push_str("\n\n");

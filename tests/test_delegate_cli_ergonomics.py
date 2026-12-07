@@ -1,4 +1,6 @@
 import json
+import os
+import signal
 import subprocess
 import unittest
 from pathlib import Path
@@ -265,6 +267,142 @@ class DelegateCliErgonomicsTests(unittest.TestCase):
         self.assertIsNotNone(blocked)
         self.assertEqual(blocked["decision"], "block")
         gate.touch()
+
+    def test_sigpipe_foreground_exits_cleanly_without_panic(self):
+        repo = self.repo({"a.txt": "v0\n"})
+        # Pipeline `status | head -n 1` exits 0 with zero Rust panic output on stderr.
+        proc = subprocess.run(
+            f'"{fixtures.DELEGATE}" status | head -n 1',
+            shell=True,
+            cwd=repo,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self.env,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("panicked at", proc.stderr)
+        self.assertNotIn("Broken pipe", proc.stderr)
+
+        # Deterministically close the pipe read end before spawning so the very first
+        # stdout write hits EPIPE/SIGPIPE rather than fitting inside the kernel pipe buffer.
+        for argv in (("status",), ("help",)):
+            r_fd, w_fd = os.pipe()
+            os.close(r_fd)
+            try:
+                proc_broken = subprocess.run(
+                    [str(fixtures.DELEGATE), *argv],
+                    cwd=repo,
+                    stdout=w_fd,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=self.env,
+                    timeout=15,
+                )
+            finally:
+                os.close(w_fd)
+            self.assertEqual(proc_broken.returncode, -signal.SIGPIPE, (argv, proc_broken.stderr))
+            self.assertNotIn("panicked at", proc_broken.stderr)
+            self.assertNotIn("Broken pipe", proc_broken.stderr)
+
+    def test_done_work_hides_cleaned_todo_from_status_and_note_wxx_and_amend_note_hint(self):
+        repo = self.repo({"a.txt": "v0\n"})
+        # 1. Create a work item and add/list/done notes directly by Wxx (even without runs).
+        added = self.cli("work", "add", "直接备注测试", "--repo", repo, "--json")
+        self.assertEqual(added.returncode, 0, added.stderr)
+        wid = json.loads(added.stdout)["id"]
+
+        n_add = self.cli("note", wid, "检查边界条件", "--json")
+        self.assertEqual(n_add.returncode, 0, n_add.stderr)
+        n_doc = json.loads(n_add.stdout)
+        self.assertEqual(n_doc["pendingCount"], 1)
+
+        n_show = self.cli("note", wid, human=True)
+        self.assertEqual(n_show.returncode, 0, n_show.stderr)
+        self.assertIn("检查边界条件", n_show.stdout)
+
+        # Before closing, open work item's pending note appears in `status`.
+        st_before = self.cli("status", cwd=repo, human=True)
+        self.assertEqual(st_before.returncode, 0, st_before.stderr)
+        self.assertIn("直接备注测试", st_before.stdout)
+
+        # 2. Close the work item while note is still unchecked: status must NOT show zombie todo,
+        #    but `note --all` preserves history.
+        closed = self.cli("work", "close", wid, "--reason", "已验证", "--json")
+        self.assertEqual(closed.returncode, 0, closed.stderr)
+
+        st = self.cli("status", cwd=repo, human=True)
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertNotIn("直接备注测试", st.stdout)
+
+        n_all = self.cli("note", "--all", cwd=repo, human=True)
+        self.assertEqual(n_all.returncode, 0, n_all.stderr)
+        self.assertIn("直接备注测试", n_all.stdout)
+        self.assertIn("检查边界条件", n_all.stdout)
+
+        # 3. `work amend --note` returns actionable guidance pointing to `note <Wxx>` / `--reason`.
+        bad_amend = self.cli("work", "amend", wid, "--note", "oops", human=True)
+        self.assertEqual(bad_amend.returncode, 2)
+        self.assertIn('note <Wxx> "..."', bad_amend.stderr)
+        self.assertIn("--reason", bad_amend.stderr)
+
+        # 4. >3 open cleaned-note items fold tail in `status` with `note --all` hint.
+        for i in range(1, 6):
+            w_res = self.cli("work", "add", f"开放待办-{i}", "--repo", repo, "--json")
+            self.assertEqual(w_res.returncode, 0, w_res.stderr)
+            w_i = json.loads(w_res.stdout)["id"]
+            self.assertEqual(self.cli("note", w_i, f"待办项 {i}").returncode, 0)
+
+        st_folded = self.cli("status", cwd=repo, human=True)
+        self.assertEqual(st_folded.returncode, 0, st_folded.stderr)
+        self.assertIn("另有 2 条已清理待办", st_folded.stdout)
+        self.assertIn("note --all", st_folded.stdout)
+
+    def test_card_errors_work_naming_plus_time_spec_and_agent_deny_copy(self):
+        repo = self.repo({"a.txt": "v0\n"})
+        added = self.cli("work", "add", "命名与时间测试", "--repo", repo, "--json")
+        self.assertEqual(added.returncode, 0, added.stderr)
+        wid = json.loads(added.stdout)["id"]
+
+        # 1. Three `--card` errors append `pass --name "<title>" to name the run`.
+        for argv in (
+            ("start", "--card", "t", "--work", wid, "--workdir", repo, "hi"),
+            ("start", "--card", "t", "--read-only", "--workdir", repo, "hi"),
+            ("start", "--card", "t", "--tier", "scout", "--workdir", repo, "hi"),
+        ):
+            res = self.cli(*argv, human=True)
+            self.assertEqual(res.returncode, 2, argv)
+            self.assertIn('pass --name "<title>" to name the run', res.stderr)
+
+        # 2. `work defer --until "+24h"` succeeds, while `"+-24h"` is rejected.
+        ok_defer = self.cli("work", "defer", wid, "--reason", "wait", "--until", "+24h", "--json")
+        self.assertEqual(ok_defer.returncode, 0, ok_defer.stderr)
+        bad_defer = self.cli("work", "defer", wid, "--reason", "wait", "--until", "+-24h")
+        self.assertEqual(bad_defer.returncode, 2)
+
+        # 3. `--work Wxx` without `--name` names run `Wxx-<title>`.
+        self.fake_pi([fixtures.answer("done"), fixtures.SETTLED])
+        started = self.cli("start", "--read-only", "--work", wid, "--workdir", repo, "随便一段长提示词")
+        self.assertEqual(started.returncode, 0, started.stderr)
+        run_info = json.loads(started.stdout.splitlines()[0])
+        self.assertEqual(run_info["name"], f"{wid}-命名与时间测试")
+        self.assertEqual(self.cli("wait", run_info["run"]).returncode, 0)
+
+        # 4. `agentDeny` hitting `--accept` prints calibrated supervisor channel message.
+        (repo / ".delegate.json").write_text(
+            json.dumps({"agentDeny": [{"argv": ["true"], "hint": "isolated"}]}),
+            encoding="utf-8",
+        )
+        self.fake_pi([fixtures.answer("done"), fixtures.SETTLED])
+        deny_res = self.cli(
+            "start", "--worktree", "--no-scout", "--no-card",
+            "--accept", "true", "--workdir", repo, "改一下",
+        )
+        self.assertEqual(deny_res.returncode, 0, deny_res.stderr)
+        self.assertIn("同事环境已隔离该命令，交付时由 supervisor 验收通道自动执行", deny_res.stderr)
+        deny_run = json.loads(deny_res.stdout.splitlines()[0])["run"]
+        self.assertEqual(self.cli("wait", deny_run).returncode, 0)
 
 
 if __name__ == "__main__":

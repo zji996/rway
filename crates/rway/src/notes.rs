@@ -21,6 +21,8 @@ pub struct ChainNotes {
     pub latest_run: String,
     pub cleaned: bool,
     pub applied: bool,
+    pub work_id: String,
+    pub work_closed: bool,
     pub items: Vec<NoteItem>,
 }
 
@@ -126,6 +128,8 @@ impl ChainNotes {
             latest_run,
             cleaned: b(v, "cleaned"),
             applied: b(v, "applied"),
+            work_id: s(v, "workId").to_string(),
+            work_closed: b(v, "workClosed"),
             items,
         })
     }
@@ -501,7 +505,8 @@ fn filter_cleaned_pending_chains(all: &[PathBuf], chains: Vec<ChainNotes>) -> Ve
     chains
         .into_iter()
         .filter(|c| {
-            c.pending_count() > 0
+            !c.work_closed
+                && c.pending_count() > 0
                 && !c.runs.iter().any(|id| live_ids.contains(id))
                 && !live_ids.contains(&c.root)
                 && !live_ids.contains(&c.latest_run)
@@ -662,6 +667,8 @@ fn sync_chain_entry(
         latest_run,
         cleaned: false,
         applied,
+        work_id: String::new(),
+        work_closed: false,
         items: Vec::new(),
     });
     Some(chains.len() - 1)
@@ -724,9 +731,13 @@ fn print_chain(entry: &ChainNotes) {
 enum Target {
     Live(PathBuf),
     Cleaned(String),
+    Work(Box<crate::work::WorkItem>),
 }
 
 fn resolve_target(reference: &str) -> Res<Target> {
+    if let Ok(item) = crate::work::validate_work_id(reference) {
+        return Ok(Target::Work(Box::new(item)));
+    }
     let resolved = runs::resolve_head(reference).ok();
     if let Some(run) = resolved.as_ref().filter(|p| !is_archived_path(p)) {
         return Ok(Target::Live(run.clone()));
@@ -783,6 +794,7 @@ pub fn command(args: &[String]) -> Res<i32> {
         let updated = match &target {
             Target::Live(run) => crate::work::note_done_for_run(Some(run), None, all_flag, index_args, &all)?,
             Target::Cleaned(id) => crate::work::note_done_for_run(None, Some(id), all_flag, index_args, &all)?,
+            Target::Work(item) => crate::work::note_done_for_run(None, Some(&item.id), all_flag, index_args, &all)?,
         };
         let Some(snapshot) = updated else {
             if json_flag {
@@ -846,6 +858,42 @@ pub fn command(args: &[String]) -> Res<i32> {
         let entry = match &target {
             Target::Live(run) => for_run(run, &all),
             Target::Cleaned(id) => load().into_iter().find(|c| c.latest_run == *id),
+            Target::Work(item) => {
+                if item.followups.is_empty() {
+                    None
+                } else {
+                    let root = if !item.note_root.is_empty() {
+                        item.note_root.clone()
+                    } else {
+                        item.runs.first().cloned().unwrap_or_else(|| item.id.clone())
+                    };
+                    let latest_run = item.runs.last().cloned().unwrap_or_else(|| root.clone());
+                    Some(ChainNotes {
+                        root,
+                        runs: item.runs.clone(),
+                        name: if item.title.is_empty() {
+                            latest_run.clone()
+                        } else {
+                            item.title.clone()
+                        },
+                        latest_run,
+                        cleaned: item.cleaned,
+                        applied: item.applied,
+                        work_id: item.id.clone(),
+                        work_closed: matches!(item.state.as_str(), "done" | "dropped"),
+                        items: item
+                            .followups
+                            .iter()
+                            .map(|f| NoteItem {
+                                text: f.text.clone(),
+                                created_at: f.created_at.clone(),
+                                done: f.done,
+                                done_at: f.done_at.clone(),
+                            })
+                            .collect(),
+                    })
+                }
+            }
         };
         match entry {
             Some(c) => {
@@ -862,6 +910,14 @@ pub fn command(args: &[String]) -> Res<i32> {
                         (name, latest)
                     }
                     Target::Cleaned(id) => (id.clone(), id.clone()),
+                    Target::Work(item) => (
+                        if item.title.is_empty() {
+                            item.id.clone()
+                        } else {
+                            item.title.clone()
+                        },
+                        item.id.clone(),
+                    ),
                 };
                 if json_flag {
                     println!(
@@ -886,6 +942,7 @@ pub fn command(args: &[String]) -> Res<i32> {
     let (snapshot, added_index) = match &target {
         Target::Live(run) => crate::work::note_add_for_run(Some(run), None, &text, &all)?,
         Target::Cleaned(id) => crate::work::note_add_for_run(None, Some(id), &text, &all)?,
+        Target::Work(item) => crate::work::note_add_for_run(None, Some(&item.id), &text, &all)?,
     };
     register_repo();
 
@@ -1058,5 +1115,44 @@ mod tests {
         assert!(load_in(&root).is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filter_cleaned_pending_chains_excludes_closed_work_items() {
+        let open_chain = ChainNotes {
+            root: "r-open".into(),
+            runs: vec!["r-open".into()],
+            name: "open".into(),
+            latest_run: "r-open".into(),
+            cleaned: true,
+            applied: false,
+            work_id: "W001".into(),
+            work_closed: false,
+            items: vec![NoteItem {
+                text: "still open".into(),
+                created_at: "2026-12-08T00:00:00Z".into(),
+                done: false,
+                done_at: None,
+            }],
+        };
+        let closed_chain = ChainNotes {
+            root: "r-closed".into(),
+            runs: vec!["r-closed".into()],
+            name: "closed".into(),
+            latest_run: "r-closed".into(),
+            cleaned: true,
+            applied: true,
+            work_id: "W002".into(),
+            work_closed: true,
+            items: vec![NoteItem {
+                text: "zombie todo".into(),
+                created_at: "2026-12-08T00:00:00Z".into(),
+                done: false,
+                done_at: None,
+            }],
+        };
+        let filtered = filter_cleaned_pending_chains(&[], vec![open_chain, closed_chain]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].work_id, "W001");
     }
 }

@@ -250,6 +250,35 @@ class DelegateBriefCheckTests(unittest.TestCase):
         self.assertIn(prompt, prompt_ip)
         self.assertNotIn("以下文件不在工作区（被 git 忽略）", prompt_ip)
 
+    def test_denoise_skips_prose_symbols_tracked_short_names_slash_phrases_create_intent_and_caps_5_lines(self):
+        self.fake_pi([fixtures.answer("done"), fixtures.SETTLED])
+        repo = self.repo({
+            "crates/rway/src/disk.rs": "pub fn check_disk() {}\n",
+        })
+        prompt = (
+            "核对 `disk.rs`、`alpha/beta`、`files/`、`alpha`、`beta`、`single`、`summary`、`layer`、`W719`、`P0`。\n"
+            "新建 `crates/rway/src/new_mod.rs`，create `src/new_helper.rs`，new file `docs/new_doc.md`。\n"
+        )
+        res = self.cli("start", "--read-only", "--workdir", repo, prompt)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("brief:", res.stderr)
+        state = json.loads(res.stdout.splitlines()[0])
+        self.assertEqual(self.cli("wait", state["run"]).returncode, 0)
+
+        # Exceeding 5 diagnostics collapses tail into progressive-disclosure summary line.
+        self.fake_pi([fixtures.answer("done2"), fixtures.SETTLED])
+        many_missing = "、".join(f"`src/missing_{i}.rs`" for i in range(1, 9))
+        res2 = self.cli("start", "--read-only", "--workdir", repo, f"修改 {many_missing}")
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        brief_lines = [ln for ln in res2.stderr.splitlines() if ln.startswith("brief:")]
+        self.assertEqual(len(brief_lines), 6, brief_lines)
+        self.assertEqual(
+            brief_lines[-1],
+            "brief: ... and 3 more (pass --no-brief-check to silence)",
+        )
+        state2 = json.loads(res2.stdout.splitlines()[0])
+        self.assertEqual(self.cli("wait", state2["run"]).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

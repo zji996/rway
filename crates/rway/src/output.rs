@@ -1494,6 +1494,27 @@ pub fn human_detail(run: &Path, status: &Value) -> String {
     lines.join("\n")
 }
 
+pub const MAX_STATUS_CLEANED_NOTES: usize = 3;
+
+pub fn human_cleaned_notes_lines(
+    chains: &[crate::notes::ChainNotes],
+    max_visible: usize,
+) -> Vec<String> {
+    let mut lines: Vec<String> = chains
+        .iter()
+        .take(max_visible)
+        .map(|c| human_cleaned_note(c, false))
+        .collect();
+    if chains.len() > max_visible {
+        let hidden = chains.len() - max_visible;
+        lines.push(format!(
+            "  … 另有 {hidden} 条已清理待办（{cli} note --all 查看全部）",
+            cli = crate::common::cli_name()
+        ));
+    }
+    lines
+}
+
 pub fn human_cleaned_note(chain: &crate::notes::ChainNotes, detail: bool) -> String {
     let pending = chain.pending_count();
     let mut parts = vec![chain.name.replace(['\n', '\r'], " ")];
@@ -1882,5 +1903,35 @@ mod tests {
         let wait_line = super::human_line_with_repo(dummy, &st_waiting, false, None);
         assert!(wait_line.contains("等待共享地图：20261130-110000-scout-a"), "{wait_line}");
         assert!(!wait_line.contains("漂移文件"), "{wait_line}");
+    }
+
+    #[test]
+    fn human_cleaned_notes_lines_folds_tail_beyond_three() {
+        let make = |i: usize| crate::notes::ChainNotes {
+            root: format!("r-{i}"),
+            runs: vec![format!("r-{i}")],
+            name: format!("task-{i}"),
+            latest_run: format!("r-{i}"),
+            cleaned: true,
+            applied: false,
+            work_id: format!("W{i:03}"),
+            work_closed: false,
+            items: vec![crate::notes::NoteItem {
+                text: format!("todo {i}"),
+                created_at: "2026-12-08T00:00:00Z".into(),
+                done: false,
+                done_at: None,
+            }],
+        };
+        let three: Vec<_> = (1..=3).map(make).collect();
+        assert_eq!(
+            super::human_cleaned_notes_lines(&three, super::MAX_STATUS_CLEANED_NOTES).len(),
+            3
+        );
+        let five: Vec<_> = (1..=5).map(make).collect();
+        let lines = super::human_cleaned_notes_lines(&five, super::MAX_STATUS_CLEANED_NOTES);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[3].contains("另有 2 条已清理待办"), "{:?}", lines);
+        assert!(lines[3].contains("note --all"), "{:?}", lines);
     }
 }

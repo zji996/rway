@@ -360,13 +360,16 @@ pub fn parse_time_spec(spec: &str, now_epoch: i64) -> Res<String> {
             return Ok(full);
         }
     }
-    // Relative positive duration: e.g. 4h, 24h, 7d, 30m
-    if let Ok(secs) = seconds(trimmed) {
-        let target = now_epoch.saturating_add(secs.round() as i64);
-        return Ok(format_epoch(target, false, "%Y-%m-%dT%H:%M:%SZ"));
+    // Relative positive duration: e.g. 4h, +24h, 7d, 30m (strip at most one leading '+')
+    let dur = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if !dur.is_empty() && !dur.starts_with(['+', '-']) {
+        if let Ok(secs) = seconds(dur) {
+            let target = now_epoch.saturating_add(secs.round() as i64);
+            return Ok(format_epoch(target, false, "%Y-%m-%dT%H:%M:%SZ"));
+        }
     }
     Err(format!(
-        "invalid time '{spec}' (expected duration like 4h/7d, date YYYY-MM-DD, or ISO YYYY-MM-DDTHH:MM:SSZ)"
+        "invalid time '{spec}' (expected duration like 4h/+24h/7d, date YYYY-MM-DD, or ISO YYYY-MM-DDTHH:MM:SSZ)"
     ))
 }
 
@@ -883,5 +886,24 @@ pub fn check_stale_and_expired() {
     };
     drop(_guard);
     let _ = emit_reconcile_events_and_dispatch(&state, &outcome);
+}
+
+#[cfg(test)]
+mod store_time_spec_tests {
+    use super::parse_time_spec;
+
+    #[test]
+    fn parse_time_spec_accepts_single_leading_plus_and_rejects_malformed() {
+        let now = 1_700_000_000;
+        let plain = parse_time_spec("24h", now).unwrap();
+        let plus = parse_time_spec("+24h", now).unwrap();
+        assert_eq!(plain, plus);
+        assert!(parse_time_spec("+", now).is_err());
+        assert!(parse_time_spec("+-24h", now).is_err());
+        assert!(parse_time_spec("++24h", now).is_err());
+        assert!(parse_time_spec("-24h", now).is_err());
+        assert!(parse_time_spec("", now).is_err());
+        assert!(parse_time_spec("   ", now).is_err());
+    }
 }
 

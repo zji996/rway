@@ -186,7 +186,7 @@ class DelegateScoutFirstTests(unittest.TestCase):
         self.assertIn("# 只读探路：为接手同事生成签名锚点地图", scout_prompt)
         self.assertIn("≤6 KB", scout_prompt)
         self.assertIn("文件:行号", scout_prompt)
-        self.assertIn("10–15 行", scout_prompt)
+        self.assertIn("≤6 行", scout_prompt)
         self.assertNotIn("## L0", scout_prompt)
         self.assertNotIn("## L1", scout_prompt)
         self.assertIn(brief, scout_prompt)
@@ -1076,6 +1076,52 @@ class DelegateScoutFirstTests(unittest.TestCase):
         self.assertIn("提示：本次只读审阅未传 --map 且读文件 26 步", show_out.stdout)
         card_out = self.cli("card", r3_id, human=True)
         self.assertIn("提示：本次只读审阅未传 --map 且读文件 26 步", card_out.stdout)
+
+    def test_large_scout_map_truncates_at_6kb_with_absolute_path_index_and_lossless_disk(self):
+        repo = self._base_repo()
+        # Construct a >20 KB UTF-8 scout map referencing real files.
+        header = "### 改动位置\n检查 `src/alpha.rs:1-3` 和 `src/beta.rs:1-3`。\n\n"
+        body_line = "详细上下文：分析 `src/alpha.rs` 的调用链与边界条件（含中文多字节字符）。\n"
+        big_map = header + body_line * 260
+        self.assertGreater(len(big_map.encode("utf-8")), 20_000)
+
+        self.fake_pi(
+            [_pi_answer_with_usage(big_map, inp=500, out=200), fixtures.SETTLED],
+            [_pi_answer_with_usage("writer done", inp=100, out=50), fixtures.SETTLED],
+        )
+        res = self.cli(
+            "start", "--worktree", "--accept", "true", "--workdir", repo,
+            "修复 `src/alpha.rs` 的逻辑",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        write_run = json.loads(res.stdout.splitlines()[0])["run"]
+        self.assertEqual(self.cli("wait", write_run).returncode, 0)
+
+        map_file = self._run_dir(write_run) / "scout-map.md"
+        self.assertTrue(map_file.is_file())
+        disk_text = map_file.read_text(encoding="utf-8")
+        # Disk file must be 100% lossless
+        self.assertGreater(len(disk_text.encode("utf-8")), 20_000)
+
+        writer_prompt = (self._run_dir(write_run) / "prompt.md").read_text(encoding="utf-8")
+        marker = "## 探路交接笔记\n以下是只读探路同事对现状的查证笔记（与上文任务说明冲突时以上文为准）：\n\n"
+        self.assertIn(marker, writer_prompt)
+        after = writer_prompt.split(marker, 1)[1]
+        injected = after.split("\n\n---\n", 1)[0]
+        self.assertLessEqual(len(injected.encode("utf-8")), 6144)
+        self.assertIn(f"完整原文可按需检索：{map_file.resolve()}", injected)
+        self.assertIn("已按 6 KB 截断", injected)
+
+        # Also verify `reply --fresh` truncates the injected scout map at <= 6 KB with path index.
+        self.fake_pi([_pi_answer_with_usage("fresh reply done", inp=100, out=50), fixtures.SETTLED])
+        rep = self.cli("reply", write_run, "--fresh", "继续完善边界测试")
+        self.assertEqual(rep.returncode, 0, rep.stderr)
+        reply_run = json.loads(rep.stdout.splitlines()[0])["run"]
+        self.assertEqual(self.cli("wait", reply_run).returncode, 0)
+        reply_prompt = (self._run_dir(reply_run) / "prompt.md").read_text(encoding="utf-8")
+        self.assertIn("## 探路交接笔记\n", reply_prompt)
+        self.assertIn(f"完整原文可按需检索：{map_file.resolve()}", reply_prompt)
+        self.assertIn("已按 6 KB 截断", reply_prompt)
 
 
 if __name__ == "__main__":

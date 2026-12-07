@@ -4980,8 +4980,11 @@ fn main_inner(args: &[String]) -> Res<i32> {
                         output::human_line_with_repo(run, status, true, repo_tag)
                     );
                 }
-                for chain in &cleaned_notes {
-                    println!("{}", output::human_cleaned_note(chain, false));
+                for line in output::human_cleaned_notes_lines(
+                    &cleaned_notes,
+                    output::MAX_STATUS_CLEANED_NOTES,
+                ) {
+                    println!("{line}");
                 }
                 let mut footer_parts = Vec::new();
                 if finished_count > 0 {
@@ -5782,10 +5785,27 @@ fn is_status_queued_run(
             && (is_applied || is_cleaned || is_replied || is_work_closed))
 }
 
+#[cfg(unix)]
+fn should_reset_sigpipe(args: &[String]) -> bool {
+    !args
+        .first()
+        .is_some_and(|a| a.starts_with('_') || a == "tui")
+}
+
 pub fn main_entry() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if crate::common::invoked_as_tui(std::env::args_os().next().as_deref()) {
         std::process::exit(tui::entry::run_args(&args));
+    }
+    #[cfg(unix)]
+    if should_reset_sigpipe(&args) {
+        // Restore default SIGPIPE handling for interactive/piped foreground CLI commands
+        // (e.g. `rway status | head -n 1`) while keeping Rust's SIG_IGN for the in-process
+        // `tui` subcommand (pager/clipboard pipes) and internal `_` background workers
+        // (`_supervise`, `_merge-worker`, `_gc-worker`, `_relay`, `_gpu`).
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
     }
     let result = main_inner(&args);
     if result.is_ok()
@@ -5849,5 +5869,20 @@ mod check_in_tests {
         assert!(!is_status_queued_run(&bm_cleaned, "blocked_mainline", false, true, false, false));
         assert!(!is_status_queued_run(&bm_live, "blocked_mainline", false, false, true, false));
         assert!(!is_status_queued_run(&bm_live, "blocked_mainline", false, false, false, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigpipe_reset_applies_to_foreground_cli_only() {
+        assert!(should_reset_sigpipe(&[]));
+        assert!(should_reset_sigpipe(&["status".into()]));
+        assert!(should_reset_sigpipe(&["list".into(), "--json".into()]));
+        assert!(!should_reset_sigpipe(&["tui".into()]));
+        assert!(!should_reset_sigpipe(&["tui".into(), "--help".into()]));
+        assert!(!should_reset_sigpipe(&["_supervise".into()]));
+        assert!(!should_reset_sigpipe(&["_merge-worker".into()]));
+        assert!(!should_reset_sigpipe(&["_gc-worker".into()]));
+        assert!(!should_reset_sigpipe(&["_relay".into()]));
+        assert!(!should_reset_sigpipe(&["_gpu".into()]));
     }
 }

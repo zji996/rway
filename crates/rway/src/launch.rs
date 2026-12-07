@@ -469,13 +469,13 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
         return Err("--in and --in-place contradict each other".into());
     }
     if o.card.is_some() && o.work.is_some() {
-        return Err("--card and --work are mutually exclusive".into());
+        return Err("--card and --work are mutually exclusive; pass --name \"<title>\" to name the run".into());
     }
     if o.card.is_some() && o.no_card {
         return Err("--card and --no-card are mutually exclusive".into());
     }
     if o.card.is_some() && o.read_only {
-        return Err("--card is only for write tasks (cannot combine with --read-only)".into());
+        return Err("--card is only for write tasks (cannot combine with --read-only); pass --name \"<title>\" to name the run".into());
     }
     if (!collect || (reply && !o.wait)) && (o.max.is_some() || o.progress || o.full) {
         return Err("unrecognized collecting option".into());
@@ -514,7 +514,7 @@ fn choose_tier(o: &mut Options) -> Res<()> {
         o.read_only = true;
     }
     if o.card.is_some() && o.read_only {
-        return Err("--card is only for write tasks (cannot combine with --read-only or --tier scout|review)".into());
+        return Err("--card is only for write tasks (cannot combine with --read-only or --tier scout|review); pass --name \"<title>\" to name the run".into());
     }
     if o.shell && !o.read_only {
         return Err("--shell requires --read-only or --tier scout|review".into());
@@ -895,8 +895,33 @@ fn card_run_name(title: &str) -> Option<String> {
     }
 }
 
-fn default_run_name(card: Option<&str>, prompt: &str) -> String {
+fn work_run_name(work_id: &str, title: &str) -> Option<String> {
+    let wid = work_id.trim();
+    if wid.is_empty() {
+        return None;
+    }
+    match card_run_name(title) {
+        Some(t) => {
+            let full = format!("{wid}-{t}");
+            let clipped: String = full.chars().take(40).collect();
+            let trimmed = clipped.trim().to_string();
+            if trimmed.is_empty() {
+                Some(wid.to_string())
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => Some(wid.to_string()),
+    }
+}
+
+fn default_run_name(
+    card: Option<&str>,
+    work: Option<(&str, &str)>,
+    prompt: &str,
+) -> String {
     card.and_then(card_run_name)
+        .or_else(|| work.and_then(|(id, title)| work_run_name(id, title)))
         .unwrap_or_else(|| prompt_name(prompt))
 }
 
@@ -2213,6 +2238,15 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
     }
     choose_tier(&mut o)?;
     let prompt = read_prompt(&mut o)?;
+    if o.name.as_deref().is_none_or(str::is_empty) && o.card.is_none() {
+        if let Some(ref item) = work_item {
+            o.name = Some(default_run_name(
+                None,
+                Some((item.id.as_str(), item.title.as_str())),
+                &prompt,
+            ));
+        }
+    }
     let in_run = o.in_run.as_deref().map(runs::resolve).transpose()?;
     if let Some(upstream) = &in_run {
         if active(&state(upstream)) {
@@ -2477,7 +2511,7 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
     let deny_accept_conflicts =
         crate::deny::conflicts(o.accept.as_deref(), &prompt, &extra["agentDeny"]);
     for command in &deny_accept_conflicts {
-        eprintln!("验收命令 {command} 会被 agentDeny 拦下，同事无法运行；改为主控合入后自己跑，或换成单包命令");
+        eprintln!("验收命令 {command}：同事环境已隔离该命令，交付时由 supervisor 验收通道自动执行");
     }
     extra["denyAcceptConflicts"] = json!(deny_accept_conflicts);
     if !o.read_only && !o.evidence_set && o.evidence.is_none() {
@@ -2849,10 +2883,11 @@ pub(crate) fn compose_fresh_reply_prompt(parent: &Path, parent_meta: &Value, raw
     } else {
         crate::history::extract_user_prompt(root, &root_meta)
     };
+    let map_path = root.join("scout-map.md");
     let scout_map = if s(&root_meta["scout"], "status") == "dropped" {
         String::new()
     } else {
-        read(root.join("scout-map.md"))
+        crate::scout_first::truncate_scout_map_for_prompt(&read(&map_path), Some(&map_path))
     };
     let scout_map = scout_map.trim();
     let mut parts = vec![FRESH_REPLY_HEADER.to_string()];
@@ -3437,7 +3472,7 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     let deny_accept_conflicts =
         crate::deny::conflicts(o.accept.as_deref(), &prompt, &meta["agentDeny"]);
     for command in &deny_accept_conflicts {
-        eprintln!("验收命令 {command} 会被 agentDeny 拦下，同事无法运行；改为主控合入后自己跑，或换成单包命令");
+        eprintln!("验收命令 {command}：同事环境已隔离该命令，交付时由 supervisor 验收通道自动执行");
     }
     let capacities = crate::config::capacities(&config.value)?;
     o.rework = if after_apply {
@@ -4208,7 +4243,7 @@ pub fn launch(
         o.name = None;
     }
     if o.name.is_none() && parent_path.is_none() {
-        o.name = Some(default_run_name(o.card.as_deref(), prompt));
+        o.name = Some(default_run_name(o.card.as_deref(), None, prompt));
     }
     let root = runs_root();
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
@@ -4538,17 +4573,22 @@ pub fn launch(
             let _ = fs::copy(&src_map, &dest_map);
         }
         let _ = write(run.join("raw-brief.md"), raw_brief);
-        let (composed, map_end) =
-            crate::scout_first::build_writer_brief_with_end(raw_brief, note, Some(ctrl_reply));
+        let (composed, map_end) = crate::scout_first::build_writer_brief_with_end(
+            raw_brief,
+            note,
+            Some(ctrl_reply),
+            Some(&dest_map),
+        );
         scout_reply_map_end = Some(map_end);
         Some(composed)
     } else if extra["reusedMap"].is_object() {
         let rm = &extra["reusedMap"];
         let map_text = s(rm, "text");
-        let _ = write(run.join("scout-map.md"), map_text);
+        let dest_map = run.join("scout-map.md");
+        let _ = write(&dest_map, map_text);
         let _ = write(run.join("raw-brief.md"), prompt);
         let (composed, map_end) =
-            crate::scout_first::build_writer_brief_with_end(prompt, map_text, None);
+            crate::scout_first::build_writer_brief_with_end(prompt, map_text, None, Some(&dest_map));
         scout_reply_map_end = Some(map_end);
         Some(composed)
     } else {
@@ -5948,10 +5988,10 @@ mod purpose_tests {
             auto_card_title(o_card.card.as_deref(), o_card.name.as_deref(), "实现细节"),
             "修复登录鉴权"
         );
-        // --card takes precedence over shared prompt prefix for default run name and slug.
+        // --card takes precedence over --work and shared prompt prefix for default run name and slug.
         let shared_prompt = "请按归类报告逐项落实本批次改动并补齐测试";
-        let name_a = default_run_name(Some("Batch 2: 修复登录鉴权"), shared_prompt);
-        let name_b = default_run_name(Some("Batch 2: 修复缓存击穿"), shared_prompt);
+        let name_a = default_run_name(Some("Batch 2: 修复登录鉴权"), None, shared_prompt);
+        let name_b = default_run_name(Some("Batch 2: 修复缓存击穿"), None, shared_prompt);
         assert_eq!(name_a, "Batch 2: 修复登录鉴权");
         assert_eq!(name_b, "Batch 2: 修复缓存击穿");
         assert_ne!(run_slug_for_name(&name_a), run_slug_for_name(&name_b));
@@ -5960,12 +6000,21 @@ mod purpose_tests {
             scout_name_for_write(card_run_name("Batch 2: 修复登录鉴权").as_deref(), shared_prompt),
             "探路-Batch 2: 修复登录鉴权"
         );
-        // Without --card (or empty --card), fall back to prompt_name unchanged.
-        assert_eq!(default_run_name(None, shared_prompt), prompt_name(shared_prompt));
-        assert_eq!(default_run_name(Some("   "), shared_prompt), prompt_name(shared_prompt));
+        // --work takes precedence over prompt_name when --card is absent, formatting as `Wxx-<title>`.
+        assert_eq!(
+            default_run_name(None, Some(("W727", "修复 CLI 去噪")), shared_prompt),
+            "W727-修复 CLI 去噪"
+        );
+        assert_eq!(
+            default_run_name(Some("显式卡片"), Some(("W727", "修复 CLI 去噪")), shared_prompt),
+            "显式卡片"
+        );
+        // Without --card or --work (or empty --card), fall back to prompt_name unchanged.
+        assert_eq!(default_run_name(None, None, shared_prompt), prompt_name(shared_prompt));
+        assert_eq!(default_run_name(Some("   "), None, shared_prompt), prompt_name(shared_prompt));
         // Long --card titles are truncated to <= 40 chars cleanly.
         let long_card = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十超过四十";
-        let long_name = default_run_name(Some(long_card), shared_prompt);
+        let long_name = default_run_name(Some(long_card), None, shared_prompt);
         assert_eq!(long_name.chars().count(), 40);
         assert!(run_slug_for_name(&long_name).chars().count() <= 40);
 

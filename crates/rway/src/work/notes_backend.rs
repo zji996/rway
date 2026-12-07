@@ -44,6 +44,8 @@ fn work_item_to_chain_notes(w: &WorkItem, all_runs_in_repo: &[PathBuf]) -> Optio
         latest_run,
         cleaned: w.cleaned || !has_live,
         applied: w.applied,
+        work_id: w.id.clone(),
+        work_closed: matches!(w.state.as_str(), "done" | "dropped"),
         items,
     })
 }
@@ -199,11 +201,18 @@ pub fn note_add_for_run(
         }
         (idx, latest_run)
     } else if let Some(cid) = cleaned_run_id {
+        let norm_wid = normalize_work_id(cid);
         let idx = items
             .iter()
-            .position(|w| w.matches_run(cid))
+            .position(|w| {
+                norm_wid.as_deref().is_some_and(|wid| w.id == wid) || w.matches_run(cid)
+            })
             .ok_or_else(|| format!("run '{cid}' not found"))?;
-        (idx, cid.to_string())
+        let source_id = items[idx]
+            .latest_run_id()
+            .map(str::to_string)
+            .unwrap_or_else(|| items[idx].id.clone());
+        (idx, source_id)
     } else {
         return Err("missing target run".into());
     };
@@ -255,9 +264,11 @@ pub fn note_done_for_run(
                     || members.iter().any(|m| w.matches_run(m)))
         })
     } else if let Some(cid) = cleaned_run_id {
-        items
-            .iter()
-            .position(|w| !w.followups.is_empty() && w.matches_run(cid))
+        let norm_wid = normalize_work_id(cid);
+        items.iter().position(|w| {
+            !w.followups.is_empty()
+                && (norm_wid.as_deref().is_some_and(|wid| w.id == wid) || w.matches_run(cid))
+        })
     } else {
         None
     };
