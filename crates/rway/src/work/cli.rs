@@ -520,6 +520,10 @@ pub(super) struct WaitFlags {
     pub(super) clear_auto: bool,
     pub(super) start_args: Vec<String>,
     pub(super) clear_wait: bool,
+    pub(super) product: Option<String>,
+    pub(super) refs: Vec<String>,
+    pub(super) clear_refs: bool,
+    pub(super) private: Option<bool>,
 }
 
 pub(super) fn normalize_verify_condition(raw: &str) -> Res<String> {
@@ -607,7 +611,13 @@ pub(super) fn parse_wait_conditions(args: &[String], allow_clear: bool) -> Res<P
         clear_auto: false,
         start_args: Vec::new(),
         clear_wait: false,
+        product: None,
+        refs: Vec::new(),
+        clear_refs: false,
+        private: None,
     };
+    let mut saw_private = false;
+    let mut saw_no_private = false;
     let mut extra: HashMap<String, Vec<String>> = HashMap::new();
     let now_epoch = epoch() as i64;
 
@@ -652,6 +662,26 @@ pub(super) fn parse_wait_conditions(args: &[String], allow_clear: bool) -> Res<P
             "--needs-verify" => wf.needs_verify = Some(true),
             "--no-needs-verify" if allow_clear => wf.needs_verify = Some(false),
             "--clear" if allow_clear => wf.clear_wait = true,
+            "--product" => {
+                let raw = take_val(key, &mut i)?;
+                wf.product = Some(validate_product(&raw)?);
+            }
+            "--ref" => {
+                let raw = take_val(key, &mut i)?;
+                let norm = validate_external_ref(&raw)?;
+                if !wf.refs.contains(&norm) {
+                    wf.refs.push(norm);
+                }
+            }
+            "--clear-refs" if allow_clear => wf.clear_refs = true,
+            "--private" => {
+                saw_private = true;
+                wf.private = Some(true);
+            }
+            "--no-private" => {
+                saw_no_private = true;
+                wf.private = Some(false);
+            }
             "--brief" | "--prompt-file" => {
                 wf.brief = Some(take_val(key, &mut i)?);
             }
@@ -800,12 +830,22 @@ pub(super) fn parse_wait_conditions(args: &[String], allow_clear: bool) -> Res<P
                     "--guard-probe",
                     "--protect",
                     "--parent",
+                    "--product",
+                    "--ref",
+                    "--private",
+                    "--no-private",
                 ];
                 let usage = if allow_clear {
-                    valid.extend_from_slice(&["--title", "--no-needs-verify", "--no-auto", "--clear"]);
-                    "delegate work wait <Wxx|Qxx|Dxxx> [--title TEXT] [--repo DIR] [--class C] [--files P] [--after-applied X] [--after-work W] [--wait-owner Q] [--needs-owner K] [--drop-path P] [--brief FILE] [--no-auto] [--clear] [--json]"
+                    valid.extend_from_slice(&[
+                        "--title",
+                        "--no-needs-verify",
+                        "--no-auto",
+                        "--clear",
+                        "--clear-refs",
+                    ]);
+                    "delegate work wait <Wxx|Qxx|Dxxx> [--title TEXT] [--repo DIR] [--class C] [--product TAG] [--ref REF] [--clear-refs] [--private|--no-private] [--files P] [--after-applied X] [--after-work W] [--wait-owner Q] [--needs-owner K] [--drop-path P] [--brief FILE] [--no-auto] [--clear] [--json]"
                 } else {
-                    "delegate work add \"<title>\" [--repo DIR] [--class C] [--files P] [--done-when TEXT] [--brief FILE] [--after-applied X] [--needs-owner K] [--drop-path P] [--json]"
+                    "delegate work add \"<title>\" [--repo DIR] [--class C] [--product TAG] [--ref REF] [--private|--no-private] [--files P] [--done-when TEXT] [--brief FILE] [--after-applied X] [--needs-owner K] [--drop-path P] [--json]"
                 };
                 return Err(unrecognized_arg(a, &valid, usage));
             }
@@ -816,6 +856,9 @@ pub(super) fn parse_wait_conditions(args: &[String], allow_clear: bool) -> Res<P
 
     if wf.auto && wf.clear_auto {
         return Err("--auto and --no-auto cannot be combined".into());
+    }
+    if saw_private && saw_no_private {
+        return Err("--private and --no-private cannot be combined".into());
     }
 
     Ok(ParsedWaitArgs {

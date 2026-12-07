@@ -715,6 +715,9 @@ pub struct WorkItem {
     pub repos: Vec<String>,
     pub state: String,
     pub class: String,
+    pub product: String,
+    pub external_refs: Vec<String>,
+    pub private: bool,
     pub files: Vec<String>,
     pub closed_kind: String,
     pub done_when: String,
@@ -999,6 +1002,9 @@ impl WorkItem {
             repos: strings(&v["repos"]),
             state,
             class: s(v, "class").trim().to_string(),
+            product: s(v, "product").trim().to_string(),
+            external_refs: dedup_preserve_order(strings(&v["externalRefs"])),
+            private: b(v, "private"),
             files: strings(&v["files"]),
             closed_kind: s(v, "closedKind").to_string(),
             done_when: s(v, "doneWhen").to_string(),
@@ -1089,6 +1095,15 @@ impl WorkItem {
         }
         if !self.class.is_empty() {
             obj["class"] = json!(self.class);
+        }
+        if !self.product.is_empty() {
+            obj["product"] = json!(self.product);
+        }
+        if !self.external_refs.is_empty() {
+            obj["externalRefs"] = json!(self.external_refs);
+        }
+        if self.private {
+            obj["private"] = json!(true);
         }
         if !self.files.is_empty() {
             obj["files"] = json!(self.files);
@@ -1207,6 +1222,58 @@ impl WorkItem {
     }
 }
 
+pub(super) fn dedup_preserve_order(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !out.iter().any(|x: &String| x == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub(super) fn validate_product(raw: &str) -> Res<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--product must be a non-empty short product tag".into());
+    }
+    if trimmed.chars().count() > 64
+        || trimmed.contains(['\0', '\n', '\r'])
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(format!(
+            "invalid --product value '{trimmed}' (must be a short non-whitespace tag <= 64 chars)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(super) fn validate_external_ref(raw: &str) -> Res<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--ref must be a non-empty external reference (e.g. feedback:288)".into());
+    }
+    if trimmed.contains(['\0', '\n', '\r']) {
+        return Err(format!(
+            "invalid --ref value '{trimmed}' (must not contain newlines or NUL)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(super) fn merge_external_refs(existing: &mut Vec<String>, incoming: &[String]) -> bool {
+    let mut changed = false;
+    for r in incoming {
+        let trimmed = r.trim();
+        if !trimmed.is_empty() && !existing.iter().any(|x| x == trimmed) {
+            existing.push(trimmed.to_string());
+            changed = true;
+        }
+    }
+    changed
+}
+
 mod cli;
 mod cli_create;
 mod cli_state;
@@ -1217,6 +1284,7 @@ mod goal;
 mod hints;
 mod import;
 mod lifecycle;
+use lifecycle::{emit_work_updated, emit_work_updated_many};
 mod notes_backend;
 mod reconcile;
 mod render;

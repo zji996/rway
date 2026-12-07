@@ -2650,8 +2650,8 @@ fn reply_chain_never_satisfies_old_round_for_run_applied_work_applied_or_run_del
         let _guard = crate::locks::acquire_state(&state).unwrap();
         let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
         assert!(rec.to_auto_dispatch.is_empty(), "must NOT auto-dispatch while r2 active");
-        for idx in 2..=5 {
-            assert_eq!(items[idx].state, "blocked", "{} should stay blocked", items[idx].id);
+        for it in items.iter().take(6).skip(2) {
+            assert_eq!(it.state, "blocked", "{} should stay blocked", it.id);
         }
     }
 
@@ -2707,8 +2707,8 @@ fn reply_chain_never_satisfies_old_round_for_run_applied_work_applied_or_run_del
         let _guard = crate::locks::acquire_state(&state).unwrap();
         let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
         assert!(rec.to_auto_dispatch.is_empty());
-        for idx in 2..=5 {
-            assert_eq!(items[idx].state, "blocked", "{} must stay blocked while r3 active", items[idx].id);
+        for it in items.iter().take(6).skip(2) {
+            assert_eq!(it.state, "blocked", "{} must stay blocked while r3 active", it.id);
         }
     }
 
@@ -4398,5 +4398,129 @@ fn readonly_reconcile_never_spawns_git_and_surfaces_in_memory_woken_in_hook() {
         !hit2.iter().any(|(_, tid, _)| tid == "W602"),
         "cooldown must suppress repeat reminder: {hit2:?}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn work_item_product_refs_private_roundtrip_and_legacy_compat() {
+    // 1. Legacy work.jsonl JSON without product / externalRefs / private
+    let legacy_json = json!({
+        "id": "W701",
+        "title": "Legacy card",
+        "repo": "/tmp/repo",
+        "state": "ready",
+        "waitOn": [],
+        "runs": [],
+        "artifacts": [],
+        "followups": [],
+        "createdAt": "2026-12-01T00:00:00Z",
+        "updatedAt": "2026-12-01T00:00:00Z",
+        "stateSince": "2026-12-01T00:00:00Z"
+    });
+    let legacy = WorkItem::from_value(&legacy_json).expect("legacy parses");
+    assert_eq!(legacy.product, "");
+    assert!(legacy.external_refs.is_empty());
+    assert!(!legacy.private);
+    let legacy_out = legacy.to_json();
+    assert!(legacy_out.get("product").is_none());
+    assert!(legacy_out.get("externalRefs").is_none());
+    assert!(legacy_out.get("private").is_none());
+
+    // 2. New fields round-trip with dedup preserving order
+    let modern_json = json!({
+        "id": "W702",
+        "title": "FeedbackPro card",
+        "repo": "/tmp/repo",
+        "state": "ready",
+        "product": "norvane",
+        "externalRefs": ["feedback:288", "gh:42", "feedback:288", " "],
+        "private": true,
+        "waitOn": [],
+        "runs": [],
+        "artifacts": [],
+        "followups": [],
+        "createdAt": "2026-12-01T00:00:00Z",
+        "updatedAt": "2026-12-01T00:00:00Z",
+        "stateSince": "2026-12-01T00:00:00Z"
+    });
+    let modern = WorkItem::from_value(&modern_json).expect("modern parses");
+    assert_eq!(modern.product, "norvane");
+    assert_eq!(modern.external_refs, vec!["feedback:288", "gh:42"]);
+    assert!(modern.private);
+    let modern_out = modern.to_json();
+    assert_eq!(modern_out["product"], "norvane");
+    assert_eq!(modern_out["externalRefs"], json!(["feedback:288", "gh:42"]));
+    assert_eq!(modern_out["private"], json!(true));
+
+    let dir = temp_dir("work-show-meta");
+    let card = render_card_with_eta(&modern, std::slice::from_ref(&modern), &dir, 1_765_000_000, None);
+    assert!(card.contains("产品归属：norvane"), "card: {card}");
+    assert!(card.contains("外部引用：feedback:288、gh:42"), "card: {card}");
+    assert!(card.contains("私密"), "card: {card}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn work_add_default_product_amend_meta_and_work_updated_event() {
+    let dir = temp_dir("work-meta-amend-events");
+    let state = dir.join("state");
+    let repo = dir.join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let cfg_path = repo.join(".delegate.json");
+    let cfg_val = json!({ "defaultProduct": "norvane" });
+    crate::config::validate(&cfg_val, &cfg_path, true).expect("defaultProduct valid");
+    fs::write(&cfg_path, cfg_val.to_string()).unwrap();
+
+    // Auto-card picks up defaultProduct and emits work_updated
+    let auto = create_auto_card_in(&state, "Auto card", &repo, "auto").unwrap();
+    assert_eq!(auto.product, "norvane");
+    let evs = crate::events::read_since_in(&state, 0);
+    let last = evs.last().expect("work_updated emitted");
+    assert_eq!(last["kind"], "work_updated");
+    assert_eq!(last["payload"]["workId"], auto.id);
+    assert_eq!(last["payload"]["product"], "norvane");
+    assert_eq!(last["payload"]["private"], json!(false));
+
+    // Amend metadata without --reason on non-goal item
+    let amended = goal::amend_meta_in_state(
+        &state,
+        &auto.id,
+        Some("hydronet".into()),
+        &["feedback:288".into(), "gh:9".into(), "feedback:288".into()],
+        false,
+        Some(true),
+    )
+    .unwrap();
+    assert_eq!(amended.product, "hydronet");
+    assert_eq!(amended.external_refs, vec!["feedback:288", "gh:9"]);
+    assert!(amended.private);
+
+    // Amend incremental append + clear-refs
+    let amended2 = goal::amend_meta_in_state(
+        &state,
+        &auto.id,
+        None,
+        &["feedback:301".into()],
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        amended2.external_refs,
+        vec!["feedback:288", "gh:9", "feedback:301"]
+    );
+    let amended3 = goal::amend_meta_in_state(
+        &state,
+        &auto.id,
+        None,
+        &["feedback:999".into()],
+        true,
+        Some(false),
+    )
+    .unwrap();
+    assert_eq!(amended3.external_refs, vec!["feedback:999"]);
+    assert!(!amended3.private);
+
     let _ = fs::remove_dir_all(&dir);
 }

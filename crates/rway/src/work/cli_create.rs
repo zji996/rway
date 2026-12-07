@@ -238,6 +238,12 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
         Some(raw) => validate_work_class(raw)?,
         None => String::new(),
     };
+    let product = match wf.product {
+        Some(p) => p,
+        None => crate::config::repo_default_product(Path::new(&repo)).unwrap_or_default(),
+    };
+    let external_refs = wf.refs;
+    let private = wf.private.unwrap_or(false);
     let mut files: Vec<String> = Vec::new();
     if let Some(raw_files) = extra.get("--files") {
         for raw in raw_files {
@@ -377,6 +383,9 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
             repo_explicit,
             state: init_state.to_string(),
             class: work_class,
+            product,
+            external_refs,
+            private,
             files,
             done_when,
             needs_verify: wf.needs_verify.unwrap_or(false),
@@ -462,6 +471,7 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
     }
     let items = load_raw(&state);
     let final_item = items.iter().find(|w| w.id == created_id).unwrap();
+    emit_work_updated(&state, final_item);
     let now_epoch = epoch() as i64;
     if json_mode {
         println!("{}", final_item.to_json());
@@ -868,6 +878,7 @@ pub(super) fn ask_cmd(args: &[String]) -> Res<i32> {
 
     let items = load_raw(&state);
     let final_item = items.iter().find(|w| w.id == created_id).unwrap();
+    emit_work_updated(&state, final_item);
     if json_mode {
         let mut out = final_item.to_json();
         if !blocks_ids.is_empty() {
@@ -990,9 +1001,13 @@ pub(super) fn wait_cmd(args: &[String]) -> Res<i32> {
         && files_update.is_none()
         && title_update.is_none()
         && needs_owner_kind.is_none()
+        && wf.product.is_none()
+        && wf.refs.is_empty()
+        && !wf.clear_refs
+        && wf.private.is_none()
         && !has_owner_field_updates
     {
-        return Err("work wait requires at least one condition (--title / --repo / --class / --files / --after-applied / --after-delivered / --after-work / --wait-owner / --needs-owner / --after-time / --needs-verify / --verify-on / --brief / --ask / --recommendation / --if-undecided / --cost / --drop-path / --no-auto / --clear)".into());
+        return Err("work wait requires at least one condition (--title / --repo / --class / --product / --ref / --clear-refs / --private / --no-private / --files / --after-applied / --after-delivered / --after-work / --wait-owner / --needs-owner / --after-time / --needs-verify / --verify-on / --brief / --ask / --recommendation / --if-undecided / --cost / --drop-path / --no-auto / --clear)".into());
     }
 
     let recorded_wait_on = !wf.wait_on.is_empty() || needs_owner_kind.is_some();
@@ -1196,6 +1211,18 @@ pub(super) fn wait_cmd(args: &[String]) -> Res<i32> {
         if let Some(cls) = class_update {
             item.class = cls;
         }
+        if let Some(prod) = wf.product {
+            item.product = prod;
+        }
+        if wf.clear_refs {
+            item.external_refs.clear();
+        }
+        if !wf.refs.is_empty() {
+            merge_external_refs(&mut item.external_refs, &wf.refs);
+        }
+        if let Some(priv_flag) = wf.private {
+            item.private = priv_flag;
+        }
         if let Some(fs_list) = files_update {
             item.files = fs_list;
         }
@@ -1256,6 +1283,7 @@ pub(super) fn wait_cmd(args: &[String]) -> Res<i32> {
     let _ = emit_reconcile_events_and_dispatch(&state, &outcome);
     let items = load_raw(&state);
     let updated = items.iter().find(|w| w.id == norm).unwrap();
+    emit_work_updated(&state, updated);
     if recorded_wait_on {
         crate::hook::record_action("wait_on", &updated.runs, Some(&updated.id), false);
     }

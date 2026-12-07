@@ -993,7 +993,7 @@ mod tests {
 
     #[test]
     fn parse_numstat_and_name_status_z_handles_renames_copies_and_binary() {
-        let num = b"1\t2\t\0old/a.rs\0new/a.rs\00\t0\t\0old/b.rs\0new/b.rs\0-\t-\t\0old/img.png\0new/img.png\03\t1\tsrc/main.rs\0";
+        let num = b"1\t2\t\x00old/a.rs\x00new/a.rs\x000\t0\t\x00old/b.rs\x00new/b.rs\x00-\t-\t\x00old/img.png\x00new/img.png\x003\t1\tsrc/main.rs\x00";
         let counts = parse_numstat_z(num);
         assert_eq!(counts.get("new/a.rs"), Some(&(json!(1), json!(2))));
         assert_eq!(counts.get("new/b.rs"), Some(&(json!(0), json!(0))));

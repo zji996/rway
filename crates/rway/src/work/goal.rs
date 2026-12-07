@@ -670,12 +670,54 @@ pub(super) fn amend_goal_in_state(
     Ok((updated, audit))
 }
 
+pub(super) fn amend_meta_in_state(
+    state: &Path,
+    work_id: &str,
+    product: Option<String>,
+    refs: &[String],
+    clear_refs: bool,
+    private: Option<bool>,
+) -> Res<WorkItem> {
+    let norm = normalize_work_id(work_id)
+        .ok_or_else(|| format!("invalid work id '{work_id}' (expected W001...)"))?;
+    let _guard = crate::locks::acquire_state(state).map_err(|e| e.to_string())?;
+    let mut items = load_raw(state);
+    let _ = migrate_legacy_locked(state, &mut items);
+    let pos = items
+        .iter()
+        .position(|w| w.id == norm)
+        .ok_or_else(|| format!("work item '{norm}' not found"))?;
+    let item = &mut items[pos];
+    if let Some(p) = product {
+        item.product = p;
+    }
+    if clear_refs {
+        item.external_refs.clear();
+    }
+    if !refs.is_empty() {
+        merge_external_refs(&mut item.external_refs, refs);
+    }
+    if let Some(priv_flag) = private {
+        item.private = priv_flag;
+    }
+    item.updated_at = iso();
+    let updated = item.clone();
+    save_raw(state, &items)?;
+    Ok(updated)
+}
+
 pub(super) fn amend_cmd(args: &[String]) -> Res<i32> {
     let mut wid: Option<String> = None;
     let mut reason = String::new();
     let mut target_probe: Option<String> = None;
     let mut guard_probes: Option<Vec<String>> = None;
     let mut protect: Option<Vec<String>> = None;
+    let mut product: Option<String> = None;
+    let mut refs: Vec<String> = Vec::new();
+    let mut clear_refs = false;
+    let mut private: Option<bool> = None;
+    let mut saw_private = false;
+    let mut saw_no_private = false;
     let mut json_mode = crate::output::json_enabled();
     let mut i = 0;
     while i < args.len() {
@@ -706,6 +748,26 @@ pub(super) fn amend_cmd(args: &[String]) -> Res<i32> {
                 let v = take_val(key, &mut i)?;
                 protect.get_or_insert_with(Vec::new).push(v);
             }
+            "--product" => {
+                let v = take_val(key, &mut i)?;
+                product = Some(validate_product(&v)?);
+            }
+            "--ref" => {
+                let v = take_val(key, &mut i)?;
+                let norm = validate_external_ref(&v)?;
+                if !refs.contains(&norm) {
+                    refs.push(norm);
+                }
+            }
+            "--clear-refs" => clear_refs = true,
+            "--private" => {
+                saw_private = true;
+                private = Some(true);
+            }
+            "--no-private" => {
+                saw_no_private = true;
+                private = Some(false);
+            }
             other if other.starts_with('-') => {
                 return Err(unrecognized_arg(
                     a,
@@ -714,10 +776,15 @@ pub(super) fn amend_cmd(args: &[String]) -> Res<i32> {
                         "--target-probe",
                         "--guard-probe",
                         "--protect",
+                        "--product",
+                        "--ref",
+                        "--clear-refs",
+                        "--private",
+                        "--no-private",
                         "--json",
                     ],
                     &format!(
-                        "{} work amend <Wxx> --reason \"<理由>\" [--target-probe <cmd>] [--guard-probe <cmd>...] [--protect <path>...] [--json]",
+                        "{} work amend <Wxx> [--product TAG] [--ref REF...] [--clear-refs] [--private|--no-private] [--reason \"<理由>\" --target-probe <cmd> ...] [--json]",
                         crate::common::cli_name()
                     ),
                 ));
@@ -731,26 +798,54 @@ pub(super) fn amend_cmd(args: &[String]) -> Res<i32> {
         }
         i += 1;
     }
+    if saw_private && saw_no_private {
+        return Err("--private and --no-private cannot be combined".into());
+    }
     let wid = wid.ok_or_else(|| {
         format!(
-            "usage: {} work amend <Wxx> --reason \"<理由>\" [--target-probe <cmd>] [--guard-probe <cmd>...] [--protect <path>...]",
+            "usage: {} work amend <Wxx> [--product TAG] [--ref REF...] [--clear-refs] [--private|--no-private] [--reason \"<理由>\" --target-probe <cmd> ...]",
             crate::common::cli_name()
         )
     })?;
 
+    let has_goal_amend =
+        target_probe.is_some() || guard_probes.is_some() || protect.is_some();
+    let has_meta_amend =
+        product.is_some() || !refs.is_empty() || clear_refs || private.is_some();
+
     let state = state_dir();
-    let (item, audit) = amend_goal_in_state(
-        &state,
-        &wid,
-        &reason,
-        target_probe,
-        guard_probes,
-        protect,
-    )?;
+    let mut audit_opt: Option<Value> = None;
+    let mut final_item: Option<WorkItem> = None;
+
+    if has_goal_amend || !has_meta_amend {
+        let (item, audit) = amend_goal_in_state(
+            &state,
+            &wid,
+            &reason,
+            target_probe,
+            guard_probes,
+            protect,
+        )?;
+        audit_opt = Some(audit);
+        final_item = Some(item);
+    }
+    if has_meta_amend {
+        let item = amend_meta_in_state(&state, &wid, product, &refs, clear_refs, private)?;
+        final_item = Some(item);
+    }
+
+    let item = final_item.expect("at least one amend branch executed");
+    emit_work_updated(&state, &item);
     if json_mode {
-        println!("{}", json!({ "item": item.to_json(), "audit": audit }));
-    } else {
+        if let Some(audit) = audit_opt {
+            println!("{}", json!({ "item": item.to_json(), "audit": audit }));
+        } else {
+            println!("{}", json!({ "item": item.to_json() }));
+        }
+    } else if audit_opt.is_some() {
         println!("[{}] 已修订目标契约（理由：{}）", item.id, reason.trim());
+    } else {
+        println!("[{}] 已更新元数据", item.id);
     }
     Ok(0)
 }

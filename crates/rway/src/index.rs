@@ -616,17 +616,19 @@ pub fn discover_snapshot_repos(
     out
 }
 
-/// `delegate snapshot --json [--all] [--repo <PATH>...] [--root <DIR>] [--events-limit <N>]`
+/// `delegate snapshot --json [--redact] [--all] [--repo <PATH>...] [--root <DIR>] [--events-limit <N>]`
 /// Zero locks, zero disk writes, zero child processes.
 pub fn snapshot_command(args: &[String]) -> Res<i32> {
     let mut explicit_repos: Vec<PathBuf> = Vec::new();
     let mut root: Option<PathBuf> = None;
     let mut events_limit: usize = 200;
     let mut show_all = false;
+    let mut redact = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => {}
+            "--redact" => redact = true,
             "--all" => show_all = true,
             "--repo" => {
                 i += 1;
@@ -650,7 +652,14 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
             other => {
                 return Err(unrecognized_arg(
                     other,
-                    &["--json", "--all", "--repo", "--root", "--events-limit"],
+                    &[
+                        "--json",
+                        "--redact",
+                        "--all",
+                        "--repo",
+                        "--root",
+                        "--events-limit",
+                    ],
                     "snapshot",
                 ));
             }
@@ -658,7 +667,11 @@ pub fn snapshot_command(args: &[String]) -> Res<i32> {
         i += 1;
     }
 
-    let payload = build_snapshot_value(&explicit_repos, root.as_deref(), events_limit, show_all);
+    let payload = if redact {
+        build_snapshot_value_with_options(&explicit_repos, root.as_deref(), events_limit, show_all, true)
+    } else {
+        build_snapshot_value(&explicit_repos, root.as_deref(), events_limit, show_all)
+    };
     println!("{payload}");
     Ok(0)
 }
@@ -670,6 +683,16 @@ pub fn build_snapshot_value(
     root: Option<&Path>,
     events_limit: usize,
     show_all: bool,
+) -> Value {
+    build_snapshot_value_with_options(explicit_repos, root, events_limit, show_all, false)
+}
+
+pub fn build_snapshot_value_with_options(
+    explicit_repos: &[PathBuf],
+    root: Option<&Path>,
+    events_limit: usize,
+    show_all: bool,
+    redact: bool,
 ) -> Value {
     let _json_cache = ReadonlyJsonCacheGuard::enter();
     let state = state_dir();
@@ -1013,7 +1036,155 @@ pub fn build_snapshot_value(
             .map(|d| d.to_json())
             .collect::<Vec<_>>());
     }
-    payload
+    if redact {
+        redact_snapshot_value(&payload, &unified_work.items)
+    } else {
+        payload
+    }
+}
+
+/// Deterministic whitelist-only redaction for `rway snapshot --json --redact`.
+/// Physically strips repo paths, runsDir, agyAccounts, analytics, diskHealth, gpus,
+/// ownerDrops, Qxx/Dxxx titles/bodies, private work items, private waitOn IDs, and all
+/// commands/logs/stack traces.
+pub(crate) fn redact_snapshot_value(payload: &Value, work_items: &[crate::work::WorkItem]) -> Value {
+    let mut pulse_obj = serde_json::Map::new();
+    if let Some(p) = payload.get("pulse").and_then(Value::as_object) {
+        for key in [
+            "ownerOpen",
+            "controllerPending",
+            "stalePending",
+            "runningRuns",
+            "queuedRuns",
+            "workActivePool",
+            "workDeferred",
+            "staleDeferCount",
+            "workTimed",
+            "mergedToday",
+            "pendingHasUrgent",
+            "quotaAlert",
+            "p0Alert",
+        ] {
+            if let Some(v) = p.get(key) {
+                if v.is_number() || v.is_boolean() {
+                    pulse_obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+    }
+    let waiting_owner_count = payload["pulse"]["ownerOpen"].as_u64().unwrap_or(0);
+
+    let mut run_stage_by_id: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    if let Some(repos) = payload.get("repos").and_then(Value::as_array) {
+        for rg in repos {
+            if let Some(runs) = rg.get("runs").and_then(Value::as_array) {
+                for r in runs {
+                    let rid = {
+                        let a = s(r, "id");
+                        if !a.is_empty() { a } else { s(r, "run") }
+                    };
+                    let stage = s(&r["eta"], "stage");
+                    if !rid.is_empty() && !stage.is_empty() {
+                        run_stage_by_id.insert(rid, stage);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut work_json_by_id: std::collections::HashMap<&str, &Value> = std::collections::HashMap::new();
+    if let Some(w_arr) = payload.get("work").and_then(Value::as_array) {
+        for wj in w_arr {
+            let wid = s(wj, "id");
+            if !wid.is_empty() {
+                work_json_by_id.insert(wid, wj);
+            }
+        }
+    }
+
+    let public_work_ids: HashSet<&str> = work_items
+        .iter()
+        .filter(|w| !w.private && w.owner.is_none() && !w.id.is_empty())
+        .map(|w| w.id.as_str())
+        .collect();
+
+    let mut redacted_work: Vec<Value> = Vec::new();
+    for w in work_items {
+        if w.private || w.owner.is_some() {
+            continue;
+        }
+        let wj_opt = work_json_by_id.get(w.id.as_str()).copied();
+        let active_run = wj_opt
+            .and_then(|wj| wj["eta"]["activeRun"].as_str())
+            .filter(|x| !x.is_empty())
+            .or_else(|| w.latest_run_id());
+        let active_stage: Value = active_run
+            .and_then(|rid| run_stage_by_id.get(rid).copied())
+            .map(|st| json!(st))
+            .unwrap_or(Value::Null);
+        let goal_summary: Value = match &w.goal {
+            Some(g) => {
+                let mut gs = json!({
+                    "status": g.status,
+                    "round": g.round,
+                    "stagnantRounds": g.stagnant_rounds,
+                });
+                if let Some(best) = g.best_primary {
+                    gs["bestPrimary"] = json!(best);
+                }
+                if let Some(ref lp) = g.last_primary {
+                    gs["primary"] = json!({
+                        "name": lp.name,
+                        "value": lp.value,
+                        "target": lp.target,
+                        "dir": lp.dir,
+                    });
+                }
+                gs
+            }
+            None => Value::Null,
+        };
+        let blocker_kind: Value = wj_opt
+            .and_then(|wj| wj["eta"]["blocker"]["kind"].as_str())
+            .filter(|x| !x.is_empty())
+            .map(|k| json!(k))
+            .unwrap_or(Value::Null);
+        let mut filtered_wait_on: Vec<String> = Vec::new();
+        for cond in &w.wait_on {
+            let candidate = cond
+                .strip_prefix("work_closed:")
+                .or_else(|| cond.strip_prefix("work_applied:"))
+                .unwrap_or(cond.as_str())
+                .trim();
+            if public_work_ids.contains(candidate)
+                && !filtered_wait_on.iter().any(|x| x == candidate)
+            {
+                filtered_wait_on.push(candidate.to_string());
+            }
+        }
+        redacted_work.push(json!({
+            "id": w.id,
+            "title": w.title,
+            "product": w.product,
+            "class": w.class,
+            "state": w.state,
+            "applied": w.applied,
+            "externalRefs": w.external_refs,
+            "updatedAt": w.updated_at,
+            "activeStage": active_stage,
+            "goalSummary": goal_summary,
+            "blockerKind": blocker_kind,
+            "waitOn": filtered_wait_on,
+        }));
+    }
+
+    json!({
+        "generatedAt": payload["generatedAt"],
+        "seq": payload["seq"],
+        "pulse": Value::Object(pulse_obj),
+        "waitingOwnerCount": waiting_owner_count,
+        "work": redacted_work,
+    })
 }
 
 fn filter_snapshot_dag_queue(items: Vec<Value>, now_ts: i64, show_all: bool) -> Vec<Value> {
@@ -1250,12 +1421,14 @@ mod tests {
         );
         remind.save(&state, now_ts).unwrap();
 
-        let mut w417 = crate::work::WorkItem::default();
-        w417.id = "W417".to_string();
-        w417.state = "active".to_string();
-        w417.claim_note = "手动排障中".to_string();
-        w417.claim_at = fresh_ts.clone();
-        w417.claim_until = until_ts;
+        let w417 = crate::work::WorkItem {
+            id: "W417".to_string(),
+            state: "active".to_string(),
+            claim_note: "手动排障中".to_string(),
+            claim_at: fresh_ts.clone(),
+            claim_until: until_ts,
+            ..Default::default()
+        };
 
         // Verify `repos.json` standard `{"repos": { ... }}` discovery works too.
         write_json(
@@ -1280,7 +1453,7 @@ mod tests {
         let mut alerts = Vec::new();
         let tables_json = collect_snapshot_tables_and_alerts(
             &state,
-            &[repo.clone()],
+            std::slice::from_ref(&repo),
             &[w417],
             now_ts,
             &mut pulse,
@@ -1567,5 +1740,204 @@ mod tests {
         assert!(!after["runs"].as_object().unwrap().contains_key(&shell_key));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_snapshot_whitelist_strips_all_sensitive_fields_and_private_items() {
+        let w_pub_upstream = crate::work::WorkItem {
+            id: "W2".into(),
+            title: "Public upstream".into(),
+            repo: "/home/secret/repo-a".into(),
+            state: "active".into(),
+            class: "feat".into(),
+            product: "norvane".into(),
+            updated_at: "2026-12-08T01:00:00Z".into(),
+            ..Default::default()
+        };
+        let w_private = crate::work::WorkItem {
+            id: "W3".into(),
+            title: "SECRET-HR-PAYROLL".into(),
+            repo: "/home/secret/repo-hr".into(),
+            state: "active".into(),
+            class: "infra".into(),
+            product: "core".into(),
+            private: true,
+            external_refs: vec!["hr:999".into()],
+            updated_at: "2026-12-08T01:00:00Z".into(),
+            ..Default::default()
+        };
+        let q_owner = crate::work::WorkItem {
+            id: "Q1".into(),
+            title: "SECRET-OWNER-Q1-TITLE".into(),
+            repo: "/home/secret/repo-a".into(),
+            state: "attention".into(),
+            owner: Some(crate::work::OwnerInfo {
+                kind: "nod".into(),
+                ask: "SECRET-OWNER-BODY".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let w_pub = crate::work::WorkItem {
+            id: "W1".into(),
+            title: "Public feature".into(),
+            repo: "/home/secret/repo-a".into(),
+            state: "blocked".into(),
+            class: "feat".into(),
+            product: "norvane".into(),
+            applied: false,
+            external_refs: vec!["feedback:288".into()],
+            wait_on: vec![
+                "work_applied:W2".into(),
+                "work_closed:W3".into(),
+                "owner:Q1".into(),
+                "run_applied:20261208-secret-run".into(),
+                "after_time:2026-12-09T00:00:00Z".into(),
+            ],
+            runs: vec!["20261208-run1".into()],
+            goal: Some(crate::work::GoalSpec {
+                target_probe: "/secret/cmd --token=xyz".into(),
+                guard_probes: vec!["/secret/guard".into()],
+                protect: vec!["/home/secret/file.rs".into()],
+                round: 2,
+                stagnant_rounds: 0,
+                status: "active".into(),
+                best_primary: Some(0.92),
+                last_primary: Some(crate::work::GoalPrimarySummary {
+                    name: "acc".into(),
+                    value: 0.92,
+                    target: 0.95,
+                    dir: "max".into(),
+                    min_delta: 0.01,
+                    noisy: false,
+                }),
+                ..Default::default()
+            }),
+            updated_at: "2026-12-08T01:05:00Z".into(),
+            ..Default::default()
+        };
+
+        let raw_payload = json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "generatedAt": "2026-12-08T01:10:00Z",
+            "seq": 42,
+            "repos": [{
+                "path": "/home/secret/repo-a",
+                "runsDir": "/home/secret/repo-a/.runs",
+                "runs": [{
+                    "id": "20261208-run1",
+                    "eta": { "stage": "working" }
+                }]
+            }],
+            "work": [
+                {
+                    "id": "W1",
+                    "eta": {
+                        "activeRun": "20261208-run1",
+                        "blocker": { "kind": "owner", "reason": "SECRET-OWNER-REASON" }
+                    }
+                },
+                { "id": "W2" },
+                { "id": "W3" },
+                { "id": "Q1" }
+            ],
+            "pulse": {
+                "ownerOpen": 1,
+                "controllerPending": 2,
+                "stalePending": 0,
+                "runningRuns": 1,
+                "queuedRuns": 0,
+                "workActivePool": 2,
+                "workDeferred": 0,
+                "staleDeferCount": 0,
+                "workTimed": 0,
+                "mergedToday": 3,
+                "pendingHasUrgent": false,
+                "quotaAlert": false,
+                "p0Alert": false,
+                "leakedString": "/home/secret/should-not-pass"
+            },
+            "agyAccounts": [{ "email": "secret@example.com" }],
+            "analytics": { "cost": 123 },
+            "diskHealth": { "mount": "/home/secret" },
+            "gpus": [{ "host": "gpu-internal-01" }],
+            "ownerDrops": [{ "path": "/home/secret/drop.md" }],
+            "alerts": [{ "message": "SECRET-ALERT" }]
+        });
+
+        let work_items = vec![w_pub, w_pub_upstream, w_private, q_owner];
+        let redacted = redact_snapshot_value(&raw_payload, &work_items);
+
+        let top_keys: std::collections::BTreeSet<&str> = redacted
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected_top: std::collections::BTreeSet<&str> =
+            ["generatedAt", "seq", "pulse", "waitingOwnerCount", "work"]
+                .into_iter()
+                .collect();
+        assert_eq!(top_keys, expected_top);
+        assert_eq!(redacted["seq"], 42);
+        assert_eq!(redacted["waitingOwnerCount"], 1);
+        assert!(redacted["pulse"].get("leakedString").is_none());
+
+        let work_arr = redacted["work"].as_array().unwrap();
+        assert_eq!(work_arr.len(), 2);
+        let w1 = work_arr.iter().find(|v| v["id"] == "W1").unwrap();
+        let w1_keys: std::collections::BTreeSet<&str> = w1
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected_w_keys: std::collections::BTreeSet<&str> = [
+            "id",
+            "title",
+            "product",
+            "class",
+            "state",
+            "applied",
+            "externalRefs",
+            "updatedAt",
+            "activeStage",
+            "goalSummary",
+            "blockerKind",
+            "waitOn",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(w1_keys, expected_w_keys);
+        assert_eq!(w1["product"], "norvane");
+        assert_eq!(w1["externalRefs"], json!(["feedback:288"]));
+        assert_eq!(w1["activeStage"], "working");
+        assert_eq!(w1["blockerKind"], "owner");
+        assert_eq!(w1["waitOn"], json!(["W2"]));
+        assert_eq!(w1["goalSummary"]["status"], "active");
+        assert_eq!(w1["goalSummary"]["round"], 2);
+        assert_eq!(w1["goalSummary"]["primary"]["name"], "acc");
+
+        let serialized = redacted.to_string();
+        for forbidden in [
+            "/home/secret",
+            "SECRET-HR-PAYROLL",
+            "SECRET-OWNER",
+            "agyAccounts",
+            "diskHealth",
+            "ownerDrops",
+            "analytics",
+            "gpu-internal-01",
+            "secret@example.com",
+            "--token=xyz",
+            "W3",
+            "Q1",
+            "20261208-secret-run",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "redacted snapshot leaked '{forbidden}': {serialized}"
+            );
+        }
     }
 }

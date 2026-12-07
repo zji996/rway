@@ -307,6 +307,7 @@ impl LoadedTable {
         &self,
         remind: &TableRemindState,
         work_by_id: &HashMap<&str, &WorkItem>,
+        work_items: &[WorkItem],
         now: i64,
     ) -> Value {
         let mut obj = json!({
@@ -343,7 +344,14 @@ impl LoadedTable {
                     .map(|a| {
                         let mut av = a.to_json();
                         let snoozed = remind.is_snoozed(&self.repo_key, &self.config.id, &a.id, now);
-                        let claimed = is_alert_work_claimed(a, work_by_id, now);
+                        let claimed = is_alert_work_claimed(
+                            &self.repo_key,
+                            &self.config.id,
+                            a,
+                            work_by_id,
+                            work_items,
+                            now,
+                        );
                         let active = !snap.is_stale && !snoozed && !claimed;
                         av["snoozed"] = json!(snoozed);
                         av["claimed"] = json!(claimed);
@@ -370,16 +378,35 @@ impl LoadedTable {
     }
 }
 
-/// True when `alert.work_id` points to a work item currently claimed by the controller.
-pub fn is_alert_work_claimed(
+/// True when `alert.work_id` points to a work item currently claimed by the controller,
+/// OR when any non-done WorkItem in the same repo has `external_refs` matching
+/// `"{table_id}:{alert.id}"` (P7 instant-silence fallback when sidecar sync is down).
+pub fn is_alert_work_claimed<K>(
+    repo_key: &str,
+    table_id: &str,
     alert: &TableAlert,
-    work_by_id: &HashMap<&str, &WorkItem>,
+    work_by_id: &HashMap<K, &WorkItem>,
+    work_items: &[WorkItem],
     now: i64,
-) -> bool {
-    alert.work_id.as_deref().is_some_and(|wid| {
+) -> bool
+where
+    K: std::borrow::Borrow<str> + Eq + std::hash::Hash,
+{
+    if alert.work_id.as_deref().is_some_and(|wid| {
         work_by_id
             .get(wid)
             .is_some_and(|w| w.active_claim_for_latest_or_item(now).is_some())
+    }) {
+        return true;
+    }
+    if table_id.is_empty() || alert.id.is_empty() {
+        return false;
+    }
+    let target_ref = format!("{table_id}:{}", alert.id);
+    work_items.iter().any(|w| {
+        w.state != "done"
+            && crate::owner_drop::canonical_repo_key(&w.repo) == repo_key
+            && w.external_refs.iter().any(|r| r == &target_ref)
     })
 }
 
@@ -399,7 +426,7 @@ pub fn export_snapshot_tables_json(
     loaded
         .iter()
         .filter(|lt| !matches!(lt.state, TableLoadState::Missing))
-        .map(|lt| lt.to_snapshot_json(remind, &work_by_id, now))
+        .map(|lt| lt.to_snapshot_json(remind, &work_by_id, work_items, now))
         .collect()
 }
 
@@ -1340,13 +1367,15 @@ pub fn inspect_for_status(
                     if remind.is_snoozed(&lt.repo_key, &lt.config.id, &alert.id, now) {
                         continue;
                     }
-                    if let Some(ref wid) = alert.work_id {
-                        if work_by_id
-                            .get(wid.as_str())
-                            .is_some_and(|w| w.active_claim_for_latest_or_item(now).is_some())
-                        {
-                            continue;
-                        }
+                    if is_alert_work_claimed(
+                        &lt.repo_key,
+                        &lt.config.id,
+                        alert,
+                        &work_by_id,
+                        work_items,
+                        now,
+                    ) {
+                        continue;
                     }
                     warning_lines.push(format!(
                         "⚠ 外挂表 {repo_prefix}[{}] {} · 下一步：{}",
@@ -2809,12 +2838,14 @@ mod tests {
         assert!(r_stale.warning_lines.is_empty());
 
         // 5. Claimed workId -> suppresses alert warning
-        let mut claimed_w = WorkItem::default();
-        claimed_w.id = "W416".into();
-        claimed_w.state = "active".into();
-        claimed_w.claim_note = "手动排障".into();
-        claimed_w.claim_at = format_epoch(now - 60, false, "%Y-%m-%dT%H:%M:%SZ");
-        claimed_w.claim_until = format_epoch(now + 3600, false, "%Y-%m-%dT%H:%M:%SZ");
+        let claimed_w = WorkItem {
+            id: "W416".into(),
+            state: "active".into(),
+            claim_note: "手动排障".into(),
+            claim_at: format_epoch(now - 60, false, "%Y-%m-%dT%H:%M:%SZ"),
+            claim_until: format_epoch(now + 3600, false, "%Y-%m-%dT%H:%M:%SZ"),
+            ..Default::default()
+        };
         let r_claimed = inspect_for_status(&state, &repos, Some(&repo), &[claimed_w], now);
         assert!(r_claimed.warning_lines.is_empty());
 
@@ -2905,6 +2936,98 @@ mod tests {
         assert!(!timed.ok);
         assert!(timed.timed_out);
         assert_eq!(DEFAULT_NORMAL_COOLDOWN_SECONDS, 21_600);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_alert_work_claimed_silences_via_external_refs_fallback() {
+        let dir = temp_dir("tables-ext-ref-silence");
+        let repo_a = dir.join("repo-a");
+        let repo_b = dir.join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        let repo_a_key = crate::owner_drop::canonical_repo_key(&repo_a.to_string_lossy());
+        let now = 1_765_000_000i64;
+
+        let alert = TableAlert {
+            id: "288".into(),
+            severity: "high".into(),
+            message: "Feedback #288 unresolved".into(),
+            next: "rway work add ...".into(),
+            work_id: None,
+            detail_path: None,
+            cooldown_seconds: None,
+        };
+        let empty_by_id: HashMap<&str, &WorkItem> = HashMap::new();
+
+        // 1. Same repo, non-done WorkItem with matching external_refs -> silenced (true)
+        let w_open = WorkItem {
+            id: "W10".into(),
+            repo: repo_a.to_string_lossy().into_owned(),
+            state: "active".into(),
+            external_refs: vec!["feedback:288".into()],
+            ..Default::default()
+        };
+        assert!(is_alert_work_claimed(
+            &repo_a_key,
+            "feedback",
+            &alert,
+            &empty_by_id,
+            &[w_open],
+            now
+        ));
+
+        // 2. Same repo, done WorkItem -> NOT silenced (false)
+        let w_done = WorkItem {
+            id: "W11".into(),
+            repo: repo_a.to_string_lossy().into_owned(),
+            state: "done".into(),
+            external_refs: vec!["feedback:288".into()],
+            ..Default::default()
+        };
+        assert!(!is_alert_work_claimed(
+            &repo_a_key,
+            "feedback",
+            &alert,
+            &empty_by_id,
+            &[w_done],
+            now
+        ));
+
+        // 3. Different repo, non-done WorkItem -> NOT silenced (false)
+        let w_other_repo = WorkItem {
+            id: "W12".into(),
+            repo: repo_b.to_string_lossy().into_owned(),
+            state: "ready".into(),
+            external_refs: vec!["feedback:288".into()],
+            ..Default::default()
+        };
+        assert!(!is_alert_work_claimed(
+            &repo_a_key,
+            "feedback",
+            &alert,
+            &empty_by_id,
+            &[w_other_repo],
+            now
+        ));
+
+        // 4. Same repo, different external_ref -> NOT silenced (false)
+        let w_other_ref = WorkItem {
+            id: "W13".into(),
+            repo: repo_a.to_string_lossy().into_owned(),
+            state: "ready".into(),
+            external_refs: vec!["feedback:289".into()],
+            ..Default::default()
+        };
+        assert!(!is_alert_work_claimed(
+            &repo_a_key,
+            "feedback",
+            &alert,
+            &empty_by_id,
+            &[w_other_ref],
+            now
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

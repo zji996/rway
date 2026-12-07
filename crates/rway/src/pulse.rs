@@ -1267,7 +1267,14 @@ pub fn append_table_alerts(
             if remind.is_snoozed(&lt.repo_key, &lt.config.id, &alert.id, now_ep) {
                 continue;
             }
-            if crate::tables::is_alert_work_claimed(alert, &work_by_id, now_ep) {
+            if crate::tables::is_alert_work_claimed(
+                &lt.repo_key,
+                &lt.config.id,
+                alert,
+                &work_by_id,
+                work_items,
+                now_ep,
+            ) {
                 continue;
             }
             let msg_inline = alert
@@ -2066,16 +2073,20 @@ mod tests {
             },
         );
 
-        let mut claimed_work = crate::work::WorkItem::default();
-        claimed_work.id = "W999".to_string();
-        claimed_work.state = "active".to_string();
-        claimed_work.claim_note = "手动排障中".to_string();
-        claimed_work.claim_at = fresh_ts.clone();
-        claimed_work.claim_until = until_ts;
+        let claimed_work = crate::work::WorkItem {
+            id: "W999".to_string(),
+            state: "active".to_string(),
+            claim_note: "手动排障中".to_string(),
+            claim_at: fresh_ts.clone(),
+            claim_until: until_ts,
+            ..Default::default()
+        };
 
-        let mut open_work = crate::work::WorkItem::default();
-        open_work.id = "W416".to_string();
-        open_work.state = "ready".to_string();
+        let open_work = crate::work::WorkItem {
+            id: "W416".to_string(),
+            state: "ready".to_string(),
+            ..Default::default()
+        };
 
         let loaded = vec![active_table, stale_table, empty_table, broken_table];
         let mut pulse = SnapshotPulse::default();
@@ -2306,7 +2317,7 @@ mod tests {
         assert!(!is_run_queued_state(&superseded_bm));
         assert!(!is_run_queued_state(&closed_bm));
 
-        let runs = vec![
+        let runs = [
             active_bm,
             applied_bm,
             applied_at_bm,

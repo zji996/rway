@@ -3266,7 +3266,7 @@ mod tests {
                 ]
             }),
         );
-        let entries = vec![
+        let entries = [
             make_entry(now - 600, 2_000_000, true),          // 1h + 5h + 7d (live)
             make_entry(now - 3 * 3600, 4_000_000, false),    // 5h + 7d
             make_entry(now - 48 * 3600, 10_000_000, false),  // 7d only

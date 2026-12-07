@@ -1202,6 +1202,7 @@ pub(super) fn defer_cmd(args: &[String]) -> Res<i32> {
         )
     };
 
+    emit_work_updated(&state, &deferred_item);
     if !auto_attached_wake_on.is_empty() {
         let first_wid = auto_attached_ids
             .first()
@@ -1425,6 +1426,7 @@ pub(super) fn wake_cmd(args: &[String]) -> Res<i32> {
     };
 
     if was_woken {
+        emit_work_updated(&state, &woken_item);
         let mut payload = json!({
             "workId": woken_item.id,
             "name": woken_item.title,

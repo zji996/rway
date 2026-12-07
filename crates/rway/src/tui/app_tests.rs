@@ -220,17 +220,21 @@ fn build_work_next_command_accepts_both_rway_and_delegate_prefixes() {
     let bin = Path::new("/usr/local/bin/rway");
     let cwd = Path::new("/tmp/repo");
 
-    let mut w_rway = WorkItem::default();
-    w_rway.id = "W010".to_string();
-    w_rway.next = "rway start --work W010 --prompt-file docs/w010.md".to_string();
+    let w_rway = WorkItem {
+        id: "W010".to_string(),
+        next: "rway start --work W010 --prompt-file docs/w010.md".to_string(),
+        ..Default::default()
+    };
     assert_eq!(
         build_work_next_command(bin, cwd, &w_rway),
         "/usr/local/bin/rway start --work W010 --prompt-file docs/w010.md"
     );
 
-    let mut w_legacy = WorkItem::default();
-    w_legacy.id = "W011".to_string();
-    w_legacy.next = "delegate work close W011 --evidence \"ok\"".to_string();
+    let w_legacy = WorkItem {
+        id: "W011".to_string(),
+        next: "delegate work close W011 --evidence \"ok\"".to_string(),
+        ..Default::default()
+    };
     assert_eq!(
         build_work_next_command(bin, cwd, &w_legacy),
         "/usr/local/bin/rway work close W011 --evidence \"ok\""

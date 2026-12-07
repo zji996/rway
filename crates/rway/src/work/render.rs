@@ -1148,6 +1148,15 @@ pub(super) fn render_card_with_eta(
     } else if item.is_missing_class() {
         lines.push(format!("价值类别：缺类别（不参与补位，用 {} work wait <ID> --class feat|unblock|infra|docs 补齐）", crate::common::cli_name()));
     }
+    if !item.product.is_empty() {
+        lines.push(format!("产品归属：{}", item.product));
+    }
+    if !item.external_refs.is_empty() {
+        lines.push(format!("外部引用：{}", item.external_refs.join("、")));
+    }
+    if item.private {
+        lines.push("可见性：私密（--private）".to_string());
+    }
     if !item.files.is_empty() {
         lines.push(format!("改动路径：{}", item.files.join("、")));
     }

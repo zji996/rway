@@ -1,5 +1,33 @@
 use super::*;
 
+/// Emit an incremental `work_updated` event for sidecar consumers (`events --since --follow`).
+/// MUST be called AFTER releasing `locks::acquire_state(state)` because `events::emit_in` acquires it.
+pub(super) fn emit_work_updated(state: &Path, item: &WorkItem) {
+    let _ = events::emit_in(
+        state,
+        item.latest_run_id().unwrap_or(""),
+        &item.repo,
+        "work_updated",
+        json!({
+            "workId": item.id,
+            "state": item.state,
+            "applied": item.applied,
+            "product": item.product,
+            "externalRefs": item.external_refs,
+            "private": item.private,
+        }),
+    );
+}
+
+pub(super) fn emit_work_updated_many(state: &Path, items: &[WorkItem]) {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for item in items {
+        if seen.insert(item.id.as_str()) {
+            emit_work_updated(state, item);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Lifecycle hooks for start / reply / finish / result / apply / merge / clean
 // ---------------------------------------------------------------------------
@@ -36,33 +64,39 @@ pub fn create_auto_card_in(
         current_repo_str()
     };
     fs::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
-    let _guard = crate::locks::acquire_state(state).map_err(|e| e.to_string())?;
-    let mut items = load_raw(state);
-    let _ = migrate_legacy_locked(state, &mut items);
-    let id = next_id_locked(state, &items);
-    let now_iso = iso();
-    let cur_caller = caller().unwrap_or_default();
-    let eff_origin = if origin.trim().is_empty() {
-        "auto"
-    } else {
-        origin.trim()
+    let item = {
+        let _guard = crate::locks::acquire_state(state).map_err(|e| e.to_string())?;
+        let mut items = load_raw(state);
+        let _ = migrate_legacy_locked(state, &mut items);
+        let id = next_id_locked(state, &items);
+        let now_iso = iso();
+        let cur_caller = caller().unwrap_or_default();
+        let eff_origin = if origin.trim().is_empty() {
+            "auto"
+        } else {
+            origin.trim()
+        };
+        let default_product = crate::config::repo_default_product(Path::new(&repo)).unwrap_or_default();
+        let item = WorkItem {
+            id,
+            title: clean_title,
+            repo,
+            repo_explicit: false,
+            state: "ready".to_string(),
+            product: default_product,
+            needs_verify: false,
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+            state_since: now_iso,
+            origin: eff_origin.to_string(),
+            caller: cur_caller,
+            ..Default::default()
+        };
+        items.push(item.clone());
+        save_raw(state, &items)?;
+        item
     };
-    let item = WorkItem {
-        id,
-        title: clean_title,
-        repo,
-        repo_explicit: false,
-        state: "ready".to_string(),
-        needs_verify: false,
-        created_at: now_iso.clone(),
-        updated_at: now_iso.clone(),
-        state_since: now_iso,
-        origin: eff_origin.to_string(),
-        caller: cur_caller,
-        ..Default::default()
-    };
-    items.push(item.clone());
-    save_raw(state, &items)?;
+    emit_work_updated(state, &item);
     Ok(item)
 }
 
@@ -93,33 +127,43 @@ pub fn on_run_started(work_id: &str, run: &Path, meta: &Value) {
     let Some(norm) = normalize_work_id(work_id) else {
         return;
     };
-    let Ok(_guard) = crate::locks::acquire_state(&state) else {
-        eprintln!("{cli}: work table lock failed on start ({norm})", cli = crate::common::cli_name());
-        return;
-    };
-    let mut items = load_raw(&state);
-    let _ = migrate_legacy_locked(&state, &mut items);
-    let rid = events::run_id_for(run, meta);
-    let repo = events::repo_for_meta(meta);
-    let now_iso = iso();
-    if let Some(w) = items.iter_mut().find(|w| w.id == norm) {
-        w.add_run(&rid, Some(run), Some(&repo));
-        let run_caller = s(meta, "caller").trim();
-        let eff_caller = if !run_caller.is_empty() {
-            Some(run_caller.to_string())
-        } else {
-            caller()
+    let updated_item = {
+        let Ok(_guard) = crate::locks::acquire_state(&state) else {
+            eprintln!("{cli}: work table lock failed on start ({norm})", cli = crate::common::cli_name());
+            return;
         };
-        if let Some(c) = eff_caller {
-            w.caller = c;
+        let mut items = load_raw(&state);
+        let _ = migrate_legacy_locked(&state, &mut items);
+        let rid = events::run_id_for(run, meta);
+        let repo = events::repo_for_meta(meta);
+        let now_iso = iso();
+        let mut updated = None;
+        if let Some(w) = items.iter_mut().find(|w| w.id == norm) {
+            w.add_run(&rid, Some(run), Some(&repo));
+            let run_caller = s(meta, "caller").trim();
+            let eff_caller = if !run_caller.is_empty() {
+                Some(run_caller.to_string())
+            } else {
+                caller()
+            };
+            if let Some(c) = eff_caller {
+                w.caller = c;
+            }
+            w.cleaned = false;
+            w.apply_conflicts.clear();
+            w.defer_streak = 0;
+            w.set_state("active", &now_iso);
+            let snap = w.clone();
+            if let Err(err) = save_raw(&state, &items) {
+                eprintln!("{cli}: work table write failed on start ({norm}): {err}", cli = crate::common::cli_name());
+            } else {
+                updated = Some(snap);
+            }
         }
-        w.cleaned = false;
-        w.apply_conflicts.clear();
-        w.defer_streak = 0;
-        w.set_state("active", &now_iso);
-        if let Err(err) = save_raw(&state, &items) {
-            eprintln!("{cli}: work table write failed on start ({norm}): {err}", cli = crate::common::cli_name());
-        }
+        updated
+    };
+    if let Some(w) = updated_item {
+        emit_work_updated(&state, &w);
     }
 }
 
@@ -128,7 +172,7 @@ pub fn on_run_finished(run: &Path, meta: &Value, summary: &Value) {
     let rid = events::run_id_for(run, meta);
     let work_id = s(meta, "workId").to_string();
     let prefetch = prefetch_reconcile_for_state(&state, &[]);
-    let outcome = {
+    let (outcome, updated_items) = {
         let Ok(_guard) = crate::locks::acquire_state(&state) else {
             return;
         };
@@ -140,6 +184,7 @@ pub fn on_run_finished(run: &Path, meta: &Value, summary: &Value) {
         let now_iso = iso();
         let st = s(summary, "state");
         let is_question = b(summary, "question");
+        let mut touched_id: Option<String> = None;
 
         if let Some(w) = items
             .iter_mut()
@@ -165,17 +210,26 @@ pub fn on_run_finished(run: &Path, meta: &Value, summary: &Value) {
             if let Some(ns) = next_st {
                 if w.state != "done" && w.set_state(ns, &now_iso) {
                     changed = true;
+                    touched_id = Some(w.id.clone());
                 }
             }
         }
 
         let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+        let mut updated: Vec<WorkItem> = Vec::new();
         if changed || rec.changed {
             let _ = save_raw(&state, &items);
+            if let Some(tid) = touched_id {
+                if let Some(w) = items.iter().find(|w| w.id == tid) {
+                    updated.push(w.clone());
+                }
+            }
+            updated.extend(rec.unlocked_ready.iter().cloned());
         }
-        rec
+        (rec, updated)
     };
     let _ = emit_reconcile_events_and_dispatch(&state, &outcome);
+    emit_work_updated_many(&state, &updated_items);
 }
 
 pub fn on_runs_adopted(run_ids: &[String], work_ids: &[String], new_caller: &str) {
@@ -225,13 +279,14 @@ pub fn on_run_result_read(run: &Path, meta: &Value) {
         return;
     }
     let prefetch = prefetch_reconcile_for_state(&state, &[]);
-    let outcome = {
+    let (outcome, updated_items) = {
         let Ok(_guard) = crate::locks::acquire_state(&state) else {
             return;
         };
         let mut items = load_raw(&state);
         let mut changed = false;
         let now_iso = iso();
+        let mut touched_id: Option<String> = None;
         if let Some(w) = items
             .iter_mut()
             .find(|w| (!work_id.is_empty() && w.id == work_id) || w.matches_run(&rid))
@@ -245,15 +300,24 @@ pub fn on_run_result_read(run: &Path, meta: &Value) {
                     w.set_state("done", &now_iso);
                 }
                 changed = true;
+                touched_id = Some(w.id.clone());
             }
         }
         let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+        let mut updated: Vec<WorkItem> = Vec::new();
         if changed || rec.changed {
             let _ = save_raw(&state, &items);
+            if let Some(tid) = touched_id {
+                if let Some(w) = items.iter().find(|w| w.id == tid) {
+                    updated.push(w.clone());
+                }
+            }
+            updated.extend(rec.unlocked_ready.iter().cloned());
         }
-        rec
+        (rec, updated)
     };
     let _ = emit_reconcile_events_and_dispatch(&state, &outcome);
+    emit_work_updated_many(&state, &updated_items);
 }
 
 fn verify_reasons_with_extra(item: &WorkItem, extra: &[String]) -> Vec<String> {
@@ -822,7 +886,7 @@ pub fn on_runs_applied_with_options(
     }
 
     let prefetch = prefetch_reconcile_for_state(&state, &[]);
-    let (outcome, verify_stays, conflict_stays, auto_closed, owner_gate_hints) = {
+    let (outcome, verify_stays, conflict_stays, auto_closed, owner_gate_hints, updated_items) = {
         let Ok(_guard) = crate::locks::acquire_state(&state) else {
             return hints;
         };
@@ -1031,13 +1095,21 @@ pub fn on_runs_applied_with_options(
                 }
             }
         }
+        let mut updated_items: Vec<WorkItem> = Vec::new();
         if changed || rec.changed {
             let _ = save_raw(&state, &items);
+            for w in &items {
+                if affected_wids.contains(&w.id) {
+                    updated_items.push(w.clone());
+                }
+            }
+            updated_items.extend(rec.unlocked_ready.iter().cloned());
         }
-        (rec, final_stays, conflict_stays, closed, owner_gates)
+        (rec, final_stays, conflict_stays, closed, owner_gates, updated_items)
     };
 
     let dispatched = emit_reconcile_events_and_dispatch(&state, &outcome);
+    emit_work_updated_many(&state, &updated_items);
 
     // 0. Conflict-marker merges (never auto-closed)
     for (w, rid, files) in conflict_stays.iter().take(2) {
@@ -1158,7 +1230,7 @@ pub fn on_run_cleaned(run: &Path, meta: &Value) -> Option<String> {
     let parent_dir = run.parent();
 
     let prefetch = prefetch_reconcile_for_state(&state, &[]);
-    let (snapshot, outcome) = {
+    let (snapshot, outcome, changed) = {
         let Ok(_guard) = crate::locks::acquire_state(&state) else {
             return None;
         };
@@ -1221,10 +1293,15 @@ pub fn on_run_cleaned(run: &Path, meta: &Value) -> Option<String> {
         if changed {
             let _ = save_raw(&state, &items);
         }
-        (snap, outcome)
+        (snap, outcome, changed)
     };
     if let Some(o) = &outcome {
         let _ = emit_reconcile_events_and_dispatch(&state, o);
+    }
+    if changed {
+        if let Some(ref w) = snapshot {
+            emit_work_updated(&state, w);
+        }
     }
 
     if let Some(snapshot) = snapshot {
@@ -1350,13 +1427,20 @@ pub fn on_run_replied(parent: &Path, child: &Path) {
         if changed {
             let o = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
             let _ = save_raw(&state, &items);
-            Some(o)
+            let mut updated: Vec<WorkItem> = items
+                .iter()
+                .filter(|w| w.updated_at == now_iso)
+                .cloned()
+                .collect();
+            updated.extend(o.unlocked_ready.iter().cloned());
+            Some((o, updated))
         } else {
             None
         }
     };
-    if let Some(o) = &outcome {
+    if let Some((o, updated)) = &outcome {
         let _ = emit_reconcile_events_and_dispatch(&state, o);
+        emit_work_updated_many(&state, updated);
     }
 }
 
@@ -1370,39 +1454,45 @@ pub fn on_run_stopped(run: &Path) {
     let rid = events::run_id_for(run, &meta);
     let wid = s(&meta, "workId").to_string();
     let chain_ids = run_chain_ids_from_dir(run, &state);
-    let Ok(_guard) = crate::locks::acquire_state(&state) else {
-        return;
-    };
-    let mut items = load_raw(&state);
-    let now_iso = iso();
-    let mut changed = false;
-    for w in &mut items {
-        if w.state == "done" {
-            continue;
-        }
-        let matched = (!wid.is_empty() && w.id == wid)
-            || w.matches_run(&rid)
-            || chain_ids.iter().any(|cid| w.matches_run(cid));
-        if !matched {
-            continue;
-        }
-        let mut item_changed = w.clear_claims_for_run(&rid);
-        for cid in &chain_ids {
-            if w.clear_claims_for_run(cid) {
+    let updated_items = {
+        let Ok(_guard) = crate::locks::acquire_state(&state) else {
+            return;
+        };
+        let mut items = load_raw(&state);
+        let now_iso = iso();
+        let mut changed = false;
+        let mut updated: Vec<WorkItem> = Vec::new();
+        for w in &mut items {
+            if w.state == "done" {
+                continue;
+            }
+            let matched = (!wid.is_empty() && w.id == wid)
+                || w.matches_run(&rid)
+                || chain_ids.iter().any(|cid| w.matches_run(cid));
+            if !matched {
+                continue;
+            }
+            let mut item_changed = w.clear_claims_for_run(&rid);
+            for cid in &chain_ids {
+                if w.clear_claims_for_run(cid) {
+                    item_changed = true;
+                }
+            }
+            if w.clear_claim() {
                 item_changed = true;
             }
+            if item_changed {
+                w.updated_at = now_iso.clone();
+                updated.push(w.clone());
+                changed = true;
+            }
         }
-        if w.clear_claim() {
-            item_changed = true;
+        if changed {
+            let _ = save_raw(&state, &items);
         }
-        if item_changed {
-            w.updated_at = now_iso.clone();
-            changed = true;
-        }
-    }
-    if changed {
-        let _ = save_raw(&state, &items);
-    }
+        updated
+    };
+    emit_work_updated_many(&state, &updated_items);
 }
 
 /// Called when a two-step write run adopts a scout run's map; auto-closes any open work item
@@ -1417,32 +1507,38 @@ pub fn on_scout_adopted(scout_dir: &Path, writer_id: Option<&str>) {
     if sid.is_empty() {
         return;
     }
-    let Ok(_guard) = crate::locks::acquire_state(&state) else {
-        return;
-    };
-    let mut items = load_raw(&state);
-    let now_iso = iso();
-    let mut changed = false;
-    for w in &mut items {
-        if w.state == "done" || w.owner.is_some() || w.has_open_closure() {
-            continue;
-        }
-        if !w.matches_run(&sid) {
-            continue;
-        }
-        w.closed_kind = "auto".into();
-        w.close_evidence = match writer_id.filter(|id| !id.trim().is_empty()) {
-            Some(wid) => format!("地图已采用（{wid}）"),
-            None => "地图已采用".into(),
+    let updated_items = {
+        let Ok(_guard) = crate::locks::acquire_state(&state) else {
+            return;
         };
-        w.clear_defer();
-        w.defer_streak = 0;
-        w.clear_all_claims();
-        w.set_state("done", &now_iso);
-        changed = true;
-    }
-    if changed {
-        let _ = save_raw(&state, &items);
-    }
+        let mut items = load_raw(&state);
+        let now_iso = iso();
+        let mut changed = false;
+        let mut updated: Vec<WorkItem> = Vec::new();
+        for w in &mut items {
+            if w.state == "done" || w.owner.is_some() || w.has_open_closure() {
+                continue;
+            }
+            if !w.matches_run(&sid) {
+                continue;
+            }
+            w.closed_kind = "auto".into();
+            w.close_evidence = match writer_id.filter(|id| !id.trim().is_empty()) {
+                Some(wid) => format!("地图已采用（{wid}）"),
+                None => "地图已采用".into(),
+            };
+            w.clear_defer();
+            w.defer_streak = 0;
+            w.clear_all_claims();
+            w.set_state("done", &now_iso);
+            updated.push(w.clone());
+            changed = true;
+        }
+        if changed {
+            let _ = save_raw(&state, &items);
+        }
+        updated
+    };
+    emit_work_updated_many(&state, &updated_items);
 }
 

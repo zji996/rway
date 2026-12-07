@@ -7919,7 +7919,7 @@ mod tests {
             verdict_file: None,
         };
 
-        let d = decide_review_route(&cfg, &meta, 1, false, true, 8, &[high_risk.clone()], false);
+        let d = decide_review_route(&cfg, &meta, 1, false, true, 8, std::slice::from_ref(&high_risk), false);
         match d {
             ReviewRouteDecision::EscalateHighRisk {
                 target_model,

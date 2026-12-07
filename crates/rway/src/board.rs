@@ -1630,7 +1630,7 @@ mod tests {
         let r_deliv = runs_dir.join("20261130-100000-auto-card");
         fs::create_dir_all(&r_deliv).unwrap();
         write_json(
-            &r_deliv.join("meta.json"),
+            r_deliv.join("meta.json"),
             &json!({
                 "run": "20261130-100000-auto-card",
                 "name": "auto-card",
@@ -1645,7 +1645,7 @@ mod tests {
         )
         .unwrap();
         write_json(
-            &r_deliv.join("summary.json"),
+            r_deliv.join("summary.json"),
             &json!({
                 "state": "delivered",
                 "finishedAt": "2026-11-30T02:20:00Z",
@@ -1661,7 +1661,7 @@ mod tests {
         let r_applied = runs_dir.join("20261130-090000-old-landed");
         fs::create_dir_all(&r_applied).unwrap();
         write_json(
-            &r_applied.join("meta.json"),
+            r_applied.join("meta.json"),
             &json!({
                 "run": "20261130-090000-old-landed",
                 "name": "old-landed",
@@ -1674,7 +1674,7 @@ mod tests {
         )
         .unwrap();
         write_json(
-            &r_applied.join("summary.json"),
+            r_applied.join("summary.json"),
             &json!({
                 "state": "delivered",
                 "changes": {"files": 1, "added": 5, "deleted": 1},
@@ -1686,7 +1686,7 @@ mod tests {
         let r_scout = runs_dir.join("20261130-101500-scout-live");
         fs::create_dir_all(&r_scout).unwrap();
         write_json(
-            &r_scout.join("meta.json"),
+            r_scout.join("meta.json"),
             &json!({
                 "run": "20261130-101500-scout-live",
                 "name": "scout-live",
@@ -1702,7 +1702,7 @@ mod tests {
 
         // 3) Seed a read-only colab-status.json in `cache`.
         write_json(
-            &cache.join("colab-status.json"),
+            cache.join("colab-status.json"),
             &json!({
                 "updatedAt": format_epoch(now - 20, false, "%Y-%m-%dT%H:%M:%SZ"),
                 "balance": 120.5,

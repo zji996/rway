@@ -1798,9 +1798,14 @@ pub(super) fn evaluate_core(
                                 .work_id
                                 .as_deref()
                                 .and_then(|wid| work_by_id.get(wid).copied());
-                            if bound_work
-                                .is_some_and(|w| w.active_claim_for_latest_or_item(now).is_some())
-                            {
+                            if crate::tables::is_alert_work_claimed(
+                                &lt.repo_key,
+                                &lt.config.id,
+                                alert,
+                                &work_by_id,
+                                &work_items,
+                                now,
+                            ) {
                                 continue;
                             }
 

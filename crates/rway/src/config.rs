@@ -522,6 +522,20 @@ pub fn validate(value: &Value, path: &Path, repo: bool) -> Res<()> {
             .map_err(|e| format!("{}: {e}", path.display()))?;
         crate::tables::validate_tables_config(value.get("tables"))
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        match value.get("defaultProduct") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s))
+                if !s.trim().is_empty()
+                    && s.trim().chars().count() <= 64
+                    && !s.contains(['\0', '\n', '\r'])
+                    && !s.trim().chars().any(char::is_whitespace) => {}
+            _ => {
+                return Err(format!(
+                    "{}: defaultProduct must be a non-empty short product tag or null",
+                    path.display()
+                ))
+            }
+        }
     } else if value.get("ownerDrop").is_some() {
         return Err(format!(
             "{}: ownerDrop is only allowed in repository .delegate.json",
@@ -529,6 +543,25 @@ pub fn validate(value: &Value, path: &Path, repo: bool) -> Res<()> {
         ));
     }
     Ok(())
+}
+
+/// Read optional repository-level `defaultProduct` from `<repo>/.delegate.json`.
+pub fn repo_default_product(repo: &Path) -> Option<String> {
+    if repo.as_os_str().is_empty() {
+        return None;
+    }
+    let cfg_path = repo.join(".delegate.json");
+    let text = fs::read_to_string(cfg_path).ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    let raw = val.get("defaultProduct")?.as_str()?.trim();
+    if raw.is_empty()
+        || raw.chars().count() > 64
+        || raw.contains(['\0', '\n', '\r'])
+        || raw.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(raw.to_string())
 }
 
 pub const DEFAULT_FILL_MAX_INFRA_DOCS_SHARE: f64 = 0.3;

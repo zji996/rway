@@ -195,6 +195,8 @@ pub(super) fn close_cmd(args: &[String]) -> Res<i32> {
     mark_work_closed_runs(&state, &closed_item, closed_run_dir.as_deref(), &now_iso);
 
     let dispatched = emit_reconcile_events_and_dispatch(&state, &outcome);
+    emit_work_updated(&state, &closed_item);
+    emit_work_updated_many(&state, &outcome.unlocked_ready);
     if !closed_item.runs.is_empty() {
         events::mark_runs_read(&closed_item.runs);
     }
@@ -397,6 +399,8 @@ pub(super) fn reopen_cmd(args: &[String]) -> Res<i32> {
 
     unmark_work_closed_runs(&state, &reopened_item);
     let _ = emit_reconcile_events_and_dispatch(&state, &outcome);
+    emit_work_updated(&state, &reopened_item);
+    emit_work_updated_many(&state, &outcome.unlocked_ready);
     if json_mode {
         println!("{}", reopened_item.to_json());
     } else {
@@ -507,6 +511,7 @@ pub(super) fn drop_cmd(args: &[String]) -> Res<i32> {
     };
 
     mark_work_closed_runs(&state, &dropped_item, None, &now_iso);
+    emit_work_updated(&state, &dropped_item);
     if !dropped_item.runs.is_empty() {
         events::mark_runs_read(&dropped_item.runs);
         crate::gc::spawn_worker();
@@ -686,6 +691,7 @@ pub(super) fn claim_cmd(args: &[String]) -> Res<i32> {
         }
     };
 
+    emit_work_updated(&state, &claimed_item);
     if let Some(ref rid) = claimed_run_only {
         events::mark_runs_read(std::slice::from_ref(rid));
     } else if !claimed_item.runs.is_empty() {
@@ -794,6 +800,9 @@ pub(super) fn unclaim_cmd(args: &[String]) -> Res<i32> {
         }
     };
 
+    if had_claim {
+        emit_work_updated(&state, &unclaimed_item);
+    }
     if json_mode {
         let mut out = unclaimed_item.to_json();
         out["unclaimed"] = json!(had_claim);

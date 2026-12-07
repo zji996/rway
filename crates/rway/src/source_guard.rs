@@ -547,8 +547,8 @@ mod tests {
         for cmd in [
             format!("git -C {} rev-parse HEAD", source.display()),
             format!("git -C{} rev-parse HEAD", source.display()),
-            format!("git --no-optional-locks status"),
-            format!("git --no-pager log -n 5"),
+            "git --no-optional-locks status".to_string(),
+            "git --no-pager log -n 5".to_string(),
             format!("git --no-optional-locks -C {} status --short", source.display()),
             format!("git -c color.ui=never -C {} log -1", source.display()),
             format!("git --git-dir={}/.git rev-parse HEAD", source.display()),

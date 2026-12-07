@@ -1902,6 +1902,17 @@ pub fn format_human(ev: &Value) -> String {
             let reason = s(p, "reason");
             format!("工作项停滞 [{wid}]（{} · 卡片：{cli} work show {wid}）", clip(reason, 60), cli = crate::common::cli_name())
         }
+        "work_updated" => {
+            let wid = s(p, "workId");
+            let st = s(p, "state");
+            let prod = s(p, "product");
+            let prod_part = if prod.is_empty() {
+                String::new()
+            } else {
+                format!(" · {prod}")
+            };
+            format!("工作项更新 [{wid}] {st}{prod_part}")
+        }
         "work_migrated" => {
             let ids = strings(&p["workIds"]);
             let label = if !ids.is_empty() {
@@ -1921,13 +1932,104 @@ pub fn format_human(ev: &Value) -> String {
     }
 }
 
-/// `delegate events [--since SEQ] [--follow] [--rebuild] [--json]`
+/// Collect IDs of private or owner (Q/D) work items so `--redact` skips their events.
+fn private_or_owner_work_ids_in(state: &Path) -> HashSet<String> {
+    crate::work::load_readonly_in(state)
+        .into_iter()
+        .filter(|w| w.private || w.owner.is_some())
+        .map(|w| w.id)
+        .collect()
+}
+
+/// Deterministic whitelist-only redaction for a single event record under `rway events --redact`.
+/// Returns `None` when the event must be skipped (e.g. private work item or owner Q/D item).
+pub(crate) fn redact_event(ev: &Value, hidden_work_ids: &HashSet<String>) -> Option<Value> {
+    let kind = s(ev, "kind");
+    let p = &ev["payload"];
+
+    // Skip events explicitly marked private or referencing a private/owner work item.
+    if p["private"].as_bool() == Some(true) {
+        return None;
+    }
+    let work_id = s(p, "workId");
+    if !work_id.is_empty()
+        && (hidden_work_ids.contains(work_id)
+            || work_id.starts_with('Q')
+            || work_id.starts_with('D'))
+    {
+        return None;
+    }
+    // Skip owner/account/gpu/drop/quota specific internal events if any.
+    if kind.starts_with("owner_") || kind.contains("account") || kind.contains("gpu") {
+        return None;
+    }
+
+    let mut clean_payload = serde_json::Map::new();
+    if kind == "work_updated" {
+        clean_payload.insert("workId".into(), json!(work_id));
+        clean_payload.insert("state".into(), json!(s(p, "state")));
+        clean_payload.insert("applied".into(), json!(b(p, "applied")));
+        clean_payload.insert("product".into(), json!(s(p, "product")));
+        clean_payload.insert("externalRefs".into(), json!(strings(&p["externalRefs"])));
+        clean_payload.insert("private".into(), json!(false));
+    } else {
+        if !work_id.is_empty() {
+            clean_payload.insert("workId".into(), json!(work_id));
+        }
+        if let Some(arr) = p["workIds"].as_array() {
+            let kept: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|id| {
+                    !hidden_work_ids.contains(*id)
+                        && !id.starts_with('Q')
+                        && !id.starts_with('D')
+                })
+                .map(str::to_string)
+                .collect();
+            if !arr.is_empty() && kept.is_empty() {
+                return None;
+            }
+            if !kept.is_empty() {
+                clean_payload.insert("workIds".into(), json!(kept));
+            }
+        }
+        for key in ["state", "newState", "status", "stage", "class", "product"] {
+            if let Some(val) = p.get(key).and_then(Value::as_str) {
+                if !val.is_empty() {
+                    clean_payload.insert(key.into(), json!(val));
+                }
+            }
+        }
+        if let Some(applied) = p.get("applied").and_then(Value::as_bool) {
+            clean_payload.insert("applied".into(), json!(applied));
+        }
+        if let Some(arr) = p.get("externalRefs").and_then(Value::as_array) {
+            let refs: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            clean_payload.insert("externalRefs".into(), json!(refs));
+        }
+    }
+
+    Some(json!({
+        "seq": ev["seq"],
+        "at": ev["at"],
+        "kind": kind,
+        "payload": Value::Object(clean_payload),
+    }))
+}
+
+/// `delegate events [--since SEQ] [--follow] [--rebuild] [--json] [--redact]`
 pub fn command(args: &[String]) -> Res<i32> {
     let mut since: u64 = 0;
     let mut since_given = false;
     let mut follow = false;
     let mut rebuild_flag = false;
     let mut json_mode = false;
+    let mut redact = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1957,10 +2059,11 @@ pub fn command(args: &[String]) -> Res<i32> {
             "--follow" | "-f" => follow = true,
             "--rebuild" => rebuild_flag = true,
             "--json" => json_mode = true,
+            "--redact" => redact = true,
             other => {
                 return Err(unrecognized_arg(
                     other,
-                    &["--since", "--follow", "-f", "--rebuild", "--json"],
+                    &["--since", "--follow", "-f", "--rebuild", "--json", "--redact"],
                     "events",
                 ));
             }
@@ -1987,24 +2090,40 @@ pub fn command(args: &[String]) -> Res<i32> {
         return Ok(0);
     }
 
+    let state = state_dir();
     let mut cursor = since;
     let initial = read_since(cursor);
+    let hidden_work_ids = if redact {
+        private_or_owner_work_ids_in(&state)
+    } else {
+        HashSet::new()
+    };
     let mut last_printed_seq: Option<u64> = None;
     let mut write_ok = true;
     {
         let mut out = io::stdout().lock();
         for ev in &initial {
-            let line = if json_mode {
-                ev.to_string()
+            if let Some(seq) = ev["seq"].as_u64() {
+                cursor = cursor.max(seq);
+            }
+            let effective = if redact {
+                match redact_event(ev, &hidden_work_ids) {
+                    Some(v) => std::borrow::Cow::Owned(v),
+                    None => continue,
+                }
             } else {
-                format_human(ev)
+                std::borrow::Cow::Borrowed(ev)
+            };
+            let line = if json_mode {
+                effective.to_string()
+            } else {
+                format_human(&effective)
             };
             if writeln!(out, "{line}").is_err() {
                 write_ok = false;
                 break;
             }
             if let Some(seq) = ev["seq"].as_u64() {
-                cursor = cursor.max(seq);
                 last_printed_seq = Some(last_printed_seq.map_or(seq, |prev| prev.max(seq)));
             }
         }
@@ -2053,15 +2172,28 @@ pub fn command(args: &[String]) -> Res<i32> {
         };
         if !fresh.is_empty() {
             idle_poll_ms = if watcher.is_some() { 1000 } else { 500 };
+            let batch_hidden = if redact {
+                private_or_owner_work_ids_in(&state)
+            } else {
+                HashSet::new()
+            };
             let mut out = stdout.lock();
             for ev in &fresh {
                 if let Some(seq) = ev["seq"].as_u64() {
                     cursor = cursor.max(seq);
                 }
-                let line = if json_mode {
-                    ev.to_string()
+                let effective = if redact {
+                    match redact_event(ev, &batch_hidden) {
+                        Some(v) => std::borrow::Cow::Owned(v),
+                        None => continue,
+                    }
                 } else {
-                    format_human(ev)
+                    std::borrow::Cow::Borrowed(ev)
+                };
+                let line = if json_mode {
+                    effective.to_string()
+                } else {
+                    format_human(&effective)
                 };
                 if writeln!(out, "{line}").is_err() {
                     return Ok(0);
@@ -2620,5 +2752,82 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn redact_event_skips_private_and_owner_and_strips_sensitive_fields() {
+        let mut hidden = HashSet::new();
+        hidden.insert("W99".to_string());
+
+        // 1. Private work_updated skipped via payload.private == true
+        let ev_priv = json!({
+            "seq": 10,
+            "at": "2026-12-08T01:00:00Z",
+            "run": "r1",
+            "repo": "/home/secret/repo",
+            "kind": "work_updated",
+            "payload": {
+                "workId": "W10",
+                "state": "active",
+                "applied": false,
+                "product": "core",
+                "externalRefs": ["hr:1"],
+                "private": true
+            }
+        });
+        assert!(redact_event(&ev_priv, &hidden).is_none());
+
+        // 2. Private work item referenced via hidden_work_ids skipped
+        let ev_hidden = json!({
+            "seq": 11,
+            "at": "2026-12-08T01:00:01Z",
+            "run": "",
+            "repo": "/home/secret/repo",
+            "kind": "work_ready",
+            "payload": { "workId": "W99", "reason": "secret" }
+        });
+        assert!(redact_event(&ev_hidden, &hidden).is_none());
+
+        // 3. Owner Q/D item skipped
+        let ev_owner = json!({
+            "seq": 12,
+            "at": "2026-12-08T01:00:02Z",
+            "run": "",
+            "repo": "/home/secret/repo",
+            "kind": "work_updated",
+            "payload": { "workId": "Q1", "state": "attention", "private": false }
+        });
+        assert!(redact_event(&ev_owner, &hidden).is_none());
+
+        // 4. Public work_updated kept with repo path stripped
+        let ev_pub = json!({
+            "seq": 13,
+            "at": "2026-12-08T01:00:03Z",
+            "run": "20261208-run",
+            "repo": "/home/secret/repo",
+            "kind": "work_updated",
+            "payload": {
+                "workId": "W1",
+                "state": "active",
+                "applied": false,
+                "product": "norvane",
+                "externalRefs": ["feedback:288"],
+                "private": false,
+                "command": "secret-cmd",
+                "account": "secret@example.com"
+            }
+        });
+        let clean = redact_event(&ev_pub, &hidden).expect("public event kept");
+        assert!(clean.get("repo").is_none());
+        assert!(clean.get("run").is_none());
+        assert_eq!(clean["seq"], 13);
+        assert_eq!(clean["kind"], "work_updated");
+        assert_eq!(clean["payload"]["workId"], "W1");
+        assert_eq!(clean["payload"]["product"], "norvane");
+        assert_eq!(clean["payload"]["externalRefs"], json!(["feedback:288"]));
+        let serialized = clean.to_string();
+        for forbidden in ["/home/secret/repo", "secret-cmd", "secret@example.com"] {
+            assert!(!serialized.contains(forbidden), "leaked {forbidden}: {serialized}");
+        }
     }
 }

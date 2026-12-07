@@ -154,6 +154,7 @@ fn validate_gpus_forbids_repo_config_and_validates_fields() {
     assert!(validate_repo_gpu(Some(&json!({"unknownField": 1}))).is_err());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_view(
     id: &str,
     host: &str,
