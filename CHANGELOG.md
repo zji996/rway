@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rway`：`snapshot --json --redact` 白名单新增顶层 `activeRuns` 摘要数组（仅输出 `workId`/`tier`/`stage`/`startedAt` 四字段，私密/Owner 卡 `workId` 脱敏为 `null`，排除终态/已收敛 run），并在 `runs::status_with_opts_and_work` 补齐 `startedAt` 透传（W714）。
+
 ## rway 7.2.0 - 2026-12-08
 
 - `rway` 7.2.0：新增 FeedbackPro 纯数据原语（零网络依赖）——`WorkItem` 向后兼容新增 `product`（支持仓库 `.delegate.json` `defaultProduct` 缺省值）、`externalRefs`（去重保序）与 `private` 字段并打通 `work add`/`wait`/`amend`（元数据修订免 `--reason` 与 `--goal`）与 `work show`；新增 `snapshot --json --redact` 与 `events --since --follow --json --redact` 单档白名单脱敏（物理剥离路径/账号/GPU/磁盘/统计/ownerDrops/Q-D 正文与私密卡及私密前置 `waitOn`）；在工作项全生命周期变更落盘后（锁外）发出 `work_updated` 增量事件；加固 `tables::is_alert_work_claimed`（含 `tables`/`pulse`/`hook_check` 四处调用点）在同仓存在非 `done` 工作项 `externalRefs` 命中 `<table_id>:<alert_id>` 时瞬时消音。

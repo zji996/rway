@@ -1043,6 +1043,60 @@ pub fn build_snapshot_value_with_options(
     }
 }
 
+fn is_run_converged_or_terminal(r: &Value) -> bool {
+    b(r, "applied")
+        || !s(r, "appliedAt").trim().is_empty()
+        || b(r, "cleaned")
+        || !s(r, "repliedAt").trim().is_empty()
+        || b(r, "superseded")
+        || !s(r, "supersededBy").trim().is_empty()
+        || !s(r, "workClosedAt").trim().is_empty()
+        || !s(r, "finishedAt").trim().is_empty()
+}
+
+fn redact_active_run_stage(r: &Value) -> Value {
+    let eta_stage = s(&r["eta"], "stage").trim();
+    if matches!(
+        eta_stage,
+        "capacity_queue"
+            | "agent_work"
+            | "lane_queue"
+            | "accept"
+            | "review_parallel"
+            | "rework"
+            | "premerge"
+            | "merge_wait"
+            | "blocked"
+            | "review"
+    ) {
+        return json!(eta_stage);
+    }
+    let state = s(r, "state").trim();
+    if matches!(
+        state,
+        "running" | "starting" | "waiting" | "scouting" | "queued" | "blocked_mainline"
+    ) {
+        return json!(state);
+    }
+    Value::Null
+}
+
+fn redact_iso_timestamp(ts: &str) -> Value {
+    let ts = ts.trim();
+    if ts.len() == 20
+        && ts.as_bytes()[4] == b'-'
+        && ts.as_bytes()[7] == b'-'
+        && ts.as_bytes()[10] == b'T'
+        && ts.as_bytes()[13] == b':'
+        && ts.as_bytes()[16] == b':'
+        && iso_epoch(ts).is_some()
+    {
+        json!(ts)
+    } else {
+        Value::Null
+    }
+}
+
 /// Deterministic whitelist-only redaction for `rway snapshot --json --redact`.
 /// Physically strips repo paths, runsDir, agyAccounts, analytics, diskHealth, gpus,
 /// ownerDrops, Qxx/Dxxx titles/bodies, private work items, private waitOn IDs, and all
@@ -1178,12 +1232,50 @@ pub(crate) fn redact_snapshot_value(payload: &Value, work_items: &[crate::work::
         }));
     }
 
+    let mut redacted_active_runs: Vec<Value> = Vec::new();
+    if let Some(repos) = payload.get("repos").and_then(Value::as_array) {
+        for rg in repos {
+            if let Some(runs) = rg.get("runs").and_then(Value::as_array) {
+                for r in runs {
+                    let is_active = crate::pulse::is_run_active_running_state(r)
+                        || crate::pulse::is_run_queued_state(r);
+                    if !is_active || is_run_converged_or_terminal(r) {
+                        continue;
+                    }
+                    let work_id_raw = s(r, "workId").trim();
+                    let work_id = if !work_id_raw.is_empty()
+                        && public_work_ids.contains(work_id_raw)
+                    {
+                        json!(work_id_raw)
+                    } else {
+                        Value::Null
+                    };
+                    let tier_raw = s(r, "tier").trim();
+                    let tier = if crate::agents::ALL_TIERS.contains(&tier_raw) {
+                        json!(tier_raw)
+                    } else {
+                        Value::Null
+                    };
+                    let stage = redact_active_run_stage(r);
+                    let started_at = redact_iso_timestamp(s(r, "startedAt"));
+                    redacted_active_runs.push(json!({
+                        "workId": work_id,
+                        "tier": tier,
+                        "stage": stage,
+                        "startedAt": started_at,
+                    }));
+                }
+            }
+        }
+    }
+
     json!({
         "generatedAt": payload["generatedAt"],
         "seq": payload["seq"],
         "pulse": Value::Object(pulse_obj),
         "waitingOwnerCount": waiting_owner_count,
         "work": redacted_work,
+        "activeRuns": redacted_active_runs,
     })
 }
 
@@ -1874,11 +1966,18 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect();
-        let expected_top: std::collections::BTreeSet<&str> =
-            ["generatedAt", "seq", "pulse", "waitingOwnerCount", "work"]
-                .into_iter()
-                .collect();
+        let expected_top: std::collections::BTreeSet<&str> = [
+            "generatedAt",
+            "seq",
+            "pulse",
+            "waitingOwnerCount",
+            "work",
+            "activeRuns",
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(top_keys, expected_top);
+        assert_eq!(redacted["activeRuns"], json!([]));
         assert_eq!(redacted["seq"], 42);
         assert_eq!(redacted["waitingOwnerCount"], 1);
         assert!(redacted["pulse"].get("leakedString").is_none());
@@ -1934,6 +2033,176 @@ mod tests {
             "Q1",
             "20261208-secret-run",
         ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "redacted snapshot leaked '{forbidden}': {serialized}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_snapshot_active_runs_whitelists_fields_and_strips_secrets() {
+        let w_pub = crate::work::WorkItem {
+            id: "W101".into(),
+            title: "Public task".into(),
+            repo: "/home/secret/repo-a".into(),
+            state: "active".into(),
+            class: "feat".into(),
+            product: "norvane".into(),
+            updated_at: "2026-12-08T01:00:00Z".into(),
+            ..Default::default()
+        };
+        let raw_payload = json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "generatedAt": "2026-12-08T02:00:00Z",
+            "seq": 99,
+            "pulse": { "ownerOpen": 0, "runningRuns": 2, "queuedRuns": 1 },
+            "repos": [{
+                "path": "/home/secret/repo-a",
+                "runs": [
+                    {
+                        "id": "20261208-secret-run-name-alpha",
+                        "name": "SECRET-RUN-DISPLAY-NAME",
+                        "state": "running",
+                        "workId": "W101",
+                        "tier": "write",
+                        "startedAt": "2026-12-08T01:55:00Z",
+                        "eta": { "stage": "accept" },
+                        "repo": "/home/secret/repo-a",
+                        "workdir": "/home/secret/worktree-1",
+                        "model": "secret-model-ultra-x",
+                        "provider": "secret-provider-corp",
+                        "account": "secret-acct@internal.dev",
+                        "prompt": "TOP-SECRET-PROMPT-BODY",
+                        "command": "curl -H 'Authorization: Bearer SECRET_TOKEN'",
+                        "logs": "/home/secret/run.log"
+                    },
+                    {
+                        "id": "20261208-queued-run",
+                        "state": "queued",
+                        "workId": "W101",
+                        "tier": "scout",
+                        "startedAt": "2026-12-08T01:58:00Z"
+                    },
+                    {
+                        "id": "20261208-injected-fields",
+                        "state": "running",
+                        "workId": "W101",
+                        "tier": "custom-secret-tier",
+                        "startedAt": "2026-12-08T01:59:00Z/leaked-path",
+                        "eta": { "stage": "running /home/secret/cmd.sh" }
+                    }
+                ]
+            }],
+            "work": [{ "id": "W101" }]
+        });
+
+        let redacted = redact_snapshot_value(&raw_payload, &[w_pub]);
+        let active = redacted["activeRuns"].as_array().unwrap();
+        assert_eq!(active.len(), 3);
+        let expected_keys: std::collections::BTreeSet<&str> =
+            ["workId", "tier", "stage", "startedAt"].into_iter().collect();
+        for item in active {
+            let keys: std::collections::BTreeSet<&str> =
+                item.as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(keys, expected_keys);
+        }
+        assert_eq!(
+            active[0],
+            json!({ "workId": "W101", "tier": "write", "stage": "accept", "startedAt": "2026-12-08T01:55:00Z" })
+        );
+        assert_eq!(
+            active[1],
+            json!({ "workId": "W101", "tier": "scout", "stage": "queued", "startedAt": "2026-12-08T01:58:00Z" })
+        );
+        assert_eq!(
+            active[2],
+            json!({ "workId": "W101", "tier": null, "stage": "running", "startedAt": null })
+        );
+
+        let serialized = redacted.to_string();
+        for forbidden in [
+            "20261208-secret-run-name-alpha",
+            "SECRET-RUN-DISPLAY-NAME",
+            "/home/secret",
+            "worktree-1",
+            "secret-model-ultra-x",
+            "secret-provider-corp",
+            "secret-acct@internal.dev",
+            "TOP-SECRET-PROMPT-BODY",
+            "SECRET_TOKEN",
+            "run.log",
+            "custom-secret-tier",
+            "leaked-path",
+            "cmd.sh",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "redacted snapshot leaked '{forbidden}': {serialized}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_snapshot_active_runs_redacts_private_owner_and_excludes_terminal() {
+        let w_pub = crate::work::WorkItem {
+            id: "W101".into(),
+            title: "Public task".into(),
+            state: "active".into(),
+            ..Default::default()
+        };
+        let w_private = crate::work::WorkItem {
+            id: "W102".into(),
+            title: "SECRET-PRIVATE-TASK".into(),
+            state: "active".into(),
+            private: true,
+            ..Default::default()
+        };
+        let q_owner = crate::work::WorkItem {
+            id: "Q77".into(),
+            title: "SECRET-OWNER-Q77".into(),
+            state: "attention".into(),
+            owner: Some(crate::work::OwnerInfo {
+                kind: "nod".into(),
+                ask: "SECRET-ASK".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let raw_payload = json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "generatedAt": "2026-12-08T02:00:00Z",
+            "seq": 100,
+            "pulse": { "ownerOpen": 1 },
+            "repos": [{
+                "path": "/home/secret/repo-a",
+                "runs": [
+                    { "id": "r-priv", "state": "running", "workId": "W102", "tier": "write", "startedAt": "2026-12-08T01:59:00Z" },
+                    { "id": "r-own", "state": "scouting", "workId": "Q77", "tier": "review", "startedAt": "2026-12-08T01:59:30Z", "eta": { "stage": "review_parallel" } },
+                    { "id": "r-unk", "state": "running", "workId": "W999", "tier": "scout" },
+                    { "id": "r-done", "state": "delivered", "workId": "W101", "tier": "write", "eta": { "stage": "done" } },
+                    { "id": "r-cancel", "state": "cancelled", "workId": "W101", "tier": "write" },
+                    { "id": "r-applied", "state": "running", "workId": "W101", "tier": "write", "applied": true },
+                    { "id": "r-cleaned", "state": "queued", "workId": "W101", "tier": "scout", "cleaned": true },
+                    { "id": "r-replied", "state": "running", "workId": "W101", "tier": "write", "repliedAt": "2026-12-08T01:15:00Z" },
+                    { "id": "r-superseded", "state": "running", "workId": "W101", "tier": "write", "superseded": true },
+                    { "id": "r-closed", "state": "running", "workId": "W101", "tier": "write", "workClosedAt": "2026-12-08T01:16:00Z" }
+                ]
+            }],
+            "work": [{ "id": "W101" }, { "id": "W102" }, { "id": "Q77" }]
+        });
+
+        let redacted = redact_snapshot_value(&raw_payload, &[w_pub, w_private, q_owner]);
+        assert_eq!(
+            redacted["activeRuns"],
+            json!([
+                { "workId": null, "tier": "write", "stage": "running", "startedAt": "2026-12-08T01:59:00Z" },
+                { "workId": null, "tier": "review", "stage": "review_parallel", "startedAt": "2026-12-08T01:59:30Z" },
+                { "workId": null, "tier": "scout", "stage": "running", "startedAt": null }
+            ])
+        );
+        let serialized = redacted.to_string();
+        for forbidden in ["W102", "Q77", "W999", "SECRET-PRIVATE-TASK", "SECRET-OWNER-Q77", "SECRET-ASK"] {
             assert!(
                 !serialized.contains(forbidden),
                 "redacted snapshot leaked '{forbidden}': {serialized}"

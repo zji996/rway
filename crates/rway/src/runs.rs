@@ -1394,6 +1394,9 @@ fn status_with_opts_and_work(
     if let Some(age) = age_seconds(&meta) {
         out["ageSeconds"] = json!(age);
     }
+    if !s(&meta, "startedAt").is_empty() {
+        out["startedAt"] = meta["startedAt"].clone();
+    }
     if !s(&meta, "tier").is_empty() {
         out["tier"] = meta["tier"].clone();
     }

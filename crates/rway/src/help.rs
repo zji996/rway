@@ -708,7 +708,7 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
         ]),
         "snapshot" => ("--json [--redact] [--all] [--repo PATH ...] [--root DIR] [--events-limit N]", "Print one consistent JSON snapshot of runs (backed by <state>/index.json), work table, recent events, lane, DAG queue, merges, and radar candidates without acquiring locks or spawning subprocesses.", &[
             ("--json", "Emit JSON snapshot (default)."),
-            ("--redact", "Whitelist-only redaction: output only generatedAt, seq, pulse counts, waitingOwnerCount, and non-private work[] with stripped paths/accounts/GPUs/ownerDrops/Q-D bodies."),
+            ("--redact", "Whitelist-only redaction: output only generatedAt, seq, pulse counts, waitingOwnerCount, non-private work[], and activeRuns[] summaries with stripped paths/accounts/GPUs/ownerDrops/Q-D bodies."),
             ("--all", "Include historical dispatched DAG queue entries older than 24h."),
             ("--repo PATH", "Limit snapshot to explicit repository path(s); repeatable."),
             ("--root DIR", "Optional workspace root hint."),
