@@ -613,6 +613,112 @@ pub(crate) fn finalize_post_accept(meta: &Value, run: &Path, state: &mut String,
         }
     }
 }
+
+/// Sync `changes`/`pendingChanges`/`shape` fields on `sum` from a recorded `changes::record` snapshot.
+pub(crate) fn apply_recorded_changes_to_summary(
+    run: &Path,
+    meta: &Value,
+    rec: &Option<(Vec<Value>, Value)>,
+    sum: &mut Value,
+) {
+    if let Some((entries, totals)) = rec {
+        sum["changes"] = totals.clone();
+        if let Some(pending) = worktree::pending_changes(run, meta) {
+            sum["pendingChanges"] = pending;
+        } else if let Some(obj) = sum.as_object_mut() {
+            obj.remove("pendingChanges");
+        }
+        if let Ok(Some(shape)) = changes::shape(meta, run, entries) {
+            sum["shape"] = shape;
+        } else if let Some(obj) = sum.as_object_mut() {
+            obj.remove("shape");
+        }
+    }
+}
+
+/// Restore preserved baseline run statistics after `reaccept` (especially when auto-rework
+/// replaced `*sum` via `settle_pre_accept`), and recompute live event/usage stats from disk.
+pub(crate) fn refresh_reaccept_summary(
+    run: &Path,
+    meta: &mut Value,
+    sum: &mut Value,
+    baseline: &Value,
+) {
+    for key in [
+        "elapsedSeconds",
+        "model",
+        "turns",
+        "session",
+        "tokens",
+        "tokensDelta",
+        "usage",
+        "preEditSteps",
+        "queuedSeconds",
+        "graceSeconds",
+        "resumes",
+        "transientError",
+        "escalatedFrom",
+        "cleanup",
+        "warnings",
+        "evidence",
+        "scout",
+        "agyAccountSwitch",
+        "reviewAgyAccountSwitch",
+        "agy404AutoRecovered",
+        "agy404AutoRecovery",
+        "policyRefused",
+        "policyRewriteAttempted",
+    ] {
+        if sum[key].is_null() && !baseline[key].is_null() {
+            sum[key] = baseline[key].clone();
+        }
+    }
+
+    let evs = runs::events(run);
+    if !evs.is_empty() {
+        let turns = evs
+            .iter()
+            .filter(|x| s(x, "e") == "turn")
+            .collect::<Vec<_>>();
+        let session_id = evs
+            .iter()
+            .rfind(|x| s(x, "e") == "session" && !s(x, "id").is_empty())
+            .map(|last| s(last, "id").to_string())
+            .unwrap_or_else(|| s(sum, "session").to_string());
+        if !session_id.is_empty() {
+            sum["session"] = json!(&session_id);
+        }
+        if !turns.is_empty() {
+            let (tokens, tokens_delta) = compute_tokens_from_events(run, meta, &evs, &session_id);
+            if let Some(model) = turns.last().map(|x| &x["model"]).filter(|m| !m.is_null()) {
+                sum["model"] = model.clone();
+            }
+            sum["turns"] = json!(turns.len());
+            sum["tokens"] = tokens;
+            if let Some(delta) = tokens_delta {
+                sum["tokensDelta"] = delta;
+            }
+        }
+        if s(meta, "mode") == "write" {
+            sum["preEditSteps"] = json!(crate::scout_first::compute_pre_edit_steps(&evs));
+        }
+    }
+
+    apply_scout_summary(meta, sum);
+    crate::usage::summarize_run_into_summary(run, meta, sum);
+    sync_agy_account_fields(run, meta);
+    for key in ["agyAccountSwitch", "reviewAgyAccountSwitch"] {
+        if meta[key].is_object() {
+            sum[key] = meta[key].clone();
+        }
+    }
+    if b(meta, "agy404AutoRecovered") {
+        sum["agy404AutoRecovered"] = json!(true);
+        if meta["agy404AutoRecovery"].is_object() {
+            sum["agy404AutoRecovery"] = meta["agy404AutoRecovery"].clone();
+        }
+    }
+}
 fn generated_manifest(
     top: &Path,
     rules: &[String],

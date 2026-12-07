@@ -2662,6 +2662,7 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
             "--verify",
             "--no-verify",
             "--keep",
+            "--clean",
             "--keep-open",
             "--force",
             "--json",
@@ -2675,6 +2676,7 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
             "--verify",
             "--no-verify",
             "--keep",
+            "--clean",
             "--keep-open",
             "--force",
             "--keep-commits",
@@ -2702,6 +2704,9 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
     }
     if has(&flags, "--verify") && has(&flags, "--no-verify") {
         return Err("--verify and --no-verify are exclusive".into());
+    }
+    if has(&flags, "--clean") && has(&flags, "--keep") {
+        return Err("--clean and --keep are exclusive".into());
     }
     let commit_mode = land_mode || has(&flags, "--commit");
     if !land_mode && commit_mode && has(&flags, "--keep-commits") {
@@ -3597,6 +3602,7 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
     }
     drop(apply_guards);
     if code == 0 && !dry && !has(&flags, "--keep") {
+        let force_clean = has(&flags, "--clean");
         let done_set: std::collections::HashSet<PathBuf> =
             done.iter().map(|item| item.run.clone()).collect();
         let mut staged_gc = false;
@@ -3619,7 +3625,26 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
         //    `archive::preserve` saves full `result.md` and `result-original.md`).
         //    Otherwise keep lightweight `.applied-cleaned` and stage worktree removal to trash.
         for item in &done {
-            if item.already_applied || !worktree::clean_on_apply(&item.run) {
+            let clean_allowed = force_clean || worktree::clean_on_apply(&item.run);
+            if (!force_clean && item.already_applied) || !clean_allowed {
+                if !item.already_applied && !clean_allowed {
+                    let meta = json(item.run.join("meta.json"));
+                    let wt_path = s(&meta["worktree"], "path");
+                    if !wt_path.is_empty()
+                        && !wt_path.ends_with("#released")
+                        && Path::new(wt_path).is_dir()
+                    {
+                        let size_note = meta["worktreeBytes"]
+                            .as_u64()
+                            .filter(|&b| b > 0)
+                            .map(|b| format!(" (~{})", format_bytes_compact(b)))
+                            .unwrap_or_default();
+                        eprintln!(
+                            "{cli}: worktree kept (worktree.cleanOnApply=false; pass --clean to reclaim): {wt_path}{size_note}",
+                            cli = crate::common::cli_name()
+                        );
+                    }
+                }
                 continue;
             }
             let sum = json(item.run.join("summary.json"));
@@ -3643,27 +3668,80 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
                 && not_active
                 && (committed || verify_ok || accept_valid);
 
+            let meta = json(item.run.join("meta.json"));
+            let wt_path = s(&meta["worktree"], "path").to_string();
+            let wt_existed = !wt_path.is_empty()
+                && !wt_path.ends_with("#released")
+                && Path::new(&wt_path).exists();
+            let size_note = meta["worktreeBytes"]
+                .as_u64()
+                .filter(|&b| b > 0)
+                .map(|b| format!(" (~{})", format_bytes_compact(b)))
+                .unwrap_or_default();
+
             if should_full_clean {
-                let meta = json(item.run.join("meta.json"));
-                let wt_path = s(&meta["worktree"], "path").to_string();
                 let shared = wt_is_shared_active(&item.run, &wt_path);
                 match runs::auto_clean_applied_run(&item.run, !shared) {
-                    Ok(Some(arch)) => {
+                    Ok(arch_opt) => {
                         staged_gc = true;
-                        eprintln!("{cli}: archive: {}", arch.display(), cli = crate::common::cli_name());
+                        if let Some(arch) = arch_opt {
+                            eprintln!(
+                                "{cli}: archive: {}",
+                                arch.display(),
+                                cli = crate::common::cli_name()
+                            );
+                        }
+                        if wt_existed {
+                            if !shared {
+                                if pool::is_slot(Path::new(&wt_path)) {
+                                    eprintln!(
+                                        "{cli}: worktree released to pool: {wt_path}{size_note}",
+                                        cli = crate::common::cli_name()
+                                    );
+                                } else {
+                                    eprintln!(
+                                        "{cli}: worktree reclaimed (queued for async GC): {wt_path}{size_note}",
+                                        cli = crate::common::cli_name()
+                                    );
+                                }
+                            } else {
+                                eprintln!(
+                                    "{cli}: worktree kept (shared with active/unapplied run): {wt_path}",
+                                    cli = crate::common::cli_name()
+                                );
+                            }
+                        }
                     }
-                    Ok(None) => staged_gc = true,
                     Err(err) => {
-                        eprintln!("{cli}: apply cleanup: kept run: {err}", cli = crate::common::cli_name());
+                        eprintln!(
+                            "{cli}: apply cleanup: kept run: {err}",
+                            cli = crate::common::cli_name()
+                        );
                     }
                 }
             } else {
                 let (diagnostics, staged) = runs::remove_after_apply(&item.run);
                 if staged {
                     staged_gc = true;
+                    if wt_existed {
+                        if pool::is_slot(Path::new(&wt_path)) {
+                            eprintln!(
+                                "{cli}: worktree released to pool: {wt_path}{size_note}",
+                                cli = crate::common::cli_name()
+                            );
+                        } else {
+                            eprintln!(
+                                "{cli}: worktree reclaimed (queued for async GC): {wt_path}{size_note}",
+                                cli = crate::common::cli_name()
+                            );
+                        }
+                    }
                 }
                 for diagnostic in diagnostics {
-                    eprintln!("{cli}: apply cleanup: {diagnostic}", cli = crate::common::cli_name());
+                    eprintln!(
+                        "{cli}: apply cleanup: {diagnostic}",
+                        cli = crate::common::cli_name()
+                    );
                 }
                 index::upsert_run(&item.run);
                 board::refresh_for_run(&item.run);
@@ -3676,7 +3754,7 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
             if done_set.contains(pred) || !pred.is_dir() {
                 continue;
             }
-            if !worktree::clean_on_apply(pred)
+            if (!force_clean && !worktree::clean_on_apply(pred))
                 || pred.join(".generate-pending").exists()
                 || pending_reply::status(pred).is_some()
                 || runs::active(&runs::state(pred))
@@ -3697,7 +3775,10 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
             match runs::auto_clean_applied_run(pred, !shared) {
                 Ok(_) => staged_gc = true,
                 Err(err) => {
-                    eprintln!("{cli}: apply predecessor cleanup: kept run: {err}", cli = crate::common::cli_name());
+                    eprintln!(
+                        "{cli}: apply predecessor cleanup: kept run: {err}",
+                        cli = crate::common::cli_name()
+                    );
                 }
             }
         }
@@ -3717,6 +3798,257 @@ fn apply_or_land(args: &[String], land_mode: bool) -> Res<i32> {
         }
     }
     Ok(code)
+}
+
+fn format_bytes_compact(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn has_nonempty_violation(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(v) => *v,
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+        Value::String(s) => !s.is_empty(),
+        Value::Number(_) => true,
+    }
+}
+
+fn reaccept_command(args: &[String]) -> Res<i32> {
+    let (pos, flags, _) = parse_simple("reaccept", args, &["--json"], &[])?;
+    if has(&flags, "--json") {
+        output::enable_json();
+    }
+    if pos.is_empty() {
+        return Err("reaccept requires <run> [new-accept-cmd]".into());
+    }
+    if pos.len() > 2 {
+        return Err("reaccept accepts at most 2 arguments: <run> [new-accept-cmd]".into());
+    }
+    let run = runs::resolve(&pos[0])?;
+    let run_id = run
+        .file_name()
+        .map(|x| x.to_string_lossy().into_owned())
+        .unwrap_or_else(|| pos[0].clone());
+    let new_cmd = match pos.get(1) {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("new accept command must not be empty".into());
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let st = runs::state(&run);
+    if runs::active(&st) || runs::agent_alive(&run) {
+        return Err(format!(
+            "run {run_id} is still active ({st}); wait or stop it first"
+        ));
+    }
+    let _apply_guard = runs::try_acquire_apply_guard_with_role(&run, "apply")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("run {run_id} is busy (apply or cleanup in progress)"))?;
+    if run.join(".applied").exists() || run.join(".applied-cleaned").exists() {
+        return Err(format!(
+            "run {run_id} has already been applied; cannot reaccept"
+        ));
+    }
+
+    let mut meta = json(run.join("meta.json"));
+    if s(&meta, "mode") != "write" {
+        return Err(format!(
+            "run {run_id} is not a write run (mode={})",
+            s(&meta, "mode")
+        ));
+    }
+    let mut sum = json(run.join("summary.json"));
+    if st != "rejected" {
+        return Err(format!(
+            "run {run_id} is in state '{st}'; reaccept only supports rejected (acceptFailed) runs"
+        ));
+    }
+    let has_accept_fail = sum["accept"].is_object() && !b(&sum["accept"], "ok");
+    let has_other_rejection = has_nonempty_violation(&sum["protectViolation"])
+        || has_nonempty_violation(&sum["readOnlyViolation"])
+        || has_nonempty_violation(&sum["sourceWriteViolation"])
+        || has_nonempty_violation(&sum["syncConflictMarkers"]);
+    if !has_accept_fail || has_other_rejection {
+        return Err(format!(
+            "run {run_id} was rejected for a non-acceptance reason; reaccept only supports acceptFailed runs"
+        ));
+    }
+
+    let wt_path = s(&meta["worktree"], "path").to_string();
+    if wt_path.is_empty() || wt_path.ends_with("#released") || !Path::new(&wt_path).is_dir() {
+        return Err(format!(
+            "worktree for run {run_id} has been cleaned or is missing ({})",
+            if wt_path.is_empty() { "none" } else { &wt_path }
+        ));
+    }
+
+    if let Some(ref cmd) = new_cmd {
+        common::update_run_meta(&run, |m| {
+            m["accept"] = json!(cmd);
+            if let Some(obj) = m.as_object_mut() {
+                obj.remove("acceptRules");
+                obj.remove("acceptAlso");
+            }
+            true
+        })?;
+        meta = json(run.join("meta.json"));
+    } else if !accept::has_acceptance(&meta) {
+        return Err(format!(
+            "run {run_id} has no acceptance command configured; pass one: {cli} reaccept {run_id} \"<cmd>\"",
+            cli = crate::common::cli_name()
+        ));
+    }
+
+    lane::install_signals();
+    let baseline_sum = sum.clone();
+    if let Some(obj) = sum.as_object_mut() {
+        obj.remove("accept");
+        obj.remove("review");
+        obj.remove("error");
+        obj.remove("infrastructureFailure");
+        obj.remove("mainlineBlock");
+        obj.remove("card");
+    }
+    let _ = fs::remove_file(run.join("review.json"));
+    let _ = fs::remove_file(run.join("review.md"));
+    let _ = fs::remove_dir_all(run.join("review"));
+
+    let mut state = "answered".to_string();
+    sum["state"] = json!(&state);
+    let mut rec = changes::record(&mut meta, &run);
+    let mut changed: Vec<String> = rec
+        .as_ref()
+        .map(|(entries, _)| {
+            entries
+                .iter()
+                .map(|e| s(e, "path").to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .unwrap_or_else(|| strings(&sum["files"]));
+    supervise::apply_recorded_changes_to_summary(&run, &meta, &rec, &mut sum);
+    let mut answer = read(run.join("result.md"));
+    let mut attempts = n(&sum, "attempts").max(1);
+    let mut policy_refused = b(&sum, "policyRefused");
+    let mut policy_rewrite_attempted = b(&sum, "policyRewriteAttempted");
+    let holder = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let grace = std::sync::Arc::new(std::sync::Mutex::new(None::<f64>));
+
+    review::run_accept_and_review(
+        &mut meta,
+        &run,
+        true,
+        &mut state,
+        &mut sum,
+        &mut rec,
+        &mut changed,
+        &mut answer,
+        &mut attempts,
+        &mut policy_refused,
+        &mut policy_rewrite_attempted,
+        holder,
+        grace,
+    )?;
+    if lane::stopped() && state == "answered" {
+        state = "rejected".to_string();
+        sum["state"] = json!(&state);
+        if sum["accept"].is_null() {
+            sum["accept"] = json!({"ok": false, "error": "interrupted during reaccept"});
+        }
+        if s(&sum, "error").is_empty() {
+            sum["error"] = json!("reaccept interrupted");
+        }
+    }
+    supervise::finalize_post_accept(&meta, &run, &mut state, &mut sum);
+    supervise::apply_recorded_changes_to_summary(&run, &meta, &rec, &mut sum);
+    if rec.is_some() {
+        changed.sort();
+        changed.dedup();
+        sum["files"] = json!(changed);
+    }
+    sum["attempts"] = json!(attempts);
+    if policy_refused {
+        sum["policyRefused"] = json!(true);
+    }
+    if policy_rewrite_attempted {
+        sum["policyRewriteAttempted"] = json!(true);
+    }
+    if !policy_refused && !answer.trim().is_empty() {
+        write(
+            run.join("result.md"),
+            format!("{}\n", answer.trim_end_matches('\n')),
+        )?;
+    }
+    supervise::refresh_reaccept_summary(&run, &mut meta, &mut sum, &baseline_sum);
+    worktree::capture_final_entries(&meta, &run);
+    card::generate_and_save(&run, &meta, &mut sum);
+    let exit_code = if state == "delivered" { 0 } else { 1 };
+    finish_run(&run, sum.clone(), exit_code)?;
+    drop(_apply_guard);
+
+    let ok = state == "delivered";
+    let review_verdict = s(&sum["review"], "verdict").to_string();
+    if output::json_enabled() {
+        let mut out = json!({
+            "ok": ok,
+            "run": run_id,
+            "state": state,
+            "accept": sum["accept"],
+        });
+        if sum["review"].is_object() {
+            out["review"] = sum["review"].clone();
+        }
+        let work_id = s(&meta, "workId");
+        if !work_id.is_empty() {
+            out["workId"] = json!(work_id);
+        }
+        if !s(&sum, "error").is_empty() {
+            out["error"] = sum["error"].clone();
+        }
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else {
+        let cli = crate::common::cli_name();
+        if ok {
+            let review_note = if !review_verdict.is_empty() {
+                format!(", review: {review_verdict}")
+            } else {
+                String::new()
+            };
+            println!("REACCEPT OK {run_id} (state: {state}, accept: ok{review_note})");
+            println!("下一步：{cli} card {run_id} 或 {cli} apply {run_id}");
+        } else {
+            let err = s(&sum, "error");
+            let accept_err = s(&sum["accept"], "error");
+            let detail = if !err.is_empty() {
+                err
+            } else if !accept_err.is_empty() {
+                accept_err
+            } else {
+                "acceptance failed"
+            };
+            println!("REACCEPT FAILED {run_id} (state: {state}): {detail}");
+        }
+    }
+    Ok(exit_code)
 }
 fn main_inner(args: &[String]) -> Res<i32> {
     let Some((command, rest)) = args.split_first() else {
@@ -4778,6 +5110,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
         "patch" => patch(rest),
         "apply" => apply(rest),
         "land" => land(rest),
+        "reaccept" => reaccept_command(rest),
         "mark-applied" => mark_applied_command(rest),
         "adopt" => adopt_command(rest),
         "lane" => lane::lane_command(rest),

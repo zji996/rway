@@ -191,6 +191,10 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
         "Merge a worktree conversation into the source tree (uncommitted by default; pass --commit to squash-commit).",
     ),
     (
+        "reaccept",
+        "Rerun acceptance (optionally with a new command) in-place on a rejected acceptFailed write run and resume the review funnel.",
+    ),
+    (
         "merge",
         "Serially integrate delivered runs in an isolated integration worktree, run per-run accept + mergeAccept, and write merge-report.md ({cli} apply --keep-commits <merge-run> to land).",
     ),
@@ -640,7 +644,7 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--json", "Emit JSON {\"run\", \"count\", \"files\"} instead of one path per line."),
         ]),
         "patch" => ("run [-- paths...]", "Print retained applied.patch (or delivered changes.patch before apply), optionally limited to exact paths/directory prefixes. Suitable for git apply --3way.", &[]),
-        "land" => ("[-m MSG | --message MSG | -F FILE] [--no-verify|--verify] [--merge] [--allow-dirty-overlap] [--resume-regenerate] [--dry-run] [--keep] [--keep-open] [--closes ID] [--json] [run ...]", "Apply worktree changes into the source workspace, run repository acceptance (.delegate.json mergeAccept, falling back to run accept; skips when acceptStillValid unless mergeAccept differs or --verify; ignores applyVerify: false), stage only the full-chain file set (same as `{cli} files`), commit with automatic `Delegate-Run:` trailer (preserving colleague titles when -m/-F is omitted), and clean the worktree on success. Human stdout starts and ends with `LAND OK <run>` or `LAND FAILED（<stage>） <run>`; on failure written files and staged index entries are kept intact with a resume command. Value options require space-separated form (`-m MSG`, `--message MSG`, `-F FILE`; attached `-mMSG` and `--message=MSG` are not supported).", &[
+        "land" => ("[-m MSG | --message MSG | -F FILE] [--no-verify|--verify] [--merge] [--allow-dirty-overlap] [--resume-regenerate] [--dry-run] [--keep|--clean] [--keep-open] [--closes ID] [--json] [run ...]", "Apply worktree changes into the source workspace, run repository acceptance (.delegate.json mergeAccept, falling back to run accept; skips when acceptStillValid unless mergeAccept differs or --verify; ignores applyVerify: false), stage only the full-chain file set (same as `{cli} files`), commit with automatic `Delegate-Run:` trailer (preserving colleague titles when -m/-F is omitted), and clean the worktree on success. Human stdout starts and ends with `LAND OK <run>` or `LAND FAILED（<stage>） <run>`; on failure written files and staged index entries are kept intact with a resume command. Value options require space-separated form (`-m MSG`, `--message MSG`, `-F FILE`; attached `-mMSG` and `--message=MSG` are not supported).", &[
             ("run", "Run ids or directories (default: last)."),
             ("-m MSG, --message MSG", "Custom commit message (space-separated only; repeatable for paragraphs; Delegate-Run trailer is always appended; omit to reuse colleague commit title(s))."),
             ("-F FILE", "Read commit message from FILE (`-` for stdin; space-separated only; exclusive with -m/--message; Delegate-Run trailer is always appended)."),
@@ -650,14 +654,16 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--allow-dirty-overlap", "Explicitly allow 3-way merging into target files that already have uncommitted changes in the source workspace."),
             ("--resume-regenerate", "Resume only the regeneration and `.applied` recording step after a previous apply already wrote files to the source workspace."),
             ("--dry-run", "Check the merge without writing or committing."),
-            ("--keep", "Keep the run and worktree after successful land."),
+            ("--keep", "Keep the run and worktree after successful land (exclusive with --clean)."),
+            ("--clean", "Archive and reclaim the worktree after successful land even when worktree.cleanOnApply is false or the run was already applied (exclusive with --keep)."),
             ("--keep-open", "Keep the linked work item open in `verify` instead of auto-closing it on land."),
             ("--closes ID", "Explicitly close work item ID (e.g. W019) with this land's commit/run evidence."),
             ("--json", "Emit structured JSON conclusions instead of human output."),
         ]),
-        "apply" => ("[--merge] [--allow-dirty-overlap] [--resume-regenerate] [--dry-run] [--verify|--no-verify] [--keep] [--keep-open] [--keep-commits|--commit [-m MSG | --message MSG | -F FILE]] [--closes ID] [--json] [run ...]", "Merge worktree conversations into the source working tree, in the order given; stops at the first that fails. Refuses when target files already have uncommitted changes in source (unless --allow-dirty-overlap). Human stdout starts and ends with `APPLY OK <run>` or `APPLY FAILED（<stage>） <run>`. Value options require space-separated form (`-m MSG`, `--message MSG`, `-F FILE`; attached `-mMSG` and `--message=MSG` are not supported).", &[
+        "apply" => ("[--merge] [--allow-dirty-overlap] [--resume-regenerate] [--dry-run] [--verify|--no-verify] [--keep|--clean] [--keep-open] [--keep-commits|--commit [-m MSG | --message MSG | -F FILE]] [--closes ID] [--json] [run ...]", "Merge worktree conversations into the source working tree, in the order given; stops at the first that fails. Refuses when target files already have uncommitted changes in source (unless --allow-dirty-overlap). Human stdout starts and ends with `APPLY OK <run>` or `APPLY FAILED（<stage>） <run>`. Value options require space-separated form (`-m MSG`, `--message MSG`, `-F FILE`; attached `-mMSG` and `--message=MSG` are not supported).", &[
             ("run", "Run ids or directories (default: last)."),
-            ("--keep", "Keep the run and worktree after successful apply (default: retain lightweight run and patch, release worktree)."),
+            ("--keep", "Keep the run and worktree after successful apply (exclusive with --clean; default: retain lightweight run and patch, release worktree)."),
+            ("--clean", "Archive and reclaim the worktree after successful apply even when worktree.cleanOnApply is false or the run was already applied (exclusive with --keep)."),
             ("--keep-open", "Keep the linked work item open in `verify` instead of auto-closing it on apply."),
             ("--json", "Keep the existing JSON conclusion without the human acceptance reminder."),
             ("--merge", "Write conflict markers instead of stopping."),
@@ -671,6 +677,11 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("-m MSG, --message MSG", "With --commit: custom commit message (space-separated only; repeatable for paragraphs; Delegate-Run trailer is always appended)."),
             ("-F FILE", "With --commit: read commit message from FILE (`-` for stdin; space-separated only; exclusive with -m/--message)."),
             ("--closes ID", "Explicitly close work item ID (e.g. W019) with this apply's commit/run evidence."),
+        ]),
+        "reaccept" => ("[--json] <run> [<new-accept-cmd>]", "Rerun acceptance in-place on a rejected (acceptFailed) write run whose worktree is still present. When <new-accept-cmd> is given, updates the run's acceptance command before running; otherwise reuses the original acceptance configuration. On pass, restores state to delivered, runs the normal auto-review funnel, regenerates card.json, and refreshes linked work items and board/index.", &[
+            ("run", "Rejected write run id or directory."),
+            ("new-accept-cmd", "Optional replacement acceptance command; omit to reuse the run's existing acceptance command."),
+            ("--json", "Emit structured JSON outcome instead of human output."),
         ]),
         "config" => ("", "Show merged effective configuration (including the remote host).", &[]),
         "remote" => ("check", "Test SSH, rsync and remote program versions; never falls back locally.", &[]),

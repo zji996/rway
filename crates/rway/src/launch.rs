@@ -873,6 +873,33 @@ fn prompt_name(prompt: &str) -> String {
     }
 }
 
+/// Derive a concise, readable run display name from a `--card` title without
+/// discarding everything after `:`/`：`/`-`, so parallel cards with a shared
+/// prefix (e.g. `Batch 2: 修复A` vs `Batch 2: 修复B`) stay distinct.
+fn card_run_name(title: &str) -> Option<String> {
+    let line = title
+        .lines()
+        .find(|s| !s.trim().is_empty())?
+        .trim()
+        .trim_start_matches(['#', '*', '-', ' ']);
+    let normalized = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    let clipped: String = normalized.chars().take(40).collect();
+    let trimmed = clipped.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn default_run_name(card: Option<&str>, prompt: &str) -> String {
+    card.and_then(card_run_name)
+        .unwrap_or_else(|| prompt_name(prompt))
+}
+
 fn effective_defaults(o: &mut Options, config: &crate::config::Config) -> Value {
     let mut applied = json!({});
     let defaults = &config.value["defaults"];
@@ -1904,7 +1931,14 @@ fn launch_scout_for_write(
     scout_o.no_remote = write_o.no_remote;
     scout_o.no_gpu = true;
     scout_o.share = write_o.share.clone();
-    scout_o.name = Some(scout_name_for_write(write_o.name.as_deref(), raw_brief));
+    let preferred_name = write_o
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| write_o.card.as_deref().and_then(card_run_name));
+    scout_o.name = Some(scout_name_for_write(preferred_name.as_deref(), raw_brief));
     choose_tier(&mut scout_o)?;
     let tier_models = apply_tier_model(&mut scout_o, &config.value)?;
     scout_o.agent = crate::agy::colleague(scout_o.model.as_deref().unwrap_or("")).into();
@@ -4174,7 +4208,7 @@ pub fn launch(
         o.name = None;
     }
     if o.name.is_none() && parent_path.is_none() {
-        o.name = Some(prompt_name(prompt));
+        o.name = Some(default_run_name(o.card.as_deref(), prompt));
     }
     let root = runs_root();
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
@@ -5914,6 +5948,26 @@ mod purpose_tests {
             auto_card_title(o_card.card.as_deref(), o_card.name.as_deref(), "实现细节"),
             "修复登录鉴权"
         );
+        // --card takes precedence over shared prompt prefix for default run name and slug.
+        let shared_prompt = "请按归类报告逐项落实本批次改动并补齐测试";
+        let name_a = default_run_name(Some("Batch 2: 修复登录鉴权"), shared_prompt);
+        let name_b = default_run_name(Some("Batch 2: 修复缓存击穿"), shared_prompt);
+        assert_eq!(name_a, "Batch 2: 修复登录鉴权");
+        assert_eq!(name_b, "Batch 2: 修复缓存击穿");
+        assert_ne!(run_slug_for_name(&name_a), run_slug_for_name(&name_b));
+        assert_eq!(run_slug_for_name(&name_a), "Batch-2-修复登录鉴权");
+        assert_eq!(
+            scout_name_for_write(card_run_name("Batch 2: 修复登录鉴权").as_deref(), shared_prompt),
+            "探路-Batch 2: 修复登录鉴权"
+        );
+        // Without --card (or empty --card), fall back to prompt_name unchanged.
+        assert_eq!(default_run_name(None, shared_prompt), prompt_name(shared_prompt));
+        assert_eq!(default_run_name(Some("   "), shared_prompt), prompt_name(shared_prompt));
+        // Long --card titles are truncated to <= 40 chars cleanly.
+        let long_card = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十超过四十";
+        let long_name = default_run_name(Some(long_card), shared_prompt);
+        assert_eq!(long_name.chars().count(), 40);
+        assert!(run_slug_for_name(&long_name).chars().count() <= 40);
 
         let mut o_no_card = parse_launch(&sv(&["--tier", "write", "--no-card", "修个小错"]), false, false).unwrap();
         assert!(o_no_card.no_card);

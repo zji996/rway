@@ -494,11 +494,15 @@ pub fn acquire_apply_guard(run: &Path) -> Res<crate::locks::LockGuard> {
     .map_err(|e| e.to_string())
 }
 
-/// Non-blocking attempt (`LOCK_NB`) to acquire `<run>/apply.lock` for a short-lived maintenance
-/// operation (`detect_applied`, `remove_after_apply`, `auto_clean_run`, `clean`).
+/// Non-blocking attempt (`LOCK_NB`) to acquire `<run>/apply.lock` with an explicit owner role
+/// (`"apply"` for long-running foreground operations like `reaccept` so maintenance callers
+/// immediately defer instead of blocking in `flock`, or `"maintenance"` for short-lived cleanup).
 /// Never creates missing `<run>` directories; returns `Ok(None)` if `run` is gone or another
 /// holder currently owns the lock (`WouldBlock`).
-pub fn try_acquire_apply_guard(run: &Path) -> std::io::Result<Option<crate::locks::LockGuard>> {
+pub fn try_acquire_apply_guard_with_role(
+    run: &Path,
+    role: &str,
+) -> std::io::Result<Option<crate::locks::LockGuard>> {
     if !run.is_dir() {
         return Ok(None);
     }
@@ -506,12 +510,20 @@ pub fn try_acquire_apply_guard(run: &Path) -> std::io::Result<Option<crate::lock
         crate::locks::LockKind::ApplyRun,
         &run.join("apply.lock"),
         true,
-        "maintenance",
+        role,
     ) {
         Ok(guard) => Ok(guard),
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Non-blocking attempt (`LOCK_NB`) to acquire `<run>/apply.lock` for a short-lived maintenance
+/// operation (`detect_applied`, `remove_after_apply`, `auto_clean_run`, `clean`).
+/// Never creates missing `<run>` directories; returns `Ok(None)` if `run` is gone or another
+/// holder currently owns the lock (`WouldBlock`).
+pub fn try_acquire_apply_guard(run: &Path) -> std::io::Result<Option<crate::locks::LockGuard>> {
+    try_acquire_apply_guard_with_role(run, "maintenance")
 }
 
 /// Observed owner category of `<run>/apply.lock`.
@@ -3379,6 +3391,52 @@ mod agy_conversation_tests {
         assert!(line_applied.contains("已合入"), "{line_applied}");
         assert!(!line_applied.contains("主干阻塞"), "{line_applied}");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn try_acquire_apply_guard_with_apply_role_causes_maintenance_to_defer_immediately() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-test-reaccept-lock-role-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let (tx_release, rx_release) = std::sync::mpsc::channel();
+        let run_for_holder = tmp.clone();
+        let holder = std::thread::spawn(move || {
+            let guard = try_acquire_apply_guard_with_role(&run_for_holder, "apply")
+                .unwrap()
+                .expect("apply-role lock should succeed when uncontended");
+            tx_locked.send(()).unwrap();
+            rx_release.recv().unwrap();
+            drop(guard);
+        });
+        rx_locked.recv().unwrap();
+
+        assert_eq!(settled_apply_lock_owner(&tmp), ApplyLockOwner::Apply);
+        assert!(
+            acquire_apply_guard_for_maintenance(&tmp).unwrap().is_none(),
+            "maintenance callers must immediately defer when an apply-role guard is held"
+        );
+        assert!(
+            try_acquire_apply_guard_with_role(&tmp, "apply")
+                .unwrap()
+                .is_none(),
+            "second non-blocking apply-role guard must return None while held"
+        );
+
+        tx_release.send(()).unwrap();
+        holder.join().unwrap();
+
+        assert!(
+            acquire_apply_guard_for_maintenance(&tmp)
+                .unwrap()
+                .is_some(),
+            "maintenance should succeed once apply-role guard is released"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }
