@@ -5874,7 +5874,12 @@ mod tests {
         assert!(pm_inc_old.exists(), "locked premerge incremental must not be evicted");
         assert!(at_old.exists(), "locked apply-target must not be removed");
 
-        // Release both locks -> aged items are evicted while fresh & OtherBuild survive.
+        // Release both locks explicitly via LOCK_UN before dropping so concurrent sibling
+        // test threads spawning subprocesses cannot briefly keep the flock alive across fork/exec.
+        unsafe {
+            libc::flock(pm_lock_file.as_raw_fd(), libc::LOCK_UN);
+            libc::flock(sw_lock_file.as_raw_fd(), libc::LOCK_UN);
+        }
         drop(pm_lock_file);
         drop(sw_lock_file);
 
