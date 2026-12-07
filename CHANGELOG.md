@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `rway`：`snapshot --json --redact` 白名单新增顶层 `activeRuns` 摘要数组（仅输出 `workId`/`tier`/`stage`/`startedAt` 四字段，私密/Owner 卡 `workId` 脱敏为 `null`，排除终态/已收敛 run），并在 `runs::status_with_opts_and_work` 补齐 `startedAt` 透传（W714）。
+- `rway`：自优化三卡落地——① 磁盘与归档治理（`W726`）：将 `premerge` 与 `apply-target` 纳入按挂载 `st_dev` 分角色治理并按龄清理、`apply`/`reclaim` 自动回收已结束只读 worktree、`archive::preserve` 停止对已追踪文件整棵复制祖先目录并排除 ELF/Mach-O/PE/`.rlib`/`.rmeta`/`.so`/`>4MiB` 构建产物；② CLI 信号与体验去噪（`W727`）：非 `tui`/非 `_` 后台的前台 CLI 恢复默认 `SIGPIPE`、`status` 过滤已关闭卡僵尸待办并折叠超 3 条、`note Wxx` 直达与 `work amend --note` 纠偏、`brief_check` 过滤误报并折叠至 5 行、`--card`/`--work` 命名与 `agentDeny` 文案对齐、`scout-map.md` 磁盘无损落盘而注入裁剪至 `<=6 KB` 附绝对路径索引；③ 并发与状态机加固（`W728`）：`wait` 传递覆盖同仓前置 `scoutRun`、`events.jsonl > 8 MiB` 48h 兜底轮转与 Stop Hook 尾读/`workId` 冷却、超 300s 审查冷缓存重置，以及 `fill stats` 拆分 `autoReviewCatchRate` 与 `multiReworkRate`。
 
 ## rway 7.2.0 - 2026-12-08
 
