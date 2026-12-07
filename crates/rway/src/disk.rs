@@ -36,6 +36,8 @@ pub const DEFAULT_OVERFLOW_TARGET_FREE_GIB: u64 = 150;
 pub const DEFAULT_STALE_RUN_HOURS: u64 = 24;
 pub const DEFAULT_STALE_RUN_GIB: u64 = 10;
 pub const DEFAULT_IDLE_INCREMENTAL_HOURS: u64 = 24;
+pub const PREMERGE_STALE_UNIT_SECS: i64 = 7 * 24 * 3600;
+pub const APPLY_TARGET_IDLE_SECS: i64 = 24 * 3600;
 pub const AUTO_PRUNE_DEBOUNCE_SECS: i64 = 300;
 const BUSY_RETRY_COOLDOWN_SECS: i64 = 30;
 
@@ -1202,6 +1204,7 @@ pub enum BusyReason {
     CargoFlock { lock_path: PathBuf },
     ProcRef { pid: u32, kind: &'static str, path: PathBuf },
     LaneTicket { ticket: PathBuf, label: String },
+    WorkerLock { lock_path: PathBuf },
 }
 
 impl BusyReason {
@@ -1210,12 +1213,15 @@ impl BusyReason {
             BusyReason::CargoFlock { .. } => "cargo_flock",
             BusyReason::ProcRef { .. } => "proc_ref",
             BusyReason::LaneTicket { .. } => "lane_ticket",
+            BusyReason::WorkerLock { .. } => "worker_lock",
         }
     }
 
     pub fn detail(&self) -> String {
         match self {
-            BusyReason::CargoFlock { lock_path } => lock_path.to_string_lossy().into_owned(),
+            BusyReason::CargoFlock { lock_path } | BusyReason::WorkerLock { lock_path } => {
+                lock_path.to_string_lossy().into_owned()
+            }
             BusyReason::ProcRef { pid, kind, path } => {
                 format!("pid {pid} ({kind}): {}", path.display())
             }
@@ -1469,16 +1475,62 @@ pub fn probe_lane_tickets_in(
     hits
 }
 
-/// Probe liveness for all `targets` using all 3 signals (A: Cargo flock, B: `/proc`, C: lane ticket).
-pub fn probe_all_busy(
+fn probe_worker_lock(target: &ManagedTarget, state_root: &Path) -> Option<BusyReason> {
+    if let Some(repo_key) = target.id.strip_prefix("premerge:") {
+        let lock_path = state_root.join("premerge").join(format!("{repo_key}.lock"));
+        if lock_path.is_file() && flock_is_held_exclusive(&lock_path) {
+            return Some(BusyReason::WorkerLock { lock_path });
+        }
+    } else if let Some(repo_key) = target.id.strip_prefix("apply-target:") {
+        let hash12 = repo_key
+            .rsplit_once('-')
+            .map(|(_, h)| h)
+            .filter(|h| h.len() == 12 && h.chars().all(|c| c.is_ascii_hexdigit()));
+        let sw_root = state_root.join("source-watch");
+        if let Ok(rd) = fs::read_dir(&sw_root) {
+            for ent in rd.flatten() {
+                let dir = ent.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if hash12.is_some_and(|h| !name.starts_with(h)) {
+                    continue;
+                }
+                let lock_path = dir.join("apply.lock");
+                if lock_path.is_file() && flock_is_held_exclusive(&lock_path) {
+                    return Some(BusyReason::WorkerLock { lock_path });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Probe liveness for all `targets` using all signals (A: Cargo flock, B: `/proc`, C: lane ticket,
+/// D: `premerge/<repo-key>.lock` & `source-watch/<sha1>/apply.lock` + worktree liveness).
+pub fn probe_all_busy_in(
     targets: &[ManagedTarget],
+    cfg: &DiskConfig,
+    state_root: &Path,
     proc_root: &Path,
     lane_dir: &Path,
 ) -> HashMap<usize, BusyReason> {
     let mut busy = HashMap::new();
+    let mut premerge_wts: Vec<(usize, PathBuf)> = Vec::new();
     for (idx, t) in targets.iter().enumerate() {
         if let Some(reason) = probe_cargo_flock(&t.target_dir) {
             busy.insert(idx, reason);
+            continue;
+        }
+        if let Some(reason) = probe_worker_lock(t, state_root) {
+            busy.insert(idx, reason);
+            continue;
+        }
+        if t.id.starts_with("premerge:") {
+            if let Some(ref wt) = t.repo_dir {
+                premerge_wts.push((idx, wt.clone()));
+            }
         }
     }
     let proc_hits = probe_proc_refs_in(proc_root, targets, Some(std::process::id()));
@@ -1489,7 +1541,25 @@ pub fn probe_all_busy(
     for (idx, reason) in lane_hits {
         busy.entry(idx).or_insert(reason);
     }
+    if !premerge_wts.is_empty() {
+        let wt_paths: Vec<PathBuf> = premerge_wts.iter().map(|(_, p)| p.clone()).collect();
+        let wt_hits = probe_worktrees_busy(&wt_paths, cfg, proc_root, lane_dir);
+        for (wt_i, reason) in wt_hits {
+            if let Some(&(target_idx, _)) = premerge_wts.get(wt_i) {
+                busy.entry(target_idx).or_insert(reason);
+            }
+        }
+    }
     busy
+}
+
+/// Probe liveness for all `targets` using all signals (default `state_dir()`).
+pub fn probe_all_busy(
+    targets: &[ManagedTarget],
+    proc_root: &Path,
+    lane_dir: &Path,
+) -> HashMap<usize, BusyReason> {
+    probe_all_busy_in(targets, &DiskConfig::default(), &state_dir(), proc_root, lane_dir)
 }
 
 pub fn is_slot_busy(slot: &Path, cfg: &DiskConfig) -> bool {
@@ -1616,6 +1686,91 @@ pub fn path_is_under_overflow(path: &Path, cfg: &DiskConfig) -> bool {
     path.starts_with(ov) || p_canon.starts_with(&ov_canon)
 }
 
+fn path_dev(path: &Path) -> Option<u64> {
+    let mut cur = path;
+    loop {
+        if let Ok(meta) = fs::metadata(cur) {
+            return Some(meta.dev());
+        }
+        cur = cur.parent()?;
+    }
+}
+
+fn disk_role_from_devs(
+    under_overflow: bool,
+    target_dev: Option<u64>,
+    primary_dev: Option<u64>,
+    overflow_dev: Option<u64>,
+) -> DiskRole {
+    if under_overflow {
+        return DiskRole::Overflow;
+    }
+    if let (Some(td), Some(od)) = (target_dev, overflow_dev) {
+        if td == od && primary_dev != Some(od) {
+            return DiskRole::Overflow;
+        }
+    }
+    DiskRole::Primary
+}
+
+pub fn disk_role_for_path(path: &Path, cfg: &DiskConfig, primary_probe: &Path) -> DiskRole {
+    let under_overflow = path_is_under_overflow(path, cfg);
+    let target_dev = path_dev(path);
+    let primary_dev = path_dev(primary_probe);
+    let overflow_dev = cfg.overflow_root.as_deref().and_then(path_dev);
+    disk_role_from_devs(under_overflow, target_dev, primary_dev, overflow_dev)
+}
+
+pub fn premerge_overflow_target_path(cfg: &DiskConfig, repo_key: &str) -> Option<PathBuf> {
+    cfg.overflow_root
+        .as_ref()
+        .map(|ov| ov.join(format!("premerge-{repo_key}")).join("target"))
+}
+
+fn should_overflow_premerge_with_devs(
+    premerge_dev: Option<u64>,
+    primary_dev: Option<u64>,
+    overflow_dev: Option<u64>,
+    primary_high: bool,
+    overflow_high: bool,
+) -> bool {
+    let (Some(pm_d), Some(pri_d), Some(ov_d)) = (premerge_dev, primary_dev, overflow_dev) else {
+        return false;
+    };
+    // Only route premerge target to overflowRoot when `<cache>/premerge` lives on the SAME
+    // filesystem as `primaryRoot`, `overflowRoot` is on a DIFFERENT filesystem, primary is high,
+    // and overflow has headroom. Never move premerge already on overflow disk back to primary!
+    pm_d == pri_d && ov_d != pri_d && primary_high && !overflow_high
+}
+
+pub fn should_overflow_premerge_target(
+    wt_path: &Path,
+    repo_key: &str,
+    cfg: &DiskConfig,
+    probe: &dyn SpaceProbe,
+    pool_root: &Path,
+) -> Option<PathBuf> {
+    let ov_root = cfg.overflow_root.as_ref()?;
+    let primary_probe = cfg.primary_probe_path(pool_root);
+    let premerge_base = wt_path.parent().unwrap_or(wt_path);
+    let primary_high = probe
+        .space(DiskRole::Primary, &primary_probe)
+        .is_some_and(|sp| cfg.primary_is_high(&sp));
+    let overflow_high = probe
+        .space(DiskRole::Overflow, ov_root)
+        .is_some_and(|sp| cfg.overflow_is_high(&sp));
+    if !should_overflow_premerge_with_devs(
+        path_dev(premerge_base),
+        path_dev(&primary_probe),
+        path_dev(ov_root),
+        primary_high,
+        overflow_high,
+    ) {
+        return None;
+    }
+    premerge_overflow_target_path(cfg, repo_key)
+}
+
 fn resolve_slot_link(slot: &Path) -> Option<(PathBuf, PathBuf)> {
     let link = slot.join("target");
     if link.is_symlink() {
@@ -1660,6 +1815,103 @@ fn target_for_slot(slot: &Path, cfg: &DiskConfig, is_released: bool) -> Option<M
     })
 }
 
+fn discover_premerge_and_apply_targets(
+    cfg: &DiskConfig,
+    cache_root: &Path,
+    primary_probe: &Path,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<ManagedTarget>,
+) {
+    // `<cache>/premerge/<repo-key>/worktree/target`
+    let premerge_dir = cache_root.join("premerge");
+    if let Ok(rd) = fs::read_dir(&premerge_dir) {
+        let mut entries: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && !p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with('.'))
+            })
+            .collect();
+        entries.sort();
+        for pm in entries {
+            let repo_key = pm
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if repo_key.is_empty() {
+                continue;
+            }
+            let wt_dir = pm.join("worktree");
+            let Some((logical_target, target_dir)) = resolve_slot_link(&wt_dir) else {
+                continue;
+            };
+            if !target_dir.is_dir() {
+                continue;
+            }
+            let canon = fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
+            if !seen.insert(canon.clone()) {
+                continue;
+            }
+            let disk = disk_role_for_path(&canon, cfg, primary_probe);
+            out.push(ManagedTarget {
+                id: format!("premerge:{repo_key}"),
+                target_dir,
+                canonical_target: canon,
+                logical_target,
+                slot_dir: None,
+                repo_dir: Some(wt_dir),
+                disk,
+                is_released_slot: false,
+            });
+        }
+    }
+
+    // `<cache>/apply-target/<repo-key>`
+    let apply_dir = cache_root.join("apply-target");
+    if let Ok(rd) = fs::read_dir(&apply_dir) {
+        let mut entries: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && !p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with('.'))
+            })
+            .collect();
+        entries.sort();
+        for at in entries {
+            let repo_key = at
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if repo_key.is_empty() {
+                continue;
+            }
+            let canon = fs::canonicalize(&at).unwrap_or_else(|_| at.clone());
+            if !seen.insert(canon.clone()) {
+                continue;
+            }
+            let disk = disk_role_for_path(&canon, cfg, primary_probe);
+            out.push(ManagedTarget {
+                id: format!("apply-target:{repo_key}"),
+                target_dir: at.clone(),
+                canonical_target: canon,
+                logical_target: at,
+                slot_dir: None,
+                repo_dir: None,
+                disk,
+                is_released_slot: false,
+            });
+        }
+    }
+}
+
 pub fn discover_targets(
     cfg: &DiskConfig,
     pool_root: &Path,
@@ -1690,6 +1942,14 @@ pub fn discover_targets(
                 }
             }
         }
+    }
+
+    // 1b. Persistent premerge integration targets & isolated apply-target caches.
+    // Scanned before orphan root scan so overflow-linked `premerge-<key>/target` is attributed to
+    // `premerge:<key>` rather than `orphan:premerge-<key>`.
+    if let Some(cache_root) = pool_root.parent() {
+        let primary_probe = cfg.primary_probe_path(pool_root);
+        discover_premerge_and_apply_targets(cfg, cache_root, &primary_probe, &mut seen, &mut out);
     }
 
     // 2. Orphaned slot target directories under primaryRoot / overflowRoot.
@@ -2086,6 +2346,110 @@ fn evict_units_global_lru(
     }
     let has_remaining = evicted_count < total_units;
     (freed, evicted_count, has_remaining)
+}
+
+/// Age-based eviction for idle `premerge:*` (>7d `TestExec`/`Incremental` units) and idle
+/// `apply-target:*` (>24h whole-directory reclaim), independent of whole-disk watermark.
+/// Returns `(primary_freed, overflow_freed, removed_target_indices)`.
+pub fn prune_aged_premerge_and_apply_targets(
+    targets: &[ManagedTarget],
+    busy: &HashMap<usize, BusyReason>,
+    now_epoch: i64,
+    dry_run: bool,
+    entries_out: &mut Vec<DeletedEntry>,
+) -> (u64, u64, HashSet<usize>) {
+    let mut primary_freed = 0u64;
+    let mut overflow_freed = 0u64;
+    let mut removed_indices = HashSet::new();
+
+    for (idx, t) in targets.iter().enumerate() {
+        if busy.contains_key(&idx) {
+            continue;
+        }
+        if t.id.starts_with("premerge:") {
+            for unit in collect_evictable_units(t) {
+                if !matches!(unit.tier, EvictTier::TestExec | EvictTier::Incremental) {
+                    continue;
+                }
+                let last_touch = unit.atime.max(unit.mtime);
+                if last_touch <= 0 || now_epoch.saturating_sub(last_touch) < PREMERGE_STALE_UNIT_SECS
+                {
+                    continue;
+                }
+                if !dry_run {
+                    for p in &unit.paths {
+                        if p.is_dir() && !p.is_symlink() {
+                            let _ = fs::remove_dir_all(p);
+                        } else {
+                            let _ = fs::remove_file(p);
+                        }
+                    }
+                }
+                match t.disk {
+                    DiskRole::Primary => primary_freed = primary_freed.saturating_add(unit.bytes),
+                    DiskRole::Overflow => {
+                        overflow_freed = overflow_freed.saturating_add(unit.bytes)
+                    }
+                }
+                entries_out.push(DeletedEntry {
+                    target: unit.target_id,
+                    phase: "premerge_aged",
+                    path: unit.primary_path,
+                    bytes: unit.bytes,
+                });
+            }
+        } else if t.id.starts_with("apply-target:") {
+            if !t.target_dir.is_dir() {
+                continue;
+            }
+            let (bytes, atime, mtime) = subtree_stats(&t.target_dir);
+            let last_touch = atime.max(mtime);
+            if last_touch <= 0 || now_epoch.saturating_sub(last_touch) < APPLY_TARGET_IDLE_SECS {
+                continue;
+            }
+            if !dry_run {
+                let _ = fs::remove_dir_all(&t.target_dir);
+            }
+            removed_indices.insert(idx);
+            match t.disk {
+                DiskRole::Primary => primary_freed = primary_freed.saturating_add(bytes),
+                DiskRole::Overflow => overflow_freed = overflow_freed.saturating_add(bytes),
+            }
+            entries_out.push(DeletedEntry {
+                target: t.id.clone(),
+                phase: "apply_target_idle",
+                path: t.target_dir.clone(),
+                bytes,
+            });
+        }
+    }
+
+    (primary_freed, overflow_freed, removed_indices)
+}
+
+/// Standalone entrypoint for `_gc-worker` to age-prune idle `premerge:*` and `apply-target:*`
+/// targets even when whole-disk watermarks have not been crossed.
+pub fn prune_aged_premerge_and_apply_in(
+    cfg: &DiskConfig,
+    cache_root: &Path,
+    state_root: &Path,
+    proc_root: &Path,
+    lane_dir: &Path,
+    now_epoch: i64,
+) -> u64 {
+    let pool_root = cache_root.join("pool");
+    let primary_probe = cfg.primary_probe_path(&pool_root);
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    discover_premerge_and_apply_targets(cfg, cache_root, &primary_probe, &mut seen, &mut targets);
+    if targets.is_empty() {
+        return 0;
+    }
+    let busy = probe_all_busy_in(&targets, cfg, state_root, proc_root, lane_dir);
+    let mut entries = Vec::new();
+    let (p_freed, o_freed, _) =
+        prune_aged_premerge_and_apply_targets(&targets, &busy, now_epoch, false, &mut entries);
+    p_freed.saturating_add(o_freed)
 }
 
 /// Returns true if primary disk has any non-busy target with evictable build units.
@@ -2867,7 +3231,7 @@ pub fn prune_with(
         .and_then(|r| probe.space(DiskRole::Overflow, r));
 
     let targets = discover_targets(cfg, pool_root, slot_held_fn);
-    let busy = probe_all_busy(&targets, proc_root, lane_dir);
+    let busy = probe_all_busy_in(&targets, cfg, state_root, proc_root, lane_dir);
 
     let mut entries: Vec<DeletedEntry> = Vec::new();
     let mut l0_primary_bytes = 0u64;
@@ -2875,9 +3239,18 @@ pub fn prune_with(
     let mut l0_idle_incremental_bytes = 0u64;
     let mut l0_items = 0usize;
 
+    // Step 0: Age-based cleanup for idle `premerge:*` (>7d TestExec/Incremental) and
+    // `apply-target:*` (>24h whole dir) BEFORE L0 so L0 does not bump `apply-target` mtimes.
+    let aged_before = entries.len();
+    let (aged_primary, aged_overflow, removed_apply_targets) =
+        prune_aged_premerge_and_apply_targets(&targets, &busy, now_epoch, dry_run, &mut entries);
+    l0_primary_bytes = l0_primary_bytes.saturating_add(aged_primary);
+    l0_overflow_bytes = l0_overflow_bytes.saturating_add(aged_overflow);
+    l0_items += entries.len().saturating_sub(aged_before);
+
     // Step 1: Zero-cost cleanup (L0) on every non-busy target.
     for (idx, t) in targets.iter().enumerate() {
-        if busy.contains_key(&idx) {
+        if busy.contains_key(&idx) || removed_apply_targets.contains(&idx) {
             continue;
         }
         let stats = zero_cost_cleanup(
@@ -5333,5 +5706,194 @@ mod tests {
             .format_stop_reminder_with_prune(Some(&AutoPruneOutcome::AlreadyRunning))
             .unwrap();
         assert!(msg_e.contains("正在后台自动清理中"), "msg_e={msg_e}");
+    }
+
+    #[test]
+    fn disk_role_and_premerge_overflow_respect_device_topology() {
+        // Production topology: primaryRoot on Optane (dev 10), cache/premerge & overflowRoot on / (dev 20).
+        assert_eq!(
+            disk_role_from_devs(false, Some(20), Some(10), Some(20)),
+            DiskRole::Overflow
+        );
+        // Must NEVER move premerge that is already on overflow disk!
+        assert!(!should_overflow_premerge_with_devs(
+            Some(20),
+            Some(10),
+            Some(20),
+            true,
+            false
+        ));
+        // Same-disk overflowRoot (dev 10 == dev 10): do not route.
+        assert!(!should_overflow_premerge_with_devs(
+            Some(10),
+            Some(10),
+            Some(10),
+            true,
+            false
+        ));
+        // Primary & premerge on same disk (dev 10), overflow on another disk (dev 20), primary high, overflow ok -> route!
+        assert!(should_overflow_premerge_with_devs(
+            Some(10),
+            Some(10),
+            Some(20),
+            true,
+            false
+        ));
+        // Primary not high -> do not route.
+        assert!(!should_overflow_premerge_with_devs(
+            Some(10),
+            Some(10),
+            Some(20),
+            false,
+            false
+        ));
+        // Overflow also high -> do not route.
+        assert!(!should_overflow_premerge_with_devs(
+            Some(10),
+            Some(10),
+            Some(20),
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn discover_and_age_prune_premerge_and_apply_target_with_lock_protection() {
+        let base = temp_dir("rway-disk-pm-at");
+        let cache = base.join("cache");
+        let state = base.join("state");
+        let pool_root = cache.join("pool");
+        let proc_root = base.join("proc");
+        let lane_dir = state.join("lane");
+        fs::create_dir_all(&pool_root).unwrap();
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(&lane_dir).unwrap();
+
+        // 1. Premerge target with old (>8d) TestExec + Incremental + fresh TestExec + old .rlib (OtherBuild).
+        let pm_key = "demo-aabbccddeeff";
+        let pm_target = cache.join("premerge").join(pm_key).join("worktree").join("target");
+        let pm_deps = pm_target.join("debug/deps");
+        let pm_inc_old = pm_target.join("debug/incremental/old_crate");
+        fs::create_dir_all(&pm_deps).unwrap();
+        fs::create_dir_all(&pm_inc_old).unwrap();
+
+        let old_exec = pm_deps.join("old_test-1111111111111111");
+        let fresh_exec = pm_deps.join("fresh_test-2222222222222222");
+        let old_rlib = pm_deps.join("libthirdparty-3333333333333333.rlib");
+        let old_inc_file = pm_inc_old.join("dep.bin");
+        fs::write(&old_exec, vec![0u8; 4096]).unwrap();
+        fs::write(&fresh_exec, vec![0u8; 4096]).unwrap();
+        fs::write(&old_rlib, vec![0u8; 4096]).unwrap();
+        fs::write(&old_inc_file, vec![0u8; 4096]).unwrap();
+        fs::set_permissions(&old_exec, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&fresh_exec, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let now_epoch = 1_800_000_000i64;
+        let old_9d = SystemTime::UNIX_EPOCH + Duration::from_secs((now_epoch - 9 * 86400) as u64);
+        let old_30h = SystemTime::UNIX_EPOCH + Duration::from_secs((now_epoch - 30 * 3600) as u64);
+        let fresh_1h = SystemTime::UNIX_EPOCH + Duration::from_secs((now_epoch - 3600) as u64);
+        let set_ts = |p: &Path, t: SystemTime| {
+            let times = fs::FileTimes::new().set_accessed(t).set_modified(t);
+            let _ = File::options().write(true).open(p).and_then(|f| f.set_times(times));
+        };
+        set_ts(&old_exec, old_9d);
+        set_ts(&old_rlib, old_9d);
+        set_ts(&old_inc_file, old_9d);
+        set_ts(&fresh_exec, fresh_1h);
+
+        // 2. Apply-target dirs: one idle >24h, one fresh <24h.
+        let at_old_key = "norvane-112233445566";
+        let at_fresh_key = "freshrepo-665544332211";
+        let at_old = cache.join("apply-target").join(at_old_key);
+        let at_fresh = cache.join("apply-target").join(at_fresh_key);
+        fs::create_dir_all(at_old.join("debug")).unwrap();
+        fs::create_dir_all(at_fresh.join("debug")).unwrap();
+        let at_old_file = at_old.join("debug/a.bin");
+        let at_fresh_file = at_fresh.join("debug/b.bin");
+        fs::write(&at_old_file, vec![1u8; 4096]).unwrap();
+        fs::write(&at_fresh_file, vec![2u8; 4096]).unwrap();
+        set_ts(&at_old_file, old_30h);
+        set_ts(&at_fresh_file, fresh_1h);
+        // Also set dir mtimes so subtree_stats sees >24h on at_old and >7d on pm_inc_old.
+        let set_dir_ts = |d: &Path, t: SystemTime| {
+            let ts = t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
+            let c = CString::new(d.as_os_str().as_bytes()).unwrap();
+            let tv = [
+                libc::timespec { tv_sec: ts, tv_nsec: 0 },
+                libc::timespec { tv_sec: ts, tv_nsec: 0 },
+            ];
+            unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), tv.as_ptr(), 0) };
+        };
+        set_dir_ts(&at_old.join("debug"), old_30h);
+        set_dir_ts(&at_old, old_30h);
+        set_dir_ts(&pm_inc_old, old_9d);
+
+        let cfg = DiskConfig::default();
+        let targets = discover_targets(&cfg, &pool_root, &|_| false);
+        let ids: HashSet<&str> = targets.iter().map(|t| t.id.as_str()).collect();
+        assert!(ids.contains(&format!("premerge:{pm_key}").as_str()));
+        assert!(ids.contains(&format!("apply-target:{at_old_key}").as_str()));
+        assert!(ids.contains(&format!("apply-target:{at_fresh_key}").as_str()));
+
+        // Hold premerge lock & source-watch apply.lock -> both must be detected busy and skipped!
+        let pm_lock_path = state.join("premerge").join(format!("{pm_key}.lock"));
+        fs::create_dir_all(pm_lock_path.parent().unwrap()).unwrap();
+        let pm_lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&pm_lock_path)
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(pm_lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+        let sw_lock_path = state
+            .join("source-watch")
+            .join(format!("{}{}", "112233445566", "0".repeat(28)))
+            .join("apply.lock");
+        fs::create_dir_all(sw_lock_path.parent().unwrap()).unwrap();
+        let sw_lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&sw_lock_path)
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(sw_lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+        let busy_locked = probe_all_busy_in(&targets, &cfg, &state, &proc_root, &lane_dir);
+        let mut entries_locked = Vec::new();
+        prune_aged_premerge_and_apply_targets(
+            &targets,
+            &busy_locked,
+            now_epoch,
+            false,
+            &mut entries_locked,
+        );
+        assert!(old_exec.exists(), "locked premerge must not be evicted");
+        assert!(pm_inc_old.exists(), "locked premerge incremental must not be evicted");
+        assert!(at_old.exists(), "locked apply-target must not be removed");
+
+        // Release both locks -> aged items are evicted while fresh & OtherBuild survive.
+        drop(pm_lock_file);
+        drop(sw_lock_file);
+
+        let freed = prune_aged_premerge_and_apply_in(
+            &cfg,
+            &cache,
+            &state,
+            &proc_root,
+            &lane_dir,
+            now_epoch,
+        );
+        assert!(freed > 0);
+        assert!(!old_exec.exists(), ">7d premerge TestExec must be evicted");
+        assert!(!pm_inc_old.exists(), ">7d premerge Incremental must be evicted");
+        assert!(fresh_exec.exists(), "fresh premerge TestExec must stay");
+        assert!(old_rlib.exists(), "OtherBuild .rlib must not be age-evicted");
+        assert!(!at_old.exists(), ">24h idle apply-target must be removed");
+        assert!(at_fresh.exists(), "fresh apply-target must stay");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

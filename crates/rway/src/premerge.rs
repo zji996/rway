@@ -1404,6 +1404,43 @@ fn clean_integration_worktree(wt_path: &Path, head: &str, managed: &[String]) ->
     Ok(())
 }
 
+/// Attach `<wt>/target` -> `<overflowRoot>/premerge-<repo-key>/target` ONLY when
+/// `<cache>/premerge` lives on the same filesystem as `primaryRoot`, primary is over high
+/// watermark, and `overflowRoot` is on a different filesystem with headroom.
+/// Never calls `pool::attach_target` and never moves a premerge target back to `primaryRoot`.
+fn maybe_attach_premerge_overflow_target(source: &Path, wt_path: &Path) {
+    let Ok(cfg) = crate::disk::load_config() else {
+        return;
+    };
+    let key = repo_key(source);
+    let pool_root = cache_dir().join("pool");
+    let Some(ov_target) = crate::disk::should_overflow_premerge_target(
+        wt_path,
+        &key,
+        &cfg,
+        &crate::disk::RealSpaceProbe,
+        &pool_root,
+    ) else {
+        return;
+    };
+    let link = wt_path.join("target");
+    if link.is_symlink() {
+        if let Ok(cur) = fs::read_link(&link) {
+            if cur == ov_target {
+                let _ = fs::create_dir_all(&ov_target);
+                return;
+            }
+        }
+        return;
+    }
+    if link.exists() {
+        return;
+    }
+    if fs::create_dir_all(&ov_target).is_ok() {
+        let _ = crate::disk::atomic_replace_symlink(&ov_target, &link);
+    }
+}
+
 /// Ensure `<cache>/premerge/<repo-key>/worktree` exists, is attached to `source`, and is cleanly
 /// reset to `head` while preserving `target/` and `node_modules/`.
 fn ensure_integration_worktree(
@@ -1434,7 +1471,20 @@ fn ensure_integration_worktree(
             .unwrap_or(source)
             .join(format!(".preserve-{}", std::process::id()));
         let mut preserved = Vec::new();
+        let mut preserved_target_link: Option<PathBuf> = None;
         if wt_path.is_dir() {
+            let target_p = wt_path.join("target");
+            if target_p.is_symlink() {
+                if let (Ok(dest), Ok(cfg)) = (fs::read_link(&target_p), crate::disk::load_config())
+                {
+                    if crate::disk::premerge_overflow_target_path(&cfg, &repo_key(source))
+                        .as_deref()
+                        == Some(dest.as_path())
+                    {
+                        preserved_target_link = Some(dest);
+                    }
+                }
+            }
             for cache_name in ["target", "node_modules"] {
                 let p = wt_path.join(cache_name);
                 if p.exists() && !p.is_symlink() {
@@ -1473,8 +1523,16 @@ fn ensure_integration_worktree(
                 let _ = fs::rename(&src_p, &dst_p);
             }
         }
+        if let Some(ov_dest) = preserved_target_link {
+            let dst_p = wt_path.join("target");
+            if !dst_p.exists() && !dst_p.is_symlink() && fs::create_dir_all(&ov_dest).is_ok() {
+                let _ = crate::disk::atomic_replace_symlink(&ov_dest, &dst_p);
+            }
+        }
         let _ = fs::remove_dir_all(&stash_dir);
     }
+
+    maybe_attach_premerge_overflow_target(source, &wt_path);
 
     let managed = ensure_managed_entries(source, &wt_path, work_cfg)?;
 
@@ -1979,8 +2037,25 @@ pub(crate) fn extract_affected_crates(
 }
 
 fn premerge_owned_target_dirs(wt_path: &Path, cwd: &Path, env: &Value) -> Vec<PathBuf> {
+    let disk_cfg = crate::disk::load_config().unwrap_or_default();
+    premerge_owned_target_dirs_with_cfg(wt_path, cwd, env, &disk_cfg)
+}
+
+fn premerge_owned_target_dirs_with_cfg(
+    wt_path: &Path,
+    cwd: &Path,
+    env: &Value,
+    disk_cfg: &crate::disk::DiskConfig,
+) -> Vec<PathBuf> {
     let premerge_base = wt_path.parent().unwrap_or(wt_path);
-    let premerge_root = fs::canonicalize(premerge_base).unwrap_or_else(|_| premerge_base.to_path_buf());
+    let premerge_root =
+        fs::canonicalize(premerge_base).unwrap_or_else(|_| premerge_base.to_path_buf());
+    let allowed_overflow_canon = premerge_base
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|k| !k.is_empty())
+        .and_then(|key| crate::disk::premerge_overflow_target_path(disk_cfg, key))
+        .and_then(|p| fs::canonicalize(&p).ok());
     let mut out = Vec::<PathBuf>::new();
     let mut seen = BTreeSet::<PathBuf>::new();
 
@@ -1991,10 +2066,14 @@ fn premerge_owned_target_dirs(wt_path: &Path, cwd: &Path, env: &Value) -> Vec<Pa
         let Ok(canon) = fs::canonicalize(&cand) else {
             return;
         };
-        // Strict safety boundary: ONLY touch target dirs strictly inside this repo's premerge dir,
-        // NEVER any worktree target or source repo target (even via symlinks or CARGO_TARGET_DIR).
-        if canon.starts_with(&premerge_root) && canon != premerge_root && seen.insert(canon.clone())
-        {
+        // Strict safety boundary: ONLY touch target dirs strictly inside this repo's premerge dir
+        // OR exact canonical match to this repo's `<overflowRoot>/premerge-<repo-key>/target`.
+        // NEVER touch any writer pool slot, source repo target, or another repo's premerge target.
+        let in_premerge_root = canon.starts_with(&premerge_root) && canon != premerge_root;
+        let is_own_overflow = allowed_overflow_canon
+            .as_ref()
+            .is_some_and(|allowed| &canon == allowed);
+        if (in_premerge_root || is_own_overflow) && seen.insert(canon.clone()) {
             out.push(canon);
         }
     };
@@ -3742,5 +3821,59 @@ mod tests {
         sort_premerge_candidates(&mut cands);
         let order: Vec<&str> = cands.iter().map(|c| c.2.as_str()).collect();
         assert_eq!(order, vec!["run-c", "run-d", "run-b", "run-a"]);
+    }
+
+    #[test]
+    fn premerge_owned_target_dirs_allows_own_overflow_and_rejects_foreign_links() {
+        let root = std::env::temp_dir().join(format!(
+            "rway-pm-owned-target-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let repo_key = "rway-112233445566";
+        let other_key = "other-998877665544";
+        let wt_path = root.join("premerge").join(repo_key).join("worktree");
+        let ov_root = root.join("overflow");
+        let own_ov = ov_root.join(format!("premerge-{repo_key}")).join("target");
+        let other_ov = ov_root.join(format!("premerge-{other_key}")).join("target");
+        let pool_slot_ov = ov_root.join("slot-1").join("target");
+        let source_target = root.join("source-repo").join("target");
+
+        fs::create_dir_all(&wt_path).unwrap();
+        fs::create_dir_all(&own_ov).unwrap();
+        fs::create_dir_all(&other_ov).unwrap();
+        fs::create_dir_all(&pool_slot_ov).unwrap();
+        fs::create_dir_all(&source_target).unwrap();
+
+        let disk_cfg = crate::disk::DiskConfig {
+            overflow_root: Some(ov_root.clone()),
+            ..Default::default()
+        };
+
+        // 1. Symlink to own `<overflowRoot>/premerge-<repo-key>/target` is ALLOWED.
+        symlink(&own_ov, wt_path.join("target")).unwrap();
+        let owned = premerge_owned_target_dirs_with_cfg(&wt_path, &wt_path, &json!({}), &disk_cfg);
+        assert_eq!(owned, vec![fs::canonicalize(&own_ov).unwrap()]);
+
+        // 2. Symlink to another repo's premerge overflow dir is REJECTED.
+        let _ = fs::remove_file(wt_path.join("target"));
+        symlink(&other_ov, wt_path.join("target")).unwrap();
+        let owned = premerge_owned_target_dirs_with_cfg(&wt_path, &wt_path, &json!({}), &disk_cfg);
+        assert!(owned.is_empty(), "must reject other repo overflow: {owned:?}");
+
+        // 3. Symlink to a writer pool slot target is REJECTED.
+        let _ = fs::remove_file(wt_path.join("target"));
+        symlink(&pool_slot_ov, wt_path.join("target")).unwrap();
+        let owned = premerge_owned_target_dirs_with_cfg(&wt_path, &wt_path, &json!({}), &disk_cfg);
+        assert!(owned.is_empty(), "must reject pool slot target: {owned:?}");
+
+        // 4. Symlink to source repo target (or CARGO_TARGET_DIR pointing there) is REJECTED.
+        let _ = fs::remove_file(wt_path.join("target"));
+        symlink(&source_target, wt_path.join("target")).unwrap();
+        let env = json!({"CARGO_TARGET_DIR": source_target.to_string_lossy()});
+        let owned = premerge_owned_target_dirs_with_cfg(&wt_path, &wt_path, &env, &disk_cfg);
+        assert!(owned.is_empty(), "must reject source repo target: {owned:?}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -337,6 +337,63 @@ class DelegateAutoGcTests(unittest.TestCase):
         self.assertFalse(Path(r2["dir"]).exists(), "committed tail r2 must be cleaned")
         self.assertTrue((self.cache_dir() / "archive" / r2["run"] / "record" / "result.md").is_file())
 
+    def test_gc_worker_reclaims_finished_readonly_worktree_after_grace_and_scout_adoption(self):
+        import time
+
+        repo = self.repo({"crates/a.rs": "fn main() {}\n", ".gitignore": ".local/\ntarget/\n"})
+        self.fake_pi(
+            [fixtures.answer("Inspected `crates/`, built `target/debug/rway`, saved `.local/report.png`."), fixtures.SETTLED],
+            pre="mkdir -p target/debug .local && printf '\\177ELF\\002\\001\\001\\000bin' > target/debug/rway && echo png > .local/report.png",
+        )
+        ro = self.outcome(
+            self.cli("run", "--read-only", "--worktree", "--name", "ro-scout", "inspect crates", cwd=repo)
+        )
+        ro_dir = Path(ro["dir"])
+        ro_wt = Path(ro["worktree"])
+        self.assertTrue(ro_wt.is_dir())
+
+        # Backdate finishedAt by 45 minutes and mark resultReadAt (past 30m read grace).
+        finished_45m = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 45 * 60))
+        sum_p = ro_dir / "summary.json"
+        sum_doc = json.loads(sum_p.read_text())
+        sum_doc["finishedAt"] = finished_45m
+        sum_p.write_text(json.dumps(sum_doc))
+        meta_p = ro_dir / "meta.json"
+        meta_doc = json.loads(meta_p.read_text())
+        meta_doc["resultReadAt"] = finished_45m
+        meta_p.write_text(json.dumps(meta_doc))
+
+        # Create an active writer referencing this read-only run via meta.scoutRun before adoption.
+        writer_dir = ro_dir.parent / "20261208-010500-active-writer"
+        writer_dir.mkdir(parents=True, exist_ok=True)
+        (writer_dir / "supervisor.pid").write_text(f"{os.getpid()}\n")
+        (writer_dir / "meta.json").write_text(
+            json.dumps({
+                "run": writer_dir.name,
+                "mode": "write",
+                "scoutRun": ro["run"],
+                "startedEpoch": int(time.time()),
+                "workdir": str(repo),
+            })
+        )
+
+        self.run_gc_worker_sync(repo, drain_bg=True)
+        self.assertTrue(ro_dir.is_dir(), "read-only run referenced by active writer scoutRun must stay")
+        self.assertTrue(ro_wt.is_dir(), "read-only worktree referenced by active writer scoutRun must stay")
+
+        # Mark scoutAdoptedBy -> now _gc-worker archives record/ & reclaims worktree!
+        meta_doc["scoutAdoptedBy"] = writer_dir.name
+        meta_p.write_text(json.dumps(meta_doc))
+        self.run_gc_worker_sync(repo, drain_bg=True)
+
+        self.assertFalse(ro_dir.exists(), "adopted read-only run past 30m grace must be reclaimed")
+        self.assertFalse(ro_wt.exists(), "adopted read-only worktree must be removed")
+        arch = self.cache_dir() / "archive" / ro["run"]
+        self.assertTrue((arch / "record" / "result.md").is_file(), "record/ must be archived first")
+        self.assertTrue((arch / "files" / ".local" / "report.png").is_file(), "untracked evidence kept")
+        self.assertFalse((arch / "files" / "crates" / "a.rs").exists(), "tracked tree must not be copied")
+        self.assertFalse((arch / "files" / "target" / "debug" / "rway").exists(), "ELF binary must not be copied")
+
 
 if __name__ == "__main__":
     unittest.main()

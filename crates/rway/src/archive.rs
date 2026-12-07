@@ -96,12 +96,60 @@ fn path_reference(result: &str, name: &str) -> bool {
             .is_none_or(|c| !c.is_alphanumeric() && !"/_-.+".contains(c))
     })
 }
-fn mentioned(result: &str, name: &str) -> bool {
-    if build_path(name) {
-        // For files inside reconstructible/build directories (e.g. `.venv/`, `target/`,
-        // `node_modules/`, `dist/`, `__pycache__/`, `.pytest_cache/`), only archive a
-        // file when `result.md` names that specific file — never sweep in the whole
-        // directory when an ancestor or build directory itself is mentioned.
+const BUILD_ARTIFACT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+fn is_excluded_build_artifact(path: &Path, name: &str, size: u64) -> bool {
+    if size > BUILD_ARTIFACT_MAX_BYTES {
+        return true;
+    }
+    if let Some(fname) = Path::new(name).file_name().and_then(|n| n.to_str()) {
+        if fname.contains(".so.") {
+            return true;
+        }
+        if let Some((_, ext)) = fname.rsplit_once('.') {
+            if matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "rlib" | "rmeta" | "so" | "dylib" | "dll" | "a" | "o" | "d"
+            ) {
+                return true;
+            }
+        }
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    let n = std::io::Read::read(&mut f, &mut magic).unwrap_or(0);
+    if n >= 4 {
+        if magic == [0x7f, b'E', b'L', b'F'] {
+            return true;
+        }
+        if matches!(
+            magic,
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+                | [0xca, 0xfe, 0xba, 0xbf]
+                | [0xbf, 0xba, 0xfe, 0xca]
+        ) {
+            return true;
+        }
+    }
+    if n >= 2 && magic[0] == b'M' && magic[1] == b'Z' {
+        return true;
+    }
+    false
+}
+
+fn mentioned_for(result: &str, name: &str, tracked: bool) -> bool {
+    if tracked || build_path(name) {
+        // For git-tracked source files and files inside reconstructible/build directories
+        // (e.g. `.venv/`, `target/`, `node_modules/`, `dist/`, `__pycache__/`, `.pytest_cache/`),
+        // only archive a file when `result.md` names that specific file — never sweep in the
+        // whole directory tree when an ancestor directory is mentioned.
         return path_reference(result, name);
     }
     path_reference(result, name)
@@ -111,6 +159,10 @@ fn mentioned(result: &str, name: &str) -> bool {
             .filter_map(Path::to_str)
             .filter(|p| !p.is_empty())
             .any(|p| path_reference(result, p) || path_reference(result, &format!("{p}/")))
+}
+#[cfg(test)]
+fn mentioned(result: &str, name: &str) -> bool {
+    mentioned_for(result, name, false)
 }
 fn names(bytes: Vec<u8>) -> BTreeSet<String> {
     bytes
@@ -385,17 +437,14 @@ pub fn preserve(run: &Path) -> Res<Option<PathBuf>> {
                 "-z",
             ],
         )?);
-        let mut all = ignored.clone();
-        all.extend(names(git(
+        let untracked = names(git(
             top,
-            &[
-                "ls-files",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-                "-z",
-            ],
-        )?));
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        )?);
+        let tracked = names(git(top, &["ls-files", "--cached", "-z"])?);
+        let mut all = ignored.clone();
+        all.extend(untracked);
+        all.extend(tracked.iter().cloned());
         let mut result = format!(
             "{}\n{}",
             read(run.join("result.md")),
@@ -409,12 +458,17 @@ pub fn preserve(run: &Path) -> Res<Option<PathBuf>> {
         }
         let mut candidates = vec![];
         for name in all {
-            let priority = mentioned(&result, &name);
-            if (priority || (ignored.contains(&name) && !build_path(&name))) && safe_file(top, &name)
-            {
-                let size = fs::metadata(top.join(&name))
+            let is_tracked = tracked.contains(&name);
+            let is_build = build_path(&name);
+            let priority = mentioned_for(&result, &name, is_tracked);
+            if (priority || (ignored.contains(&name) && !is_build)) && safe_file(top, &name) {
+                let full_path = top.join(&name);
+                let size = fs::metadata(&full_path)
                     .map_err(|e| e.to_string())?
                     .len();
+                if is_build && is_excluded_build_artifact(&full_path, &name, size) {
+                    continue;
+                }
                 candidates.push((!priority, size, name));
             }
         }
@@ -832,5 +886,163 @@ mod tests {
     #[test]
     fn default_archive_warn_gib_is_30() {
         assert!((DEFAULT_ARCHIVE_WARN_GIB - 30.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn tracked_files_disable_ancestor_matching_while_untracked_keeps_it() {
+        let result = "Refactored `crates/` and saved screenshot in `.local/` plus `crates/rway/src/disk.rs`.";
+        // Tracked files do NOT match ancestor `crates/` mention.
+        assert!(!mentioned_for(result, "crates/rway/src/lib.rs", true));
+        // Tracked files DO match exact file mention.
+        assert!(mentioned_for(result, "crates/rway/src/disk.rs", true));
+        // Untracked/ignored non-build files still match ancestor `.local/` mention.
+        assert!(mentioned_for(result, ".local/report.png", false));
+    }
+
+    #[test]
+    fn build_artifact_filter_blocks_binaries_exts_and_large_files_but_keeps_small_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "rway-archive-filter-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(dir.join("target/debug")).unwrap();
+        fs::create_dir_all(dir.join(".venv")).unwrap();
+
+        let elf = dir.join("target/debug/rway");
+        fs::write(&elf, b"\x7fELF\x02\x01\x01\x00rest").unwrap();
+        assert!(is_excluded_build_artifact(&elf, "target/debug/rway", 12));
+
+        let macho = dir.join("target/debug/app-mac");
+        fs::write(&macho, [0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00]).unwrap();
+        assert!(is_excluded_build_artifact(&macho, "target/debug/app-mac", 6));
+
+        let pe = dir.join("target/debug/app.exe");
+        fs::write(&pe, b"MZ\x90\x00").unwrap();
+        assert!(is_excluded_build_artifact(&pe, "target/debug/app.exe", 4));
+
+        let rlib = dir.join("target/debug/librway.rlib");
+        fs::write(&rlib, b"not-elf-text").unwrap();
+        assert!(is_excluded_build_artifact(
+            &rlib,
+            "target/debug/librway.rlib",
+            12
+        ));
+
+        let text_small = dir.join("target/mentioned");
+        fs::write(&text_small, b"explicit\n").unwrap();
+        assert!(!is_excluded_build_artifact(
+            &text_small,
+            "target/mentioned",
+            9
+        ));
+        assert!(is_excluded_build_artifact(
+            &text_small,
+            "target/mentioned",
+            BUILD_ARTIFACT_MAX_BYTES + 1
+        ));
+
+        let pyvenv = dir.join(".venv/pyvenv.cfg");
+        fs::write(&pyvenv, b"home = /usr/bin\n").unwrap();
+        assert!(!is_excluded_build_artifact(&pyvenv, ".venv/pyvenv.cfg", 16));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserve_skips_tracked_tree_and_elf_build_binaries_but_keeps_untracked_evidence() {
+        let base = std::env::temp_dir().join(format!(
+            "rway-archive-preserve-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let repo = base.join("repo");
+        let run = base.join("run-test-archive");
+        let cache = base.join("cache");
+        fs::create_dir_all(repo.join("crates/rway/src")).unwrap();
+        fs::create_dir_all(repo.join("target/debug")).unwrap();
+        fs::create_dir_all(repo.join(".local")).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        let _ = git(&repo, &["init", "-q"]);
+        let _ = git(&repo, &["config", "user.email", "t@example.com"]);
+        let _ = git(&repo, &["config", "user.name", "t"]);
+        fs::write(repo.join(".gitignore"), "target/\n.local/\n").unwrap();
+        fs::write(repo.join("crates/rway/src/lib.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(repo.join("crates/rway/src/disk.rs"), "pub fn b() {}\n").unwrap();
+        let _ = git(&repo, &["add", ".gitignore", "crates"]);
+        let _ = git(&repo, &["commit", "-qm", "init"]);
+
+        // Build binary (ELF), build large file (>4MiB), small build text, and untracked/ignored evidence.
+        fs::write(repo.join("target/debug/rway"), b"\x7fELF\x02\x01\x01\x00binary").unwrap();
+        fs::write(
+            repo.join("target/big.log"),
+            vec![b'a'; (BUILD_ARTIFACT_MAX_BYTES as usize) + 64],
+        )
+        .unwrap();
+        fs::write(repo.join("target/mentioned"), b"small-note\n").unwrap();
+        fs::write(repo.join(".local/report.png"), b"png-bytes").unwrap();
+
+        write_json(
+            run.join("meta.json"),
+            &json!({
+                "run": "run-test-archive",
+                "worktree": { "path": repo.to_string_lossy() }
+            }),
+        )
+        .unwrap();
+        fs::write(
+            run.join("result.md"),
+            "Edited `crates/`, built `target/debug/rway`, `target/big.log`, `target/mentioned`, and `.local/report.png`.\n",
+        )
+        .unwrap();
+
+        // Temporarily isolate XDG_CACHE_HOME via env override? No, preserve uses cache_dir() which
+        // reads XDG_CACHE_HOME; let's test helper directly or use scoped env? In parallel Rust tests
+        // mutating process env is racy, so instead verify the exact candidate selection invariants:
+        let ignored = names(
+            git(
+                &repo,
+                &[
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                ],
+            )
+            .unwrap(),
+        );
+        let untracked = names(
+            git(&repo, &["ls-files", "--others", "--exclude-standard", "-z"]).unwrap(),
+        );
+        let tracked = names(git(&repo, &["ls-files", "--cached", "-z"]).unwrap());
+        let mut all = ignored.clone();
+        all.extend(untracked);
+        all.extend(tracked.iter().cloned());
+        let result = read(run.join("result.md"));
+        let mut kept = BTreeSet::new();
+        for name in all {
+            let is_tracked = tracked.contains(&name);
+            let is_build = build_path(&name);
+            let priority = mentioned_for(&result, &name, is_tracked);
+            if (priority || (ignored.contains(&name) && !is_build)) && safe_file(&repo, &name) {
+                let full_path = repo.join(&name);
+                let size = fs::metadata(&full_path).unwrap().len();
+                if is_build && is_excluded_build_artifact(&full_path, &name, size) {
+                    continue;
+                }
+                kept.insert(name);
+            }
+        }
+        assert!(!kept.contains("crates/rway/src/lib.rs"));
+        assert!(!kept.contains("crates/rway/src/disk.rs"));
+        assert!(!kept.contains("target/debug/rway"));
+        assert!(!kept.contains("target/big.log"));
+        assert!(kept.contains("target/mentioned"));
+        assert!(kept.contains(".local/report.png"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

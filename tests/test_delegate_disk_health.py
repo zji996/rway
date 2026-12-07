@@ -352,6 +352,81 @@ class DelegateDiskHealthTests(unittest.TestCase):
             timeout=10.0,
         )
 
+    def test_premerge_and_apply_target_discovery_lock_protection_and_aged_eviction(self):
+        cache_dir = Path(self.env["XDG_CACHE_HOME"]) / "delegate"
+        state_dir = Path(self.env["XDG_STATE_HOME"]) / "delegate"
+
+        pm_key = "demo-aabbccddeeff"
+        pm_target = cache_dir / "premerge" / pm_key / "worktree" / "target"
+        pm_deps = pm_target / "debug" / "deps"
+        pm_inc_old = pm_target / "debug" / "incremental" / "old_crate"
+        pm_deps.mkdir(parents=True, exist_ok=True)
+        pm_inc_old.mkdir(parents=True, exist_ok=True)
+
+        old_exec = pm_deps / "old_test-1111111111111111"
+        fresh_exec = pm_deps / "fresh_test-2222222222222222"
+        old_inc_file = pm_inc_old / "dep.bin"
+        old_exec.write_bytes(b"x" * 4096)
+        fresh_exec.write_bytes(b"y" * 4096)
+        old_inc_file.write_bytes(b"z" * 4096)
+        old_exec.chmod(0o755)
+        fresh_exec.chmod(0o755)
+
+        now = time.time()
+        old_9d = now - 9 * 86400
+        old_30h = now - 30 * 3600
+        os.utime(old_exec, (old_9d, old_9d))
+        os.utime(old_inc_file, (old_9d, old_9d))
+        os.utime(pm_inc_old, (old_9d, old_9d))
+
+        at_old_key = "norvane-112233445566"
+        at_fresh_key = "freshrepo-665544332211"
+        at_old = cache_dir / "apply-target" / at_old_key
+        at_fresh = cache_dir / "apply-target" / at_fresh_key
+        (at_old / "debug").mkdir(parents=True, exist_ok=True)
+        (at_fresh / "debug").mkdir(parents=True, exist_ok=True)
+        at_old_file = at_old / "debug" / "a.bin"
+        at_fresh_file = at_fresh / "debug" / "b.bin"
+        at_old_file.write_bytes(b"a" * 4096)
+        at_fresh_file.write_bytes(b"b" * 4096)
+        os.utime(at_old_file, (old_30h, old_30h))
+        os.utime(at_old / "debug", (old_30h, old_30h))
+        os.utime(at_old, (old_30h, old_30h))
+
+        # Hold premerge lock and source-watch apply.lock -> both must be skipped as busy.
+        pm_lock = state_dir / "premerge" / f"{pm_key}.lock"
+        pm_lock.parent.mkdir(parents=True, exist_ok=True)
+        pm_lock.touch()
+        sw_lock = state_dir / "source-watch" / ("112233445566" + "0" * 28) / "apply.lock"
+        sw_lock.parent.mkdir(parents=True, exist_ok=True)
+        sw_lock.touch()
+
+        with open(pm_lock, "r+") as f_pm, open(sw_lock, "r+") as f_sw:
+            fcntl.flock(f_pm.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f_sw.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                res_locked = self.cli("disk", "prune", "--json")
+                self.assertEqual(res_locked.returncode, 0, res_locked.stderr)
+                doc_locked = json.loads(res_locked.stdout)
+                busy_ids = {b["id"]: b["reason"] for b in doc_locked["busyTargets"]}
+                self.assertEqual(busy_ids.get(f"premerge:{pm_key}"), "worker_lock")
+                self.assertEqual(busy_ids.get(f"apply-target:{at_old_key}"), "worker_lock")
+                self.assertTrue(old_exec.exists(), "locked premerge test exec must survive")
+                self.assertTrue(pm_inc_old.exists(), "locked premerge incremental must survive")
+                self.assertTrue(at_old.exists(), "locked apply-target must survive")
+            finally:
+                fcntl.flock(f_pm.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(f_sw.fileno(), fcntl.LOCK_UN)
+
+        # Once locks are released, `disk prune` age-evicts >7d premerge units & >24h apply-target.
+        res_open = self.cli("disk", "prune", "--json")
+        self.assertEqual(res_open.returncode, 0, res_open.stderr)
+        self.assertFalse(old_exec.exists(), ">7d premerge TestExec must be evicted")
+        self.assertFalse(pm_inc_old.exists(), ">7d premerge Incremental must be evicted")
+        self.assertTrue(fresh_exec.exists(), "fresh premerge TestExec must survive")
+        self.assertFalse(at_old.exists(), ">24h idle apply-target must be removed")
+        self.assertTrue(at_fresh.exists(), "fresh apply-target must survive")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -357,6 +357,18 @@ pub fn worker_command(_args: &[String]) -> Res<i32> {
         drained_any = true;
     }
 
+    // Age-prune idle `premerge:*` (>7d TestExec/Incremental) and idle `apply-target:*` (>24h)
+    // even when whole-disk watermarks have not been crossed.
+    let disk_cfg = crate::disk::load_config().unwrap_or_default();
+    let _ = crate::disk::prune_aged_premerge_and_apply_in(
+        &disk_cfg,
+        &cache_dir(),
+        &state,
+        Path::new("/proc"),
+        &state.join("lane"),
+        epoch() as i64,
+    );
+
     // P2-1: Cold-start / version-mismatch / corrupt index rebuild in the background worker.
     if crate::index::needs_rebuild(&state) {
         crate::index::rebuild_all();
@@ -419,12 +431,101 @@ fn run_last_touched_ns(run: &Path) -> u128 {
         .unwrap_or(0)
 }
 
+const READONLY_READ_GRACE_SECS: i64 = 30 * 60;
+const READONLY_UNREAD_GRACE_SECS: i64 = 6 * 3600;
+
+fn run_finished_epoch(run: &Path, sum: &Value) -> Option<i64> {
+    use std::time::UNIX_EPOCH;
+    if let Some(ep) = iso_epoch(s(sum, "finishedAt")) {
+        return Some(ep);
+    }
+    for name in ["exit_code", "summary.json", "meta.json"] {
+        if let Ok(m) = fs::metadata(run.join(name)) {
+            if let Ok(t) = m.modified() {
+                if let Ok(d) = t.duration_since(UNIX_EPOCH) {
+                    return Some(d.as_secs() as i64);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_reclaimable_readonly_run(
+    idx: usize,
+    run: &Path,
+    meta: &Value,
+    all: &[PathBuf],
+    metas: &[Value],
+    now_epoch: i64,
+) -> bool {
+    if s(meta, "mode") != "read-only" {
+        return false;
+    }
+    if crate::runs::active(&crate::runs::state(run)) || crate::runs::agent_alive(run) {
+        return false;
+    }
+    let sum = json(run.join("summary.json"));
+    let Some(finished_ep) = run_finished_epoch(run, &sum) else {
+        return false;
+    };
+    let result_read = !s(meta, "resultReadAt").trim().is_empty();
+    let grace = if result_read {
+        READONLY_READ_GRACE_SECS
+    } else {
+        READONLY_UNREAD_GRACE_SECS
+    };
+    if now_epoch.saturating_sub(finished_ep) < grace {
+        return false;
+    }
+
+    let run_id = crate::notes::run_id(run, meta);
+    let dir_name = run.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let is_adopted = !s(meta, "scoutAdoptedBy").trim().is_empty()
+        || b(meta, "scoutAdopted")
+        || !s(&sum, "scoutAdoptedBy").trim().is_empty()
+        || b(&sum, "scoutAdopted");
+
+    if b(&sum, "question") {
+        let has_reply = !s(meta, "repliedAt").trim().is_empty()
+            || !s(meta, "repliedBy").trim().is_empty()
+            || all.iter().enumerate().any(|(oi, other)| {
+                oi != idx && other.is_dir() && s(&metas[oi], "parent") == run_id
+            });
+        if !has_reply && !is_adopted {
+            return false;
+        }
+    }
+
+    if !is_adopted {
+        let referenced_by_unfinished_writer = all.iter().enumerate().any(|(oi, other)| {
+            if oi == idx || !other.is_dir() || s(&metas[oi], "mode") != "write" {
+                return false;
+            }
+            let sr = s(&metas[oi], "scoutRun");
+            if sr.is_empty() || (sr != run_id && (dir_name.is_empty() || sr != dir_name)) {
+                return false;
+            }
+            crate::runs::active(&crate::runs::state(other))
+                || crate::runs::agent_alive(other)
+                || other.join(".generate-pending").exists()
+                || crate::pending_reply::status(other).is_some()
+        });
+        if referenced_by_unfinished_writer {
+            return false;
+        }
+    }
+
+    true
+}
+
 fn auto_reclaim_applied_and_dropped(state: &Path) {
     let work_items = crate::work::load_readonly_in(state);
     let disk_cfg = crate::disk::load_config().unwrap_or_default();
     let lane_dir = state.join("lane");
     let proc_root = Path::new("/proc");
     let repos = crate::index::discover_snapshot_repos(state, &[], None);
+    let now_epoch = epoch() as i64;
 
     for (_, runs_dir) in repos {
         let all = crate::runs::all_runs_in(&runs_dir);
@@ -503,7 +604,10 @@ fn auto_reclaim_applied_and_dropped(state: &Path) {
             let run_id = crate::notes::run_id(run, meta);
             let dropped = is_run_dropped(run, meta, &work_items);
             let is_applied = run.join(".applied").exists();
-            if !is_applied && !dropped {
+            let readonly_reclaimable = !is_applied
+                && !dropped
+                && is_reclaimable_readonly_run(idx, run, meta, &all, &metas, now_epoch);
+            if !is_applied && !dropped && !readonly_reclaimable {
                 continue;
             }
 
@@ -542,6 +646,10 @@ fn auto_reclaim_applied_and_dropped(state: &Path) {
 
             if dropped && !is_applied {
                 let _ = crate::runs::auto_clean_run(run, can_remove_wt, "dropped");
+                continue;
+            }
+            if readonly_reclaimable {
+                let _ = crate::runs::auto_clean_run(run, can_remove_wt, "read_only");
                 continue;
             }
 
@@ -826,6 +934,118 @@ pub mod premerge {
             // When HEAD matches baseHead, validation passes.
             fs::write(repo.join(".git/refs/heads/main"), format!("{head_a}\n")).unwrap();
             assert!(validate_fast_forward(&run, &repo).is_some());
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn readonly_reclaim_respects_grace_question_and_active_writer_scout_ref() {
+            let dir = std::env::temp_dir().join(format!(
+                "rway-gc-ro-reclaim-{}-{}",
+                std::process::id(),
+                now_ns()
+            ));
+            let scout_run = dir.join("20261208-010000-scout");
+            let writer_run = dir.join("20261208-010500-writer");
+            fs::create_dir_all(&scout_run).unwrap();
+            fs::create_dir_all(&writer_run).unwrap();
+
+            // Scout finished 45 minutes ago (past 30m read grace, under 6h unread grace).
+            let now_ep = iso_epoch("2026-12-08T10:00:00Z").unwrap();
+            let finished_45m = "2026-12-08T09:15:00Z";
+            let finished_7h = "2026-12-08T03:00:00Z";
+            fs::write(scout_run.join("exit_code"), "0\n").unwrap();
+            write_json(
+                scout_run.join("summary.json"),
+                &json!({"state": "answered", "finishedAt": finished_45m}),
+            )
+            .unwrap();
+
+            // Active writer referencing scout via meta.scoutRun (current pid makes supervisor_alive true).
+            fs::write(writer_run.join("supervisor.pid"), format!("{}\n", std::process::id())).unwrap();
+            let writer_meta = json!({
+                "run": "20261208-010500-writer",
+                "mode": "write",
+                "scoutRun": "20261208-010000-scout",
+                "startedEpoch": now_ep
+            });
+            write_json(writer_run.join("meta.json"), &writer_meta).unwrap();
+
+            let all = vec![scout_run.clone(), writer_run.clone()];
+
+            // 1. Read scout, 45m old, NOT adopted yet, writer active -> BLOCKED.
+            let scout_meta_read = json!({
+                "run": "20261208-010000-scout",
+                "mode": "read-only",
+                "resultReadAt": finished_45m
+            });
+            write_json(scout_run.join("meta.json"), &scout_meta_read).unwrap();
+            assert!(!super::super::is_reclaimable_readonly_run(
+                0,
+                &scout_run,
+                &scout_meta_read,
+                &all,
+                &[scout_meta_read.clone(), writer_meta.clone()],
+                now_ep
+            ));
+
+            // 2. Once scoutAdoptedBy is set -> ALLOWED even if writer is still active.
+            let scout_meta_adopted = json!({
+                "run": "20261208-010000-scout",
+                "mode": "read-only",
+                "resultReadAt": finished_45m,
+                "scoutAdoptedBy": "20261208-010500-writer"
+            });
+            assert!(super::super::is_reclaimable_readonly_run(
+                0,
+                &scout_run,
+                &scout_meta_adopted,
+                &all,
+                &[scout_meta_adopted.clone(), writer_meta.clone()],
+                now_ep
+            ));
+
+            // 3. Unread scout at 45m (without writer) -> BLOCKED (< 6h); at 7h -> ALLOWED.
+            let scout_meta_unread = json!({
+                "run": "20261208-010000-scout",
+                "mode": "read-only"
+            });
+            assert!(!super::super::is_reclaimable_readonly_run(
+                0,
+                &scout_run,
+                &scout_meta_unread,
+                std::slice::from_ref(&scout_run),
+                std::slice::from_ref(&scout_meta_unread),
+                now_ep
+            ));
+            write_json(
+                scout_run.join("summary.json"),
+                &json!({"state": "answered", "finishedAt": finished_7h}),
+            )
+            .unwrap();
+            assert!(super::super::is_reclaimable_readonly_run(
+                0,
+                &scout_run,
+                &scout_meta_unread,
+                std::slice::from_ref(&scout_run),
+                std::slice::from_ref(&scout_meta_unread),
+                now_ep
+            ));
+
+            // 4. Unanswered question -> BLOCKED even after 7h.
+            write_json(
+                scout_run.join("summary.json"),
+                &json!({"state": "answered", "question": true, "finishedAt": finished_7h}),
+            )
+            .unwrap();
+            assert!(!super::super::is_reclaimable_readonly_run(
+                0,
+                &scout_run,
+                &scout_meta_unread,
+                std::slice::from_ref(&scout_run),
+                std::slice::from_ref(&scout_meta_unread),
+                now_ep
+            ));
+
             let _ = fs::remove_dir_all(&dir);
         }
     }
