@@ -537,6 +537,11 @@ class P0HooksHardeningTests(unittest.TestCase):
     # 5. Corrupt / truncated / empty / non-UTF8 stdin fails open with exit 0 for both pre-tool-use and check
     def test_5_malformed_truncated_and_empty_stdin_fail_open_for_pre_tool_and_stop(self):
         env = _strip_colleague_env(dict(os.environ))
+        for k in list(env):
+            if k.startswith(("DELEGATE_", "RWAY_")):
+                env.pop(k, None)
+        env["HOME"] = str(self.work / "home-malformed")
+        env["XDG_CONFIG_HOME"] = str(self.work / "config-malformed")
         env["XDG_STATE_HOME"] = str(self.work / "state-malformed")
         env["XDG_CACHE_HOME"] = str(self.work / "cache-malformed")
         bad_inputs = [

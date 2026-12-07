@@ -77,12 +77,14 @@ pub(super) fn validate_run_ref(raw: &str, flag: &str) -> Res<String> {
     }
     let trimmed = raw.trim();
     if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
         || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
         return Err(format!(
-            "invalid run id in {flag}: '{trimmed}' (expected run id with ASCII letters/digits/._-)"
+            "invalid run id in {flag}: '{trimmed}' (expected run id with letters/digits/._-)"
         ));
     }
     Ok(trimmed.to_string())

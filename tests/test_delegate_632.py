@@ -631,7 +631,11 @@ class Delegate632Tests(unittest.TestCase):
         self.assertIn("lane", snap)
 
         # `wait --since` wakes up promptly via inotify (long before its --max 15s cap).
-        cur_seq = snap["seq"]
+        self.assertEqual(self.cli("work", "add", "trigger-event", "--repo", repo, "--json").returncode, 0)
+        # Re-read seq after `work add` (which emits `work_updated` since 7.2.0) so `wait --since`
+        # specifically tests waking on the subsequent `start --read-only` event.
+        snap2 = json.loads(self.cli("snapshot", "--json", cwd=repo).stdout)
+        cur_seq = snap2["seq"]
         waiter = subprocess.Popen(
             [str(fixtures.DELEGATE), "wait", "--since", str(cur_seq), "--max", "15", "--json"],
             env=self.env,
@@ -655,7 +659,6 @@ class Delegate632Tests(unittest.TestCase):
 
         self.until(waiter_ready, "waiter entered wait loop", timeout=10.0)
         t_emit = time.monotonic()
-        self.assertEqual(self.cli("work", "add", "trigger-event", "--repo", repo, "--json").returncode, 0)
         # Emit an actual event by starting a quick read-only run.
         self.fake_pi([fixtures.answer("quick"), fixtures.SETTLED])
         s2 = self.outcome(self.cli("start", "--read-only", "--workdir", repo, "--name", "wake", "hi"))

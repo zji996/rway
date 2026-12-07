@@ -168,7 +168,8 @@ class Delegate6361Tests(unittest.TestCase):
             0,
         )
 
-        # 1) Stop hook blocks and suggests `delegate events --since 0`.
+        # 1) Stop hook blocks and suggests `events --since <work_ready.seq - 1>` (pointing right
+        # before the `work_ready` event; `work add` emits `work_updated` events since 7.2.0).
         blk = self.run_stop_hook(repo, sess_env, session_id=sid)
         self.assertIsNotNone(blk)
         self.assertEqual(blk["decision"], "block")
@@ -176,7 +177,13 @@ class Delegate6361Tests(unittest.TestCase):
         m = SUGGESTED_EVENTS_RE.search(blk["reason"])
         self.assertIsNotNone(m, f"missing suggested command in: {blk['reason']}")
         since_arg = m.group(1)
-        self.assertEqual(since_arg, "0")
+        ready_seqs = [
+            json.loads(ln)["seq"]
+            for ln in (sdir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip() and json.loads(ln).get("kind") == "work_ready"
+        ]
+        self.assertTrue(ready_seqs, "expected work_ready event in events.jsonl")
+        self.assertEqual(since_arg, str(ready_seqs[-1] - 1))
 
         # 2) `--json` must NOT advance cursor; hook must STILL block.
         jres = self.run_delegate(["events", "--since", since_arg, "--json"], repo, sess_env)
