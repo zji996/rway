@@ -35,8 +35,8 @@ $D colab status                                               # Colab 多账号�
 2. 同事看不到你的上下文：写清目标、范围、验收命令和已知事实；看到 `提问` 状态用 `reply` 回答（不算返工）。
 3. `land`/`apply` 末行是结论，`FAILED（未合入）` 按提示处理，勿在旧代码上跑测试，勿套短 `timeout`。
 4. 主控亲自排查某条 run/工作项时用 `$D work claim <run|Wxx> --note "<在做什么>"` 暂标「主控处理中」（免 Stop 催促，合入/续作/结项或 `work unclaim` 自动清除）。
-5. 凡需所有者点头、动手、看卡或拍板的事（push、发版、花钱、方向取舍），**发问同时必先登记 `Qxx` 进所有者案头**（`$D work ask nod "问句" --rec "…" --if-undecided "…" --cost "…" [--blocks Wxx]`），绝不只留在聊天里或误用 `work defer`；所有者一答复立即 `work close/drop Qxx`，确保 `status`/`board --resume`/`work --owner` 永不漏项。
-6. 凡商定后续要做、分阶段延后（如 Phase 1/2/3、Gen-2）、或由侦察/审查拆出的下游工程任务，**当回合即用 `$D work add` 入表并串好前置依赖**（`--after-work` / `--after-applied` / `--after-delivered`），绝不只留在聊天里；拆分完成后再收尾当前母项。
+5. **三档入表与所有者案头边界**：① 默认自推——对终态有益、符合既有原则/ADR、可单提交回退且不花钱/不占大算力/不对外不可逆的项，直接用 `$D work add` 入表并择机推进，无需逐项请示；② 参谋合议——跨模块设计、模型可见文案或小规模对照实验，经 `neon-med` 扫事实 + `carbon` 审阅一致即立项自推；③ 仅触红线才上所有者案头——对外不可逆（push、发版/部署、对外兼容/协议承诺）、花钱或大算力、产品方向/大改 ADR、破坏性数据操作或与参谋有分歧，发问同时必用 `$D work ask nod "问句" --rec "…" --if-undecided "…" --cost "…" [--blocks Wxx]` 登记 `Qxx`（绝不只留聊天或误用 `work defer`），答复后即 `work close/drop Qxx`。
+6. **工作表入表与 3 条护栏**：凡自发加固、商定后续要做、分阶段延后（如 Phase 1/2/3）或由侦察/审查拆出的下游工程任务，**当回合即用 `$D work add` 入表并串好前置依赖**（`--after-work` / `--after-applied` / `--after-delivered`），拆分完成后再收尾当前母项；入表必带可验证 `--done-when`、同模块微修合卡不拆碎、自发加固标清 `--class infra|docs` 让路高优主线（详表见 [工作表](references/worktable.md)）。
 7. **大小分级与省额铁律**：同模块同类微修合并一卡派发，减少冷启动开销（跨模块独立改动禁拼单）；边界清楚的常规实现直接走默认 `neon-med`，`carbon` 仅用于显式指定的高杠杆审阅/架构定案（只读审阅路由到 `cost:high` 模型且无 `--map`/`--image`/`--no-scout` 时自动先派 `scout` 探路并复用 24h 高置信热图，免裸扫；先探路定界再拆批派 `write` 档执行），绝不按行数自动升审。
 
 > 快照对象钉在 `refs/delegate/<run-id>/*`（`clean` 时移除），普通 `git gc` 安全；切勿执行 `git prune` 或 `git gc --prune=now|all`。
