@@ -450,7 +450,6 @@ class DelegateHostsTests(unittest.TestCase):
             "DELEGATE_BIN": str(fixtures.DELEGATE),
             "DELEGATE_STOP_HOOK_WAITERS": "",
             "DELEGATE_STOP_HOOK_PROCS": "",
-            "DELEGATE_STOP_HOOK_CURRENT_ONLY": "0",
         }
 
         # 2) Stranger session (NEVER ran delegate in this repo) stops -> MUST NOT be blocked,
@@ -604,18 +603,23 @@ class DelegateHostsTests(unittest.TestCase):
             **self.clean_env(),
             "DELEGATE_STOP_HOOK_WAITERS": "",
             "DELEGATE_STOP_HOOK_PROCS": "",
-            "DELEGATE_STOP_HOOK_CURRENT_ONLY": "0",
         }
         hook_env.pop("DELEGATE_RUNS", None)
-        # Stopping in unrelated repo_b MUST NOT block legacy_sid and MUST migrate repo_a (not repo_b) into `repos`.
-        res = self.run_delegate(
-            ["hook", "check", "--format", "claude"],
-            repo_b,
-            hook_env,
-            stdin=json.dumps({"cwd": str(repo_b), "session_id": legacy_sid, "stop_hook_active": False}),
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "", f"legacy session from repo_a must not be blocked in repo_b: {res.stdout}")
+        # Stopping in unrelated repo_b MUST NOT block legacy_sid (even with cross-repo penetration on)
+        # and MUST migrate repo_a (not repo_b) into `repos`.
+        for extra in ({}, {"DELEGATE_STOP_HOOK_CROSS_REPO_PENETRATE": "1"}):
+            res = self.run_delegate(
+                ["hook", "check", "--format", "claude"],
+                repo_b,
+                {**hook_env, **extra},
+                stdin=json.dumps({"cwd": str(repo_b), "session_id": legacy_sid, "stop_hook_active": False}),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                res.stdout.strip(),
+                "",
+                f"legacy session from repo_a must not be blocked in repo_b ({extra}): {res.stdout}",
+            )
 
         updated = self._read_sessions()
         repos_list = updated[legacy_sid].get("repos", [])
@@ -660,21 +664,21 @@ class DelegateHostsTests(unittest.TestCase):
             **self.clean_env(),
             "DELEGATE_STOP_HOOK_WAITERS": "",
             "DELEGATE_STOP_HOOK_PROCS": "",
-            "DELEGATE_STOP_HOOK_CURRENT_ONLY": "0",
         }
         hook_env.pop("DELEGATE_RUNS", None)
-        res = self.run_delegate(
-            ["hook", "check", "--format", "claude"],
-            repo_b,
-            hook_env,
-            stdin=json.dumps({"cwd": str(repo_b), "session_id": user_sid, "stop_hook_active": False}),
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(
-            res.stdout.strip(),
-            "",
-            f"non-git ancestor dir in sessions.repos must not penetrate child git repo_b: {res.stdout}",
-        )
+        for extra in ({}, {"DELEGATE_STOP_HOOK_CROSS_REPO_PENETRATE": "1"}):
+            res = self.run_delegate(
+                ["hook", "check", "--format", "claude"],
+                repo_b,
+                {**hook_env, **extra},
+                stdin=json.dumps({"cwd": str(repo_b), "session_id": user_sid, "stop_hook_active": False}),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                res.stdout.strip(),
+                "",
+                f"non-git ancestor dir in sessions.repos must not penetrate child git repo_b ({extra}): {res.stdout}",
+            )
 
     def test_agy_stop_hook_prevents_infinite_consecutive_blocks_without_continuation_active(self):
         repo = self.repo({"a.txt": "v0\n"})

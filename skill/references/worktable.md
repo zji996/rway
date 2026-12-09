@@ -33,7 +33,7 @@
 
 ## 3. 命令速查
 
-- `rway work [--owner] [--all] [--state <态>] [--repo <名>] [--rebuild] [--json]`：查看工作表；`--owner` 按 动手/点头/看卡/方向 分组（组内有阻塞下游优先→等待久降序，显示 `已等 …`、阻塞下游与 `close`/`drop` 双命令；暂缓项默认折叠并在顶行计 `· 暂缓 N`，`--all` 展开；缺字段 Q 项标「缺建议」并印 `work wait` 补齐命令）。
+- `rway work [--owner] [--all] [--all-repos] [--state <态>] [--repo <名>] [--rebuild] [--json]`：查看工作表（git 仓含 linked worktree 内默认按当前仓精确隔离，仅在他仓有开放项时末行附单行静默计数并指 `--all-repos` / `rway tui`；非 git 目录默认看全机）；`--owner` 按 动手/点头/看卡/方向 分组（组内有阻塞下游优先→等待久降序，显示 `已等 …`、阻塞下游与 `close`/`drop` 双命令；暂缓项默认折叠并在顶行计 `· 暂缓 N`，`--all` 展开；缺字段 Q 项标「缺建议」并印 `work wait` 补齐命令）。
 - `rway work ask [nod|act|card|direction] "<具体问句>" [--kind <k>] [--title "<短标题>"] --rec "<推荐>" --if-undecided "<后果>" --cost "<成本>" [--blocks Wxx[,Wyy]] [--drop-path <相对路径>] [--brief <文件>] [--repo <目录>] [--class <类>] [--qid Qxx|Dxxx] [--json]`：一等所有者案头登记命令（1 个位置参数默认 `nod`，2 个位置参数严检首参枚举防拼错，省略 `--title` 自动裁剪问句 60 字不自锁，`direction` 免填推荐/后果/成本；`--blocks` 同锁原子挂 `owner:Qxx` 并清目标 `defer_*`/`run_defers` 转 `blocked`，任一目标非法原子报错；同仓重复仅写 stderr 不污染 `--json`）。
 - `rway work show <Wxx|Qxx|Dxxx|R:id> [--json]`：查看工作项或所有者事项卡片（Q 项卡片附「在等它的工作」、缺字段补齐建议与 `close`/`drop` 闭环双命令）。
 - `rway work add "<标题>" [--repo <目录>] [--class feat|unblock|infra|docs] [--files <前缀>] [--done-when "<条件>"] [--needs-verify] [--brief <文件>] [--needs-owner nod|act|card --ask "…" --rec "…" --if-undecided "…" --cost "…"] [--verify-on <条件>] [--after-applied <run|Wxx>] [--after-delivered <run>] [--after-work <Wxx>] [--wait-owner <Qxx>] [--after-time <4h|YYYY-MM-DD|ISO>] [--artifact <路径>] [--owner-kind <k> ...] [--auto -- <start参数>]`：立项或建项（`--brief`/路径指向他仓仅提醒不阻断）。
@@ -53,7 +53,7 @@
 - `rway work wake <Wxx|Qxx|Dxxx|run> [--reason "<说明>"] [--json]`：手动提前唤醒工作项或单 run 暂缓，清空 `defer_*`（保留 `defer_streak`）并按现场还原真实状态，未暂缓时幂等返回 `0`；对无 `deferWakeOn` 且所等 `Wxx` 已完成的历史暂缓，默认工作表破折露出 `⚡ 所等 Wxx 已完` 并给出 `work wake` 下一步。
 - `rway work claim <run|Wxx> --note "<在做什么>" [--until <2h|4h|ISO>]` / `rway work unclaim <run|Wxx>`：标记主控正在亲自处理（支持完整 run id、`R:` 引用与唯一前缀；默认 2h 到期重新浮出提醒，不设硬上限）；`status`/`work`/TUI/Stop hook 统一显示「主控处理中：`<note>`（已 N 分钟）」，不计入待合入/未通过/需处理计数、Stop hook 不催；执行 `apply`、`reply`、`stop`、`clean` 或 `work close/drop/defer` 时自动清除，也可 `work unclaim` 手动清除。
 - **自动收敛假「卡主控」**：两步派发中写手已启动并采用地图的探路 run 自动标「地图已采用」并关闭（不进 attention、不催主控），探路名基于完整写手名生成不再被首句 18 字截断；只读侦察报告里无问号的陈述性清单/未核实项不再误判为提问；`reply`（含 `reply --now`）开出续作后上一轮提问与关联物化工作项自动转 `done`（证据记续作 run id）；已回复的异常终态与已清理的物化单 run 项亦随事实自动收敛。
-- `rway hook check [--format claude|agy|json] [--cwd <目录>]`：零锁零 git Stop 钩子内核（第 1 层），单回合只拦最高优先级 1 件并把其余合进 `另有 N 件：rway hook pending`；支持 Claude（`block`/静默）与 `agy`（`continue`/`{}`、跳过非 `NO_TOOL_CALL` 与同事进程）。
+- `rway hook check [--format claude|agy|json] [--cwd <目录>]`：零锁零 git Stop 钩子内核（第 1 层），git 仓（含 linked worktree 归主仓）内默认严格按当前仓隔离（仅当前仓或本会话自有项触发，跨仓阻塞穿透默认关闭，需跨仓穿透时设 `DELEGATE_STOP_HOOK_CROSS_REPO_PENETRATE=1`；`DELEGATE_STOP_HOOK_CURRENT_ONLY=1` 维持硬单仓）；单回合只拦最高优先级 1 件并把其余合进 `另有 N 件：rway hook pending`；支持 Claude（`block`/静默）与 `agy`（`continue`/`{}`、跳过非 `NO_TOOL_CALL` 与同事进程）。
 - `rway hook pending [--json] [--cwd <目录>]`：只读第 2 层全量待办视图，按优先级每项一行列出对象、状态与下一步命令（不消耗工作项冷却）。
 - `rway hook stats [--weeks N] [--json]`：只读按周统计 `<state>/stop-hook.jsonl` 触发次数与处理去向（挂了 wait / apply 了 / defer 了 / close 了 / wait_on 了 / 被忽略了）。
 - `rway work import-md <文件> [--dry-run] [--include-stale] [--repo <目录>] [--json]`：解析 Markdown 待办并比对 `history.jsonl` 标出疑似已合入/重复项，每条附源文件行号指针。
@@ -70,5 +70,5 @@
 - **尾部追加（零前缀变动）**：所有提示仅追加在命令 stdout 尾部并附宿主写出的原文位置指针：
   - `wait` / `wait --since` / `apply`：附所属工作项、受影响下游及 `verify` 留存原因；若合入/收尾后某项工程前置已全满足、唯一剩余未满足条件为开放 `owner:Qxx`（含 `verify_on`），尾部追加 1 行 `待所有者拍板 [Qxx] <问句>（建议：… · 阻塞 Wxx · 闭环：…）`。
   - `merge` / `clean`：`merge` 提示解锁下游；`clean` 印 1 行保留确认不阻断。
-- **Stop Hook 渐进披露、所有者豁免与 TUI 一致口径**：`hooks/claude-code-stop.py` 委托 `rway hook check`，零锁零 git，与 `hook pending`/`rway-tui` 共用「待处理」口径。开放 `Qxx` 本身不触发 Stop 拦截；若非 `done` 工作项 `Wxx` 挂有未关闭的 `owner:Qxx`，其关联的**已读终态**未合入写任务 run 在 `Qxx` 关闭前豁免 Tier 2/5 `unmerged` 拦截且不计入 `controllerPending`（仍不豁免 Tier 1 `question` 与 Tier 3 `unread_delivery`），`work close Qxx` 后自动恢复提醒合入。优先级：提问 > 卡链阻塞（30m 跨仓穿透）> 未读交付 > 在跑无人等 > 未合入 > 工作项（6h 冷却）。每次拦截写 `<state>/stop-hook.jsonl` 供 `hook stats` 统计。
+- **Stop Hook 渐进披露、所有者豁免与 TUI 一致口径**：`hooks/claude-code-stop.py` 委托 `rway hook check`，零锁零 git，与 `hook pending`/`rway-tui` 共用「待处理」口径。开放 `Qxx` 本身不触发 Stop 拦截；若非 `done` 工作项 `Wxx` 挂有未关闭的 `owner:Qxx`，其关联的**已读终态**未合入写任务 run 在 `Qxx` 关闭前豁免 Tier 2/5 `unmerged` 拦截且不计入 `controllerPending`（仍不豁免 Tier 1 `question` 与 Tier 3 `unread_delivery`），`work close Qxx` 后自动恢复提醒合入。优先级：提问 > 卡链阻塞（默认同仓 30m 穿透；跨仓需设 `DELEGATE_STOP_HOOK_CROSS_REPO_PENETRATE=1`）> 未读交付 > 在跑无人等 > 未合入 > 工作项（6h 冷却）。每次拦截写 `<state>/stop-hook.jsonl` 供 `hook stats` 统计。
 - **自动迁移**：升级或读写 `work.jsonl` 时自动幂等迁入已登记仓库未完成的 `notes.json`（入 `verify`）与未过期的历史 `deferred.tsv`（入 `deferred`），遇旧 `manual:` 前置一次性去掉、原文按「原手动前置：…」追加进 `followup`、无其他未满足前置即转 `ready` 并写回与记一条 `work_migrated` 事件；Stop hook 不再读取 `deferred.tsv`；`rway note` 保留为薄壳读写 `work.jsonl`。

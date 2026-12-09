@@ -1900,6 +1900,7 @@ fn stop_hook_check_isolates_cross_repo_non_blocking_work_while_preserving_pendin
     )
     .unwrap();
 
+    let _env_guard = HOOK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let out_check2 = evaluate_core(&state, &cache, &payload, &cur_str, now, EvalMode::Check);
     assert!(
         !out_check2.items.iter().any(|i| i.target_id == "W346"),
@@ -1924,11 +1925,16 @@ fn stop_hook_check_isolates_cross_repo_non_blocking_work_while_preserving_pendin
         "same-repo other-caller work_ready W352 must still surface in Check"
     );
     assert!(
-        out_check2
+        !out_check2.items.iter().any(|i| i.target_id == "W353"),
+        "cross-repo blocking stall_verify W353 must NOT penetrate in default Check"
+    );
+    let out_pend2 = evaluate_core(&state, &cache, &payload, &cur_str, now, EvalMode::Pending);
+    assert!(
+        out_pend2
             .items
             .iter()
             .any(|i| i.category == "stall_verify" && i.priority_tier == 2 && i.target_id == "W353"),
-        "cross-repo Tier 2 blocking stall_verify W353 must still penetrate in Check"
+        "cross-repo Tier 2 blocking stall_verify W353 must still surface in Pending"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -2950,6 +2956,301 @@ fn stale_work_events_for_missing_or_dropped_items_are_ignored_and_wid_deduped() 
         w904_items[0].work_id_for_cooldown.as_deref(),
         Some("W904")
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+static HOOK_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn epoch_iso(ts: i64) -> String {
+    format_epoch(ts, false, "%Y-%m-%dT%H:%M:%SZ")
+}
+
+struct EnvRestore(&'static str, Option<String>);
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        match &self.1 {
+            Some(v) => env::set_var(self.0, v),
+            None => env::remove_var(self.0),
+        }
+    }
+}
+
+#[test]
+fn worktree_cwd_resolves_to_main_repo_without_misclassifying_submodule() {
+    let dir = env::temp_dir().join(format!(
+        "rway-hook-wt-{}-{}",
+        std::process::id(),
+        now_ns()
+    ));
+    let main_repo = dir.join("main-repo");
+    let wt_common = dir.join("wt-common");
+    let wt_fallback = dir.join("wt-fallback");
+    let submod = main_repo.join("third_party/sub");
+    let state = dir.join("state");
+    let cache = dir.join("cache");
+    fs::create_dir_all(main_repo.join(".git/worktrees/wt1")).unwrap();
+    fs::create_dir_all(main_repo.join(".git/modules/sub")).unwrap();
+    fs::create_dir_all(main_repo.join(".local/run/delegate")).unwrap();
+    fs::create_dir_all(wt_common.join("nested")).unwrap();
+    fs::create_dir_all(&wt_fallback).unwrap();
+    fs::create_dir_all(&submod).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+
+    let main_canon = fs::canonicalize(&main_repo).unwrap();
+    fs::write(main_repo.join(".git/worktrees/wt1/commondir"), "../..\n").unwrap();
+    fs::write(
+        wt_common.join(".git"),
+        format!("gitdir: {}\n", main_canon.join(".git/worktrees/wt1").display()),
+    )
+    .unwrap();
+    fs::write(
+        wt_fallback.join(".git"),
+        format!("gitdir: {}/.git/worktrees/wt2\n", main_canon.display()),
+    )
+    .unwrap();
+    fs::write(
+        submod.join(".git"),
+        format!("gitdir: {}\n", main_canon.join(".git/modules/sub").display()),
+    )
+    .unwrap();
+
+    assert_eq!(
+        git_toplevel_pure(&wt_common.join("nested").to_string_lossy()),
+        Some(main_canon.clone())
+    );
+    assert_eq!(
+        git_toplevel_pure(&wt_fallback.to_string_lossy()),
+        Some(main_canon.clone())
+    );
+    assert_eq!(
+        git_toplevel_pure(&submod.to_string_lossy()),
+        Some(fs::canonicalize(&submod).unwrap())
+    );
+
+    fs::write(
+        state.join("repos.json"),
+        json!({"repos": {"main": {"repo": main_canon.to_string_lossy(), "runs": main_canon.join(".local/run/delegate").to_string_lossy()}}})
+            .to_string(),
+    )
+    .unwrap();
+    let discovered = discover_repos(
+        &state,
+        &cache,
+        &wt_common.to_string_lossy(),
+        &HashMap::new(),
+        false,
+    );
+    assert!(
+        discovered.iter().any(|r| r.is_current
+            && r.repo_root.as_deref().map(|p| norm_path_str(&p.to_string_lossy()))
+                == Some(norm_path_str(&main_canon.to_string_lossy()))),
+        "linked worktree cwd must resolve main repo as is_current"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stop_hook_cross_repo_five_blocking_paths_and_table_warnings_isolated_by_default() {
+    let _env_guard = HOOK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = env::temp_dir().join(format!(
+        "rway-hook-5paths-{}-{}",
+        std::process::id(),
+        now_ns()
+    ));
+    let state = dir.join("state");
+    let cache = dir.join("cache");
+    let repo_cur = dir.join("repo-cur");
+    let repo_other = dir.join("repo-other");
+    let runs_other = repo_other.join(".local/run/delegate");
+    let drop_other = repo_other.join("owner-drop");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(repo_cur.join(".git")).unwrap();
+    fs::create_dir_all(repo_cur.join(".local/run/delegate")).unwrap();
+    fs::create_dir_all(repo_other.join(".git")).unwrap();
+    fs::create_dir_all(&runs_other).unwrap();
+    fs::create_dir_all(&drop_other).unwrap();
+    fs::create_dir_all(repo_other.join(".local/tables")).unwrap();
+
+    let cur_str = norm_path_str(&repo_cur.to_string_lossy());
+    let other_str = norm_path_str(&repo_other.to_string_lossy());
+    let now: i64 = 1_760_000_000;
+    let old_iso = epoch_iso(now - 3600);
+    let fresh_iso = epoch_iso(now - 60);
+    let ctrl_cur = "sess-cur-5p";
+    let ctrl_dead = "sess-dead-5p";
+
+    fs::write(
+        state.join("sessions.json"),
+        json!({
+            ctrl_cur: {"lastSeenAt": fresh_iso, "cwd": cur_str, "repos": [cur_str], "tty": "/dev/pts/1"},
+            ctrl_dead: {"lastSeenAt": epoch_iso(now - 10 * 3600), "cwd": other_str, "repos": [other_str], "tty": "/dev/pts/2"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        state.join("repos.json"),
+        json!({"repos": {"other": {"repo": other_str, "runs": runs_other.to_string_lossy()}}}).to_string(),
+    )
+    .unwrap();
+
+    // 1) stall_unmerged in repo_other
+    let r_stall = runs_other.join("20261209-100000-stall");
+    fs::create_dir_all(&r_stall).unwrap();
+    fs::write(
+        r_stall.join("meta.json"),
+        json!({"run": "20261209-100000-stall", "name": "stall-other", "mode": "write", "caller": ctrl_dead, "startedAt": old_iso, "top": other_str}).to_string(),
+    ).unwrap();
+    fs::write(
+        r_stall.join("summary.json"),
+        json!({"state": "delivered", "finishedAt": old_iso, "files": ["src/a.rs"], "changes": {"files": 1, "added": 5, "deleted": 0}}).to_string(),
+    ).unwrap();
+    fs::write(r_stall.join("exit_code"), "0\n").unwrap();
+    fs::write(r_stall.join("result.md"), "done\n").unwrap();
+
+    // 4) stall_owner_drop + 5) table_high + invalid table in repo_other
+    fs::write(
+        repo_other.join(".delegate.json"),
+        json!({
+            "ownerDrop": ["owner-drop/"],
+            "tables": [
+                {"id": "t-ok", "title": "Other Table", "snapshotPath": ".local/tables/ok.json", "hook": "high"},
+                {"id": "t-bad", "title": "Bad Table", "snapshotPath": ".local/tables/bad.json", "hook": "high"}
+            ]
+        })
+        .to_string(),
+    ).unwrap();
+    let _ = crate::owner_drop::sync_locked(&state, &mut Vec::new(), Some(&fs::canonicalize(&repo_other).unwrap()));
+    fs::write(drop_other.join("Q701-reply.txt"), "approved\n").unwrap();
+    fs::write(
+        repo_other.join(".local/tables/ok.json"),
+        json!({
+            "version": 1, "updatedAt": fresh_iso, "staleAfterSeconds": 3600, "summary": "gpu hung",
+            "alerts": [{"id": "a1", "severity": "high", "message": "gpu hung", "next": "check gpu", "workId": "W704"}]
+        })
+        .to_string(),
+    ).unwrap();
+    fs::write(repo_other.join(".local/tables/bad.json"), "{broken json").unwrap();
+
+    // Work items for 1..5 in repo_other
+    let works = [
+        json!({"id": "W700", "title": "Downstream of stall run", "repo": other_str, "state": "blocked", "waitOn": ["run_applied:20261209-100000-stall"], "caller": ctrl_dead, "createdAt": old_iso, "stateSince": old_iso}),
+        json!({"id": "W701", "title": "Apply conflict", "repo": other_str, "state": "attention", "applyConflicts": ["src/a.rs"], "caller": ctrl_dead, "createdAt": old_iso, "stateSince": old_iso}),
+        json!({"id": "W701B", "title": "Blocked by conflict", "repo": other_str, "state": "blocked", "waitOn": ["work_closed:W701"], "caller": ctrl_dead, "createdAt": old_iso, "stateSince": old_iso}),
+        json!({"id": "W702", "title": "Verify blocking", "repo": other_str, "state": "verify", "caller": ctrl_dead, "createdAt": old_iso, "stateSince": old_iso}),
+        json!({"id": "W702B", "title": "Blocked by verify", "repo": other_str, "state": "blocked", "waitOn": ["work_closed:W702"], "caller": ctrl_dead, "createdAt": old_iso, "stateSince": old_iso}),
+        json!({"id": "Q701", "title": "Owner Q", "repo": other_str, "state": "ready", "owner": {"kind": "act", "ask": "drop file", "recommendation": "r", "ifUndecided": "u", "cost": "c"}, "caller": ctrl_dead, "createdAt": old_iso, "stateSince": old_iso}),
+        json!({"id": "W703", "title": "Blocked by Q701", "repo": other_str, "state": "blocked", "waitOn": ["owner:Q701"], "caller": ctrl_dead, "createdAt": old_iso, "stateSince": old_iso}),
+        json!({"id": "W704", "title": "Table bound", "repo": other_str, "state": "active", "caller": ctrl_dead, "createdAt": old_iso, "stateSince": old_iso}),
+        json!({"id": "W704B", "title": "Blocked by W704", "repo": other_str, "state": "blocked", "waitOn": ["work_closed:W704"], "caller": ctrl_dead, "createdAt": old_iso, "stateSince": old_iso}),
+    ];
+    fs::write(state.join("work.jsonl"), works.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+
+    let payload = json!({"session_id": ctrl_cur, "cwd": cur_str});
+    let out_default = evaluate_core(&state, &cache, &payload, &cur_str, now, EvalMode::Check);
+    assert!(out_default.items.is_empty(), "default Check must block all 5 cross-repo paths: {:?}", out_default.items.iter().map(|i| (i.category, &i.target_id)).collect::<Vec<_>>());
+    assert!(out_default.table_warnings.is_empty(), "default Check must suppress cross-repo invalid table warnings");
+
+    let _restore = EnvRestore("DELEGATE_STOP_HOOK_CROSS_REPO_PENETRATE", env::var("DELEGATE_STOP_HOOK_CROSS_REPO_PENETRATE").ok());
+    env::set_var("DELEGATE_STOP_HOOK_CROSS_REPO_PENETRATE", "1");
+    let out_pen = evaluate_core(&state, &cache, &payload, &cur_str, now, EvalMode::Check);
+    for cat in ["stall_unmerged", "work_apply_conflict", "stall_verify", "stall_owner_drop", "table_high"] {
+        assert!(out_pen.items.iter().any(|i| i.category == cat), "escape hatch must re-enable {cat}");
+    }
+    assert!(!out_pen.table_warnings.is_empty(), "escape hatch must surface cross-repo table_warnings");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stop_hook_same_terminal_empty_repo_claimed_and_missing_run_events_isolated() {
+    let _env_guard = HOOK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = env::temp_dir().join(format!(
+        "rway-hook-edge-{}-{}",
+        std::process::id(),
+        now_ns()
+    ));
+    let state = dir.join("state");
+    let cache = dir.join("cache");
+    let repo_cur = dir.join("repo-cur");
+    let repo_other = dir.join("repo-other");
+    let runs_other = repo_other.join(".local/run/delegate");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(repo_cur.join(".git")).unwrap();
+    fs::create_dir_all(repo_cur.join(".local/run/delegate")).unwrap();
+    fs::create_dir_all(repo_other.join(".git")).unwrap();
+    fs::create_dir_all(&runs_other).unwrap();
+
+    let cur_str = norm_path_str(&repo_cur.to_string_lossy());
+    let other_str = norm_path_str(&repo_other.to_string_lossy());
+    let now: i64 = 1_760_000_000;
+    let old_iso = epoch_iso(now - 10 * 3600);
+    let recent_iso = epoch_iso(now - 300);
+    let future_iso = epoch_iso(now + 3600);
+    let ctrl_cur = "sess-cur-edge";
+    let ctrl_dead_same_tty = "sess-dead-same-tty";
+
+    // Same tty `/dev/pts/9` across different repos
+    fs::write(
+        state.join("sessions.json"),
+        json!({
+            ctrl_cur: {"lastSeenAt": recent_iso, "cwd": cur_str, "repos": [cur_str], "tty": "/dev/pts/9"},
+            ctrl_dead_same_tty: {"lastSeenAt": old_iso, "cwd": other_str, "repos": [other_str], "tty": "/dev/pts/9"},
+        })
+        .to_string(),
+    ).unwrap();
+    fs::write(
+        state.join("repos.json"),
+        json!({"repos": {"other": {"repo": other_str, "runs": runs_other.to_string_lossy()}}}).to_string(),
+    ).unwrap();
+    fs::write(
+        state.join("cursors.json"),
+        json!({"default": {"seq": 0}, "callers": {ctrl_cur: {"seq": 1, "updatedAt": recent_iso, "readRuns": {}}}}).to_string(),
+    ).unwrap();
+
+    // Dead same-tty run in repo_other (questioning, so adoptable if same_terminal leaked)
+    let r_adopt = runs_other.join("20261209-100000-adopt");
+    fs::create_dir_all(&r_adopt).unwrap();
+    fs::write(
+        r_adopt.join("meta.json"),
+        json!({"run": "20261209-100000-adopt", "name": "adopt-other", "mode": "write", "caller": ctrl_dead_same_tty, "startedAt": old_iso, "top": other_str}).to_string(),
+    ).unwrap();
+    fs::write(
+        r_adopt.join("summary.json"),
+        json!({"state": "delivered", "question": true, "finishedAt": old_iso}).to_string(),
+    ).unwrap();
+    fs::write(r_adopt.join("exit_code"), "0\n").unwrap();
+
+    // Empty-repo work items + claimed items
+    let works = [
+        json!({"id": "W801", "title": "Empty repo other caller", "repo": "", "state": "verify", "caller": ctrl_dead_same_tty, "createdAt": old_iso, "stateSince": old_iso}),
+        json!({"id": "W802", "title": "Empty repo own caller", "repo": "", "state": "verify", "caller": ctrl_cur, "createdAt": old_iso, "stateSince": old_iso}),
+        json!({"id": "W803", "title": "Claimed in other repo", "repo": other_str, "state": "active", "caller": ctrl_dead_same_tty, "claimNote": "busy", "claimAt": recent_iso, "claimUntil": future_iso, "createdAt": old_iso, "stateSince": old_iso}),
+        json!({"id": "W804", "title": "Claimed in cur repo", "repo": cur_str, "state": "active", "caller": ctrl_dead_same_tty, "claimNote": "local", "claimAt": recent_iso, "claimUntil": future_iso, "createdAt": old_iso, "stateSince": old_iso}),
+    ];
+    fs::write(state.join("work.jsonl"), works.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+
+    // Unread events: archived missing run_obj in repo_other + empty-repo work_ready from other caller
+    let evs = [
+        json!({"seq": 2, "at": recent_iso, "run": "20261209-090000-archived", "repo": other_str, "kind": "delivered", "payload": {"name": "archived-other"}}),
+        json!({"seq": 3, "at": recent_iso, "run": "", "repo": "", "kind": "work_ready", "payload": {"workId": "W801", "name": "Empty repo other"}}),
+    ];
+    fs::write(state.join("events.jsonl"), evs.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+
+    let payload = json!({"session_id": ctrl_cur, "cwd": cur_str});
+    let out = evaluate_core(&state, &cache, &payload, &cur_str, now, EvalMode::Check);
+
+    assert!(!out.items.iter().any(|i| i.category == "adopt"), "same_terminal across repos must not emit adopt");
+    assert!(!out.items.iter().any(|i| i.target_id == "W801"), "empty-repo other-caller item/event must be filtered");
+    assert!(out.items.iter().any(|i| i.target_id == "W802"), "empty-repo own item must remain visible");
+    assert!(!out.items.iter().any(|i| i.target_id == "20261209-090000-archived"), "missing run_obj cross-repo event must not leak");
+    assert!(!out.claimed_items.iter().any(|c| c.target == "W803"), "claimed_items must exclude other-repo other-caller items");
+    assert!(out.claimed_items.iter().any(|c| c.target == "W804"), "claimed_items must keep current-repo items");
 
     let _ = fs::remove_dir_all(&dir);
 }

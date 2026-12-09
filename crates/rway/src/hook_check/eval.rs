@@ -299,12 +299,10 @@ pub(super) fn session_used_delegate_in_repo(
             return true;
         }
     }
-    if work_items.iter().any(|w| {
-        w.caller.trim() == caller_id && {
-            let wr = norm_path_str(&w.repo);
-            current_repo_str.is_empty() || wr.is_empty() || wr == current_repo_str
-        }
-    }) {
+    if work_items
+        .iter()
+        .any(|w| w.caller.trim() == caller_id && item_matches_repo(w, current_repo_str))
+    {
         return true;
     }
     false
@@ -355,7 +353,10 @@ pub(super) fn evaluate_core(
         DEFAULT_REMIND_COOLDOWN_HOURS,
     ) * 3600.0) as i64;
 
-    let current_only = env_nonempty("DELEGATE_STOP_HOOK_CURRENT_ONLY").as_deref() == Some("1");
+    let current_only = setting("STOP_HOOK_CURRENT_ONLY", "") == "1";
+    let cross_repo_penetrate = !current_only
+        && (mode == EvalMode::Pending
+            || setting("STOP_HOOK_CROSS_REPO_PENETRATE", "") == "1");
     let cursors_doc = json(state.join("cursors.json"));
     let mut liveness = CallerLivenessChecker::new(
         state,
@@ -454,6 +455,13 @@ pub(super) fn evaluate_core(
     let mut claimed_items: Vec<ClaimedDisplay> = Vec::new();
     for item in &work_items {
         if item.state == "done" {
+            continue;
+        }
+        if mode == EvalMode::Check
+            && !current_repo_str.is_empty()
+            && !item_matches_repo(item, &current_repo_str)
+            && !(!caller_id.is_empty() && item.caller.trim() == caller_id)
+        {
             continue;
         }
         if let Some((note, at, until)) = item.active_claim(now) {
@@ -647,14 +655,17 @@ pub(super) fn evaluate_core(
                 && !blocked_downstream.is_empty()
                 && !is_deferred_chain
                 && !is_owner_blocked_chain
-                && (caller_dead || wait_secs >= stall_penetrate_secs);
+                && (caller_dead || wait_secs >= stall_penetrate_secs)
+                && (repo.is_current || current_repo_str.is_empty() || cross_repo_penetrate);
             let can_takeover = allow_cross_session
                 && repo.is_current
                 && !run_caller.is_empty()
                 && liveness.can_takeover(&run_caller, unclaimed_ts);
             let adopt_in_scope = allow_cross_session
                 && is_adoptable
-                && (repo.is_current || liveness.same_terminal(&run_caller));
+                && (repo.is_current
+                    || ((current_repo_str.is_empty() || cross_repo_penetrate)
+                        && liveness.same_terminal(&run_caller)));
 
             if !in_normal_scope && !can_takeover && !adopt_in_scope && !stall_penetrates {
                 continue;
@@ -945,10 +956,7 @@ pub(super) fn evaluate_core(
         {
             continue;
         }
-        let item_repo_norm = norm_path_str(&item.repo);
-        let item_is_current = current_repo_str.is_empty()
-            || item_repo_norm.is_empty()
-            || item_repo_norm == current_repo_str;
+        let item_is_current = item_matches_repo(item, &current_repo_str);
         let item_repo_path =
             (!item.repo.trim().is_empty()).then(|| PathBuf::from(item.repo.trim()));
 
@@ -988,10 +996,12 @@ pub(super) fn evaluate_core(
                 work::blocked_downstream_in(&work_items, &[], std::slice::from_ref(&item.id));
             let is_blocking = !blocked_downstream.is_empty();
             let is_own_item = !caller_id.is_empty() && item_caller == caller_id;
-            if !is_blocking
-                && !current_repo_str.is_empty()
+            if !current_repo_str.is_empty()
                 && !item_is_current
-                && (current_only || (mode == EvalMode::Check && !is_own_item))
+                && (current_only
+                    || (mode == EvalMode::Check
+                        && !is_own_item
+                        && !(is_blocking && cross_repo_penetrate)))
             {
                 continue;
             }
@@ -1054,10 +1064,12 @@ pub(super) fn evaluate_core(
                 continue;
             }
             let is_own_item = !caller_id.is_empty() && item_caller == caller_id;
-            if !is_blocking
-                && !current_repo_str.is_empty()
+            if !current_repo_str.is_empty()
                 && !item_is_current
-                && (current_only || (mode == EvalMode::Check && !is_own_item))
+                && (current_only
+                    || (mode == EvalMode::Check
+                        && !is_own_item
+                        && !(is_blocking && cross_repo_penetrate)))
             {
                 continue;
             }
@@ -1284,6 +1296,7 @@ pub(super) fn evaluate_core(
         orphan_secs,
         mode,
         current_only,
+        cross_repo_penetrate,
         allow_cross_session,
         &caller_id,
         &cursors_doc,
@@ -1471,7 +1484,7 @@ pub(super) fn evaluate_core(
             {
                 continue;
             }
-            let drop_repo_norm = norm_path_str(&d.repo);
+            let drop_repo_norm = norm_repo_str(&d.repo);
             let drop_is_current = !current_repo_str.is_empty() && drop_repo_norm == current_repo_str;
             if !drop_is_current && current_only {
                 continue;
@@ -1483,7 +1496,7 @@ pub(super) fn evaluate_core(
             if drops.is_empty() {
                 continue;
             }
-            let drop_repo_norm = norm_path_str(&repo_key);
+            let drop_repo_norm = norm_repo_str(&repo_key);
             let drop_is_current =
                 !current_repo_str.is_empty() && drop_repo_norm == current_repo_str;
             let repo_label = drops[0].repo_label.clone();
@@ -1544,11 +1557,10 @@ pub(super) fn evaluate_core(
                             .is_some_and(|w| w.caller.trim() == caller_id)
                     })
                 });
-            if !is_blocking
-                && mode == EvalMode::Check
+            if mode == EvalMode::Check
                 && !current_repo_str.is_empty()
                 && !drop_is_current
-                && !owns_drop
+                && (current_only || (!owns_drop && !(is_blocking && cross_repo_penetrate)))
             {
                 continue;
             }
@@ -1780,14 +1792,18 @@ pub(super) fn evaluate_core(
                 match lt.state {
                     crate::tables::TableLoadState::Missing => {}
                     crate::tables::TableLoadState::Invalid { ref reason } => {
-                        table_warnings.push(json!({
-                            "id": lt.config.id,
-                            "title": lt.config.title,
-                            "repo": lt.repo_key,
-                            "repoLabel": lt.repo_label,
-                            "snapshotPath": lt.config.snapshot_path,
-                            "error": reason,
-                        }));
+                        let tbl_cur = current_repo_str.is_empty()
+                            || norm_repo_str(&lt.repo_key) == current_repo_str;
+                        if mode == EvalMode::Pending || tbl_cur || cross_repo_penetrate {
+                            table_warnings.push(json!({
+                                "id": lt.config.id,
+                                "title": lt.config.title,
+                                "repo": lt.repo_key,
+                                "repoLabel": lt.repo_label,
+                                "snapshotPath": lt.config.snapshot_path,
+                                "error": reason,
+                            }));
+                        }
                     }
                     crate::tables::TableLoadState::Ok(ref snap) => {
                         if snap.is_stale {
@@ -1829,7 +1845,7 @@ pub(super) fn evaluate_core(
                             }
 
                             let table_is_current = current_repo_str.is_empty()
-                                || lt.repo_key == current_repo_str;
+                                || norm_repo_str(&lt.repo_key) == current_repo_str;
                             let bound_to_caller = !caller_id.is_empty()
                                 && bound_work.is_some_and(|w| w.caller.trim() == caller_id);
                             let blocking_penetrate = eff_sev == "high"
@@ -1859,7 +1875,7 @@ pub(super) fn evaluate_core(
                                 }
                                 if mode == EvalMode::Check
                                     && !bound_to_caller
-                                    && !blocking_penetrate
+                                    && !(blocking_penetrate && cross_repo_penetrate)
                                 {
                                     continue;
                                 }
@@ -1995,34 +2011,6 @@ pub(super) fn new_caller_event_floors(cursors_doc: &Value, latest_seq: u64) -> (
     (non_own_seq_floor, non_own_alert_seq_floor)
 }
 
-pub(super) fn event_belongs_to_caller(
-    ev: &Value,
-    caller_id: &str,
-    all_runs_by_id: &HashMap<String, Value>,
-    work_by_id: &HashMap<String, &WorkItem>,
-) -> bool {
-    if caller_id.is_empty() {
-        return false;
-    }
-    let rid = s(ev, "run").trim();
-    if !rid.is_empty() {
-        if let Some(ro) = all_runs_by_id.get(rid) {
-            if get_run_caller_readonly(ro) == caller_id {
-                return true;
-            }
-        }
-    }
-    let wid = s(&ev["payload"], "workId").trim();
-    if !wid.is_empty() {
-        if let Some(w) = work_by_id.get(wid) {
-            if w.caller.trim() == caller_id {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_unread_events(
     state: &Path,
@@ -2032,6 +2020,7 @@ pub(super) fn collect_unread_events(
     orphan_secs: f64,
     mode: EvalMode,
     current_only: bool,
+    cross_repo_penetrate: bool,
     allow_cross_session: bool,
     caller_id: &str,
     cursors_doc: &Value,
@@ -2146,7 +2135,7 @@ pub(super) fn collect_unread_events(
                 continue;
             }
         }
-        let ev_repo_norm = norm_path_str(s(&ev, "repo"));
+        let ev_repo_norm = event_repo_norm(&ev, work_by_id, all_runs_by_id);
         let ev_is_current = current_repo_str
             .as_deref()
             .is_some_and(|cur| !ev_repo_norm.is_empty() && ev_repo_norm == cur);
@@ -2165,7 +2154,6 @@ pub(super) fn collect_unread_events(
             );
         if mode == EvalMode::Check
             && current_repo_str.is_some()
-            && !ev_repo_norm.is_empty()
             && !ev_is_current
             && is_non_run_event
             && !event_belongs_to_caller(&ev, caller_id, all_runs_by_id, work_by_id)
@@ -2176,10 +2164,18 @@ pub(super) fn collect_unread_events(
             if let Some(run_obj) = all_runs_by_id.get(run_id) {
                 if !run_belongs_to_scope(run_obj, caller_id) {
                     let rc = get_run_caller_readonly(run_obj);
-                    if !(liveness.is_adoptable(&rc) && liveness.same_terminal(&rc)) {
+                    if !((current_repo_str.is_none() || cross_repo_penetrate)
+                        && liveness.is_adoptable(&rc)
+                        && liveness.same_terminal(&rc))
+                    {
                         continue;
                     }
                 }
+            } else if mode == EvalMode::Check
+                && current_repo_str.is_some()
+                && !event_belongs_to_caller(&ev, caller_id, all_runs_by_id, work_by_id)
+            {
+                continue;
             }
         }
         if !run_id.is_empty() && read_runs.get(run_id).is_some_and(|&rseq| seq <= rseq) {
@@ -2260,7 +2256,11 @@ pub(super) fn collect_unread_events(
                         continue;
                     }
                     let adoptable = liveness.is_adoptable(&run_caller);
-                    if !ev_is_current && !(adoptable && liveness.same_terminal(&run_caller)) {
+                    if !ev_is_current
+                        && !((current_repo_str.is_none() || cross_repo_penetrate)
+                            && adoptable
+                            && liveness.same_terminal(&run_caller))
+                    {
                         continue;
                     }
                     if adoptable && adoptable_seen.insert(rid.clone()) {

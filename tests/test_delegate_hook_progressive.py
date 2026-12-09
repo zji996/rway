@@ -786,17 +786,30 @@ class DelegateHookProgressiveTests(unittest.TestCase):
             },
         ])
 
-        cur_env = {
-            **self.clean_caller_env({"CLAUDE_CODE_SESSION_ID": cur_sid}),
-            "DELEGATE_STOP_HOOK_CURRENT_ONLY": "0",
-        }
+        cur_env = self.clean_caller_env({"CLAUDE_CODE_SESSION_ID": cur_sid})
         cur_env.pop("DELEGATE_RUNS", None)
 
-        # Current session in repo_b MUST be blocked by repo_a's stall-chain leaf (Tier 2 > local Tier 5)!
+        # Default (strict current-repo isolation, without CURRENT_ONLY): repo_b MUST NOT be blocked
+        # by repo_a's stalled leaf_rid; it falls straight through to local-leaf.
+        blk_default = self.run_stop_wrapper(
+            {"cwd": str(repo_b), "session_id": cur_sid, "stop_hook_active": False},
+            env=cur_env,
+            extra_env={"DELEGATE_STOP_HOOK_CURRENT_ONLY": ""},
+        )
+        self.assertIsNotNone(blk_default)
+        self.assertEqual(blk_default["decision"], "block")
+        self.assertIn("local-leaf", blk_default["reason"])
+        self.assertNotIn("delegate-fixes", blk_default["reason"])
+
+        # With explicit escape hatch `DELEGATE_STOP_HOOK_CROSS_REPO_PENETRATE=1`,
+        # repo_b receives repo_a's stall-chain leaf (Tier 2 > local Tier 5).
         blk = self.run_stop_wrapper(
             {"cwd": str(repo_b), "session_id": cur_sid, "stop_hook_active": False},
             env=cur_env,
-            extra_env={"DELEGATE_STOP_HOOK_CURRENT_ONLY": "0"},
+            extra_env={
+                "DELEGATE_STOP_HOOK_CURRENT_ONLY": "",
+                "DELEGATE_STOP_HOOK_CROSS_REPO_PENETRATE": "1",
+            },
         )
         self.assertIsNotNone(blk)
         self.assertEqual(blk["decision"], "block")
@@ -823,7 +836,10 @@ class DelegateHookProgressiveTests(unittest.TestCase):
         blk_after = self.run_stop_wrapper(
             {"cwd": str(repo_b), "session_id": cur_sid, "stop_hook_active": False},
             env=cur_env,
-            extra_env={"DELEGATE_STOP_HOOK_CURRENT_ONLY": "0"},
+            extra_env={
+                "DELEGATE_STOP_HOOK_CURRENT_ONLY": "",
+                "DELEGATE_STOP_HOOK_CROSS_REPO_PENETRATE": "1",
+            },
         )
         self.assertIsNotNone(blk_after)
         self.assertIn("local-leaf", blk_after["reason"])
@@ -1054,8 +1070,8 @@ class DelegateHookProgressiveTests(unittest.TestCase):
             },
         ])
 
-        # With default cross-repo mode (`DELEGATE_STOP_HOOK_CURRENT_ONLY=0`),
-        # `hook check` in `repo_cur` must NOT block on `repo_other`'s non-blocking work_ready / ready.
+        # With default current-repo isolation, `hook check` in `repo_cur` must NOT block on
+        # `repo_other`'s non-blocking work_ready / ready.
         chk = self.run_hook_check(
             "agy",
             {
@@ -1064,17 +1080,14 @@ class DelegateHookProgressiveTests(unittest.TestCase):
                 "continuationActive": False,
                 "terminationReason": "NO_TOOL_CALL",
             },
-            extra_env={"DELEGATE_STOP_HOOK_CURRENT_ONLY": "0"},
+            extra_env={"DELEGATE_STOP_HOOK_CURRENT_ONLY": ""},
             cwd=repo_cur,
         )
         self.assertEqual(chk.returncode, 0, chk.stderr)
         self.assertEqual(json.loads(chk.stdout), {}, f"unexpected cross-repo block: {chk.stdout}")
 
         # `hook pending` (global view) still surfaces both cross-repo items.
-        penv = self.clean_caller_env({
-            "DELEGATE_CALLER": cur_sid,
-            "DELEGATE_STOP_HOOK_CURRENT_ONLY": "0",
-        })
+        penv = self.clean_caller_env({"DELEGATE_CALLER": cur_sid})
         pend = subprocess.run(
             [str(fixtures.DELEGATE), "hook", "pending"],
             cwd=repo_cur,

@@ -12,6 +12,64 @@ pub(super) fn norm_path_str(raw: &str) -> String {
         .into_owned()
 }
 
+pub(super) fn norm_repo_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(top) = git_toplevel_pure(trimmed) {
+        return norm_path_str(&top.to_string_lossy());
+    }
+    if let Some((prefix, _)) = trimmed.split_once("/.git/worktrees/") {
+        if !prefix.is_empty() {
+            return norm_path_str(prefix);
+        }
+    }
+    norm_path_str(trimmed)
+}
+
+fn resolve_worktree_main_root(worktree_top: &Path, git_file: &Path) -> Option<PathBuf> {
+    let content = read(git_file);
+    let first = content.lines().next()?.trim();
+    let raw_gitdir = first.strip_prefix("gitdir:")?.trim();
+    if raw_gitdir.is_empty() {
+        return None;
+    }
+    let gd_path = Path::new(raw_gitdir);
+    let resolved_gitdir = if gd_path.is_absolute() {
+        gd_path.to_path_buf()
+    } else {
+        worktree_top.join(gd_path)
+    };
+    let commondir_file = resolved_gitdir.join("commondir");
+    if commondir_file.is_file() {
+        let raw_common = read(&commondir_file);
+        let raw_common = raw_common.trim();
+        if !raw_common.is_empty() {
+            let cp = Path::new(raw_common);
+            let common_dir = if cp.is_absolute() {
+                cp.to_path_buf()
+            } else {
+                resolved_gitdir.join(cp)
+            };
+            let canon_common = fs::canonicalize(&common_dir).unwrap_or(common_dir);
+            if canon_common.file_name() == Some(std::ffi::OsStr::new(".git")) {
+                if let Some(parent) = canon_common.parent() {
+                    return Some(fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
+                }
+            }
+        }
+    }
+    let gd_str = resolved_gitdir.to_string_lossy();
+    if let Some((repo_part, _)) = gd_str.split_once("/.git/worktrees/") {
+        if !repo_part.is_empty() {
+            let rp = PathBuf::from(repo_part);
+            return Some(fs::canonicalize(&rp).unwrap_or(rp));
+        }
+    }
+    None
+}
+
 pub(super) fn git_toplevel_pure(path: &str) -> Option<PathBuf> {
     if path.is_empty() {
         return None;
@@ -36,11 +94,130 @@ pub(super) fn git_toplevel_pure(path: &str) -> Option<PathBuf> {
     }
     let mut walk: &Path = cur.as_path();
     loop {
-        if walk.join(".git").exists() {
+        let dot_git = walk.join(".git");
+        if dot_git.is_dir() {
             return Some(walk.to_path_buf());
+        }
+        if dot_git.is_file() {
+            return Some(
+                resolve_worktree_main_root(walk, &dot_git)
+                    .unwrap_or_else(|| walk.to_path_buf()),
+            );
         }
         walk = walk.parent()?;
     }
+}
+
+pub(super) fn item_matches_repo(item: &WorkItem, current_repo_str: &str) -> bool {
+    if current_repo_str.is_empty() {
+        return true;
+    }
+    let mut has_explicit = false;
+    if !item.repo.trim().is_empty() {
+        has_explicit = true;
+        if norm_repo_str(&item.repo) == current_repo_str {
+            return true;
+        }
+    }
+    for r in &item.repos {
+        if !r.trim().is_empty() {
+            has_explicit = true;
+            if norm_repo_str(r) == current_repo_str {
+                return true;
+            }
+        }
+    }
+    if !has_explicit {
+        if let Some(ref ad) = item.auto_dispatch {
+            if !ad.repo.trim().is_empty() && norm_repo_str(&ad.repo) == current_repo_str {
+                return true;
+            }
+            if !ad.cwd.trim().is_empty() && norm_repo_str(&ad.cwd) == current_repo_str {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn event_repo_norm(
+    ev: &Value,
+    work_by_id: &HashMap<String, &WorkItem>,
+    all_runs_by_id: &HashMap<String, Value>,
+) -> String {
+    let raw = s(ev, "repo").trim();
+    if !raw.is_empty() {
+        return norm_repo_str(raw);
+    }
+    let wid = s(&ev["payload"], "workId").trim();
+    if !wid.is_empty() {
+        if let Some(w) = work_by_id.get(wid) {
+            if !w.repo.trim().is_empty() {
+                return norm_repo_str(&w.repo);
+            }
+            if let Some(r) = w.repos.iter().find(|r| !r.trim().is_empty()) {
+                return norm_repo_str(r);
+            }
+            if let Some(ref ad) = w.auto_dispatch {
+                if !ad.repo.trim().is_empty() {
+                    return norm_repo_str(&ad.repo);
+                }
+                if !ad.cwd.trim().is_empty() {
+                    return norm_repo_str(&ad.cwd);
+                }
+            }
+        }
+    }
+    let rid = s(ev, "run").trim();
+    if !rid.is_empty() {
+        if let Some(ro) = all_runs_by_id.get(rid) {
+            for cand in [
+                s(&ro["worktree"], "source"),
+                s(ro, "repo"),
+                s(ro, "top"),
+                s(ro, "workdir"),
+            ] {
+                if !cand.trim().is_empty() {
+                    return norm_repo_str(cand);
+                }
+            }
+            let rdir = s(ro, "dir").trim();
+            if !rdir.is_empty() {
+                if let Some(rp) = Path::new(rdir).parent().and_then(repo_from_runs_dir) {
+                    return norm_repo_str(&rp.to_string_lossy());
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+pub(super) fn event_belongs_to_caller(
+    ev: &Value,
+    caller_id: &str,
+    all_runs_by_id: &HashMap<String, Value>,
+    work_by_id: &HashMap<String, &WorkItem>,
+) -> bool {
+    if caller_id.is_empty() {
+        return false;
+    }
+    let rid = s(ev, "run").trim();
+    if !rid.is_empty() {
+        if let Some(ro) = all_runs_by_id.get(rid) {
+            if get_run_caller_readonly(ro) == caller_id {
+                return true;
+            }
+        }
+    }
+    let wid = s(&ev["payload"], "workId").trim();
+    if !wid.is_empty() {
+        if let Some(w) = work_by_id.get(wid) {
+            if w.caller.trim() == caller_id {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn repo_from_runs_dir(runs_dir: &Path) -> Option<PathBuf> {
@@ -228,9 +405,18 @@ pub(super) fn discover_repos(
         *base_counts.entry(base).or_insert(0) += 1;
     }
 
+    let current_repo_str = current_repo
+        .as_deref()
+        .map(|p| norm_path_str(&p.to_string_lossy()))
+        .unwrap_or_default();
     raw_items
         .into_iter()
         .map(|(repo_p, runs_p, is_current)| {
+            let is_current = is_current
+                || (!current_repo_str.is_empty()
+                    && repo_p
+                        .as_deref()
+                        .is_some_and(|rp| norm_repo_str(&rp.to_string_lossy()) == current_repo_str));
             let base = repo_base_name(repo_p.as_deref(), &runs_p);
             let label = if base_counts.get(&base).copied().unwrap_or(0) > 1 {
                 if let Some(parent_name) = repo_p

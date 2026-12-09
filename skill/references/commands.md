@@ -20,7 +20,7 @@
 | `work [list\|show\|add\|ask\|wait\|close\|drop\|defer\|import-md\|import-dag] ...` | 统一工作表（7 态/6 列/卡片、`work ask` 一等所有者案头登记与 `--blocks` 原子阻塞、`--class`、`import-dag`、`--after-applied`、`owner:Qxx`、`--auto`、`defer` 误用护栏），见 [工作表](worktable.md) |
 | `table [<id> [<row_id>]\|refresh\|snooze] ...` | 仓库级只读外挂表 L0/L1/L2 查表、显式 `refreshCmd` 刷新与时间有界 `snooze`，见 [外挂表](tables.md) |
 | `fill stats [--since 24h] [--repo <路径>] [--all] [--json]` | 按当前 `fill.target` 统计 premerge 冲突率、返工率、未合入峰值、lane 排队占比、每 10 次交付 agy 周额度、只读 run 数与 agy 占比，并提示停止线（仅提醒不自动降档） |
-| `hook check [--format claude\|agy\|codex\|json] [--cwd <目录>]` | 零锁零 git Stop 钩子内核：单件渐进披露、卡链分与跨仓 30m 穿透、Claude/`agy`/Codex 适配（损坏输入降级放行） |
+| `hook check [--format claude\|agy\|codex\|json] [--cwd <目录>]` | 零锁零 git Stop 钩子内核：默认严格按当前仓隔离（linked worktree 归主仓，同仓卡链 30m 穿透，跨仓穿透默认关闭、需设 `DELEGATE_STOP_HOOK_CROSS_REPO_PENETRATE=1` 开启）、单件渐进披露、Claude/`agy`/Codex 适配（损坏输入降级放行） |
 | `hook pre-tool-use [--format claude\|agy\|codex\|json] [--cwd <目录>]` | 原生无 Python PreToolUse 钩子（别名 `pre-tool`）：拦自匹配 `pgrep/pkill`、危险 `git prune/gc/repack/reflog`、前台阻塞 wait/run/reply 与轮询/编译 `timeout`；`DELEGATE_AGENT` 非空及异常输入降级放行 |
 | `hook pending [--json] [--cwd <目录>]` | 按优先级每项一行列出全部待办类别、状态与下一步命令（第 2 层视图，只读不写冷却） |
 | `hook stats [--weeks N] [--json]` | 按周统计 Stop 钩子触发与去向（wait/apply/defer/忽略） |
@@ -29,14 +29,14 @@
 | `sign [--check] [--json] [<run>]` | 记录或校验 `controllerReviewPaths` diff 的 SHA-256 签字（`sign.json`）；改一字即失效（`--check` 有效退出 0，未签/失效退出 1），供合入员验签，不改 `apply` 语义 |
 | `merge [--ready\|<run>...] [--name <名>] [--json]` | 独立集成 worktree 串行 3-way 合入（重生、逐个 `accept`、末尾 `mergeAccept`，按 `autoMerge` 出 `merge-report.md` 供 `apply --keep-commits` 落回）；`merge list [--all]` 查批次，见 [合入员与 Radar](merge-and-radar.md) |
 | `radar [run\|list\|board\|pick\|schedule]` | 跑 `radar.collect` 算指纹，变化时派只读 scout 去重写 `<state>/radar/<repo>/board.md`；`pick <id>` 出草稿，`schedule` 给定时说明，见 [合入员与 Radar](merge-and-radar.md) |
-| `status [<run>...] [--all] [--json] [--files]` | 跨本机已登记仓库（`repos.json` 与活跃 `*.slot`，非当前仓标 `[<repo>]`；远端标 `远端:@<host>`/命令/时长）首行计数（有开放非暂缓 `nod/act/card` 所有者项时追加 `· 待拍板 N`、尾部附 1 行紧缩索引、`--json` 输出 `ownerPending`）并列待处理任务与未完成待办（零锁直读 `index.json`，人读折 reply 链为末环，`--json --files` 带文件数组），`status <run>` 展开工作树/归档、试跑命令与各轮原文，末行指 `history` |
+| `status [<run>...] [--all] [--all-repos] [--json] [--files]` | git 仓（含 linked worktree）内默认仅看当前仓待处理 runs 与 `work` 摘要（他仓有开放项时末行附单行静默计数并指 `--all-repos` / `rway tui`；非 git 目录默认等同 `--all-repos`）；`--all` 含已结束历史 run，`--all-repos` 跨本机已登记仓库（`repos.json` 与活跃 `*.slot`，非当前仓标 `[<repo>]`；远端标 `远端:@<host>`/命令/时长），显式指定 `<run>` 保持跨仓直查；首行计数（有开放非暂缓 `nod/act/card` 所有者项时追加 `· 待拍板 N`、尾部附 1 行紧缩索引、`--json` 输出 `ownerPending`/`otherReposOpenCount`）并列待处理任务与未完成待办（零锁直读 `index.json`，人读折 reply 链为末环，`--json --files` 带文件数组），`status <run>` 展开工作树/归档、试跑命令与各轮原文，末行指 `history` |
 | `snapshot --json [--repo <路径>...] [--events-limit N]` | 零锁、零子进程一次输出全机 runs、work、events、lane、queue、merges 与 candidates 快照（供 TUI 与工具使用） |
 | `note [<run> ["<文字>"\|--done [<序号>\|--all]]] [--all] [--json]` | `work.jsonl` 薄壳：追加、查看或完成 run/续做链待办，自动迁入旧 `notes.json`，`clean` 后保留 |
 | `handoff [--out <路径>]` | 生成未清理未合入任务与待办的一页交接索引（默认 `.local/run/delegate/HANDOFF.md`），含净改动、新增 `TODO(master)`、迁移文件与重叠文件 |
 | `adopt <run>…` | `/clear` 后接手整链 caller（已归档时支持从归档续接） |
 | `history [关键词…] [--since <时长>] [--state <状态>] [--limit N] [--json]` | 查本仓库永久追加索引 `history.jsonl`（老的在上新的在下，每条一行指向 `show`）；关键词匹配名字、提示词与结论，中文支持单字加二元组 |
 | `show [<run>] [--json]` | 第二层单 run 摘要：提示词前几行、确定性结论段、验收行、实际工作树路径（含 pool 槽位，已清理标归档位置）、合入后源仓库同文件提交（现查 `git log`）、续做链与归档路径，末行指向 `result`/`patch`/本机试跑/归档原文；clean 后从归档读，归档过期说明「原文已过期，仅剩索引」 |
-| `board [--path\|--resume\|--json]` | 无参刷新并打印本工作区看板（默认 `BOARD.md`）；`--resume` / `--json` 零锁只读输出一屏恢复摘要（推进中卡片、待合入交付、待所有者拍板具体 `ask`/已等时长/阻塞下游且排除 `direction` 并尾注暂缓数、Colab 只读状态、已配 `gpus[]` 时的 GPU 节点只读摘要与外挂表） |
+| `board [--path\|--resume\|--all-repos\|--repo <名>\|--json]` | 无参刷新并打印本工作区看板（默认 `BOARD.md`）；`--resume` / `--json` 零锁只读输出一屏恢复摘要（git 仓含 linked worktree 内默认按当前仓隔离，他仓有开放项时末行附计数并指 `--all-repos` / `rway tui`；含推进中卡片、待合入交付、待所有者拍板具体 `ask`/已等时长/阻塞下游且排除 `direction` 并尾注暂缓数、Colab 只读状态、已配 `gpus[]` 时的 GPU 节点只读摘要与当前仓外挂表） |
 | `result [<run>] [--round N\|--all\|--rounds] [--path] [--no-mark] [--json]` | 输出答复；`--round N`/`--all`/`--rounds` 查单轮、全部或索引 |
 | `stop <run>...` | 终止任务及其 scope、进程组；若丢弃未投递追加，输出丢弃条数与 `appends.json` 原文路径 |
 | `clean <run>...\|--finished [--force] [--sync]` | 删除已结束任务（默认原子移入 trash 异步回收，`--sync` 同步；清理前先归档全文与补丁，并检测是否已进 HEAD 以解锁 `run_applied`）；`.truncated` 不阻止清理，`--finished` 默认保留未合入工作树与未回报结果 |

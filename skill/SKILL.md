@@ -17,7 +17,7 @@ metadata:
 ```bash
 D=<本技能目录>/bin/rway
 
-$D board --resume                                             # 新会话/压缩后一屏恢复全局进度
+$D board --resume                                             # 新会话/压缩后一屏恢复当前仓进度（跨仓全景加 --all-repos；work/status/Stop Hook 同理默认按当前仓隔离）
 $D start --read-only "目标与需核实结论"                        # 只读侦察（显式档位用 --tier scout|review，看图加 --image）
 $D start --worktree --accept "测试命令" --card "卡片标题" "目标与范围"  # 隔离写入并自动建卡（已有卡用 --work Wxx；复用地图加 --map <run>）
 $D work add "下游任务" --after-applied Wxx                    # 串起工作表 DAG，上游合入后解锁
