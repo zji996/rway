@@ -4,7 +4,7 @@ description: "后台多 Agent 委派编排器（原 delegate）：把可独立�
 license: MIT
 compatibility: Linux x86_64 或 aarch64；入口是安装时下载的单静态二进制 bin/rway（内置 `rway tui`，同步保留 rway-tui / delegate / delegate-tui 兼容软链），不需要 Python；默认 agy 主线（开箱即用），pi/rpi 为可选后端。
 metadata:
-  version: "7.2.0"
+  version: "7.3.0"
   binary: rway
 ---
 
