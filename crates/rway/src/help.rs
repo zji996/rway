@@ -532,14 +532,15 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("pick <id> [--out PATH]", "Generate a task brief draft for candidate <id> without auto-dispatching."),
             ("schedule [--repo PATH]", "Print systemd user timer and cron installation instructions (00:30-04:30 every 2h) without installing."),
         ]),
-        "status" | "list" => ("[--all] [--json] [--files] [runs ...]", "Show a counts line plus concise one-line status for runs needing action (running/queued, questions, unapplied or unread results, unhandled rejections, and pending todos; collapsing reply chains to their latest round) and a footer pointing to {cli} history. Passing run names appends indented path and todo details.", &[
+        "status" | "list" => ("[--all] [--all-repos] [--json] [--files] [runs ...]", "Show a counts line plus concise one-line status for runs needing action in the current Git repository by default (or machine-wide outside Git / with --all-repos) and a footer pointing to {cli} history. Passing run names looks up runs across repositories and appends indented path and todo details.", &[
             ("runs", "Run ids or directories (default: actionable runs and pending todos)."),
-            ("--all", "List all runs across registered repositories (human output collapses reply chains to one line; --json emits every round)."),
+            ("--all", "List all runs including finished ones (within the current Git repository unless --all-repos is also given; human output collapses reply chains to one line; --json emits every round)."),
+            ("--all-repos", "Show runs and work summary across all registered repositories instead of scoping to the current Git repository."),
             ("--json", "Print JSON status without the files array (pass --files to include files)."),
             ("--files", "With --json, include the full files array."),
         ]),
         "work" => ("[list|show|add|ask|wait|close|reopen|drop|defer|wake|claim|unclaim|ack-drop|probe|amend|import-md|import-dag] ...", "Machine-wide unified work table (<state>/work.jsonl) with 7 states (attention/ready/verify/active/blocked/deferred/done), value classes (feat|unblock|infra|docs), owner items (Q/D), long-running goal loops (--goal/probe/amend), structured wait_on (including run_applied/work_applied and owner:Qxx), 6-column table & card views, DAG import, and value-quota auto-fill.", &[
-            ("[--owner] [--all] [--state ST] [--repo NAME] [--rebuild] [--json]", "Show Layer-0 summary + 6-column table (items missing class show 缺类别; --owner renders owner items grouped by 动手/点头/看卡/方向 with wait age and blocking downstream + folded 暂缓/已否; default folds blocked/deferred)."),
+            ("[--owner] [--all] [--all-repos] [--state ST] [--repo NAME] [--rebuild] [--json]", "Show Layer-0 summary + 6-column table scoped to the current Git repository by default (--all-repos for machine-wide view; items missing class show 缺类别; --owner renders owner items grouped by 动手/点头/看卡/方向 with wait age and blocking downstream + folded 暂缓/已否; default folds blocked/deferred)."),
             ("show <Wxx|Qxx|Dxxx|R:id> [--json]", "Show Layer-2 work item card with class, files, wait_on status, owner details, linked runs, artifacts, followups, and Layer-3 original pointers."),
             ("ask [nod|act|card|direction] \"<question>\" [--kind K] [--title TEXT] --rec TEXT --if-undecided TEXT --cost TEXT [--blocks Wxx[,Wyy]] [--drop-path PATH] [--brief FILE] [--repo DIR] [--class C] [--qid Qxx|Dxxx] [--json]", "Create an owner desk item (Q/D; default kind: nod; direction exempts --rec/--if-undecided/--cost) and optionally atomically attach owner:Qxx to --blocks target work items (clearing their deferrals)."),
             ("add \"<title>\" [--repo DIR] [--class feat|unblock|infra|docs] [--product TAG] [--ref REF...] [--private|--no-private] [--files PATHS] [--done-when TEXT] [--needs-verify] [--brief FILE] [--goal --target-probe CMD [--guard-probe CMD...] [--protect PATH...]] [--parent W_goal] [--needs-owner nod|act|card --ask TEXT --recommendation TEXT --if-undecided TEXT --cost TEXT [--drop-path PATH]] [--verify-on COND] [--after-applied RUN|Wxx] [--after-delivered RUN] [--after-work Wxx] [--wait-owner Qxx] [--after-time TIME] [--artifact PATH] [--owner-kind act|nod|card|direction] [--qid Qxx|Dxxx] [--ask TEXT] [--recommendation TEXT] [--if-undecided TEXT] [--cost TEXT] [--drop-path PATH] [--auto -- <start-args>]", "Create a persistent work item, long-running goal item (--goal), child card (--parent W_goal), or owner item (Q/D)."),
@@ -609,9 +610,11 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("run", "Run id, name, or directory (default: last)."),
             ("--json", "Print structured JSON summary."),
         ]),
-        "board" => ("[--path] [--resume] [--json]", "Refresh and print the per-workspace delegation board Markdown (BOARD.md), or print a read-only one-screen resume summary (--resume / --json) of active cards, pending deliveries, owner decisions, and Colab status.", &[
+        "board" => ("[--path] [--resume] [--all-repos] [--repo NAME] [--json]", "Refresh and print the per-workspace delegation board Markdown (BOARD.md), or print a read-only one-screen resume summary (--resume / --json, scoped to the current Git repository by default) of active cards, pending deliveries, owner decisions, and Colab status.", &[
             ("--path", "Print the resolved board file path instead of its contents (mutually exclusive with --resume/--json)."),
             ("--resume", "Print a read-only one-screen Board resume summary (active cards and phases, pending deliveries, owner decisions, and Colab status) for new or compacted sessions."),
+            ("--all-repos", "With --resume/--json, show cards, runs, owner items, and external tables across all repositories."),
+            ("--repo NAME", "With --resume/--json, filter the resume summary to a specific repository path or short label."),
             ("--json", "Emit structured JSON for the Board resume summary (combinable with --resume; mutually exclusive with --path)."),
         ]),
         "tui" => ("[{cli}-tui options ...]", "Launch the interactive read-only TUI dashboard by exec'ing `{cli}-tui`.", &[

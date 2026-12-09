@@ -71,6 +71,8 @@ fn table_row_respects_100_char_budget_and_contains_6_columns() {
     let row = TableRow {
         id: "W019".into(),
         repo: "demo-app".into(),
+        repo_path: String::new(),
+        extra_repos: Vec::new(),
         title: "3D 默认待机动作与默认书房场景上线以及很长很长的标题测试截断".into(),
         state: "ready".into(),
         focus: "上游 007d 已合入".into(),
@@ -1302,6 +1304,8 @@ fn fill_selection_class_order_out_degree_quota_hotspots_and_target_cap() {
     let row = TableRow {
         id: "W001".into(),
         repo: "repo".into(),
+        repo_path: String::new(),
+        extra_repos: Vec::new(),
         title: "一个非常长非常长非常长非常长非常长的标题".into(),
         state: "ready".into(),
         focus: "可派发 1h".into(),
@@ -1445,6 +1449,8 @@ fn embed_focus_eta_keeps_six_columns_and_100_char_limit() {
     let row = TableRow {
         id: "W015".into(),
         repo: "aia-skills".into(),
+        repo_path: String::new(),
+        extra_repos: Vec::new(),
         title: "这是一条标题非常长非常长的工作项用来测试一百字上限".into(),
         state: "blocked".into(),
         focus: embed_focus_eta("等待 W12 合入", "blocked", "等W12(~04:30)"),
@@ -1639,7 +1645,7 @@ fn unified_work_view_aligns_cli_and_snapshot_counts_including_ephemeral_runs() {
         now_ts,
         ..Default::default()
     };
-    let view = build_unified_work_view(items, &state, now_ts, None, &model, &ctx, true);
+    let view = build_unified_work_view(items, &state, now_ts, &crate::repo_scope::RepoScope::All, &model, &ctx, true);
 
     // Both CLI rows and snapshot JSON include the unattached ephemeral run (`R:...`).
     assert_eq!(view.counts.get("active").copied().unwrap_or(0), 1);
@@ -2143,7 +2149,7 @@ fn claim_display_expiry_resurface_and_auto_clear_hooks() {
         None,
         std::slice::from_ref(&w),
     );
-    let view = build_unified_work_view(vec![w.clone()], &state, now, None, &model, &ctx, true);
+    let view = build_unified_work_view(vec![w.clone()], &state, now, &crate::repo_scope::RepoScope::All, &model, &ctx, true);
     assert_eq!(view.counts.get("attention").copied().unwrap_or(0), 0);
     assert_eq!(view.counts.get("claimed").copied().unwrap_or(0), 1);
     assert_eq!(view.all_rows[0].focus, "主控处理中：工作树里跑真实评测（已 15 分钟）");
@@ -2443,6 +2449,8 @@ fn pasteable_run_refs_prefix_resolution_and_untruncated_next_command() {
     let row = TableRow {
         id: "R:探路-host-wrapper-english".into(),
         repo: "norvane".into(),
+        repo_path: String::new(),
+        extra_repos: Vec::new(),
         title: "探路-host-wrapper-english".into(),
         state: "attention".into(),
         focus: "提问等决定 卡主控".into(),
@@ -4275,7 +4283,7 @@ fn stale_defer_detector_catches_completed_deps_and_ignores_past_context() {
     // Unified view exposes W420 as unfolded `is_stale_defer` with `work wake W420` & staleDeferCount == 1
     let model = crate::speed::load_or_refresh_eta_model_in(&state, now_ts, true);
     let ctx = crate::eta::LiveContext::capture(&state, now_ts, &[]);
-    let view = build_unified_work_view(items, &state, now_ts, None, &model, &ctx, true);
+    let view = build_unified_work_view(items, &state, now_ts, &crate::repo_scope::RepoScope::All, &model, &ctx, true);
     let r420 = view.all_rows.iter().find(|r| r.id == "W420").unwrap();
     assert!(r420.is_stale_defer);
     assert!(

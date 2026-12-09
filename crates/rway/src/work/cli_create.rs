@@ -449,7 +449,14 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
 
         items.push(item);
         let _ = crate::owner_drop::sync_locked(&state, &mut items, None);
-        let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+        let idle_scope = idle_scope_for_repos(&[repo.as_str()]);
+        let rec = reconcile_all_locked_scoped(
+            &state,
+            &mut items,
+            None,
+            Some(&prefetch),
+            Some(&idle_scope),
+        );
         save_raw(&state, &items)?;
         (id, created_q, rec)
     };
@@ -863,7 +870,14 @@ pub(super) fn ask_cmd(args: &[String]) -> Res<i32> {
         }
 
         let _ = crate::owner_drop::sync_locked(&state, &mut items, None);
-        let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+        let idle_scope = idle_scope_for_repos(&[repo.as_str()]);
+        let rec = reconcile_all_locked_scoped(
+            &state,
+            &mut items,
+            None,
+            Some(&prefetch),
+            Some(&idle_scope),
+        );
         save_raw(&state, &items)?;
         (qid, dups, hooked, rec)
     };
@@ -1274,8 +1288,16 @@ pub(super) fn wait_cmd(args: &[String]) -> Res<i32> {
         }
         item.updated_at = now_iso;
 
+        let item_repo = item.repo.clone();
         let _ = crate::owner_drop::sync_locked(&state, &mut items, None);
-        let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&wait_prefetch));
+        let idle_scope = idle_scope_for_repos(&[item_repo.as_str()]);
+        let rec = reconcile_all_locked_scoped(
+            &state,
+            &mut items,
+            None,
+            Some(&wait_prefetch),
+            Some(&idle_scope),
+        );
         save_raw(&state, &items)?;
         (created_q, rec)
     };

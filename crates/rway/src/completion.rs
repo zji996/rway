@@ -207,9 +207,24 @@ pub fn complete_words_with_colab(
             Vec::new()
         }
         "board" => {
+            if prev.last().map(String::as_str) == Some("--repo") {
+                return Vec::new();
+            }
             if cur.is_empty() || cur.starts_with('-') {
                 return filter_prefix(
                     crate::board::BOARD_FLAGS
+                        .iter()
+                        .filter(|f| !prev[1..].iter().any(|p| p == *f))
+                        .map(|s| (*s).to_string()),
+                    cur,
+                );
+            }
+            Vec::new()
+        }
+        "status" | "list" => {
+            if cur.starts_with('-') {
+                return filter_prefix(
+                    ["--all", "--all-repos", "--files", "--json"]
                         .iter()
                         .filter(|f| !prev[1..].iter().any(|p| p == *f))
                         .map(|s| (*s).to_string()),
@@ -290,9 +305,17 @@ pub fn complete_words_with_colab(
             if prev.len() == 1 {
                 if cur.starts_with('-') {
                     return filter_prefix(
-                        ["--owner", "--all", "--state", "--repo", "--rebuild", "--json"]
-                            .iter()
-                            .map(|s| (*s).to_string()),
+                        [
+                            "--owner",
+                            "--all",
+                            "--all-repos",
+                            "--state",
+                            "--repo",
+                            "--rebuild",
+                            "--json",
+                        ]
+                        .iter()
+                        .map(|s| (*s).to_string()),
                         cur,
                     );
                 }
@@ -399,9 +422,17 @@ pub fn complete_words_with_colab(
                 "list" | "ls" => {
                     if cur.starts_with('-') {
                         return filter_prefix(
-                            ["--owner", "--all", "--state", "--repo", "--rebuild", "--json"]
-                                .iter()
-                                .map(|s| (*s).to_string()),
+                            [
+                                "--owner",
+                                "--all",
+                                "--all-repos",
+                                "--state",
+                                "--repo",
+                                "--rebuild",
+                                "--json",
+                            ]
+                            .iter()
+                            .map(|s| (*s).to_string()),
                             cur,
                         );
                     }
@@ -1251,11 +1282,11 @@ mod tests {
         );
         assert_eq!(
             complete_words(&svec(&["board", "--r"]), missing),
-            svec(&["--resume"])
+            svec(&["--resume", "--repo"])
         );
         assert_eq!(
             complete_words(&svec(&["board", "--resume", "-"]), missing),
-            svec(&["--path", "--json"])
+            svec(&["--path", "--all-repos", "--repo", "--json"])
         );
 
         let start_card = complete_words(&svec(&["start", "--ca"]), missing);

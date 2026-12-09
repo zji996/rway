@@ -11,13 +11,14 @@ pub(crate) struct UnifiedWorkView {
     pub(crate) dag_eta: Option<crate::eta::DagEtaSummary>,
     pub(crate) ephemeral_etas: HashMap<String, crate::eta::RunEta>,
     pub(crate) snapshot_items_json: Vec<Value>,
+    pub(crate) other_repos_open: usize,
 }
 
 pub(crate) fn build_unified_work_view(
     items: Vec<WorkItem>,
     state: &Path,
     now_epoch: i64,
-    repo_filter: Option<&str>,
+    scope: &crate::repo_scope::RepoScope,
     eta_model: &crate::speed::EtaModel,
     eta_ctx: &crate::eta::LiveContext,
     build_snapshot_json: bool,
@@ -27,7 +28,7 @@ pub(crate) fn build_unified_work_view(
     let dag_eta = if !items.is_empty() {
         Some(crate::eta::estimate_work_dag_in(
             &items,
-            repo_filter,
+            scope.dag_repo_filter(),
             eta_model,
             eta_ctx,
         ))
@@ -169,9 +170,16 @@ pub(crate) fn build_unified_work_view(
                 }
                 snapshot_items_json.push(obj);
             }
+            let eff_repos = crate::repo_scope::item_effective_repos(w);
+            let (row_repo_path, row_extra_repos) = match eff_repos.split_first() {
+                Some((first, rest)) => (first.clone(), rest.to_vec()),
+                None => (String::new(), Vec::new()),
+            };
             TableRow {
                 id: w.id.clone(),
                 repo: repo_lbl,
+                repo_path: row_repo_path,
+                extra_repos: row_extra_repos,
                 title: w.title.clone(),
                 state: w.state.clone(),
                 focus,
@@ -217,9 +225,19 @@ pub(crate) fn build_unified_work_view(
 
     all_rows.extend(ephemeral);
 
-    if let Some(rf) = repo_filter {
-        let rf_low = rf.to_ascii_lowercase();
-        all_rows.retain(|r| r.repo.to_ascii_lowercase().contains(&rf_low));
+    let other_repos_open = if scope.is_all() {
+        0
+    } else {
+        all_rows
+            .iter()
+            .filter(|r| {
+                !scope.matches_row_repos(&r.repo_path, &r.extra_repos, &r.repo)
+                    && r.state != "done"
+            })
+            .count()
+    };
+    if !scope.is_all() {
+        all_rows.retain(|r| scope.matches_row_repos(&r.repo_path, &r.extra_repos, &r.repo));
     }
 
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
@@ -242,7 +260,7 @@ pub(crate) fn build_unified_work_view(
         }
     }
 
-    let work_pulse = if build_snapshot_json && repo_filter.is_none() {
+    let work_pulse = if build_snapshot_json && scope.is_all() {
         crate::pulse::count_work_pulse(&snapshot_items_json)
     } else {
         let item_by_id: HashMap<&str, &WorkItem> =
@@ -274,6 +292,7 @@ pub(crate) fn build_unified_work_view(
         dag_eta,
         ephemeral_etas,
         snapshot_items_json,
+        other_repos_open,
     }
 }
 
@@ -302,21 +321,21 @@ pub(super) fn render_owner_list(
     now_epoch: i64,
     show_all: bool,
     state_filter: Option<&str>,
-    repo_filter: Option<&str>,
+    scope: &crate::repo_scope::RepoScope,
     json_mode: bool,
 ) -> Res<i32> {
+    let other_owner_open = if scope.is_all() {
+        0
+    } else {
+        items
+            .iter()
+            .filter(|w| w.owner.is_some() && w.state != "done" && !scope.matches_item(w))
+            .count()
+    };
     let mut owner_items: Vec<&WorkItem> = items
         .iter()
         .filter(|w| w.owner.is_some())
-        .filter(|w| {
-            if let Some(rf) = repo_filter {
-                w.repo_label()
-                    .to_ascii_lowercase()
-                    .contains(&rf.to_ascii_lowercase())
-            } else {
-                true
-            }
-        })
+        .filter(|w| scope.matches_item(w))
         .filter(|w| {
             if let Some(sf) = state_filter {
                 w.state == sf
@@ -433,10 +452,7 @@ pub(super) fn render_owner_list(
         let filtered_drops: Vec<Value> = drop_snap
             .pending
             .iter()
-            .filter(|d| match repo_filter {
-                Some(rf) => d.repo_label == rf || d.repo == rf,
-                None => true,
-            })
+            .filter(|d| scope.matches_repo(&d.repo, &d.repo_label))
             .map(|d| d.to_json())
             .collect();
         let mut summary = json!({
@@ -448,6 +464,7 @@ pub(super) fn render_owner_list(
             "deferred": deferred.len(),
             "dropped": dropped.len(),
             "closed": closed.len(),
+            "otherReposOpenCount": other_owner_open,
         });
         if !filtered_drops.is_empty() {
             summary["ownerDrops"] = json!(filtered_drops);
@@ -576,10 +593,7 @@ pub(super) fn render_owner_list(
     let filtered_drops: Vec<&crate::owner_drop::PendingDrop> = drop_snap
         .pending
         .iter()
-        .filter(|d| match repo_filter {
-            Some(rf) => d.repo_label == rf || d.repo == rf,
-            None => true,
-        })
+        .filter(|d| scope.matches_repo(&d.repo, &d.repo_label))
         .collect();
     if !filtered_drops.is_empty() {
         println!("\n## 交接目录新投递 ({})", filtered_drops.len());
@@ -641,6 +655,12 @@ pub(super) fn render_owner_list(
     }
 
     println!("\n卡片：{cli} work show <ID> · 关闭：{cli} work close <ID> --evidence \"所有者：…\" · 否决：{cli} work drop <ID> --reason \"…\"", cli = crate::common::cli_name());
+    if !scope.is_all() && other_owner_open > 0 {
+        println!(
+            "其他仓另有 {other_owner_open} 项待所有者处理（全景：{cli} work --owner --all-repos 或 {cli} tui）",
+            cli = crate::common::cli_name()
+        );
+    }
     Ok(0)
 }
 

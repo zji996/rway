@@ -3993,14 +3993,7 @@ pub fn format_wait_tail_eta(
     }
 
     if !items.is_empty() {
-        let effective_repo = repo_filter.filter(|rf| {
-            items.iter().any(|w| {
-                w.owner.is_none()
-                    && w.state != "done"
-                    && speed::repo_matches_filter(&w.repo, &speed::short_repo_name(&w.repo), rf)
-            })
-        });
-        let dag = estimate_work_dag_in(items, effective_repo, model, ctx);
+        let dag = estimate_work_dag_in(items, repo_filter, model, ctx);
         if dag.write_chains > 0 && !dag.critical_path.is_empty() {
             let chain_str = if dag.critical_path.len() <= 3 {
                 dag.critical_path.join("→")

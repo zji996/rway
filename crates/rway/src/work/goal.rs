@@ -498,7 +498,14 @@ pub(super) fn run_probe_in_state(
         (rec, item.clone())
     };
 
-    let outcome = reconcile_all_locked_with_prefetch(state, &mut items, None, Some(&prefetch));
+    let idle_scope = idle_scope_for_repos(&[updated_item.repo.as_str()]);
+    let outcome = reconcile_all_locked_scoped(
+        state,
+        &mut items,
+        None,
+        Some(&prefetch),
+        Some(&idle_scope),
+    );
     save_raw(state, &items)?;
     let final_item = items
         .into_iter()

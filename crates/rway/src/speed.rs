@@ -434,10 +434,10 @@ pub(crate) fn repo_matches_filter(repo_path: &str, repo_name: &str, filter: &str
     if repo_name == f || repo_path == f {
         return true;
     }
-    if let Ok(canon) = fs::canonicalize(Path::new(f)) {
-        if canon.to_string_lossy() == repo_path {
-            return true;
-        }
+    if crate::repo_scope::is_path_like_repo_filter(f) {
+        let f_key = crate::repo_scope::canonical_repo_key(f);
+        let r_key = crate::repo_scope::canonical_repo_key(repo_path);
+        return !f_key.is_empty() && !r_key.is_empty() && f_key == r_key;
     }
     false
 }

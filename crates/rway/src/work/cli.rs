@@ -90,6 +90,7 @@ pub fn command(args: &[String]) -> Res<i32> {
 
 fn list_cmd(args: &[String]) -> Res<i32> {
     let mut show_all = false;
+    let mut all_repos = false;
     let mut owner_only = false;
     let mut rebuild = false;
     let mut state_filter: Option<String> = None;
@@ -104,6 +105,7 @@ fn list_cmd(args: &[String]) -> Res<i32> {
             .map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
         match key {
             "--all" => show_all = true,
+            "--all-repos" => all_repos = true,
             "--owner" => owner_only = true,
             "--rebuild" => rebuild = true,
             "--json" => json_mode = true,
@@ -140,13 +142,23 @@ fn list_cmd(args: &[String]) -> Res<i32> {
             _ => {
                 return Err(unrecognized_arg(
                     a,
-                    &["--all", "--owner", "--rebuild", "--json", "--state", "--repo"],
-                    "delegate work [list] [--owner] [--all] [--state ST] [--repo NAME] [--rebuild] [--json]",
+                    &[
+                        "--all",
+                        "--all-repos",
+                        "--owner",
+                        "--rebuild",
+                        "--json",
+                        "--state",
+                        "--repo",
+                    ],
+                    "delegate work [list] [--owner] [--all] [--all-repos] [--state ST] [--repo NAME] [--rebuild] [--json]",
                 ));
             }
         }
         i += 1;
     }
+
+    let scope = crate::repo_scope::RepoScope::resolve(repo_filter.as_deref(), all_repos)?;
 
     let state = state_dir();
     let items = if rebuild {
@@ -159,7 +171,7 @@ fn list_cmd(args: &[String]) -> Res<i32> {
     let now_epoch = epoch() as i64;
 
     if owner_only {
-        return render_owner_list(&items, &state, now_epoch, show_all, state_filter.as_deref(), repo_filter.as_deref(), json_mode);
+        return render_owner_list(&items, &state, now_epoch, show_all, state_filter.as_deref(), &scope, json_mode);
     }
 
     let visible_runs = visible_runs_for_work(&items, &state, now_epoch);
@@ -169,7 +181,7 @@ fn list_cmd(args: &[String]) -> Res<i32> {
         items,
         &state,
         now_epoch,
-        repo_filter.as_deref(),
+        &scope,
         &eta_model,
         &eta_ctx,
         false,
@@ -181,6 +193,7 @@ fn list_cmd(args: &[String]) -> Res<i32> {
         work_pulse,
         dag_eta,
         ephemeral_etas,
+        other_repos_open,
         ..
     } = view;
     let item_eta_by_id: HashMap<&str, &crate::eta::WorkItemEta> = dag_eta
@@ -215,10 +228,7 @@ fn list_cmd(args: &[String]) -> Res<i32> {
     let filtered_drops: Vec<&crate::owner_drop::PendingDrop> = drop_snap
         .pending
         .iter()
-        .filter(|d| match repo_filter.as_deref() {
-            Some(rf) => d.repo_label == rf || d.repo == rf,
-            None => true,
-        })
+        .filter(|d| scope.matches_repo(&d.repo, &d.repo_label))
         .collect();
 
     if json_mode {
@@ -286,6 +296,7 @@ fn list_cmd(args: &[String]) -> Res<i32> {
             "activePool": work_pulse.active_pool,
             "waitingDep": work_pulse.waiting_dep,
             "timed": work_pulse.timed,
+            "otherReposOpenCount": other_repos_open,
         });
         if let Some(ref dag) = dag_eta {
             ws["eta"] = dag.to_json();
@@ -356,6 +367,12 @@ fn list_cmd(args: &[String]) -> Res<i32> {
         String::new()
     };
     println!("卡片：{cli} work show <ID> · 全部：{cli} work --all{done_hint}", cli = crate::common::cli_name());
+    if !scope.is_all() && other_repos_open > 0 {
+        println!(
+            "其他仓另有 {other_repos_open} 项开放（全景：{cli} work --all-repos 或 {cli} tui）",
+            cli = crate::common::cli_name()
+        );
+    }
     Ok(0)
 }
 

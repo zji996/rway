@@ -1293,6 +1293,8 @@ mod store;
 #[cfg(test)]
 mod goal_tests;
 #[cfg(test)]
+mod repo_isolation_tests;
+#[cfg(test)]
 mod tests;
 mod view;
 
@@ -1359,14 +1361,15 @@ pub use notes_backend::{
     note_done_for_run,
 };
 use reconcile::{
-    canonical_repo_key, fill_claims_path, is_adopted_scout_run, reconcile_all_locked_full_at_opts,
-    reconcile_all_locked_with_prefetch, release_fill_claim, try_claim_fill_item,
-    waiting_out_degree, ReconcileOutcome,
+    canonical_repo_key, fill_claims_path, idle_scope_for_repos, is_adopted_scout_run,
+    reconcile_all_locked_full_at_opts, reconcile_all_locked_scoped,
+    reconcile_all_locked_with_prefetch, release_fill_claim, should_show_reconcile_hint,
+    try_claim_fill_item, waiting_out_degree, ReconcileOutcome,
 };
 #[cfg(test)]
 use reconcile::{
-    reconcile_all_locked, reconcile_all_locked_full, reconcile_all_locked_full_at,
-    select_fill_candidates,
+    reconcile_all_locked, reconcile_all_locked_core, reconcile_all_locked_full,
+    reconcile_all_locked_full_at, select_fill_candidates,
 };
 #[allow(unused_imports)]
 pub(crate) use render::EphemeralRunInfo;

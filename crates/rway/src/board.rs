@@ -623,7 +623,7 @@ pub fn refresh_current() {
     }
 }
 
-pub const BOARD_FLAGS: &[&str] = &["--path", "--resume", "--json"];
+pub const BOARD_FLAGS: &[&str] = &["--path", "--resume", "--all-repos", "--repo", "--json"];
 
 #[derive(Debug, Clone)]
 pub struct ResumeActiveCard {
@@ -711,6 +711,7 @@ pub struct ResumeBoard {
     pub colab: ResumeColabSummary,
     pub gpu: Option<ResumeGpuSummary>,
     pub tables: Vec<ResumeTableSummary>,
+    pub other_repos_open_count: usize,
 }
 
 impl ResumeBoard {
@@ -790,6 +791,7 @@ impl ResumeBoard {
             "colab": self.colab.raw,
             "gpu": self.gpu.as_ref().map(|g| g.raw.clone()).unwrap_or_else(|| json!({"configured": false})),
             "tables": self.tables.iter().map(|t| t.raw.clone()).collect::<Vec<_>>(),
+            "otherReposOpenCount": self.other_repos_open_count,
         })
     }
 
@@ -967,6 +969,14 @@ impl ResumeBoard {
             }
         }
 
+        if self.other_repos_open_count > 0 {
+            out.push_str(&format!(
+                "\n其他仓另有 {} 项开放（全景：{cli} board --resume --all-repos 或 {cli} tui）\n",
+                self.other_repos_open_count,
+                cli = crate::common::cli_name()
+            ));
+        }
+
         out
     }
 }
@@ -1060,11 +1070,28 @@ fn run_stage_label(run: &Path, meta: &Value, sum: &Value, st: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn build_resume_summary_in(
     state: &Path,
     cache: &Path,
     runs: &[PathBuf],
     now_epoch: i64,
+) -> ResumeBoard {
+    build_resume_summary_scoped_in(
+        state,
+        cache,
+        runs,
+        now_epoch,
+        &crate::repo_scope::RepoScope::All,
+    )
+}
+
+pub fn build_resume_summary_scoped_in(
+    state: &Path,
+    cache: &Path,
+    runs: &[PathBuf],
+    now_epoch: i64,
+    scope: &crate::repo_scope::RepoScope,
 ) -> ResumeBoard {
     let generated_at = format_epoch(now_epoch, false, "%Y-%m-%dT%H:%M:%SZ");
     let work_items = work::load_readonly_in(state);
@@ -1085,6 +1112,7 @@ pub fn build_resume_summary_in(
     let mut run_by_id: HashMap<String, LiveRunInfo> = HashMap::new();
     let mut pending_deliveries: Vec<(i64, String, ResumePendingDelivery)> = Vec::new();
     let mut unregistered_active: Vec<(i64, String, ResumeUnregisteredRun)> = Vec::new();
+    let mut other_unattached_run_ids: Vec<String> = Vec::new();
 
     for run in runs {
         if !run.join("meta.json").is_file() {
@@ -1103,8 +1131,16 @@ pub fn build_resume_summary_in(
         };
         let name = clean_inline(s(&meta, "name"));
         let work_id = s(&meta, "workId").trim().to_string();
-        let repo_full = crate::events::repo_for_meta(&meta);
-        let repo = short_repo_name(&repo_full);
+        let repo_key = {
+            let k = crate::repo_scope::repo_key_from_meta(&meta);
+            if !k.is_empty() {
+                k
+            } else {
+                crate::repo_scope::canonical_repo_key(&crate::events::repo_for_meta(&meta))
+            }
+        };
+        let repo = short_repo_name(&repo_key);
+        let run_in_scope = scope.matches_repo(&repo_key, &repo);
         let stage = run_stage_label(run, &meta, &sum, &st);
         let is_active = matches!(st.as_str(), "running" | "starting" | "waiting" | "scouting");
         let tier = {
@@ -1184,12 +1220,14 @@ pub fn build_resume_summary_in(
                     summary: history::clip_chars(&summary_line, 48),
                     next: format!("{cli} land {id}", cli = crate::common::cli_name()),
                 };
-                pending_deliveries.push((finished_ts, id.clone(), delivery.clone()));
+                if run_in_scope {
+                    pending_deliveries.push((finished_ts, id.clone(), delivery.clone()));
+                }
                 pending_delivery = Some(delivery);
             }
         }
 
-        if is_active && work_id.is_empty() {
+        if is_active && work_id.is_empty() && run_in_scope {
             unregistered_active.push((
                 started_ts,
                 id.clone(),
@@ -1201,6 +1239,10 @@ pub fn build_resume_summary_in(
                     repo: repo.clone(),
                 },
             ));
+        }
+
+        if !run_in_scope && work_id.is_empty() && (is_active || pending_delivery.is_some()) {
+            other_unattached_run_ids.push(id.clone());
         }
 
         run_by_id.insert(
@@ -1228,13 +1270,22 @@ pub fn build_resume_summary_in(
     }
     unregistered_active.retain(|(_, id, _)| !linked_run_ids.contains(id));
     unregistered_active.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let other_unattached_run_count = other_unattached_run_ids
+        .iter()
+        .filter(|id| !linked_run_ids.contains(*id))
+        .count();
 
     let mut active_cards: Vec<(u8, String, ResumeActiveCard)> = Vec::new();
     let mut owner_items: Vec<ResumeOwnerItem> = Vec::new();
     let mut deferred_owner_count: usize = 0;
+    let mut other_repos_open_work: usize = 0;
 
     for w in &work_items {
         if w.state == "done" {
+            continue;
+        }
+        if !scope.matches_item(w) {
+            other_repos_open_work += 1;
             continue;
         }
         if w.state == "deferred" {
@@ -1400,7 +1451,7 @@ pub fn build_resume_summary_in(
     };
     let tables: Vec<ResumeTableSummary> = loaded_tables
         .into_iter()
-        .filter(|lt| lt.is_visible_in_resume())
+        .filter(|lt| lt.is_visible_in_resume() && scope.matches_repo(&lt.repo_key, &lt.repo_label))
         .map(|lt| {
             let is_cur = cur_repo_key.is_empty() || lt.repo_key == cur_repo_key;
             let sn = table_remind.active_table_snooze(&lt.repo_key, &lt.config.id, now_epoch);
@@ -1418,6 +1469,12 @@ pub fn build_resume_summary_in(
         }
     });
 
+    let other_repos_open_count = if scope.is_all() {
+        0
+    } else {
+        other_repos_open_work + other_unattached_run_count
+    };
+
     ResumeBoard {
         generated_at,
         active_cards: active_cards.into_iter().map(|(_, _, c)| c).collect(),
@@ -1428,10 +1485,11 @@ pub fn build_resume_summary_in(
         colab,
         gpu,
         tables,
+        other_repos_open_count,
     }
 }
 
-pub fn build_resume_summary() -> ResumeBoard {
+pub fn build_resume_summary_with_scope(scope: &crate::repo_scope::RepoScope) -> ResumeBoard {
     let state = state_dir();
     let cache = cache_dir();
     let index = crate::index::load_index(&state);
@@ -1439,28 +1497,58 @@ pub fn build_resume_summary() -> ResumeBoard {
         .into_iter()
         .map(|(_, run_dir)| run_dir)
         .collect();
-    build_resume_summary_in(&state, &cache, &runs, epoch() as i64)
+    build_resume_summary_scoped_in(&state, &cache, &runs, epoch() as i64, scope)
+}
+
+#[allow(dead_code)]
+pub fn build_resume_summary() -> ResumeBoard {
+    build_resume_summary_with_scope(&crate::repo_scope::RepoScope::All)
 }
 
 pub fn command(args: &[String]) -> Res<i32> {
     let mut show_path = false;
     let mut resume = false;
     let mut json_mode = false;
-    for arg in args {
-        match arg.as_str() {
+    let mut all_repos = false;
+    let mut repo_filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let (key, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        match key {
             "--path" => show_path = true,
             "--resume" => resume = true,
             "--json" => json_mode = true,
+            "--all-repos" => all_repos = true,
+            "--repo" => {
+                let v = match inline {
+                    Some(v) => v.to_string(),
+                    None => {
+                        i += 1;
+                        args.get(i)
+                            .cloned()
+                            .ok_or("argument --repo: expected one argument")?
+                    }
+                };
+                repo_filter = Some(v);
+            }
             other => {
                 return Err(unrecognized_arg(other, BOARD_FLAGS, "board"));
             }
         }
+        i += 1;
     }
-    if show_path && (resume || json_mode) {
+    if show_path && (resume || json_mode || all_repos || repo_filter.is_some()) {
         return Err("--path cannot be combined with --resume or --json".into());
     }
+    if (all_repos || repo_filter.is_some()) && !(resume || json_mode) {
+        return Err("--all-repos and --repo require --resume or --json".into());
+    }
     if resume || json_mode {
-        let summary = build_resume_summary();
+        let scope = crate::repo_scope::RepoScope::resolve(repo_filter.as_deref(), all_repos)?;
+        let summary = build_resume_summary_with_scope(&scope);
         if json_mode {
             println!(
                 "{}",
@@ -1981,6 +2069,85 @@ mod tests {
         assert!(md4.contains("在训 1 · 待训 3"), "{md4}");
         assert!(md4.contains("告警 1"), "{md4}");
         assert_eq!(s4.to_json()["counts"]["tables"], 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_summary_scoped_isolates_repos_and_reports_other_repos_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "rway-board-scoped-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        let repo_a = dir.join("edgefabric");
+        let repo_b = dir.join("polygod");
+        fs::create_dir_all(repo_a.join(".git")).unwrap();
+        fs::create_dir_all(repo_b.join(".git")).unwrap();
+        let repo_a_str = fs::canonicalize(&repo_a).unwrap().to_string_lossy().into_owned();
+        let repo_b_str = fs::canonicalize(&repo_b).unwrap().to_string_lossy().into_owned();
+
+        let now = epoch() as i64;
+        let ts = format_epoch(now - 60, false, "%Y-%m-%dT%H:%M:%SZ");
+
+        let future_ts = format_epoch(now + 3600, false, "%Y-%m-%dT%H:%M:%SZ");
+        let lines = [
+            json!({"id":"W001","title":"edge card","repo":repo_a_str,"state":"ready","createdAt":ts,"updatedAt":ts,"stateSince":ts}),
+            json!({"id":"W002","title":"polygod card","repo":repo_b_str,"state":"active","createdAt":ts,"updatedAt":ts,"stateSince":ts}),
+            json!({"id":"Q001","title":"edge owner","repo":repo_a_str,"state":"attention","createdAt":ts,"updatedAt":ts,"stateSince":ts,"owner":{"kind":"nod","ask":"approve edge"}}),
+            json!({"id":"Q002","title":"polygod owner","repo":repo_b_str,"state":"attention","createdAt":ts,"updatedAt":ts,"stateSince":ts,"owner":{"kind":"nod","ask":"approve polygod"}}),
+            json!({"id":"Q003","title":"polygod deferred owner","repo":repo_b_str,"state":"deferred","deferUntil":future_ts,"deferReason":"later","createdAt":ts,"updatedAt":ts,"stateSince":ts,"owner":{"kind":"nod","ask":"later polygod"}}),
+        ];
+        fs::write(
+            state.join("work.jsonl"),
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        // Add an unregistered active run in repo_b
+        let run_b = dir.join("runs/20261209-100000-poly");
+        fs::create_dir_all(&run_b).unwrap();
+        write_json(
+            &run_b.join("meta.json"),
+            &json!({"run":"20261209-100000-poly","name":"poly-run","top":repo_b_str,"startedAt":ts,"startedEpoch":now - 60,"pid":std::process::id()}),
+        )
+        .unwrap();
+        fs::write(run_b.join("launch.pid"), format!("{}\n", std::process::id())).unwrap();
+
+        let scope_a = crate::repo_scope::RepoScope::CurrentCanonical(repo_a_str.clone());
+        let scoped = build_resume_summary_scoped_in(&state, &cache, &[run_b.clone()], now, &scope_a);
+        assert_eq!(scoped.active_cards.len(), 1);
+        assert_eq!(scoped.active_cards[0].id, "W001");
+        assert_eq!(scoped.owner_items.len(), 1);
+        assert_eq!(scoped.owner_items[0].id, "Q001");
+        assert_eq!(scoped.deferred_owner_count, 0);
+        assert!(scoped.unregistered_active.is_empty());
+        // W002 + Q002 + Q003 + unregistered active run_b = 4
+        assert_eq!(scoped.other_repos_open_count, 4);
+        assert_eq!(scoped.to_json()["otherReposOpenCount"], 4);
+        let md = scoped.render_markdown();
+        assert!(md.contains("其他仓另有 4 项开放"), "{md}");
+        assert!(!md.contains("polygod card"), "{md}");
+        assert!(!md.contains("poly-run"), "{md}");
+
+        // Machine-wide view keeps all
+        let all = build_resume_summary_in(&state, &cache, &[run_b], now);
+        assert_eq!(all.active_cards.len(), 2);
+        assert_eq!(all.owner_items.len(), 2);
+        assert_eq!(all.deferred_owner_count, 1);
+        assert_eq!(all.unregistered_active.len(), 1);
+        assert_eq!(all.other_repos_open_count, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

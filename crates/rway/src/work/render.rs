@@ -8,6 +8,8 @@ use super::*;
 pub(crate) struct TableRow {
     pub(super) id: String,
     pub(super) repo: String,
+    pub(super) repo_path: String,
+    pub(super) extra_repos: Vec<String>,
     pub(super) title: String,
     pub(super) state: String,
     pub(super) focus: String,
@@ -681,18 +683,33 @@ pub(super) fn ephemeral_run_rows_with_info(
                     started_at.clone()
                 }
             };
+            let run_repo_path = {
+                let from_meta = crate::repo_scope::repo_key_from_meta(meta);
+                if !from_meta.is_empty() {
+                    from_meta
+                } else {
+                    crate::repo_scope::canonical_repo_key(&repo_path_str)
+                }
+            };
+            let run_repo_label = if !run_repo_path.is_empty() {
+                short_repo_name(&run_repo_path).to_string()
+            } else {
+                repo_label.clone()
+            };
             run_infos.insert(
                 rid.clone(),
                 EphemeralRunInfo {
                     run_dir: r.clone(),
-                    repo_path: repo_path_str.clone(),
+                    repo_path: run_repo_path.clone(),
                     started_at,
                     updated_at,
                 },
             );
             rows.push(TableRow {
                 id: format!("R:{cmd_ref}"),
-                repo: repo_label.clone(),
+                repo: run_repo_label,
+                repo_path: run_repo_path,
+                extra_repos: Vec::new(),
                 title: chain_name,
                 state: work_state,
                 focus,
@@ -896,6 +913,8 @@ pub(crate) fn format_compact_table_row(
     let row = TableRow {
         id: id.to_string(),
         repo: repo.to_string(),
+        repo_path: String::new(),
+        extra_repos: Vec::new(),
         title: title.to_string(),
         state: state.to_string(),
         focus: focus.to_string(),

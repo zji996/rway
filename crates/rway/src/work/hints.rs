@@ -24,9 +24,19 @@ pub fn eta_hint_for_wait(settled_runs: &[PathBuf], extra_settled_ids: &[String],
     for rdir in runs::all_runs().into_iter().chain(crate::launch::machine_runs(&state)) {
         if seen_paths.insert(rdir.clone()) && runs::active(&runs::state(&rdir)) {
             let fname = rdir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !settled_ids.contains(fname) {
-                active_runs.push(rdir);
+            if settled_ids.contains(fname) {
+                continue;
             }
+            if let Some(rf) = repo_hint {
+                let run_repo = crate::repo_scope::canonical_repo_key(&events::repo_for_run(&rdir));
+                let run_label = crate::speed::short_repo_name(&run_repo);
+                if run_repo.is_empty()
+                    || !crate::speed::repo_matches_filter(&run_repo, &run_label, rf)
+                {
+                    continue;
+                }
+            }
+            active_runs.push(rdir);
         }
     }
 
@@ -35,7 +45,15 @@ pub fn eta_hint_for_wait(settled_runs: &[PathBuf], extra_settled_ids: &[String],
     } else {
         Vec::new()
     };
-    let has_open_work = items.iter().any(|w| w.owner.is_none() && w.state != "done");
+    let has_open_work = items.iter().any(|w| {
+        w.owner.is_none()
+            && w.state != "done"
+            && repo_hint.is_none_or(|rf| {
+                let rk = crate::repo_scope::canonical_repo_key(&w.repo);
+                !rk.is_empty()
+                    && crate::speed::repo_matches_filter(&rk, &crate::speed::short_repo_name(&rk), rf)
+            })
+    });
     if active_runs.is_empty() && !has_open_work {
         return None;
     }
@@ -52,16 +70,26 @@ pub fn hints_for_wait(settled_runs: &[PathBuf]) -> Vec<String> {
     if settled_runs.is_empty() {
         return Vec::new();
     }
-    let repo_hint = settled_runs.first().and_then(|r| {
-        let meta = json(r.join("meta.json"));
-        let top = s(&meta, "top");
-        if !top.is_empty() {
-            Some(top.to_string())
-        } else {
-            let wd = s(&meta, "workdir");
-            (!wd.is_empty()).then(|| wd.to_string())
+    let repo_hint = {
+        let mut repos: HashSet<String> = HashSet::new();
+        for r in settled_runs {
+            let meta = json(r.join("meta.json"));
+            let k = crate::repo_scope::repo_key_from_meta(&meta);
+            let k = if k.is_empty() {
+                crate::repo_scope::canonical_repo_key(&events::repo_for_meta(&meta))
+            } else {
+                k
+            };
+            if !k.is_empty() {
+                repos.insert(k);
+            }
         }
-    });
+        if repos.len() == 1 {
+            repos.into_iter().next()
+        } else {
+            crate::repo_scope::current_main_repo_key()
+        }
+    };
 
     let mut hints = Vec::new();
     let now_epoch = epoch() as i64;
@@ -281,7 +309,17 @@ pub fn hints_for_events(evs: &[Value]) -> Vec<String> {
         }
     }
 
-    if let Some(eta_line) = eta_hint_for_wait(&[], &settled_ids, None) {
+    let repo_hint = crate::repo_scope::current_main_repo_key().or_else(|| {
+        let mut repos: HashSet<String> = HashSet::new();
+        for ev in evs {
+            let k = crate::repo_scope::canonical_repo_key(s(ev, "repo"));
+            if !k.is_empty() {
+                repos.insert(k);
+            }
+        }
+        (repos.len() == 1).then(|| repos.into_iter().next()).flatten()
+    });
+    if let Some(eta_line) = eta_hint_for_wait(&[], &settled_ids, repo_hint.as_deref()) {
         hints.push(eta_line);
     }
     hints

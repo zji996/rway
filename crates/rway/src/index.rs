@@ -918,7 +918,7 @@ pub fn build_snapshot_value_with_options(
         work_struct_items,
         &state,
         now_ts,
-        None,
+        &crate::repo_scope::RepoScope::All,
         &eta_model,
         &eta_ctx,
         true,

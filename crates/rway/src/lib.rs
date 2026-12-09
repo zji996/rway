@@ -57,6 +57,7 @@ mod quota_rate;
 mod radar;
 mod refs;
 mod remote;
+mod repo_scope;
 mod resources;
 mod review;
 mod runs;
@@ -4460,13 +4461,15 @@ fn main_inner(args: &[String]) -> Res<i32> {
             Ok(0)
         }
         "status" | "list" => {
-            let (pos, flags, _) = parse_simple("status", rest, &["--json", "--all", "--files"], &[])?;
+            let (pos, flags, _) =
+                parse_simple("status", rest, &["--json", "--all", "--all-repos", "--files"], &[])?;
             if has(&flags, "--json") {
                 output::enable_json();
             }
             let include_files = has(&flags, "--files");
             let detail = !pos.is_empty();
             let show_all = has(&flags, "--all");
+            let all_repos = has(&flags, "--all-repos");
             if detail {
                 let mut head_cache: std::collections::HashMap<PathBuf, Option<String>> =
                     std::collections::HashMap::new();
@@ -4522,28 +4525,12 @@ fn main_inner(args: &[String]) -> Res<i32> {
             let state_root = state_dir();
             let idx = index::load_index(&state_root);
             let wsig = index::work_file_sig(&state_root);
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let cur_repo_canon = {
-                let raw = git_top_fast(&cwd).unwrap_or_else(|| cwd.clone());
-                fs::canonicalize(&raw).unwrap_or(raw)
-            };
+            let scope = repo_scope::RepoScope::resolve(None, all_repos)?;
+            let cur_repo_key = repo_scope::current_main_repo_key().unwrap_or_default();
+            let cur_repo_opt = scope.canonical_path();
             let all_with_repos = runs::all_machine_runs_sorted_with_index(&state_root, &idx);
-            let mut repo_tag_by_run: std::collections::HashMap<PathBuf, String> =
-                std::collections::HashMap::new();
-            let all: Vec<PathBuf> = all_with_repos
-                .into_iter()
-                .map(|(repo_root, run_dir)| {
-                    let repo_canon = fs::canonicalize(&repo_root).unwrap_or(repo_root);
-                    if repo_canon != cur_repo_canon {
-                        if let Some(name) = repo_canon.file_name().and_then(|n| n.to_str()) {
-                            if !name.is_empty() {
-                                repo_tag_by_run.insert(run_dir.clone(), name.to_string());
-                            }
-                        }
-                    }
-                    run_dir
-                })
-                .collect();
+            let (all, other_runs, repo_tag_by_run) =
+                repo_scope::partition_status_runs(all_with_repos, &idx, &scope, &cur_repo_key);
             let cleaned_notes = notes::cleaned_pending_chains(&all);
             let mut head_cache: std::collections::HashMap<PathBuf, Option<String>> =
                 std::collections::HashMap::new();
@@ -4620,7 +4607,13 @@ fn main_inner(args: &[String]) -> Res<i32> {
             let notes_exist = work::any_notes_exist();
 
             let now_ts = epoch() as i64;
-            let work_items_all = work::load_readonly_in(&state_root);
+            let work_items_raw = work::load_readonly_in(&state_root);
+            let other_repos_open =
+                repo_scope::count_other_repos_open(&scope, &work_items_raw, &other_runs);
+            let work_items_all: Vec<work::WorkItem> = work_items_raw
+                .into_iter()
+                .filter(|w| scope.matches_item(w))
+                .collect();
             let mut owner_pending_items: Vec<(&work::WorkItem, Vec<String>, i64)> = work_items_all
                 .iter()
                 .filter(|w| work::is_owner_pending_item(w))
@@ -4839,17 +4832,21 @@ fn main_inner(args: &[String]) -> Res<i32> {
             let colab_snap = colab::inspect_readonly_in(&cache_dir(), now_ts);
             let gpu_snap = gpu::inspect_readonly_in(&state_root, &cache_dir(), now_ts);
             let owner_drop_diags =
-                owner_drop::diagnostics_readonly(&state_root, Some(&cur_repo_canon));
-            let table_repos = tables::collect_target_repos(
-                &state_root,
-                &work_items_all,
-                (!cur_repo_canon.as_os_str().is_empty()).then_some(cur_repo_canon.as_path()),
-                &[],
-            );
+                owner_drop::diagnostics_readonly(&state_root, cur_repo_opt.as_deref());
+            let table_repos = if scope.is_all() {
+                tables::collect_target_repos(
+                    &state_root,
+                    &work_items_all,
+                    cur_repo_opt.as_deref(),
+                    &[],
+                )
+            } else {
+                cur_repo_opt.clone().into_iter().collect()
+            };
             let tables_report = tables::inspect_for_status(
                 &state_root,
                 &table_repos,
-                (!cur_repo_canon.as_os_str().is_empty()).then_some(cur_repo_canon.as_path()),
+                cur_repo_opt.as_deref(),
                 &work_items_all,
                 now_ts,
             );
@@ -4893,6 +4890,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                     "deferred": deferred_count,
                     "staleDeferCount": stale_defer_count,
                     "ownerPending": owner_pending,
+                    "otherReposOpenCount": other_repos_open,
                     "controllerPending": pending_split.active_pending.len(),
                     "stalePending": pending_split.stale_pending.len(),
                     "finished": finished_count,
@@ -5072,6 +5070,12 @@ fn main_inner(args: &[String]) -> Res<i32> {
                     println!(
                         "待拍板：{}{more}（全览：{cli} work --owner）",
                         preview.join("；"), cli = crate::common::cli_name()
+                    );
+                }
+                if !scope.is_all() && other_repos_open > 0 {
+                    println!(
+                        "其他仓另有 {other_repos_open} 项开放（全景：{cli} status --all-repos 或 {cli} tui）",
+                        cli = crate::common::cli_name()
                     );
                 }
             }

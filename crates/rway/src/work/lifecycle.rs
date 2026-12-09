@@ -215,7 +215,15 @@ pub fn on_run_finished(run: &Path, meta: &Value, summary: &Value) {
             }
         }
 
-        let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+        let run_repo = crate::repo_scope::repo_key_from_meta(meta);
+        let idle_scope = idle_scope_for_repos(&[run_repo.as_str()]);
+        let rec = reconcile_all_locked_scoped(
+            &state,
+            &mut items,
+            None,
+            Some(&prefetch),
+            Some(&idle_scope),
+        );
         let mut updated: Vec<WorkItem> = Vec::new();
         if changed || rec.changed {
             let _ = save_raw(&state, &items);
@@ -303,7 +311,15 @@ pub fn on_run_result_read(run: &Path, meta: &Value) {
                 touched_id = Some(w.id.clone());
             }
         }
-        let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+        let run_repo = crate::repo_scope::repo_key_from_meta(meta);
+        let idle_scope = idle_scope_for_repos(&[run_repo.as_str()]);
+        let rec = reconcile_all_locked_scoped(
+            &state,
+            &mut items,
+            None,
+            Some(&prefetch),
+            Some(&idle_scope),
+        );
         let mut updated: Vec<WorkItem> = Vec::new();
         if changed || rec.changed {
             let _ = save_raw(&state, &items);
@@ -886,7 +902,17 @@ pub fn on_runs_applied_with_options(
     }
 
     let prefetch = prefetch_reconcile_for_state(&state, &[]);
-    let (outcome, verify_stays, conflict_stays, auto_closed, owner_gate_hints, updated_items) = {
+    let (
+        outcome,
+        verify_stays,
+        conflict_stays,
+        auto_closed,
+        owner_gate_hints,
+        updated_items,
+        applied_hint_repos,
+        applied_hint_wids,
+        applied_hint_rids,
+    ) = {
         let Ok(_guard) = crate::locks::acquire_state(&state) else {
             return hints;
         };
@@ -1035,7 +1061,20 @@ pub fn on_runs_applied_with_options(
             }
         }
 
-        let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+        let applied_raw_repos: Vec<String> = applied_runs
+            .iter()
+            .map(|(_, meta, _)| crate::repo_scope::repo_key_from_meta(meta))
+            .filter(|k| !k.is_empty())
+            .collect();
+        let applied_repo_refs: Vec<&str> = applied_raw_repos.iter().map(String::as_str).collect();
+        let applied_idle_scope = idle_scope_for_repos(&applied_repo_refs);
+        let rec = reconcile_all_locked_scoped(
+            &state,
+            &mut items,
+            None,
+            Some(&prefetch),
+            Some(&applied_idle_scope),
+        );
         let mut final_stays: Vec<(WorkItem, Vec<String>)> = Vec::new();
         for (s_item, reasons) in stays {
             if let Some(cur) = items.iter().find(|w| w.id == s_item.id) {
@@ -1105,7 +1144,19 @@ pub fn on_runs_applied_with_options(
             }
             updated_items.extend(rec.unlocked_ready.iter().cloned());
         }
-        (rec, final_stays, conflict_stays, closed, owner_gates, updated_items)
+        let hint_wids: Vec<String> = affected_wids.iter().cloned().collect();
+        let hint_rids: Vec<String> = all_applied_ids.iter().cloned().collect();
+        (
+            rec,
+            final_stays,
+            conflict_stays,
+            closed,
+            owner_gates,
+            updated_items,
+            applied_idle_scope,
+            hint_wids,
+            hint_rids,
+        )
     };
 
     let dispatched = emit_reconcile_events_and_dispatch(&state, &outcome);
@@ -1121,7 +1172,20 @@ pub fn on_runs_applied_with_options(
     }
 
     // 1. Unlocked (ready) downstream items & early-woken deferred items
-    for w in outcome.unlocked_ready.iter().take(3) {
+    for w in outcome
+        .unlocked_ready
+        .iter()
+        .filter(|w| {
+            should_show_reconcile_hint(
+                w,
+                None,
+                &applied_hint_repos,
+                &applied_hint_wids,
+                &applied_hint_rids,
+            )
+        })
+        .take(3)
+    {
         let cmd = ready_command_for(w);
         hints.push(format!(
             "已解锁 [{}] {} → {}（卡片：{cli} work show {}）",
@@ -1131,7 +1195,20 @@ pub fn on_runs_applied_with_options(
             w.id, cli = crate::common::cli_name()
         ));
     }
-    for (w, trigger) in outcome.defer_woken.iter().take(3) {
+    for (w, trigger) in outcome
+        .defer_woken
+        .iter()
+        .filter(|(w, trig)| {
+            should_show_reconcile_hint(
+                w,
+                Some(trig.as_str()),
+                &applied_hint_repos,
+                &applied_hint_wids,
+                &applied_hint_rids,
+            )
+        })
+        .take(3)
+    {
         let cmd = ready_command_for(w);
         hints.push(format!(
             "已提前唤醒 [{}] {}（因 {trigger}）→ {}（卡片：{cli} work show {}）",
@@ -1143,7 +1220,19 @@ pub fn on_runs_applied_with_options(
     }
 
     // 2. Auto-dispatched downstream items
-    for (w, res) in dispatched.iter().take(3) {
+    for (w, res) in dispatched
+        .iter()
+        .filter(|(w, _)| {
+            should_show_reconcile_hint(
+                w,
+                None,
+                &applied_hint_repos,
+                &applied_hint_wids,
+                &applied_hint_rids,
+            )
+        })
+        .take(3)
+    {
         match res {
             Ok(new_run) => {
                 let repo_suffix = if !w.repo.is_empty() {
@@ -1274,11 +1363,14 @@ pub fn on_run_cleaned(run: &Path, meta: &Value) -> Option<String> {
         // so cleaned runs never keep a work item stuck in `attention` and applied runs
         // unlock downstream `run_applied:<rid>` dependencies right away.
         let outcome = if is_applied || target_pos.is_some() {
-            let o = reconcile_all_locked_with_prefetch(
+            let run_repo = crate::repo_scope::repo_key_from_meta(meta);
+            let idle_scope = idle_scope_for_repos(&[run_repo.as_str()]);
+            let o = reconcile_all_locked_scoped(
                 &state,
                 &mut items,
                 Some(&rid),
                 Some(&prefetch),
+                Some(&idle_scope),
             );
             if o.changed {
                 changed = true;
@@ -1425,7 +1517,16 @@ pub fn on_run_replied(parent: &Path, child: &Path) {
             }
         }
         if changed {
-            let o = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+            let pmeta = json(parent.join("meta.json"));
+            let run_repo = crate::repo_scope::repo_key_from_meta(&pmeta);
+            let idle_scope = idle_scope_for_repos(&[run_repo.as_str()]);
+            let o = reconcile_all_locked_scoped(
+                &state,
+                &mut items,
+                None,
+                Some(&prefetch),
+                Some(&idle_scope),
+            );
             let _ = save_raw(&state, &items);
             let mut updated: Vec<WorkItem> = items
                 .iter()

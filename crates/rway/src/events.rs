@@ -2410,7 +2410,14 @@ pub fn wait_since(
         let has_active = !crate::launch::machine_runs(&state_dir()).is_empty()
             || runs::all_runs().iter().any(|r| runs::active(&runs::state(r)));
         if collected.is_empty() && has_active {
-            if let Some(eta_line) = crate::work::eta_hint_for_wait(&[], &[], None) {
+            let repo_hint = resolved_runs
+                .first()
+                .map(|(_, p)| crate::repo_scope::canonical_repo_key(&repo_for_run(p)))
+                .filter(|k| !k.is_empty())
+                .or_else(crate::repo_scope::current_main_repo_key);
+            if let Some(eta_line) =
+                crate::work::eta_hint_for_wait(&[], &[], repo_hint.as_deref())
+            {
                 println!("{eta_line}");
             }
         }

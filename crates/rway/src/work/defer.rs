@@ -641,6 +641,7 @@ fn scan_repo_run_activity(
 }
 
 /// Select at most Top-1 `yield`/`idle` item index per truly-idle repository.
+#[allow(clippy::too_many_arguments)]
 fn select_idle_yield_indices(
     state: &Path,
     items: &[WorkItem],
@@ -649,6 +650,7 @@ fn select_idle_yield_indices(
     now_epoch: i64,
     allow_subprocess: bool,
     check_repo_quiet_window: bool,
+    idle_repo_scope: Option<&[String]>,
 ) -> Vec<usize> {
     let quiet_secs = idle_quiet_secs();
 
@@ -658,6 +660,12 @@ fn select_idle_yield_indices(
     for (idx, w) in items.iter().enumerate() {
         if w.state != "deferred" || !w.defer_wake_on.iter().any(|c| c == "idle") {
             continue;
+        }
+        let rkey = canonical_repo_key(&w.repo);
+        if let Some(allowed) = idle_repo_scope {
+            if !allowed.is_empty() && (rkey.is_empty() || !allowed.iter().any(|a| a == &rkey)) {
+                continue;
+            }
         }
         let defer_ts = parse_iso_or_date_epoch(w.defer_at.trim())
             .or_else(|| parse_iso_or_date_epoch(w.state_since.trim()));
@@ -684,7 +692,7 @@ fn select_idle_yield_indices(
         if !other_ok {
             continue;
         }
-        candidate_repos.insert(canonical_repo_key(&w.repo));
+        candidate_repos.insert(rkey);
         raw_yield_indices.push(idx);
     }
     if raw_yield_indices.is_empty() {
@@ -769,6 +777,7 @@ pub(super) fn reconcile_idle_wakes(
     now_epoch: i64,
     now_iso: &str,
     allow_subprocess: bool,
+    idle_repo_scope: Option<&[String]>,
     out: &mut ReconcileOutcome,
 ) {
     let chosen = select_idle_yield_indices(
@@ -779,6 +788,7 @@ pub(super) fn reconcile_idle_wakes(
         now_epoch,
         allow_subprocess,
         true,
+        idle_repo_scope,
     );
     if chosen.is_empty() {
         return;
@@ -835,7 +845,7 @@ pub(super) fn reconcile_idle_wakes(
 /// `now - item.defer_at >= 120s` (ignoring the repo activity quiet window so stopping immediately
 /// after `apply` with nothing left to do still surfaces the top yielded work item).
 pub fn stop_hook_yield_ids(items: &[WorkItem], state: &Path, now_epoch: i64) -> HashSet<String> {
-    select_idle_yield_indices(state, items, None, None, now_epoch, false, false)
+    select_idle_yield_indices(state, items, None, None, now_epoch, false, false, None)
         .into_iter()
         .map(|idx| items[idx].id.clone())
         .collect()
@@ -1395,7 +1405,14 @@ pub(super) fn wake_cmd(args: &[String]) -> Res<i32> {
                 .map(|rd| rd.reason)
                 .unwrap_or_default();
             items[pos].updated_at = now_iso.clone();
-            let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+            let idle_scope = idle_scope_for_repos(&[items[pos].repo.as_str()]);
+            let rec = reconcile_all_locked_scoped(
+                &state,
+                &mut items,
+                None,
+                Some(&prefetch),
+                Some(&idle_scope),
+            );
             save_raw(&state, &items)?;
             (
                 items[pos].clone(),
@@ -1417,8 +1434,14 @@ pub(super) fn wake_cmd(args: &[String]) -> Res<i32> {
                 let prev = items[pos].defer_reason.clone();
                 items[pos].clear_defer();
                 items[pos].updated_at = now_iso.clone();
-                let rec =
-                    reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+                let idle_scope = idle_scope_for_repos(&[items[pos].repo.as_str()]);
+                let rec = reconcile_all_locked_scoped(
+                    &state,
+                    &mut items,
+                    None,
+                    Some(&prefetch),
+                    Some(&idle_scope),
+                );
                 save_raw(&state, &items)?;
                 (items[pos].clone(), items, true, None, prev, Some(rec))
             }

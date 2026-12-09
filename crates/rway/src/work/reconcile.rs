@@ -18,13 +18,72 @@ pub(super) struct ReconcileOutcome {
 }
 
 pub(super) fn canonical_repo_key(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
+    crate::repo_scope::canonical_repo_key(raw)
+}
+
+pub(super) fn idle_scope_for_repos(repos: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in repos {
+        let k = crate::repo_scope::canonical_repo_key(r);
+        if !k.is_empty() && !out.contains(&k) {
+            out.push(k);
+        }
     }
-    fs::canonicalize(trimmed)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| trimmed.trim_end_matches('/').to_string())
+    if out.is_empty() {
+        if let Some(cur) = crate::repo_scope::current_main_repo_key() {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+pub(super) fn should_show_reconcile_hint(
+    w: &WorkItem,
+    trigger: Option<&str>,
+    target_repos: &[String],
+    target_work_ids: &[String],
+    target_run_ids: &[String],
+) -> bool {
+    if target_repos.is_empty() {
+        return true;
+    }
+    if crate::repo_scope::item_effective_repos(w)
+        .iter()
+        .any(|r| target_repos.contains(r))
+    {
+        return true;
+    }
+    let cond_refs_target = |c: &str| -> bool {
+        if let Some(id_part) = c
+            .strip_prefix("work_closed:")
+            .or_else(|| c.strip_prefix("work_applied:"))
+            .or_else(|| c.strip_prefix("owner:"))
+        {
+            if let Some(norm) = normalize_work_id(id_part) {
+                if target_work_ids.iter().any(|tw| tw == &norm) {
+                    return true;
+                }
+            }
+        }
+        if let Some(run_part) = c
+            .strip_prefix("run_applied:")
+            .or_else(|| c.strip_prefix("run_delivered:"))
+        {
+            if target_run_ids.iter().any(|tr| run_id_matches(tr, run_part)) {
+                return true;
+            }
+        }
+        false
+    };
+    if let Some(trig) = trigger {
+        for part in trig.split([',', ';', ' ']) {
+            let p = part.trim();
+            if !p.is_empty() && cond_refs_target(p) {
+                return true;
+            }
+        }
+    }
+    w.wait_on.iter().any(|c| cond_refs_target(c))
 }
 
 fn load_repo_fill_and_hotspots(repo: &str) -> Option<(crate::config::FillConfig, Vec<String>)> {
@@ -400,6 +459,25 @@ pub(super) fn reconcile_all_locked_with_prefetch(
     reconcile_all_locked_full(state, items, exclude_run, prefetch, true)
 }
 
+pub(super) fn reconcile_all_locked_scoped(
+    state: &Path,
+    items: &mut [WorkItem],
+    exclude_run: Option<&str>,
+    prefetch: Option<&ReconcilePrefetch>,
+    idle_repo_scope: Option<&[String]>,
+) -> ReconcileOutcome {
+    reconcile_all_locked_core(
+        state,
+        items,
+        exclude_run,
+        prefetch,
+        true,
+        epoch() as i64,
+        true,
+        idle_repo_scope,
+    )
+}
+
 pub(super) fn reconcile_all_locked_full(
     state: &Path,
     items: &mut [WorkItem],
@@ -444,6 +522,29 @@ pub(super) fn reconcile_all_locked_full_at_opts(
     compute_fill: bool,
     now_epoch: i64,
     allow_subprocess: bool,
+) -> ReconcileOutcome {
+    reconcile_all_locked_core(
+        state,
+        items,
+        exclude_run,
+        prefetch,
+        compute_fill,
+        now_epoch,
+        allow_subprocess,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reconcile_all_locked_core(
+    state: &Path,
+    items: &mut [WorkItem],
+    exclude_run: Option<&str>,
+    prefetch: Option<&ReconcilePrefetch>,
+    compute_fill: bool,
+    now_epoch: i64,
+    allow_subprocess: bool,
+    idle_repo_scope: Option<&[String]>,
 ) -> ReconcileOutcome {
     let now_iso = format_epoch(now_epoch, false, "%Y-%m-%dT%H:%M:%SZ");
     let verify_stale_secs = crate::common::setting_opt("WORK_STALE_VERIFY_HOURS")
@@ -1012,6 +1113,7 @@ pub(super) fn reconcile_all_locked_full_at_opts(
         now_epoch,
         &now_iso,
         allow_subprocess,
+        idle_repo_scope,
         &mut out,
     );
 

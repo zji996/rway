@@ -602,7 +602,14 @@ pub(super) fn import_md_cmd(args: &[String]) -> Res<i32> {
             items.push(item);
             created_ids.push(id);
         }
-        let _ = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+        let idle_scope = idle_scope_for_repos(&[inferred_repo.as_str()]);
+        let _ = reconcile_all_locked_scoped(
+            &state,
+            &mut items,
+            None,
+            Some(&prefetch),
+            Some(&idle_scope),
+        );
         save_raw(&state, &items)?;
     }
 
@@ -1141,7 +1148,14 @@ pub(super) fn import_dag_cmd(args: &[String]) -> Res<i32> {
             items.push(wi);
         }
 
-        let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+        let idle_scope = idle_scope_for_repos(&[repo.as_str()]);
+        let rec = reconcile_all_locked_scoped(
+            &state,
+            &mut items,
+            None,
+            Some(&prefetch),
+            Some(&idle_scope),
+        );
         save_raw(&state, &items)?;
         (records, rec)
     };

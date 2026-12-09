@@ -187,7 +187,14 @@ pub(super) fn close_cmd(args: &[String]) -> Res<i32> {
         let snap = items[pos].clone();
         let _ = crate::owner_drop::ack_matched_for_work_locked(&state, &snap);
         let _ = crate::owner_drop::sync_locked(&state, &mut items, None);
-        let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+        let idle_scope = idle_scope_for_repos(&[snap.repo.as_str()]);
+        let rec = reconcile_all_locked_scoped(
+            &state,
+            &mut items,
+            None,
+            Some(&prefetch),
+            Some(&idle_scope),
+        );
         save_raw(&state, &items)?;
         (snap, rec)
     };
@@ -204,11 +211,19 @@ pub(super) fn close_cmd(args: &[String]) -> Res<i32> {
     if json_mode {
         println!("{}", closed_item.to_json());
     } else {
+        let hint_repos = idle_scope_for_repos(&[closed_item.repo.as_str()]);
+        let hint_wids = vec![closed_item.id.clone()];
+        let hint_rids = closed_item.runs.clone();
         println!(
             "已关闭 [{}] {} · done（证据：{} · 卡片：{cli} work show {}）",
             closed_item.id, closed_item.title, closed_item.close_evidence, closed_item.id, cli = crate::common::cli_name()
         );
-        for w in outcome.unlocked_ready.iter().take(3) {
+        for w in outcome
+            .unlocked_ready
+            .iter()
+            .filter(|w| should_show_reconcile_hint(w, None, &hint_repos, &hint_wids, &hint_rids))
+            .take(3)
+        {
             println!(
                 "已解锁 [{}] {} → {}（卡片：{cli} work show {}）",
                 w.id,
@@ -217,7 +232,14 @@ pub(super) fn close_cmd(args: &[String]) -> Res<i32> {
                 w.id, cli = crate::common::cli_name()
             );
         }
-        for (w, trigger) in outcome.defer_woken.iter().take(3) {
+        for (w, trigger) in outcome
+            .defer_woken
+            .iter()
+            .filter(|(w, trig)| {
+                should_show_reconcile_hint(w, Some(trig.as_str()), &hint_repos, &hint_wids, &hint_rids)
+            })
+            .take(3)
+        {
             println!(
                 "已提前唤醒 [{}] {}（因 {trigger}）→ {}（卡片：{cli} work show {}）",
                 w.id,
@@ -226,7 +248,11 @@ pub(super) fn close_cmd(args: &[String]) -> Res<i32> {
                 w.id, cli = crate::common::cli_name()
             );
         }
-        for (w, res) in dispatched.iter().take(3) {
+        for (w, res) in dispatched
+            .iter()
+            .filter(|(w, _)| should_show_reconcile_hint(w, None, &hint_repos, &hint_wids, &hint_rids))
+            .take(3)
+        {
             if let Ok(new_run) = res {
                 let repo_suffix = if !w.repo.is_empty() {
                     format!(" · 仓库 {}", short_repo_name(&w.repo))
@@ -390,7 +416,14 @@ pub(super) fn reopen_cmd(args: &[String]) -> Res<i32> {
             "ready"
         };
         items[pos].set_state(init_state, &now_iso);
-        let rec = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+        let idle_scope = idle_scope_for_repos(&[items[pos].repo.as_str()]);
+        let rec = reconcile_all_locked_scoped(
+            &state,
+            &mut items,
+            None,
+            Some(&prefetch),
+            Some(&idle_scope),
+        );
         let snap = items[pos].clone();
         let all_snap = items.clone();
         save_raw(&state, &items)?;
@@ -766,7 +799,14 @@ pub(super) fn unclaim_cmd(args: &[String]) -> Res<i32> {
             let had = items[pos].clear_all_claims();
             if had {
                 items[pos].updated_at = now_iso;
-                let _ = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+                let idle_scope = idle_scope_for_repos(&[items[pos].repo.as_str()]);
+                let _ = reconcile_all_locked_scoped(
+                    &state,
+                    &mut items,
+                    None,
+                    Some(&prefetch),
+                    Some(&idle_scope),
+                );
                 save_raw(&state, &items)?;
             }
             (items[pos].clone(), None, had)
@@ -793,7 +833,14 @@ pub(super) fn unclaim_cmd(args: &[String]) -> Res<i32> {
                 | items[pos].clear_claims_for_run(run_ref);
             if had {
                 items[pos].updated_at = now_iso;
-                let _ = reconcile_all_locked_with_prefetch(&state, &mut items, None, Some(&prefetch));
+                let idle_scope = idle_scope_for_repos(&[items[pos].repo.as_str()]);
+                let _ = reconcile_all_locked_scoped(
+                    &state,
+                    &mut items,
+                    None,
+                    Some(&prefetch),
+                    Some(&idle_scope),
+                );
                 save_raw(&state, &items)?;
             }
             (items[pos].clone(), Some(resolved_rid), had)
