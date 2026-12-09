@@ -4831,8 +4831,9 @@ fn main_inner(args: &[String]) -> Res<i32> {
             let disk_health = disk::inspect_readonly(&state_root, &cache_dir(), now_ts);
             let colab_snap = colab::inspect_readonly_in(&cache_dir(), now_ts);
             let gpu_snap = gpu::inspect_readonly_in(&state_root, &cache_dir(), now_ts);
-            let owner_drop_diags =
+            let mut owner_drop_diags =
                 owner_drop::diagnostics_readonly(&state_root, cur_repo_opt.as_deref());
+            owner_drop_diags.retain(|d| scope.matches_repo(&d.repo, &d.repo_label));
             let table_repos = if scope.is_all() {
                 tables::collect_target_repos(
                     &state_root,

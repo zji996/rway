@@ -457,8 +457,15 @@ class DelegateControllerStatesTests(unittest.TestCase):
         self.assertNotEqual(r1_new_dir.parent, Path(r2["dir"]).parent)
         self.assertNotEqual(r1_id, r2_id)
 
-        # `delegate work` must disambiguate across repos by printing full run IDs, not `R:<slug>`.
-        wk = self.cli("work", human=True, cwd=str(repo1))
+        # Default `delegate work` inside repo1 isolates repo2 (and still disambiguates r1's full run ID).
+        wk_cur = self.cli("work", human=True, cwd=str(repo1))
+        self.assertEqual(wk_cur.returncode, 0, wk_cur.stdout + wk_cur.stderr)
+        self.assertIn(f"R:{r1_id}", wk_cur.stdout)
+        self.assertNotIn(f"R:{r2_id}", wk_cur.stdout)
+        self.assertIn("其他仓另有 1 项开放", wk_cur.stdout)
+
+        # `delegate work --all-repos` must disambiguate across repos by printing full run IDs, not `R:<slug>`.
+        wk = self.cli("work", "--all-repos", human=True, cwd=str(repo1))
         self.assertEqual(wk.returncode, 0, wk.stdout + wk.stderr)
         self.assertIn(f"R:{r1_id}", wk.stdout)
         self.assertIn(f"R:{r2_id}", wk.stdout)
