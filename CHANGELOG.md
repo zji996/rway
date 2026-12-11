@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `rway`：补全 `SIGPIPE`/`BrokenPipe` 全链路防线——① `tui` / `rway-tui` 非交互输出（`--help`、`--version`、`--dump-html` stdout、退出命令与错误输出）改用忽略 `BrokenPipe` 的写入路径，消除 `rway tui --help | head` / `rway-tui --help | head` 在 `SIG_IGN` 下触发 Rust `println!` panic 与 WSL `.dmp` 崩溃转储；② 新增 `common::write_child_stdin` 在写入子进程 stdin 管道期间以 RAII 守卫临时忽略 `SIGPIPE` 并恢复原处理器，避免前台 CLI 恢复 `SIG_DFL` 后因 `git`/`gzip` 子进程提前退出而误杀主进程。
+## rway 7.3.1 - 2026-12-12
+
+- `rway` 7.3.1：补全 `SIGPIPE`/`BrokenPipe` 全链路防线——① `tui` / `rway-tui` 非交互输出（`--help`、`--version`、`--dump-html` stdout、退出命令与错误输出）改用忽略 `BrokenPipe` 的写入路径，消除 `rway tui --help | head` / `rway-tui --help | head` 在 `SIG_IGN` 下触发 Rust `println!` panic 与 WSL `.dmp` 崩溃转储；② 新增 `common::write_child_stdin` 在写入子进程 stdin 管道期间以 RAII 守卫临时忽略 `SIGPIPE` 并恢复原处理器，避免前台 CLI 恢复 `SIG_DFL` 后因 `git`/`gzip` 子进程提前退出而误杀主进程。
 - `rway` 日常工作流摩擦点四卡自优化（W818–W821）——① 工作项生命周期与多卡/模型语法（`W818`）：只读 `scout`/`review` 读完结果及 `reconcile` 地图采用仅对 `origin == "materialize"` 自动结项，手工/导入卡退回 `ready`（或 `verify`）并附下一步 `--map` 写卡提示；`start --work` 支持重复与逗号分隔多卡（`--work W1,W2`，`meta.json` 保持 `workId` 兼容并增写 `workIds`、全生命周期同步流转）；`--model` 兼容状态页 `<backend>/<alias>` 展示语法（如 `agy/neon-med`，严格校验后端一致且精确匹配 `thinking` 别名）；② 静态预检与查重降噪（`W819`）：收窄 `work add` `OWNER_WAIT_KEYWORDS` 误报（排除内部参谋/自动校验短语）、收窄 `worktree` `同占版本号` 仅在触及版本文件或显式发版意图时触发、`brief_check` 过滤 `None`/`True`/`False` 等语言内建类型并支持相对子包路径解析、`history` 相似任务提示排除本次自动探路子任务；③ Stop Hook 与磁盘提醒减噪（`W820`）：Tier 8 缺 `brief` 宽限期改按进入 `ready` 的 `state_since` 计算且 Tier 4 `work_ready` 不绕过无 `brief`/无 `auto_dispatch` 卡宽限期，Stop Hook 磁盘告警新增 `<state>/disk-remind.json` 节流去重（首报/升 `Critical`/涨 `≥3%`/实释 `>0`/6h 冷却/`largest_target` 变更重报）；④ 单任务尾随与 `wait` 修复（`W821`）：新增 `rway tail <run> [-n N] [--raw] [-f|--follow]`（别名 `log`）紧凑活动日志，修复 `wait --help` 误打印续等尾注、多 run 尾注残留已结束 run 及 `wait --until-all` 强截断显式 `--max`/`checkIn: "0"` 的 bug；同步修复 `board.rs` 硬编码过期 `deferUntil` 测试夹具与 `--tests` clippy 告警。
 
 ## rway 7.3.0 - 2026-12-10

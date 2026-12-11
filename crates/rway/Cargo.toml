@@ -1,6 +1,6 @@
 [package]
 name = "rway"
-version = "7.3.0"
+version = "7.3.1"
 edition = "2021"
 rust-version = "1.89"
 license = "AGPL-3.0-only"
