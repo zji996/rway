@@ -279,6 +279,28 @@ class DelegateBriefCheckTests(unittest.TestCase):
         state2 = json.loads(res2.stdout.splitlines()[0])
         self.assertEqual(self.cli("wait", state2["run"]).returncode, 0)
 
+    def test_denoise_skips_builtin_types_and_resolves_subpackage_relative_paths(self):
+        self.fake_pi([fixtures.answer("done"), fixtures.SETTLED])
+        files = {
+            "packages/connectors/wechat-bridge/native/wcdb_capture.c": "int capture(void) { return 0; }\n",
+            "packages/only/src/unique_file.rs": "pub fn unique_helper() -> Option<String> { None }\n",
+        }
+        # Put `None` in 8 files so it would exceed wide-reference threshold if not blacklisted.
+        for i in range(8):
+            files[f"src/py_{i}.py"] = "def f():\n    return None\n"
+        repo = self.repo(files)
+        prompt = (
+            "在 `packages/connectors/wechat-bridge/` 中核对 `native/wcdb_capture.c` 与 `src/unique_file.rs`，"
+            "返回 `None`、`True`、`False`、`Option`、`Result`、`Promise`、`Duration`；"
+            "同时核对 `src/does_not_exist.rs`。"
+        )
+        res = self.cli("start", "--read-only", "--workdir", repo, prompt)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        brief_lines = [ln for ln in res.stderr.splitlines() if ln.startswith("brief:")]
+        self.assertEqual(brief_lines, ["brief: missing path src/does_not_exist.rs"], res.stderr)
+        state = json.loads(res.stdout.splitlines()[0])
+        self.assertEqual(self.cli("wait", state["run"]).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

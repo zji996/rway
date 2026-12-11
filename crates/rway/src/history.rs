@@ -1629,27 +1629,43 @@ pub fn relative_age(ts: i64) -> String {
     }
 }
 
-/// Compare a new start/run task against active runs and the last 14 days of history.
-/// Prints up to 3 lines on stderr; advisory only, never blocks.
-pub fn warn_similar_runs(created_run: &Path, name: &str, raw_prompt: &str) {
+fn collect_similar_runs(
+    created_run: &Path,
+    name: &str,
+    raw_prompt: &str,
+    active_runs: &[(PathBuf, String)],
+    history_entries: &[HistoryEntry],
+    now: i64,
+) -> Vec<(bool, f64, i64, String, String, String)> {
     let created_id = created_run
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let now = epoch() as i64;
+    let created_meta = json(created_run.join("meta.json"));
     let cutoff = now - (DEDUP_WINDOW_DAYS as i64 * 86400);
     let mut seen = HashSet::new();
-    seen.insert(created_id);
+    seen.insert(created_id.clone());
+    for key in ["run", "scoutRun", "scoutOf", "parentRun"] {
+        let v = s(&created_meta, key).trim();
+        if !v.is_empty() {
+            seen.insert(v.to_string());
+        }
+    }
+    let scout_dir = s(&created_meta, "scoutRunDir").trim();
+    if !scout_dir.is_empty() {
+        if let Some(fname) = Path::new(scout_dir).file_name().and_then(|n| n.to_str()) {
+            if !fname.is_empty() {
+                seen.insert(fname.to_string());
+            }
+        }
+    }
+    let auto_scout_name = (!name.is_empty()).then(|| format!("探路-{name}"));
 
     // (is_active, score, ts, run_id, name, state_label)
     let mut hits: Vec<(bool, f64, i64, String, String, String)> = Vec::new();
 
-    for run in runs::all_runs() {
-        let st = runs::state(&run);
-        if !runs::active(&st) {
-            continue;
-        }
+    for (run, st) in active_runs {
         let meta = json(run.join("meta.json"));
         let id = if !s(&meta, "run").is_empty() {
             s(&meta, "run").to_string()
@@ -1662,21 +1678,40 @@ pub fn warn_similar_runs(created_run: &Path, name: &str, raw_prompt: &str) {
         if !seen.insert(id.clone()) {
             continue;
         }
+        if s(&meta, "scoutOf") == created_id
+            || s(&meta, "parentRun") == created_id
+            || s(&meta, "scoutRun") == created_id
+        {
+            continue;
+        }
         let other_name = s(&meta, "name").to_string();
-        let other_prompt = extract_user_prompt(&run, &meta);
+        let ts = meta["startedEpoch"].as_i64().unwrap_or(now);
+        if auto_scout_name.as_deref() == Some(other_name.as_str())
+            && (b(&meta, "scoutForWrite") || (now - ts).abs() <= 120)
+        {
+            continue;
+        }
+        let other_prompt = extract_user_prompt(run, &meta);
         if let Some(score) = similarity_score(name, raw_prompt, &other_name, &other_prompt) {
-            let ts = meta["startedEpoch"].as_i64().unwrap_or(now);
-            hits.push((true, score, ts, id, other_name, state_label(&st, false, false)));
+            hits.push((true, score, ts, id, other_name, state_label(st, false, false)));
         }
     }
 
-    let key = current_history_key();
-    for entry in load_entries(&key) {
+    for entry in history_entries {
         if !seen.insert(entry.run.clone()) {
+            continue;
+        }
+        if entry.parent == created_id {
             continue;
         }
         let ts = entry.recent_ts();
         if ts > 0 && ts < cutoff {
+            continue;
+        }
+        if auto_scout_name.as_deref() == Some(entry.name.as_str())
+            && ts > 0
+            && (now - ts).abs() <= 120
+        {
             continue;
         }
         let prompt_cmp = if !entry.prompt_excerpt.is_empty() {
@@ -1691,7 +1726,7 @@ pub fn warn_similar_runs(created_run: &Path, name: &str, raw_prompt: &str) {
                 entry.policy_refused,
                 !entry.applied_at.is_empty(),
             );
-            hits.push((false, score, ts, entry.run, entry.name, label));
+            hits.push((false, score, ts, entry.run.clone(), entry.name.clone(), label));
         }
     }
 
@@ -1700,6 +1735,30 @@ pub fn warn_similar_runs(created_run: &Path, name: &str, raw_prompt: &str) {
             .then_with(|| b.1.total_cmp(&a.1))
             .then_with(|| b.2.cmp(&a.2))
     });
+    hits
+}
+
+/// Compare a new start/run task against active runs and the last 14 days of history.
+/// Prints up to 3 lines on stderr; advisory only, never blocks.
+pub fn warn_similar_runs(created_run: &Path, name: &str, raw_prompt: &str) {
+    let now = epoch() as i64;
+    let active_runs: Vec<(PathBuf, String)> = runs::all_runs()
+        .into_iter()
+        .filter_map(|run| {
+            let st = runs::state(&run);
+            runs::active(&st).then_some((run, st))
+        })
+        .collect();
+    let key = current_history_key();
+    let history_entries = load_entries(&key);
+    let hits = collect_similar_runs(
+        created_run,
+        name,
+        raw_prompt,
+        &active_runs,
+        &history_entries,
+        now,
+    );
     for (_, _, ts, id, other_name, label) in hits.into_iter().take(DEDUP_MAX_HINTS) {
         let age = if ts > 0 { relative_age(ts) } else { "未知时间".into() };
         let clean_name = other_name.replace(['\n', '\r'], " ");
@@ -3784,6 +3843,118 @@ mod tests {
         assert_eq!(rt["diffLines"], 42);
         assert_eq!(rt["reviewUsage"]["total"], 8600);
         assert_eq!(rt["scoutUsage"]["total"], 61200);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_similar_runs_excludes_own_auto_scout_subruns_but_keeps_unrelated_similar() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-history-similar-scout-{}-{}",
+            std::process::id(),
+            crate::common::epoch()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let now = iso_epoch("2026-12-11T13:00:01Z").unwrap();
+        let prompt = "审阅 packages/connectors/wechat-bridge/native/wcdb_capture.c 里的锁竞争与内存泄漏";
+
+        let created_id = "20261211-130001-carbon-w817-wechat-review";
+        let scout_id = "20261211-130000-探路-carbon-w817-wechat-review";
+        let scout_of_id = "20261211-130000-scout-of-child";
+        let batch_scout_id = "20261211-130000-batch-scout";
+
+        let created_dir = tmp.join(created_id);
+        let scout_dir = tmp.join(scout_id);
+        let scout_of_dir = tmp.join(scout_of_id);
+        let batch_scout_dir = tmp.join(batch_scout_id);
+        for d in [&created_dir, &scout_dir, &scout_of_dir, &batch_scout_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        write_json(
+            created_dir.join("meta.json"),
+            &json!({
+                "run": created_id,
+                "name": "carbon-w817-wechat-review",
+                "scoutRun": scout_id,
+                "scoutRunDir": scout_dir,
+            }),
+        )
+        .unwrap();
+        write_json(
+            scout_dir.join("meta.json"),
+            &json!({
+                "run": scout_id,
+                "name": "探路-carbon-w817-wechat-review",
+                "scoutForWrite": true,
+                "startedEpoch": now - 1,
+            }),
+        )
+        .unwrap();
+        fs::write(scout_dir.join("prompt.md"), prompt).unwrap();
+
+        write_json(
+            scout_of_dir.join("meta.json"),
+            &json!({
+                "run": scout_of_id,
+                "name": "scout-linked-by-scoutOf",
+                "scoutOf": created_id,
+                "startedEpoch": now - 1,
+            }),
+        )
+        .unwrap();
+        fs::write(scout_of_dir.join("prompt.md"), prompt).unwrap();
+
+        write_json(
+            batch_scout_dir.join("meta.json"),
+            &json!({
+                "run": batch_scout_id,
+                "name": "探路-carbon-w817-wechat-review",
+                "scoutForWrite": true,
+                "startedEpoch": now - 2,
+            }),
+        )
+        .unwrap();
+        fs::write(batch_scout_dir.join("prompt.md"), prompt).unwrap();
+
+        let active_runs = vec![
+            (created_dir.clone(), "running".to_string()),
+            (scout_dir.clone(), "running".to_string()),
+            (scout_of_dir.clone(), "running".to_string()),
+            (batch_scout_dir.clone(), "running".to_string()),
+        ];
+
+        let history_entries = vec![
+            HistoryEntry {
+                run: scout_id.to_string(),
+                name: "探路-carbon-w817-wechat-review".to_string(),
+                state: "answered".to_string(),
+                started_at: "2026-12-11T13:00:00Z".to_string(),
+                finished_at: "2026-12-11T13:00:01Z".to_string(),
+                prompt_excerpt: prompt.to_string(),
+                ..Default::default()
+            },
+            HistoryEntry {
+                run: "20261210-120000-prev-wechat-review".to_string(),
+                name: "prev-wechat-review".to_string(),
+                state: "answered".to_string(),
+                started_at: "2026-12-10T12:00:00Z".to_string(),
+                finished_at: "2026-12-10T12:02:00Z".to_string(),
+                prompt_excerpt: prompt.to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let hits = collect_similar_runs(
+            &created_dir,
+            "carbon-w817-wechat-review",
+            prompt,
+            &active_runs,
+            &history_entries,
+            now,
+        );
+        let hit_ids: Vec<&str> = hits.iter().map(|h| h.3.as_str()).collect();
+        assert_eq!(hit_ids, vec!["20261210-120000-prev-wechat-review"]);
 
         let _ = fs::remove_dir_all(&tmp);
     }

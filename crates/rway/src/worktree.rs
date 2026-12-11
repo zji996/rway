@@ -1678,6 +1678,71 @@ fn extract_semvers(text: &str) -> std::collections::BTreeSet<String> {
     out
 }
 
+fn has_version_change_intent(prompt: &str) -> bool {
+    if prompt.contains("发版")
+        || prompt.contains("版本升级")
+        || prompt.contains("升级版本")
+    {
+        return true;
+    }
+    let lower = prompt.to_ascii_lowercase();
+    if lower.contains("cargo.toml")
+        || lower.contains("package.json")
+        || lower.contains("changelog")
+        || lower.contains("pyproject.toml")
+        || lower.contains("version =")
+        || lower.contains("version=")
+        || lower.contains("\"version\":")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|w| w == "bump")
+}
+
+fn shared_version_collisions(
+    our_prompt: &str,
+    our_versions: &std::collections::BTreeSet<String>,
+    their_prompt: &str,
+    their_changed: &[String],
+    their_run_dir: &Path,
+    their_top: &Path,
+) -> Vec<String> {
+    if our_versions.is_empty() {
+        return vec![];
+    }
+    let their_touches_version_file = their_changed.iter().any(|p| is_version_file(p));
+    if !their_touches_version_file
+        && !has_version_change_intent(our_prompt)
+        && !has_version_change_intent(their_prompt)
+    {
+        return vec![];
+    }
+    let mut their_versions = std::collections::BTreeSet::new();
+    their_versions.extend(extract_semvers(their_prompt));
+    let patch_path = their_run_dir.join("changes.patch");
+    if let Ok(bytes) = fs::read(&patch_path) {
+        let sample = String::from_utf8_lossy(&bytes[..bytes.len().min(256 * 1024)]);
+        their_versions.extend(extract_semvers(&sample));
+    }
+    if their_top.is_dir() {
+        for p in their_changed {
+            if is_version_file(p) {
+                let fp = their_top.join(p);
+                if let Ok(bytes) = fs::read(&fp) {
+                    let sample = String::from_utf8_lossy(&bytes[..bytes.len().min(128 * 1024)]);
+                    their_versions.extend(extract_semvers(&sample));
+                }
+            }
+        }
+    }
+    our_versions
+        .intersection(&their_versions)
+        .map(|ver| format!("同占版本号 {ver}"))
+        .collect()
+}
+
 /// Running and unapplied write tasks on the same source (field notes 16): what each has
 /// changed so far, which of those paths the new task's prompt names, and any hotspot
 /// (`migrations/`, `Cargo.toml`, `CHANGELOG.md`, version files) or version/migration number
@@ -1845,30 +1910,19 @@ pub fn concurrent_writes(created: &Path) -> Vec<Value> {
             }
         }
 
-        // 2. Shared version number (semver) across prompt / version files / patch.
+        // 2. Shared version number (semver) across prompt / version files / patch,
+        //    only when at least one side touches a version file or expresses version-change intent.
         if !our_versions.is_empty() {
-            let mut their_versions = BTreeSet::new();
             let their_prompt = crate::history::extract_user_prompt(&other, &theirs);
-            their_versions.extend(extract_semvers(&their_prompt));
-            let patch_path = other.join("changes.patch");
-            if let Ok(bytes) = fs::read(&patch_path) {
-                let sample = String::from_utf8_lossy(&bytes[..bytes.len().min(256 * 1024)]);
-                their_versions.extend(extract_semvers(&sample));
-            }
-            if Path::new(top).is_dir() {
-                for p in &changed {
-                    if is_version_file(p) {
-                        let fp = Path::new(top).join(p);
-                        if let Ok(bytes) = fs::read(&fp) {
-                            let sample =
-                                String::from_utf8_lossy(&bytes[..bytes.len().min(128 * 1024)]);
-                            their_versions.extend(extract_semvers(&sample));
-                        }
-                    }
-                }
-            }
-            for ver in our_versions.intersection(&their_versions) {
-                push_coll(format!("同占版本号 {ver}"));
+            for coll in shared_version_collisions(
+                &prompt,
+                &our_versions,
+                &their_prompt,
+                &changed,
+                &other,
+                Path::new(top),
+            ) {
+                push_coll(coll);
             }
         }
 
@@ -6369,6 +6423,70 @@ mod tests {
             tx_release.send(()).unwrap();
             holder.join().unwrap();
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shared_version_collisions_ignores_background_mentions_and_flags_real_bumps() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-wt-semver-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let their_run = base.join("run");
+        let their_top = base.join("wt");
+        fs::create_dir_all(&their_run).unwrap();
+        fs::create_dir_all(their_top.join("crates/demo")).unwrap();
+
+        // 1. Background historical version mentions in unrelated prompts -> no collision.
+        let bg_ours = "基于 0.4.8 和 0.4.9 的回归记录，修复 parser 空指针问题";
+        let bg_theirs = "排查 0.4.8 与 0.4.9 引入的日志格式差异，修改 src/log.rs";
+        let bg_changed = vec!["src/log.rs".to_string()];
+        let colls_bg = shared_version_collisions(
+            bg_ours,
+            &extract_semvers(bg_ours),
+            bg_theirs,
+            &bg_changed,
+            &their_run,
+            &their_top,
+        );
+        assert!(
+            colls_bg.is_empty(),
+            "background version mentions must not trigger collision: {colls_bg:?}"
+        );
+
+        // 2. Explicit version-change intent in prompt (bump / 发版 / Cargo.toml / version =) -> collision.
+        let bump_ours = "执行发版 bump 到 0.5.0 并更新 CHANGELOG.md";
+        let bump_theirs = "将 Cargo.toml 的 version = \"0.5.0\" 一起提交";
+        let colls_intent = shared_version_collisions(
+            bump_ours,
+            &extract_semvers(bump_ours),
+            bump_theirs,
+            &bg_changed,
+            &their_run,
+            &their_top,
+        );
+        assert_eq!(colls_intent, vec!["同占版本号 0.5.0".to_string()]);
+
+        // 3. No explicit intent in prompts, but other side modified a version file containing the semver -> collision.
+        fs::write(
+            their_top.join("crates/demo/Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.6.0\"\n",
+        )
+        .unwrap();
+        let file_ours = "核对 0.6.0 分支上的回归";
+        let file_theirs = "调整依赖配置";
+        let ver_changed = vec!["crates/demo/Cargo.toml".to_string()];
+        let colls_file = shared_version_collisions(
+            file_ours,
+            &extract_semvers(file_ours),
+            file_theirs,
+            &ver_changed,
+            &their_run,
+            &their_top,
+        );
+        assert_eq!(colls_file, vec!["同占版本号 0.6.0".to_string()]);
 
         let _ = fs::remove_dir_all(&base);
     }

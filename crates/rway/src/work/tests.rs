@@ -672,10 +672,30 @@ fn verify_on_auto_closes_with_evidence_supports_commit_exists_and_rejects_cmd() 
 
 #[test]
 fn owner_wait_keywords_and_repeated_defer_display() {
+    // True positives (existing + real owner red lines)
     assert!(matches_owner_wait_keyword("需要真机验证", ""));
     assert!(matches_owner_wait_keyword("普通改动", "对外发布前确认"));
     assert!(matches_owner_wait_keyword("删除旧表", ""));
+    assert!(matches_owner_wait_keyword("等所有者拍板", ""));
+    assert!(matches_owner_wait_keyword("变更方案", "需要人工确认"));
+    assert!(matches_owner_wait_keyword("方案审批", "等人工审批"));
+    assert!(matches_owner_wait_keyword("不可逆数据清理", ""));
+    assert!(matches_owner_wait_keyword("需点头后执行", ""));
+    assert!(matches_owner_wait_keyword("单测确认通过", "最终仍需人工批准"));
+
+    // False positives suppressed (internal roles / automated subjects / engineering verification)
     assert!(!matches_owner_wait_keyword("修单测", "cargo test 通过"));
+    assert!(!matches_owner_wait_keyword("Carbon 审定确认", ""));
+    assert!(!matches_owner_wait_keyword("Neon 确认方案", ""));
+    assert!(!matches_owner_wait_keyword("自动确认状态", ""));
+    assert!(!matches_owner_wait_keyword("脚本确认输出", ""));
+    assert!(!matches_owner_wait_keyword("单测确认边界", ""));
+    assert!(!matches_owner_wait_keyword("CI 审批通过", "门禁批准"));
+    assert!(!matches_owner_wait_keyword("参谋拍板方案", "模型确认实现"));
+    assert!(!matches_owner_wait_keyword("降噪改造", "确认无回归"));
+    assert!(!matches_owner_wait_keyword("修复编译", "确认通过"));
+    assert!(!matches_owner_wait_keyword("重构", "确认编译通过且确认测试通过"));
+    assert!(!matches_owner_wait_keyword("配置调整", "确认生效、确认一致、确认可用"));
 
     let dir = temp_dir("repeat-defer");
     let state = dir.join("state");

@@ -79,8 +79,18 @@ fn is_readonly_start_args(args: &[String]) -> bool {
     }
     false
 }
-const OWNER_WAIT_KEYWORDS: [&str; 11] = [
-    "点头", "确认", "真机", "对外", "发布", "删除", "不可逆", "所有者", "批准", "拍板", "审批",
+const OWNER_WAIT_STRONG_KEYWORDS: [&str; 7] = [
+    "点头", "真机", "对外", "发布", "删除", "不可逆", "所有者",
+];
+const OWNER_WAIT_CONTEXT_KEYWORDS: [&str; 4] = ["确认", "拍板", "审批", "批准"];
+const OWNER_WAIT_INTERNAL_ASCII_SUBJECTS: [&str; 3] = ["carbon", "neon", "ci"];
+const OWNER_WAIT_INTERNAL_CJK_SUBJECTS: [&str; 7] =
+    ["参谋", "自动", "脚本", "单测", "测试", "门禁", "模型"];
+const OWNER_WAIT_INTERNAL_BRIDGES: [&str; 12] = [
+    "审定", "审核", "评审", "审查", "复核", "验收", "检查", "校验", "完成", "给出", "已", "待",
+];
+const OWNER_WAIT_CONFIRM_ENGINEERING_SUFFIXES: [&str; 11] = [
+    "无回归", "通过", "一致", "正常", "命中", "生效", "无误", "编译", "单测", "测试", "可用",
 ];
 fn owner_wait_warning() -> String {
     format!(

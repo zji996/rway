@@ -602,10 +602,69 @@ pub(super) fn normalize_verify_condition(raw: &str) -> Res<String> {
     ))
 }
 
-pub(super) fn matches_owner_wait_keyword(title: &str, done_when: &str) -> bool {
-    OWNER_WAIT_KEYWORDS
+fn preceded_by_internal_subject(before: &str) -> bool {
+    let clause = before
+        .rsplit(['，', ',', '。', '.', ';', '；', '!', '！', '?', '？', '\n', '/', '、'])
+        .next()
+        .unwrap_or(before);
+    let mut s = clause.trim_end();
+    loop {
+        let trimmed = s.trim_end();
+        let Some(stripped) = OWNER_WAIT_INTERNAL_BRIDGES
+            .iter()
+            .find_map(|b| trimmed.strip_suffix(b))
+        else {
+            s = trimmed;
+            break;
+        };
+        s = stripped;
+    }
+    if OWNER_WAIT_INTERNAL_CJK_SUBJECTS
         .iter()
-        .any(|kw| title.contains(kw) || done_when.contains(kw))
+        .any(|subj| s.ends_with(subj))
+    {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    OWNER_WAIT_INTERNAL_ASCII_SUBJECTS.iter().any(|subj| {
+        lower.strip_suffix(subj).is_some_and(|prefix| {
+            prefix
+                .bytes()
+                .next_back()
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_')
+        })
+    })
+}
+
+fn text_matches_owner_wait_keyword(text: &str) -> bool {
+    if OWNER_WAIT_STRONG_KEYWORDS
+        .iter()
+        .any(|kw| text.contains(kw))
+    {
+        return true;
+    }
+    for kw in OWNER_WAIT_CONTEXT_KEYWORDS {
+        for (idx, _) in text.match_indices(kw) {
+            let before = &text[..idx];
+            let after = text[idx + kw.len()..].trim_start();
+            if preceded_by_internal_subject(before) {
+                continue;
+            }
+            if kw == "确认"
+                && OWNER_WAIT_CONFIRM_ENGINEERING_SUFFIXES
+                    .iter()
+                    .any(|suf| after.starts_with(suf))
+            {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn matches_owner_wait_keyword(title: &str, done_when: &str) -> bool {
+    text_matches_owner_wait_keyword(title) || text_matches_owner_wait_keyword(done_when)
 }
 
 pub(super) struct ParsedWaitArgs {

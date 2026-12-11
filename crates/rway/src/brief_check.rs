@@ -190,6 +190,12 @@ const COMMON_LOWERCASE_WORDS: &[&str] = &[
     "write", "yaml", "yield", "zero",
 ];
 
+const COMMON_BUILTIN_TYPES: &[&str] = &[
+    "Array", "Boolean", "Default", "Duration", "Error", "False", "None", "Number", "Object",
+    "Option", "Partial", "Path", "Promise", "Record", "Result", "Return", "Self", "Some",
+    "String", "True", "Value",
+];
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Extracted {
     pub paths: Vec<String>,
@@ -1030,6 +1036,9 @@ fn parse_symbol(raw: &str) -> Option<String> {
     if last.bytes().all(|b| b.is_ascii_lowercase()) && COMMON_LOWERCASE_WORDS.contains(&last) {
         return None;
     }
+    if COMMON_BUILTIN_TYPES.contains(&last) {
+        return None;
+    }
     Some(last.to_string())
 }
 
@@ -1046,7 +1055,12 @@ fn line_has_create_intent(line: &str) -> bool {
         .any(|w| matches!(w, "create" | "creates" | "creating"))
 }
 
-fn tracked_basenames(repo_root: &Path) -> HashSet<String> {
+struct TrackedFiles {
+    basenames: HashSet<String>,
+    paths: Vec<String>,
+}
+
+fn tracked_files(repo_root: &Path) -> TrackedFiles {
     let Ok(out) = crate::common::git_command()
         .arg("-C")
         .arg(repo_root)
@@ -1055,22 +1069,76 @@ fn tracked_basenames(repo_root: &Path) -> HashSet<String> {
         .stderr(Stdio::null())
         .output()
     else {
-        return HashSet::new();
+        return TrackedFiles {
+            basenames: HashSet::new(),
+            paths: Vec::new(),
+        };
     };
     if !out.status.success() {
-        return HashSet::new();
+        return TrackedFiles {
+            basenames: HashSet::new(),
+            paths: Vec::new(),
+        };
     }
-    out.stdout
-        .split(|&b| b == 0)
-        .filter(|part| !part.is_empty())
-        .filter_map(|part| {
-            let s = String::from_utf8_lossy(part);
-            Path::new(s.as_ref())
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-        })
-        .collect()
+    let mut basenames = HashSet::new();
+    let mut paths = Vec::new();
+    for part in out.stdout.split(|&b| b == 0).filter(|part| !part.is_empty()) {
+        let s = String::from_utf8_lossy(part).into_owned();
+        if let Some(name) = Path::new(&s).file_name().and_then(|n| n.to_str()) {
+            basenames.insert(name.to_string());
+        }
+        paths.push(s);
+    }
+    TrackedFiles { basenames, paths }
+}
+
+fn collect_prompt_dirs(prompt: &str, extracted_paths: &[String], repo_root: &Path) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_ancestors = |raw_rel: &str| {
+        let rel = raw_rel.trim_end_matches('/');
+        if rel.is_empty() {
+            return;
+        }
+        let full = repo_root.join(rel);
+        if !full.exists() {
+            return;
+        }
+        let mut cur = if full.is_dir() {
+            Some(Path::new(rel))
+        } else {
+            Path::new(rel).parent()
+        };
+        while let Some(dir) = cur {
+            let s = dir.to_string_lossy();
+            if s.is_empty() {
+                break;
+            }
+            if seen.insert(s.to_string()) {
+                dirs.push(s.to_string());
+            }
+            cur = dir.parent();
+        }
+    };
+    for p in extracted_paths {
+        push_ancestors(p);
+    }
+    for m in scan_path_mentions(prompt, &[repo_root]) {
+        push_ancestors(&m.path);
+    }
+    dirs
+}
+
+fn matches_prompt_relative_path(rel_path: &str, prompt_dirs: &[String], repo_root: &Path) -> bool {
+    prompt_dirs
+        .iter()
+        .any(|dir| repo_root.join(dir).join(rel_path).exists())
+}
+
+fn has_unique_tracked_suffix(tracked_paths: &[String], rel_path: &str) -> bool {
+    let suffix = format!("/{rel_path}");
+    let mut matches = tracked_paths.iter().filter(|tp| tp.ends_with(&suffix));
+    matches.next().is_some() && matches.next().is_none()
 }
 
 fn is_non_path_slash_phrase(p: &str, repo_root: &Path) -> bool {
@@ -1124,7 +1192,8 @@ pub fn check(prompt: &str, repo_root: &Path) -> Vec<String> {
     }
 
     let mut lines = Vec::new();
-    let mut tracked_names: Option<HashSet<String>> = None;
+    let mut tracked_cache: Option<TrackedFiles> = None;
+    let prompt_dirs = collect_prompt_dirs(prompt, &extracted.paths, repo_root);
 
     for p in &extracted.paths {
         if repo_root.join(p).exists() {
@@ -1134,12 +1203,23 @@ pub fn check(prompt: &str, repo_root: &Path) -> Vec<String> {
             continue;
         }
         if !p.contains('/') {
-            let names = tracked_names.get_or_insert_with(|| tracked_basenames(repo_root));
-            if names.contains(p) {
+            let tracked = tracked_cache.get_or_insert_with(|| tracked_files(repo_root));
+            if tracked.basenames.contains(p) {
                 continue;
             }
-        } else if is_non_path_slash_phrase(p, repo_root) {
-            continue;
+        } else {
+            if matches_prompt_relative_path(p, &prompt_dirs, repo_root) {
+                continue;
+            }
+            if !p.ends_with('/') {
+                let tracked = tracked_cache.get_or_insert_with(|| tracked_files(repo_root));
+                if has_unique_tracked_suffix(&tracked.paths, p) {
+                    continue;
+                }
+            }
+            if is_non_path_slash_phrase(p, repo_root) {
+                continue;
+            }
         }
         lines.push(format!("brief: missing path {p}"));
     }
@@ -1518,6 +1598,85 @@ let ignored = \"src/in_fence.rs\";
             "brief: ... and 3 more (pass --no-brief-check to silence)"
         );
         assert_eq!(format_report_lines(&many[..5], MAX_REPORT_LINES).len(), 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_symbol_skips_common_builtin_types_and_constants() {
+        let prompt = "\
+核对 `None`、`True`、`False`、`Some`、`Option`、`Result`、`String`、`Error`、`Self`、\
+`Default`、`Object`、`Array`、`Number`、`Boolean`、`Promise`、`Record`、`Partial`、\
+`Return`、`Value`、`Path`、`Duration`、`Option::None` 与 `CustomWidget`。\n";
+        let ex = extract(prompt);
+        assert_eq!(ex.symbols, vec!["CustomWidget"]);
+    }
+
+    #[test]
+    fn check_resolves_subpackage_relative_paths_and_unique_tracked_suffixes() {
+        let dir = std::env::temp_dir().join(format!(
+            "delegate-brief-subpkg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("packages/connectors/wechat-bridge/native")).unwrap();
+        std::fs::create_dir_all(dir.join("packages/connectors/wechat-bridge/src")).unwrap();
+        std::fs::create_dir_all(dir.join("packages/alpha/src")).unwrap();
+        std::fs::create_dir_all(dir.join("packages/beta/src")).unwrap();
+        std::fs::write(
+            dir.join("packages/connectors/wechat-bridge/native/wcdb_capture.c"),
+            "int capture(void) { return 0; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("packages/connectors/wechat-bridge/src/bridge.ts"),
+            "export const ok = true;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("packages/alpha/src/unique_only.rs"),
+            "pub fn unique_only() {}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("packages/alpha/src/dup.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(dir.join("packages/beta/src/dup.rs"), "pub fn b() {}\n").unwrap();
+
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        // 1. Subpackage dir mentioned in prompt resolves relative `native/wcdb_capture.c`;
+        //    unique tracked suffix resolves `src/unique_only.rs` even without mentioning `packages/alpha`;
+        //    ambiguous suffix `src/dup.rs` (when neither alpha nor beta is mentioned) and real missing path still warn.
+        let prompt = "\
+在 `packages/connectors/wechat-bridge/` 中修改 `native/wcdb_capture.c`，并检查 `src/unique_only.rs`。\n\
+忽略 `None`、`True`、`Result`、`Promise`，但 `src/dup.rs` 和 `src/does_not_exist.rs` 应报缺失。\n";
+        let diags = check(prompt, &dir);
+        assert_eq!(
+            diags,
+            vec![
+                "brief: missing path src/dup.rs",
+                "brief: missing path src/does_not_exist.rs",
+            ]
+        );
+
+        // 2. When a file inside `packages/connectors/wechat-bridge/src/bridge.ts` is mentioned,
+        //    its ancestor directory `packages/connectors/wechat-bridge` also resolves `native/wcdb_capture.c`.
+        let prompt2 = "参考 `packages/connectors/wechat-bridge/src/bridge.ts` 同步改 `native/wcdb_capture.c`。";
+        assert!(check(prompt2, &dir).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
