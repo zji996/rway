@@ -19,7 +19,7 @@ D=<本技能目录>/bin/rway
 
 $D board --resume                                             # 新会话/压缩后一屏恢复当前仓进度（跨仓全景加 --all-repos；work/status/Stop Hook 同理默认按当前仓隔离）
 $D start --read-only "目标与需核实结论"                        # 只读侦察（显式档位用 --tier scout|review，看图加 --image）
-$D start --worktree --accept "测试命令" --card "卡片标题" "目标与范围"  # 隔离写入并自动建卡（已有卡用 --work Wxx；复用地图加 --map <run>）
+$D start --worktree --accept "测试命令" --card "卡片标题" "目标与范围"  # 隔离写入并自动建卡（已有卡用 --work Wxx[,Wyy]；复用地图加 --map <run>）
 $D work add "下游任务" --after-applied Wxx                    # 串起工作表 DAG，上游合入后解锁
 $D work add "目标" --goal --target-probe "CMD" [--guard-probe "CMD"] [--protect PATH]  # 长程防劣化目标（子卡 --parent Wxx 自动继承 --protect；每轮 $D work probe Wxx，修订用 work amend）
 $D work ask nod "问题" --rec "建议" --if-undecided "后果" --cost "成本" [--blocks Wxx]  # 登记所有者案头 Qxx（默认 nod；--blocks 原子挂阻塞；答复后 close/drop）
