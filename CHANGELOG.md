@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rway`：修复 `rway _gpu` / `_remote` GPU lane 在 `maxConcurrent=1` 下同 run 兄弟子进程并发调用（如 `accept` 阶段同时拉起后台 `python3` 服务与前台探测）的自死锁（W841）——GPU 槽位按去重 `run` 计数并允许同 `run` 并发各自持独立 flock `.ticket` 放行，跨 run 仍严格排队互斥直至持槽 run 全部进程退出；同步修复 `ActiveGpuGuard` 在仍有同 run 活票时提前删除 `gpu-active.json` 及 `evaluate_nodes` 重复统计同 run 并发票的问题。
+
 ## rway 7.3.1 - 2026-12-12
 
 - `rway` 7.3.1：补全 `SIGPIPE`/`BrokenPipe` 全链路防线——① `tui` / `rway-tui` 非交互输出（`--help`、`--version`、`--dump-html` stdout、退出命令与错误输出）改用忽略 `BrokenPipe` 的写入路径，消除 `rway tui --help | head` / `rway-tui --help | head` 在 `SIG_IGN` 下触发 Rust `println!` panic 与 WSL `.dmp` 崩溃转储；② 新增 `common::write_child_stdin` 在写入子进程 stdin 管道期间以 RAII 守卫临时忽略 `SIGPIPE` 并恢复原处理器，避免前台 CLI 恢复 `SIG_DFL` 后因 `git`/`gzip` 子进程提前退出而误杀主进程。

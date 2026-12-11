@@ -559,6 +559,17 @@ pub fn evaluate_nodes(
     (views, first_error)
 }
 
+fn count_distinct_ticket_slots<'a>(tickets: impl IntoIterator<Item = &'a LaneTicketInfo>) -> usize {
+    let mut seen_runs = std::collections::HashSet::new();
+    let mut count = 0usize;
+    for t in tickets {
+        if t.run.is_empty() || seen_runs.insert(t.run.as_str()) {
+            count += 1;
+        }
+    }
+    count
+}
+
 fn evaluate_nodes_core(
     nodes: &[GpuNodeConfig],
     state: &Path,
@@ -593,8 +604,8 @@ fn evaluate_nodes_core(
         let admin_until = admin_entry.and_then(|e| e.until.clone());
 
         let tickets = live_lane_tickets_in(state, &node.id, node.max_concurrent, readonly);
-        let active_count = tickets.iter().filter(|t| t.running).count();
-        let queued_count = tickets.iter().filter(|t| !t.running).count();
+        let active_count = count_distinct_ticket_slots(tickets.iter().filter(|t| t.running));
+        let queued_count = count_distinct_ticket_slots(tickets.iter().filter(|t| !t.running));
 
         let mut online = false;
         let mut stale = cached_only;

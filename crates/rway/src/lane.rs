@@ -866,6 +866,53 @@ pub fn acquire_remote(
         waiting,
     )
 }
+fn ticket_run_key(v: &Value) -> Option<&str> {
+    let r = s(v, "run");
+    if r.is_empty() {
+        None
+    } else {
+        Some(r)
+    }
+}
+
+/// Collect one representative ticket path per distinct GPU slot unit in `tickets`.
+/// Tickets sharing the same non-empty `run` share a single slot unit; tickets matching
+/// `exclude_run` are skipped; tickets without a `run` (e.g. `gpu exec`) each count as 1 unit.
+fn distinct_gpu_slot_units<'a>(
+    tickets: &'a [(PathBuf, Value)],
+    exclude_run: Option<&str>,
+) -> Vec<&'a PathBuf> {
+    let mut seen_runs = std::collections::HashSet::new();
+    let mut units = Vec::new();
+    for (p, v) in tickets {
+        match ticket_run_key(v) {
+            Some(r) => {
+                if exclude_run == Some(r) {
+                    continue;
+                }
+                if seen_runs.insert(r) {
+                    units.push(p);
+                }
+            }
+            None => {
+                units.push(p);
+            }
+        }
+    }
+    units
+}
+
+pub(crate) fn has_live_gpu_ticket_for_run(dir: &Path, run: &Path) -> bool {
+    let run_str = run.to_string_lossy();
+    if run_str.is_empty() || !dir.is_dir() {
+        return false;
+    }
+    let _guard = crate::locks::acquire(crate::locks::LockKind::Lane, &dir.join(".lock"), true).ok();
+    tickets_in(dir)
+        .iter()
+        .any(|(_, v)| ticket_run_key(v) == Some(run_str.as_ref()))
+}
+
 pub(crate) fn acquire_gpu_lane(
     dir: &Path,
     node_id: &str,
@@ -874,7 +921,9 @@ pub(crate) fn acquire_gpu_lane(
     account: Option<&Path>,
     waiting: impl FnMut(usize, &[String]),
 ) -> Res<Slot> {
-    if std::env::var("DELEGATE_GPU_LANE_HELD").ok().as_deref() == Some(node_id) {
+    if account.is_none()
+        && std::env::var("DELEGATE_GPU_LANE_HELD").ok().as_deref() == Some(node_id)
+    {
         return Ok(Slot {
             ticket: None,
             _file: None,
@@ -911,7 +960,9 @@ pub(crate) fn try_acquire_gpu_lane(
     label: &str,
     account: Option<&Path>,
 ) -> Res<Option<Slot>> {
-    if std::env::var("DELEGATE_GPU_LANE_HELD").ok().as_deref() == Some(node_id) {
+    if account.is_none()
+        && std::env::var("DELEGATE_GPU_LANE_HELD").ok().as_deref() == Some(node_id)
+    {
         return Ok(Some(Slot {
             ticket: None,
             _file: None,
@@ -949,7 +1000,15 @@ pub(crate) fn try_acquire_gpu_lane(
     let _guard = crate::locks::acquire(crate::locks::LockKind::Lane, &dir.join(".lock"), true)
         .map_err(|e| e.to_string())?;
     let live = tickets_in(dir);
-    if live.len() >= limit {
+    let my_run_owned = account
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty());
+    let my_run = my_run_owned.as_deref();
+    let same_run_running = my_run.is_some_and(|r| {
+        live.iter()
+            .any(|(_, v)| b(v, "running") && ticket_run_key(v) == Some(r))
+    });
+    if !same_run_running && distinct_gpu_slot_units(&live, my_run).len() >= limit {
         return Ok(None);
     }
     let stamp = now_ns() as u64;
@@ -1295,7 +1354,26 @@ fn acquire_in_unchecked(
             let guard = crate::locks::acquire(crate::locks::LockKind::Lane, &dir.join(".lock"), true).map_err(|e| e.to_string())?;
             let live = tickets_in(dir);
             let pos = live.iter().position(|(p, _)| p == &ticket).unwrap_or(0);
-            if pos < limit {
+            let (can_run, ahead, wait_target) = if kind == LaneKind::Gpu {
+                let my_run = ticket_run_key(&me);
+                let same_run_running = my_run.is_some_and(|r| {
+                    live.iter()
+                        .any(|(_, v)| b(v, "running") && ticket_run_key(v) == Some(r))
+                });
+                let ahead_units = distinct_gpu_slot_units(&live[..pos], my_run);
+                if same_run_running || ahead_units.len() < limit {
+                    (true, 0, None)
+                } else {
+                    let ahead = ahead_units.len() - limit + 1;
+                    let target = ahead_units[ahead_units.len() - limit].clone();
+                    (false, ahead, Some(target))
+                }
+            } else if pos < limit {
+                (true, 0, None)
+            } else {
+                (false, pos - limit + 1, Some(live[pos - limit].0.clone()))
+            };
+            if can_run {
                 use std::io::{Seek, SeekFrom, Write};
                 me["running"] = json!(true);
                 file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
@@ -1306,7 +1384,6 @@ fn acquire_in_unchecked(
                 break;
             }
             drop(guard);
-            let ahead = pos - limit + 1;
             if !emitted_queued {
                 emitted_queued = true;
                 crate::events::emit(
@@ -1336,7 +1413,9 @@ fn acquire_in_unchecked(
                 LANE_WAITING.store(false, Ordering::SeqCst);
                 return Err("cancelled while queued for the heavy lane".into());
             }
-            block_on(&live[pos - limit].0, cancel);
+            if let Some(target) = wait_target {
+                block_on(&target, cancel);
+            }
             LANE_WAITING.store(false, Ordering::SeqCst);
             if stopped() {
                 return Err("stopped while queued for the heavy lane".into());
@@ -3288,6 +3367,121 @@ mod tests {
             .observe_ratio(t0 + Duration::from_secs(6), &active)
             .expect("idle window elapsed");
         assert!(ratio_idle < LANE_STALL_CPU_RATIO_LIMIT, "ratio_idle={ratio_idle}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_lane_allows_same_run_reentry_while_blocking_other_runs() {
+        let dir = std::env::temp_dir().join(format!(
+            "rway-gpu-lane-reentry-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let lane = dir.join("lanes/local-170hx");
+        let run_a = dir.join("runs/run-a");
+        let run_b = dir.join("runs/run-b");
+        fs::create_dir_all(&lane).unwrap();
+        fs::create_dir_all(&run_a).unwrap();
+        fs::create_dir_all(&run_b).unwrap();
+
+        // 1) Same run acquires two concurrent slots on maxConcurrent=1 without deadlock.
+        let mut waited_a1 = false;
+        let slot_a1 = acquire_gpu_lane(&lane, "local-170hx", 1, "a-server", Some(&run_a), |_, _| {
+            waited_a1 = true;
+        })
+        .unwrap();
+        assert!(!waited_a1);
+
+        std::thread::sleep(Duration::from_millis(2));
+        let mut waited_a2 = false;
+        let slot_a2 = acquire_gpu_lane(&lane, "local-170hx", 1, "a-probe", Some(&run_a), |_, _| {
+            waited_a2 = true;
+        })
+        .unwrap();
+        assert!(!waited_a2, "same run sibling must not queue or deadlock");
+        assert!(has_live_gpu_ticket_for_run(&lane, &run_a));
+
+        // try_acquire_gpu_lane also allows same-run re-entry and blocks other runs.
+        std::thread::sleep(Duration::from_millis(2));
+        let slot_a3 = try_acquire_gpu_lane(&lane, "local-170hx", 1, "a-try", Some(&run_a))
+            .unwrap()
+            .expect("same run try_acquire must succeed");
+        assert!(
+            try_acquire_gpu_lane(&lane, "local-170hx", 1, "b-try", Some(&run_b))
+                .unwrap()
+                .is_none(),
+            "different run must be blocked while run_a holds slot"
+        );
+        drop(slot_a3);
+
+        // 2) Cross-run blocking: run_b must wait until ALL tickets of run_a drop.
+        let lane_bg = lane.clone();
+        let run_b_bg = run_b.clone();
+        let (tx_wait, rx_wait) = std::sync::mpsc::channel();
+        let (tx_got, rx_got) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let slot_b = acquire_gpu_lane(
+                &lane_bg,
+                "local-170hx",
+                1,
+                "b-job",
+                Some(&run_b_bg),
+                |ahead, _| {
+                    let _ = tx_wait.send(ahead);
+                },
+            )
+            .unwrap();
+            let _ = tx_got.send(());
+            drop(slot_b);
+        });
+
+        let ahead = rx_wait
+            .recv_timeout(Duration::from_secs(3))
+            .expect("run_b must queue behind run_a");
+        assert_eq!(ahead, 1, "two concurrent tickets of run_a count as 1 slot ahead");
+
+        // Dropping slot_a1 alone must NOT release the GPU to run_b while slot_a2 is still held.
+        drop(slot_a1);
+        assert!(has_live_gpu_ticket_for_run(&lane, &run_a));
+        assert!(
+            rx_got.recv_timeout(Duration::from_millis(120)).is_err(),
+            "run_b must stay blocked while run_a still holds slot_a2"
+        );
+        assert!(
+            try_acquire_gpu_lane(&lane, "local-170hx", 1, "b-try-2", Some(&run_b))
+                .unwrap()
+                .is_none()
+        );
+
+        // Once slot_a2 drops, run_a has no live tickets and run_b acquires immediately.
+        drop(slot_a2);
+        assert!(
+            rx_got.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "run_b must acquire after all run_a tickets release"
+        );
+        handle.join().unwrap();
+        assert!(!has_live_gpu_ticket_for_run(&lane, &run_a));
+        assert!(!has_live_gpu_ticket_for_run(&lane, &run_b));
+        assert!(tickets_in(&lane).is_empty());
+
+        // 3) On maxConcurrent=2, run_a holding 2 concurrent tickets only occupies 1 slot,
+        //    so run_b can immediately acquire the second slot.
+        let s1 = try_acquire_gpu_lane(&lane, "local-170hx", 2, "a1", Some(&run_a))
+            .unwrap()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        let s2 = try_acquire_gpu_lane(&lane, "local-170hx", 2, "a2", Some(&run_a))
+            .unwrap()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        let sb = try_acquire_gpu_lane(&lane, "local-170hx", 2, "b1", Some(&run_b))
+            .unwrap()
+            .expect("run_b must get 2nd slot when run_a holds 2 concurrent tickets on limit=2");
+        drop(sb);
+        drop(s2);
+        drop(s1);
+        assert!(tickets_in(&lane).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

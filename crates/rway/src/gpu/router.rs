@@ -833,10 +833,19 @@ pub fn acquire_remote_gpu_slot(
 
 struct ActiveGpuGuard {
     path: PathBuf,
+    lane_dir: PathBuf,
+    run: PathBuf,
 }
 
 impl ActiveGpuGuard {
-    fn start(run: &Path, node_id: &str, host: &str, gpu_index: u32, cmd: &str) -> Self {
+    fn start(
+        run: &Path,
+        lane_dir: PathBuf,
+        node_id: &str,
+        host: &str,
+        gpu_index: u32,
+        cmd: &str,
+    ) -> Self {
         let path = run.join("gpu-active.json");
         let _ = write_json(
             &path,
@@ -850,13 +859,19 @@ impl ActiveGpuGuard {
                 "since": iso(),
             }),
         );
-        Self { path }
+        Self {
+            path,
+            lane_dir,
+            run: run.to_path_buf(),
+        }
     }
 }
 
 impl Drop for ActiveGpuGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if !crate::lane::has_live_gpu_ticket_for_run(&self.lane_dir, &self.run) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -1016,9 +1031,13 @@ pub fn local_gpu_command(args: &[String]) -> Res<i32> {
         clip(&format!("{program} {}", prog_args.join(" ")), 60)
     };
     let label = format!("{}: {cmd_preview}", cwd.display());
+    let lane_dir = gpu_lane_dir(node_id);
+    // Declare `_active` before `_lane` so `_lane` drops first (releasing this process's
+    // ticket) before `ActiveGpuGuard::drop` checks whether any sibling ticket remains.
+    let mut _active: Option<ActiveGpuGuard> = None;
     let mut shown = false;
     let _lane = crate::lane::acquire_gpu_lane(
-        &gpu_lane_dir(node_id),
+        &lane_dir,
         node_id,
         max_concurrent,
         &label,
@@ -1047,7 +1066,14 @@ pub fn local_gpu_command(args: &[String]) -> Res<i32> {
         }
     }
 
-    let _active = ActiveGpuGuard::start(run, node_id, "localhost", gpu_index, &cmd_preview);
+    _active = Some(ActiveGpuGuard::start(
+        run,
+        lane_dir,
+        node_id,
+        "localhost",
+        gpu_index,
+        &cmd_preview,
+    ));
     let has_systemd_limits = slice.is_some() || memory_max.is_some() || cpu_quota.is_some();
 
     if has_systemd_limits {

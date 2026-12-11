@@ -397,3 +397,48 @@ fn inspect_readonly_with_nodes_merges_cache_admin_and_formats_summaries() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn evaluate_nodes_deduplicates_same_run_concurrent_gpu_tickets() {
+    let dir = std::env::temp_dir().join(format!(
+        "rway-gpu-dedup-count-{}-{}",
+        std::process::id(),
+        now_ns()
+    ));
+    let state = dir.join("state");
+    let cache = dir.join("cache");
+    let lane = state.join("gpu/lanes/local-170hx");
+    let run_a = dir.join("runs/run-a");
+    fs::create_dir_all(&lane).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&run_a).unwrap();
+
+    let nodes = parse_nodes(&json!([
+        {"id": "local-170hx", "host": "localhost", "gpuIndex": 1, "vramGb": 40, "maxConcurrent": 1}
+    ]));
+    write_json(
+        cache.join("gpu-status.json"),
+        &json!({
+            "schemaVersion": 2,
+            "updatedAt": "2026-12-12T05:00:00Z",
+            "stale": false,
+            "gpus": [
+                {"id": "local-170hx", "online": true, "memUsedMiB": 256, "memTotalMiB": 40960, "utilPct": 0, "tempC": 35}
+            ]
+        }),
+    )
+    .unwrap();
+
+    let s1 = crate::lane::acquire_gpu_lane(&lane, "local-170hx", 1, "server", Some(&run_a), |_, _| {}).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let s2 = crate::lane::acquire_gpu_lane(&lane, "local-170hx", 1, "client", Some(&run_a), |_, _| {}).unwrap();
+
+    let snap = inspect_readonly_with_nodes(&nodes, &state, &cache, 1_796_000_000).unwrap();
+    assert_eq!(snap.views.len(), 1);
+    assert_eq!(snap.views[0].active_count, 1, "same-run concurrent tickets must count as 1 active slot");
+    assert_eq!(snap.views[0].queued_count, 0);
+
+    drop(s2);
+    drop(s1);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -930,6 +930,144 @@ class DelegateGpuTests(unittest.TestCase):
         self.assertEqual(st2_json["statusSummary"]["gpus"]["counts"]["draining"], 1)
         self.assertFalse(self.ssh_calls.exists(), "readonly summaries must never spawn ssh")
 
+    # ------------------------------------------------------------------
+    # Test 8 (W841): Localhost `_gpu` shim same-run sibling concurrency on maxConcurrent=1
+    #          (background server + foreground probe in `accept` and direct `_gpu`)
+    #          without self-deadlock, while strictly serializing different runs.
+    # ------------------------------------------------------------------
+    def test_local_gpu_same_run_sibling_concurrency_no_deadlock_and_cross_run_exclusion(self):
+        idle_csv = (
+            "0, 00000000:81:00.0, GPU-0, NVIDIA GeForce RTX 3080, 20480, 128, 0, 31, 10, 320\n"
+            "1, 00000000:C4:00.0, GPU-1, NVIDIA CMP 170HX, 40960, 128, 0, 40, 25, 230\n"
+        )
+        self._install_fake_nvidia_smi(self.bin, idle_csv)
+        self._install_fake_ssh_and_rsync(fail_if_called=True)
+
+        # Install a fake local `python` that supports `hold <started_file> <release_file>`
+        # (simulating a background stub server) and normal quick probes.
+        py = self.bin / "python"
+        py.write_text(
+            f"#!{sys.executable}\n"
+            f"import json, os, sys, time\n"
+            f"from pathlib import Path\n"
+            f"with open({str(self.local_calls)!r}, 'a') as f:\n"
+            f"    f.write(json.dumps({{'argv': sys.argv[1:], "
+            f"'CUDA_DEVICE_ORDER': os.environ.get('CUDA_DEVICE_ORDER'), "
+            f"'CUDA_VISIBLE_DEVICES': os.environ.get('CUDA_VISIBLE_DEVICES'), "
+            f"'DELEGATE_GPU_NODE': os.environ.get('DELEGATE_GPU_NODE')}}) + '\\n')\n"
+            f"if len(sys.argv) >= 4 and sys.argv[1] == 'hold':\n"
+            f"    started, release = Path(sys.argv[2]), Path(sys.argv[3])\n"
+            f"    started.write_text('started')\n"
+            f"    deadline = time.time() + 15\n"
+            f"    while not release.exists() and time.time() < deadline:\n"
+            f"        time.sleep(0.02)\n"
+            f"    sys.exit(0)\n"
+            f"print('ok:' + ' '.join(sys.argv[1:]))\n"
+        )
+        py.chmod(0o755)
+
+        self.user_config({
+            "models": fixtures.REGISTERED_MODELS,
+            "env": {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": ""},
+            "gpus": [{
+                "id": "local-170hx",
+                "host": "localhost",
+                "gpuIndex": 1,
+                "pciBusId": "0000:c4:00.0",
+                "name": "CMP 170HX",
+                "vramGb": 40,
+                "maxConcurrent": 1,
+                "programs": ["python"],
+            }],
+        })
+        repo = self.repo({"a.txt": "old\n"})
+
+        # 1) End-to-end `accept` spawning a background `python` server + foreground sibling `python` probe
+        #    on maxConcurrent=1 must complete quickly without self-deadlock, both getting CUDA_VISIBLE_DEVICES=1.
+        srv_started = self.work / "accept-srv-started"
+        srv_release = self.work / "accept-srv-release"
+        accept_cmd = (
+            f"python hold {srv_started} {srv_release} & "
+            f"SRV_PID=$!; "
+            f"while [ ! -f {srv_started} ]; do sleep 0.02; done; "
+            f"python probe_health.py; "
+            f"RC=$?; "
+            f"touch {srv_release}; "
+            f"wait $SRV_PID; "
+            f"exit $RC"
+        )
+        self.fake_pi([fixtures.answer("done"), fixtures.SETTLED])
+        res_a = self.cli(
+            "run", "--worktree", "--no-scout", "--workdir", repo,
+            "--gpu", "local-170hx", "--accept", accept_cmd, "run A with concurrent accept",
+        )
+        self.assertEqual(res_a.returncode, 0, res_a.stdout + res_a.stderr)
+        run_a = self.outcome(res_a)
+        self.assertEqual(run_a["state"], "delivered", run_a)
+
+        recs = [json.loads(l) for l in self.local_calls.read_text().splitlines()]
+        probe_recs = [r for r in recs if r["argv"] == ["probe_health.py"]]
+        self.assertEqual(len(probe_recs), 1, recs)
+        self.assertEqual(probe_recs[0]["CUDA_VISIBLE_DEVICES"], "1")
+        self.assertEqual(probe_recs[0]["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+
+        # 2) Direct `_gpu`: run_A holds slot via background server; sibling `_gpu` in run_A completes
+        #    immediately while `gpu-active.json` stays present, and a different run (run_B) strictly waits.
+        self.fake_pi([fixtures.answer("done b"), fixtures.SETTLED])
+        run_b = self.outcome(self.cli(
+            "run", "--worktree", "--no-scout", "--workdir", repo,
+            "--gpu", "local-170hx", "--no-accept", "run B",
+        ))
+        self.assertIn(run_b["state"], ("delivered", "answered"), run_b)
+
+        hold_started = self.work / "direct-hold-started"
+        hold_release = self.work / "direct-hold-release"
+        holder_a = subprocess.Popen(
+            [str(fixtures.DELEGATE), "_gpu", run_a["dir"], "python", "hold", str(hold_started), str(hold_release)],
+            cwd=run_a["worktree"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(_stop_proc, holder_a, hold_release)
+        fixtures.wait_until(lambda: hold_started.exists(), "run_A holder started", interval=0.02)
+
+        # Sibling in run_A completes immediately (no deadlock) and does NOT delete gpu-active.json.
+        sibling_a = self.cli(
+            "_gpu", run_a["dir"], "python", "sibling_probe.py",
+            cwd=run_a["worktree"], timeout=10,
+        )
+        self.assertEqual(sibling_a.returncode, 0, sibling_a.stdout + sibling_a.stderr)
+        self.assertTrue(
+            (Path(run_a["dir"]) / "gpu-active.json").exists(),
+            "gpu-active.json must remain while sibling holder_a is still running",
+        )
+
+        # Different run (run_B) must strictly wait while run_A holds local-170hx (maxConcurrent=1).
+        proc_b = subprocess.Popen(
+            [str(fixtures.DELEGATE), "_gpu", run_b["dir"], "python", "run_b_job.py"],
+            cwd=run_b["worktree"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(_stop_proc, proc_b)
+        fixtures.wait_until(
+            lambda: any(Path(run_b["dir"]).glob("lane-waiting-*")),
+            "run_B queued behind run_A on local-170hx",
+            interval=0.02,
+        )
+        self.assertIsNone(proc_b.poll(), "run_B must stay blocked while run_A holds local-170hx")
+
+        # Release run_A holder -> run_B acquires, completes, and all tickets/markers/gpu-active.json clean up.
+        hold_release.touch()
+        out_a, err_a = holder_a.communicate(timeout=10)
+        self.assertEqual(holder_a.returncode, 0, out_a + err_a)
+        out_b, err_b = proc_b.communicate(timeout=10)
+        self.assertEqual(proc_b.returncode, 0, out_b + err_b)
+
+        self.assertFalse((Path(run_a["dir"]) / "gpu-active.json").exists())
+        self.assertFalse((Path(run_b["dir"]) / "gpu-active.json").exists())
+        self.assertEqual(list(Path(run_a["dir"]).glob("lane-waiting-*")), [])
+        self.assertEqual(list(Path(run_b["dir"]).glob("lane-waiting-*")), [])
+        lane_dir = self.work / "state" / "delegate" / "gpu" / "lanes" / "local-170hx"
+        self.assertTrue(lane_dir.is_dir(), "gpu lane dir should exist")
+        self.assertEqual(list(lane_dir.glob("*.ticket")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
