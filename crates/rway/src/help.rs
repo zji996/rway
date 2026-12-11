@@ -134,6 +134,11 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
         "Show or follow the machine-wide append-only event stream (--since, --follow, --rebuild, --json).",
     ),
     (
+        "tail",
+        "Show or follow a single run's live activity log (events.jsonl; alias: log).",
+    ),
+    ("log", "Alias of tail."),
+    (
         "queue",
         "Manage the deterministic DAG continuation queue (add, list, remove/cancel).",
     ),
@@ -509,6 +514,12 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--rebuild", "Reconstruct events.jsonl from existing run meta/summary files across known repos."),
             ("--json", "Print raw JSONL event lines."),
             ("--redact", "Whitelist-redact output events: skip private/owner work events and strip paths, commands, accounts, and logs."),
+        ]),
+        "tail" | "log" => ("<run> [-n N] [--raw] [-f|--follow]", "Show or follow a single run's activity log (<run_dir>/events.jsonl). Alias: `log`.", &[
+            ("run", "Run id, slug, or directory."),
+            ("-n, --lines N", "Number of recent event lines to print (default: 30; 0 skips history when following)."),
+            ("--raw", "Print raw JSONL lines from events.jsonl without formatting."),
+            ("-f, --follow", "Follow an active run until it leaves active states (Ctrl-C to stop)."),
         ]),
         "queue" => ("<add|list|remove|cancel> [options]", "Deterministic DAG continuation queue: automatically dispatches the next step with zero LLM calls when upstream runs deliver and pass acceptance (plus review PASS when present), or pauses and emits queue_paused on failure/question/NEEDS_CONTROLLER.", &[
             ("add <name>", "Add a queued step: --after <run|name> (repeatable/comma-separated) --prompt-file <FILE> [{cli} start options...]."),

@@ -139,34 +139,87 @@ fn default_check_in_with(get: impl Fn(&str) -> Option<String>) -> Option<f64> {
     hosts::check_in_50m_with(get)
 }
 
-fn check_in(max: Option<f64>, runs: &[PathBuf]) -> Option<f64> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CheckInSetting {
+    /// Caller explicitly passed `--max` or explicitly configured `DELEGATE_CHECK_IN` / `checkIn`
+    /// (including `"0"` -> `None`).
+    Explicit(Option<f64>),
+    /// Neither `--max` nor `checkIn` was explicitly set; value came from host default.
+    Default(Option<f64>),
+}
+
+fn check_in_resolved_with(
+    max: Option<f64>,
+    runs: &[PathBuf],
+    env_check_in: Option<String>,
+    config_check_in: Option<String>,
+    host_default: Option<f64>,
+) -> CheckInSetting {
     if max.is_some() {
-        return max;
+        return CheckInSetting::Explicit(max);
     }
-    let configured = setting("CHECK_IN", "");
-    let configured = if configured.is_empty() {
-        runs.iter()
-            .find_map(|run| {
+    let configured = env_check_in
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            runs.iter().find_map(|run| {
                 json(run.join("meta.json"))["checkIn"]
                     .as_str()
                     .map(str::to_string)
+                    .filter(|v| !v.trim().is_empty())
             })
-            .or_else(|| {
-                config::load(git_top(&env::current_dir().unwrap_or_default()).as_deref())
-                    .ok()
-                    .and_then(|c| c.value["checkIn"].as_str().map(str::to_string))
-            })
-    } else {
-        Some(configured)
-    };
+        })
+        .or_else(|| config_check_in.filter(|v| !v.trim().is_empty()));
     if let Some(value) = configured {
-        return if value.trim() == "0" {
+        let parsed = if value.trim() == "0" {
             None
         } else {
             seconds(&value).ok()
         };
+        return CheckInSetting::Explicit(parsed);
     }
-    default_check_in_with(|k| env::var(k).ok())
+    CheckInSetting::Default(host_default)
+}
+
+fn check_in_resolved(max: Option<f64>, runs: &[PathBuf]) -> CheckInSetting {
+    let env_check_in = {
+        let v = setting("CHECK_IN", "");
+        (!v.trim().is_empty()).then_some(v)
+    };
+    let config_check_in = if env_check_in.is_none() {
+        config::load(git_top(&env::current_dir().unwrap_or_default()).as_deref())
+            .ok()
+            .and_then(|c| c.value["checkIn"].as_str().map(str::to_string))
+    } else {
+        None
+    };
+    check_in_resolved_with(
+        max,
+        runs,
+        env_check_in,
+        config_check_in,
+        default_check_in_with(|k| env::var(k).ok()),
+    )
+}
+
+fn apply_until_all_check_in(setting: CheckInSetting, until_all: bool) -> Option<f64> {
+    match setting {
+        CheckInSetting::Explicit(v) => v,
+        CheckInSetting::Default(v) => {
+            if until_all {
+                Some(v.unwrap_or(3000.0).min(3000.0))
+            } else {
+                v
+            }
+        }
+    }
+}
+
+fn check_in(max: Option<f64>, runs: &[PathBuf]) -> Option<f64> {
+    apply_until_all_check_in(check_in_resolved(max, runs), false)
+}
+
+fn check_in_for_wait(max: Option<f64>, runs: &[PathBuf], until_all: bool) -> Option<f64> {
+    apply_until_all_check_in(check_in_resolved(max, runs), until_all)
 }
 
 fn minutes_text(seconds: i64) -> String {
@@ -1057,6 +1110,53 @@ fn wait_list(pos: &[String], flags: &[String], quiet: bool) -> Res<(Vec<PathBuf>
     }
     Ok((v, hinted))
 }
+/// Build the rerun command shown in `wait_remaining_hint`, pruning any explicit positional run
+/// arguments that are no longer active (falling back to `<script> wait` if all explicit runs
+/// finished while other session runs remain active).
+fn build_wait_rerun_command(
+    script_path: &str,
+    args: &[String],
+    is_active: impl Fn(&str) -> bool,
+) -> String {
+    let rest = args.get(1..).unwrap_or(&[]);
+    let mut opt_args: Vec<String> = Vec::new();
+    let mut active_pos: Vec<String> = Vec::new();
+    let mut had_pos = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let a = &rest[i];
+        if matches!(a.as_str(), "--max" | "--since") {
+            opt_args.push(a.clone());
+            if let Some(val) = rest.get(i + 1) {
+                opt_args.push(val.clone());
+                i += 1;
+            }
+        } else if a.starts_with('-') && a != "-" {
+            opt_args.push(a.clone());
+        } else {
+            had_pos = true;
+            if is_active(a) {
+                active_pos.push(a.clone());
+            }
+        }
+        i += 1;
+    }
+    let mut cmd_parts: Vec<String> = Vec::new();
+    cmd_parts.push(script_path.to_string());
+    cmd_parts.push("wait".to_string());
+    if !had_pos {
+        cmd_parts.extend(opt_args);
+    } else if !active_pos.is_empty() {
+        cmd_parts.extend(opt_args);
+        cmd_parts.extend(active_pos);
+    }
+    cmd_parts
+        .into_iter()
+        .map(|arg| shell_quote(&arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// End every human-readable wait with the same command to collect the next result.
 fn wait_remaining_hint(args: &[String]) {
     if output::json_enabled() {
@@ -1103,11 +1203,10 @@ fn wait_remaining_hint(args: &[String]) {
     if left == 0 {
         println!("本会话没有在跑的任务");
     } else {
-        let command = std::iter::once(script().to_string_lossy().into_owned())
-            .chain(args.iter().cloned())
-            .map(|arg| shell_quote(&arg))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let script_str = script().to_string_lossy().into_owned();
+        let command = build_wait_rerun_command(&script_str, args, |arg| {
+            runs::resolve_head(arg).is_ok_and(|run| runs::active(&runs::state(&run)))
+        });
         println!("本会话还剩 {left} 个任务在跑；原样再跑：{command}");
     }
 }
@@ -1600,7 +1699,7 @@ fn wait_each(
                 .into_owned()
         })
         .collect::<Vec<_>>();
-    if !left.is_empty() {
+    if !left.is_empty() && (output::json_enabled() || stream) {
         eprintln!(
             "{cli}: {} still running ({}); {}",
             left.len(),
@@ -1613,7 +1712,7 @@ fn wait_each(
                 format!("collect the next with: {} wait --any", script().display())
             }, cli = crate::common::cli_name()
         );
-    } else if stream {
+    } else if stream && left.is_empty() {
         eprintln!("{cli}: all {} runs reported", reported.len(), cli = crate::common::cli_name());
     }
     code
@@ -4089,24 +4188,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
     if command == "__complete" {
         return completion::complete_command(rest);
     }
-    let help_requested = if command == "lane" {
-        let mut i = 0;
-        while let Some(arg) = rest.get(i) {
-            if arg == "--label" {
-                i += 2;
-            } else if matches!(arg.as_str(), "--measure" | "--json" | "--stdin-inherit") {
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        rest.get(i)
-            .is_some_and(|arg| arg == "--help" || arg == "-h")
-    } else {
-        rest.iter()
-            .take_while(|arg| *arg != "--")
-            .any(|arg| arg == "--help" || arg == "-h")
-    };
+    let help_requested = is_subcommand_help_request(command, rest);
     if help_requested && help::print(Some(command)) {
         return Ok(0);
     }
@@ -4413,10 +4495,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
                 }
                 return Ok(0);
             }
-            max = check_in(max, &list);
-            if until_all {
-                max = Some(max.unwrap_or(3000.0).min(3000.0));
-            }
+            max = check_in_for_wait(max, &list, until_all);
             let exclusive = has(&flags, "--exclusive");
             if any || stream {
                 return Ok(wait_each(
@@ -5108,6 +5187,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
         "hosts" => hosts::hosts_command(rest),
         "install-hooks" => hosts::install_hooks_command(rest),
         "events" => events::command(rest),
+        "tail" | "log" => tail_command(rest),
         "queue" => dag_queue::command(rest),
         "sign" => review::sign_command(rest),
         "card" => card::card_command(rest),
@@ -5790,6 +5870,412 @@ fn is_status_queued_run(
             && (is_applied || is_cleaned || is_replied || is_work_closed))
 }
 
+fn is_subcommand_help_request(command: &str, rest: &[String]) -> bool {
+    if command == "lane" {
+        let mut i = 0;
+        while let Some(arg) = rest.get(i) {
+            if arg == "--label" {
+                i += 2;
+            } else if matches!(arg.as_str(), "--measure" | "--json" | "--stdin-inherit") {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        rest.get(i)
+            .is_some_and(|arg| arg == "--help" || arg == "-h")
+    } else {
+        rest.iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--help" || arg == "-h")
+    }
+}
+
+fn is_help_request(args: &[String]) -> bool {
+    let Some((command, rest)) = args.split_first() else {
+        return false;
+    };
+    if matches!(command.as_str(), "-h" | "--help" | "help") {
+        return true;
+    }
+    is_subcommand_help_request(command, rest)
+}
+
+fn tail_short_path(raw: &str, meta: &Value) -> String {
+    let mut path = raw.trim().to_string();
+    for root in [
+        s(meta, "workdir"),
+        s(meta, "top"),
+        s(&meta["worktree"], "source"),
+    ] {
+        if !root.is_empty() {
+            let prefix = format!("{}/", root.trim_end_matches('/'));
+            if let Some(stripped) = path.strip_prefix(&prefix) {
+                path = stripped.to_string();
+                break;
+            }
+        }
+    }
+    clip(&path, 80)
+}
+
+fn tail_short_cmd(raw: &str, meta: &Value) -> String {
+    let mut cmd = raw.replace(['\n', '\r'], " ");
+    for root in [
+        s(meta, "top"),
+        s(meta, "workdir"),
+        s(&meta["worktree"], "source"),
+    ] {
+        if !root.is_empty() {
+            cmd = cmd.replace(&format!("{root}/"), "").replace(root, ".");
+        }
+    }
+    let compact = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    clip(compact.trim(), 120)
+}
+
+fn tail_event_time(ev: &Value) -> String {
+    let at = s(ev, "at");
+    if at.is_empty() {
+        return "--:--:--".to_string();
+    }
+    if let Some(ts) = iso_epoch(at) {
+        return format_epoch(ts, true, "%H:%M:%S");
+    }
+    if let Some((_, time_part)) = at.split_once('T') {
+        let hhmmss: String = time_part.chars().take(8).collect();
+        if !hhmmss.is_empty() {
+            return hhmmss;
+        }
+    }
+    clip(at, 19)
+}
+
+fn format_tail_event_line(raw_line: &str, meta: &Value) -> String {
+    let trimmed = raw_line.trim();
+    let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+        return trimmed.to_string();
+    };
+    let ts = tail_event_time(&ev);
+    let kind = s(&ev, "e");
+    let body = match kind {
+        "bash" => format!("bash {}", tail_short_cmd(s(&ev, "cmd"), meta)),
+        "bash_done" => {
+            let status = if b(&ev, "ok") { "ok" } else { "err" };
+            let cmd = s(&ev, "cmd");
+            if cmd.is_empty() {
+                format!("bash_done {status}")
+            } else {
+                format!("bash_done {status}: {}", tail_short_cmd(cmd, meta))
+            }
+        }
+        "read" | "edit" | "write" => {
+            let p = tail_short_path(s(&ev, "path"), meta);
+            if p.is_empty() {
+                kind.to_string()
+            } else {
+                format!("{kind} {p}")
+            }
+        }
+        "tool" => {
+            let tool = s(&ev, "tool");
+            let arg = s(&ev, "arg").replace(['\n', '\r'], " ");
+            let arg = arg.split_whitespace().collect::<Vec<_>>().join(" ");
+            if arg.is_empty() {
+                format!("tool {tool}")
+            } else {
+                format!("tool {tool} {}", clip(&arg, 100))
+            }
+        }
+        "tool_error" => {
+            let tool = s(&ev, "tool");
+            let det = s(&ev, "detail").replace(['\n', '\r'], " ");
+            format!("tool_error {tool}: {}", clip(det.trim(), 140))
+        }
+        "turn" => {
+            let reason = s(&ev, "stopReason");
+            let reason = if reason.is_empty() { "done" } else { reason };
+            let input = n(&ev["usage"], "input");
+            let output = n(&ev["usage"], "output");
+            if input > 0 || output > 0 {
+                format!("turn {reason} (in:{input} out:{output})")
+            } else {
+                format!("turn {reason}")
+            }
+        }
+        "result" => {
+            let text = s(&ev, "text").replace(['\n', '\r'], " ");
+            let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if compact.is_empty() {
+                "result (empty)".to_string()
+            } else {
+                format!("result {}", clip(&compact, 160))
+            }
+        }
+        "turn_error" | "resume_skipped" => {
+            let det = if !s(&ev, "detail").is_empty() {
+                s(&ev, "detail")
+            } else {
+                s(&ev, "error")
+            };
+            let prefix = if activity::is_quota_message(det) {
+                format!("{kind} [quota]")
+            } else {
+                kind.to_string()
+            };
+            format!("{prefix} {}", clip(&det.replace(['\n', '\r'], " "), 140))
+        }
+        "retry" => {
+            let attempt = n(&ev, "attempt");
+            let max_attempts = n(&ev, "maxAttempts");
+            let msg = s(&ev, "errorMessage").replace(['\n', '\r'], " ");
+            if max_attempts > 0 {
+                format!("retry {attempt}/{max_attempts}: {}", clip(msg.trim(), 140))
+            } else {
+                format!("retry: {}", clip(msg.trim(), 140))
+            }
+        }
+        "resume" => {
+            let det = s(&ev, "detail");
+            if det.is_empty() {
+                "resume".to_string()
+            } else {
+                format!("resume {}", clip(&det.replace(['\n', '\r'], " "), 120))
+            }
+        }
+        "stall_warning" => {
+            let skind = s(&ev, "kind");
+            let det = if !s(&ev, "detail").is_empty() {
+                s(&ev, "detail").to_string()
+            } else if !s(&ev, "cmd").is_empty() {
+                tail_short_cmd(s(&ev, "cmd"), meta)
+            } else {
+                format!("{}s", n(&ev, "seconds"))
+            };
+            if skind.is_empty() {
+                format!("stall_warning {}", clip(&det.replace(['\n', '\r'], " "), 140))
+            } else {
+                format!(
+                    "stall_warning [{skind}] {}",
+                    clip(&det.replace(['\n', '\r'], " "), 140)
+                )
+            }
+        }
+        "loop_review" => {
+            let stop = b(&ev, "stop");
+            let count = n(&ev, "count");
+            let cmd = tail_short_cmd(s(&ev, "cmd"), meta);
+            let reason = s(&ev, "reason");
+            format!("loop_review stop={stop} ({count}x {cmd}): {}", clip(reason, 100))
+        }
+        "queue" => {
+            let role = s(&ev, "role");
+            let ahead = n(&ev, "ahead");
+            if role.is_empty() {
+                format!("queue ahead={ahead}")
+            } else {
+                format!("queue [{role}] ahead={ahead}")
+            }
+        }
+        "compaction_start" | "compaction_end" | "rerun" => {
+            let reason = s(&ev, "reason");
+            if reason.is_empty() {
+                kind.to_string()
+            } else {
+                format!("{kind} {}", clip(reason, 120))
+            }
+        }
+        "session" => {
+            let id = s(&ev, "id");
+            let attempt = n(&ev, "attempt");
+            if attempt > 0 {
+                format!("session {id} (attempt {attempt})")
+            } else {
+                format!("session {id}")
+            }
+        }
+        "settled" => "settled".to_string(),
+        other if !other.is_empty() => {
+            let mut summary = other.to_string();
+            for key in ["detail", "reason", "message", "text", "cmd", "state", "verdict"] {
+                let v = s(&ev, key);
+                if !v.is_empty() {
+                    summary.push(' ');
+                    summary.push_str(&clip(&v.replace(['\n', '\r'], " "), 120));
+                    break;
+                }
+            }
+            summary
+        }
+        _ => clip(trimmed, 160),
+    };
+    format!("{ts} {body}")
+}
+
+fn read_new_event_lines(
+    path: &Path,
+    offset: &mut u64,
+    include_partial: bool,
+) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = fs::OpenOptions::new().read(true).open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    if len < *offset {
+        *offset = 0;
+    }
+    if len == *offset {
+        return Vec::new();
+    }
+    if f.seek(SeekFrom::Start(*offset)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() || buf.is_empty() {
+        return Vec::new();
+    }
+    let consume_len = if include_partial {
+        buf.len()
+    } else if let Some(pos) = buf.iter().rposition(|&b| b == b'\n') {
+        pos + 1
+    } else {
+        return Vec::new();
+    };
+    *offset += consume_len as u64;
+    String::from_utf8_lossy(&buf[..consume_len])
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn tail_command(rest: &[String]) -> Res<i32> {
+    let (pos, flags, kv) = parse_simple(
+        "tail",
+        rest,
+        &["--raw", "-f", "--follow"],
+        &["-n", "--lines"],
+    )?;
+    if pos.is_empty() {
+        return Err(format!(
+            "usage: {} tail <run> [-n N] [--raw] [-f|--follow]",
+            crate::common::cli_name()
+        ));
+    }
+    if pos.len() > 1 {
+        return Err(format!(
+            "expected a single run argument, got {}: {}",
+            pos.len(),
+            pos.join(", ")
+        ));
+    }
+    let raw = has(&flags, "--raw");
+    let follow = has(&flags, "-f") || has(&flags, "--follow");
+    let lines_limit: usize = match value(&kv, "--lines").or_else(|| value(&kv, "-n")) {
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| format!("invalid --lines value: {v}"))?,
+        None => 30,
+    };
+
+    let run = runs::resolve_head(&pos[0])?;
+    let run_id = run
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let meta = json(run.join("meta.json"));
+    let ev_path = run.join("events.jsonl");
+
+    // Start inotify watch before initial read so events written concurrently are never missed.
+    let watcher = if follow {
+        crate::lane::install_signals();
+        inotify::StateWatcher::watch(&run).or_else(|| inotify::StateWatcher::watch_run_dir(&run))
+    } else {
+        None
+    };
+
+    let mut offset: u64 = 0;
+    let initial_lines = read_new_event_lines(&ev_path, &mut offset, !follow);
+    let mut printed_any = false;
+    {
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        if lines_limit > 0 && !initial_lines.is_empty() {
+            let start = initial_lines.len().saturating_sub(lines_limit);
+            for line in &initial_lines[start..] {
+                let rendered = if raw {
+                    line.clone()
+                } else {
+                    format_tail_event_line(line, &meta)
+                };
+                if writeln!(out, "{rendered}").is_err() {
+                    return Ok(0);
+                }
+                printed_any = true;
+            }
+            let _ = out.flush();
+        }
+    }
+
+    if !follow {
+        if !printed_any && lines_limit > 0 {
+            let st = runs::state(&run);
+            if !ev_path.is_file() {
+                println!(
+                    "{cli} tail: {run_id} 暂无 events.jsonl（状态：{st}）",
+                    cli = crate::common::cli_name()
+                );
+            } else {
+                println!(
+                    "{cli} tail: {run_id} 暂无事件日志（状态：{st}）",
+                    cli = crate::common::cli_name()
+                );
+            }
+        }
+        return Ok(0);
+    }
+
+    let poll_ms: u64 = if watcher.is_some() { 500 } else { 150 };
+    while !crate::lane::stopped() {
+        let active = runs::active(&runs::state(&run));
+        let batch = read_new_event_lines(&ev_path, &mut offset, !active);
+        if !batch.is_empty() {
+            let stdout = io::stdout();
+            let mut out = stdout.lock();
+            for line in &batch {
+                let rendered = if raw {
+                    line.clone()
+                } else {
+                    format_tail_event_line(line, &meta)
+                };
+                if writeln!(out, "{rendered}").is_err() {
+                    return Ok(0);
+                }
+                printed_any = true;
+            }
+            let _ = out.flush();
+        }
+        if !active {
+            break;
+        }
+        let _ = inotify::wait_or_sleep(watcher.as_ref(), Duration::from_millis(poll_ms));
+    }
+
+    if !printed_any && lines_limit > 0 && !crate::lane::stopped() {
+        let st = runs::state(&run);
+        println!(
+            "{cli} tail: {run_id} 暂无事件日志（状态：{st}）",
+            cli = crate::common::cli_name()
+        );
+    }
+    Ok(0)
+}
+
 #[cfg(unix)]
 fn should_reset_sigpipe(args: &[String]) -> bool {
     !args
@@ -5814,6 +6300,7 @@ pub fn main_entry() {
     }
     let result = main_inner(&args);
     if result.is_ok()
+        && !is_help_request(&args)
         && args
             .first()
             .is_some_and(|command| matches!(command.as_str(), "status" | "list" | "wait"))
@@ -5889,5 +6376,113 @@ mod check_in_tests {
         assert!(!should_reset_sigpipe(&["_gc-worker".into()]));
         assert!(!should_reset_sigpipe(&["_relay".into()]));
         assert!(!should_reset_sigpipe(&["_gpu".into()]));
+    }
+
+    #[test]
+    fn until_all_respects_explicit_max_and_zero_check_in_but_defaults_to_50m() {
+        // 1. Explicit --max 2h (7200s) is NOT truncated to 3000s under --until-all.
+        let s_max = check_in_resolved_with(Some(7200.0), &[], None, None, Some(3000.0));
+        assert_eq!(apply_until_all_check_in(s_max, true), Some(7200.0));
+
+        // 2. Explicit env DELEGATE_CHECK_IN=0 disables check-in even under --until-all.
+        let s_env_zero = check_in_resolved_with(None, &[], Some("0".into()), None, Some(3000.0));
+        assert_eq!(apply_until_all_check_in(s_env_zero, true), None);
+
+        // 3. Explicit config checkIn: "0" disables check-in even under --until-all.
+        let s_cfg_zero = check_in_resolved_with(None, &[], None, Some("0".into()), Some(3000.0));
+        assert_eq!(apply_until_all_check_in(s_cfg_zero, true), None);
+
+        // 4. Explicit --max overrides checkIn: "0".
+        let s_override = check_in_resolved_with(Some(120.0), &[], Some("0".into()), None, None);
+        assert_eq!(apply_until_all_check_in(s_override, true), Some(120.0));
+
+        // 5. Neither explicit --max nor checkIn -> --until-all keeps 50m (3000s) default.
+        let s_default_none = check_in_resolved_with(None, &[], None, None, None);
+        assert_eq!(apply_until_all_check_in(s_default_none, true), Some(3000.0));
+        assert_eq!(apply_until_all_check_in(s_default_none, false), None);
+
+        let s_default_host = check_in_resolved_with(None, &[], None, None, Some(3000.0));
+        assert_eq!(apply_until_all_check_in(s_default_host, true), Some(3000.0));
+    }
+
+    #[test]
+    fn is_help_request_detects_subcommand_help_flags() {
+        assert!(is_help_request(&["wait".into(), "--help".into()]));
+        assert!(is_help_request(&["wait".into(), "-h".into()]));
+        assert!(is_help_request(&["tail".into(), "--help".into()]));
+        assert!(is_help_request(&["log".into(), "-h".into()]));
+        assert!(is_help_request(&["help".into(), "wait".into()]));
+        assert!(!is_help_request(&["wait".into(), "--max".into(), "2".into()]));
+        assert!(!is_help_request(&["wait".into(), "--".into(), "--help".into()]));
+    }
+
+    #[test]
+    fn build_wait_rerun_command_prunes_finished_runs_and_falls_back() {
+        // No positional args: keep flags verbatim.
+        assert_eq!(
+            build_wait_rerun_command(
+                "/bin/rway",
+                &["wait".into(), "--max".into(), "2".into()],
+                |_| false,
+            ),
+            "/bin/rway wait --max 2"
+        );
+
+        // Mixed finished + active positional runs: keep only active run.
+        assert_eq!(
+            build_wait_rerun_command(
+                "/bin/rway",
+                &[
+                    "wait".into(),
+                    "--max".into(),
+                    "5m".into(),
+                    "done-run".into(),
+                    "live-run".into(),
+                ],
+                |id| id == "live-run",
+            ),
+            "/bin/rway wait --max 5m live-run"
+        );
+
+        // All explicit positional runs finished: fall back to bare `rway wait`.
+        assert_eq!(
+            build_wait_rerun_command(
+                "/bin/rway",
+                &["wait".into(), "--full".into(), "done-run".into()],
+                |_| false,
+            ),
+            "/bin/rway wait"
+        );
+    }
+
+    #[test]
+    fn format_tail_event_line_renders_compact_summaries() {
+        let meta = json!({"workdir": "/repo/app"});
+        let bash = format_tail_event_line(
+            &json!({"e": "bash", "cmd": "cargo test -p rway", "at": "2026-12-11T05:33:26Z"}).to_string(),
+            &meta,
+        );
+        assert!(bash.contains("bash cargo test -p rway"), "{bash}");
+
+        let read_ev = format_tail_event_line(
+            &json!({"e": "read", "path": "/repo/app/src/ui.ts", "at": "2026-12-11T05:33:27Z"}).to_string(),
+            &meta,
+        );
+        assert!(read_ev.ends_with("read src/ui.ts"), "{read_ev}");
+
+        let result_ev = format_tail_event_line(
+            &json!({"e": "result", "text": "line1\nline2 done", "at": "2026-12-11T05:33:28Z"}).to_string(),
+            &meta,
+        );
+        assert!(result_ev.ends_with("result line1 line2 done"), "{result_ev}");
+
+        let stall_ev = format_tail_event_line(
+            &json!({"e": "stall_warning", "kind": "command", "cmd": "sleep 99", "at": "2026-12-11T05:33:29Z"}).to_string(),
+            &meta,
+        );
+        assert!(stall_ev.contains("stall_warning [command] sleep 99"), "{stall_ev}");
+
+        let plain = format_tail_event_line("not-json-line", &meta);
+        assert_eq!(plain, "not-json-line");
     }
 }

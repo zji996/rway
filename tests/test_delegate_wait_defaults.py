@@ -287,6 +287,68 @@ class DelegateWaitDefaultsTests(unittest.TestCase):
         self.assertEqual(st["state"], "stalled")
         self.assertEqual(st["stall"]["cmd"], "cargo test --hangs")
 
+    def test_wait_help_never_prints_remaining_footer_while_runs_active(self):
+        gate, _states = self.start_pair()
+        for flag in ("--help", "-h"):
+            res = self.cli("wait", flag, human=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Usage:", res.stdout)
+            self.assertNotIn("本会话还剩", res.stdout)
+            self.assertNotIn("原样再跑", res.stdout)
+            self.assertNotIn("本会话没有在跑的任务", res.stdout)
+        gate.touch()
+
+    def test_named_wait_prunes_finished_run_and_avoids_duplicate_next_command(self):
+        gate, states = self.start_pair()
+        result = self.cli("wait", states["fast"]["run"], states["slow"]["run"], human=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("fast", result.stdout)
+        # Human mode must not print the redundant stderr `collect the next with: ... wait --any` line.
+        self.assertNotIn("collect the next with:", result.stderr)
+        last = result.stdout.splitlines()[-1]
+        self.assertIn("本会话还剩 1 个任务在跑", last)
+        command = last.split("原样再跑：", 1)[1]
+        # Finished run `fast` must be stripped; only active `slow` remains.
+        self.assertEqual(
+            shlex.split(command),
+            [str(fixtures.DELEGATE), "wait", states["slow"]["run"]],
+        )
+        self.assertNotIn(states["fast"]["run"], command)
+
+        # Waiting only on an already-finished run while another session run is still active
+        # falls back to bare `rway wait`.
+        only_done = self.cli("wait", states["fast"]["run"], human=True)
+        self.assertEqual(only_done.returncode, 0, only_done.stderr)
+        only_done_last = only_done.stdout.splitlines()[-1]
+        self.assertIn("本会话还剩 1 个任务在跑", only_done_last)
+        self.assertEqual(
+            shlex.split(only_done_last.split("原样再跑：", 1)[1]),
+            [str(fixtures.DELEGATE), "wait"],
+        )
+        gate.touch()
+
+    def test_until_all_respects_explicit_max_and_zero_check_in(self):
+        # Explicit DELEGATE_CHECK_IN=0 disables check-in even with --until-all and Claude session.
+        self.env["CLAUDE_CODE_SESSION_ID"] = "claude-until-all"
+        self.env["DELEGATE_CHECK_IN"] = "0"
+        gate, states = self.start_pair()
+        timer = threading.Timer(0.2, gate.touch)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        res = self.cli("wait", "--until-all", human=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("slow", res.stdout)
+
+        # Explicit --max overrides a short DELEGATE_CHECK_IN under --until-all.
+        self.env["DELEGATE_CHECK_IN"] = ".05s"
+        gate2, _states2 = self.start_pair()
+        timer2 = threading.Timer(0.2, gate2.touch)
+        timer2.start()
+        self.addCleanup(timer2.cancel)
+        res2 = self.cli("wait", "--until-all", "--max", "5s", human=True)
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertIn("slow", res2.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
