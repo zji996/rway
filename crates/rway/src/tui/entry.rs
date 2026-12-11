@@ -59,10 +59,20 @@ fn tui_bin_name() -> &'static str {
     }
 }
 
+fn write_stdout_line(text: &str) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{text}");
+}
+
+fn write_stderr_line(text: &str) {
+    let mut err = io::stderr().lock();
+    let _ = writeln!(err, "{text}");
+}
+
 fn print_help() {
     let bin = tui_bin_name();
     let cli = crate::common::cli_name();
-    println!(
+    write_stdout_line(&format!(
         "{bin} {}\n\n\
          Interactive TUI dashboard for {cli} runs.\n\n\
          Usage:\n\
@@ -86,7 +96,7 @@ fn print_help() {
          \x20 ↑↓/jk select/scroll  1-4/[/] tabs  L/. repo scope  Tab switch pane  Enter full result / confirm switch\n\
          \x20 d diff --stat  / filter  r refresh  Q refresh quota  a/p cmd  s/c confirm run  y copy  ? help  q quit",
         env!("CARGO_PKG_VERSION")
-    );
+    ));
 }
 
 fn parse_args_from(args: &[String]) -> Result<Option<CliArgs>, String> {
@@ -110,7 +120,7 @@ fn parse_args_from(args: &[String]) -> Result<Option<CliArgs>, String> {
                 return Ok(None);
             }
             "--version" => {
-                println!("{} {}", tui_bin_name(), env!("CARGO_PKG_VERSION"));
+                write_stdout_line(&format!("{} {}", tui_bin_name(), env!("CARGO_PKG_VERSION")));
                 return Ok(None);
             }
             "--all" => {
@@ -1068,9 +1078,11 @@ fn run_dump_html(cli: &CliArgs, cols: u16, rows: u16) -> Result<(), String> {
             .map_err(|e| format!("failed to write HTML `{}`: {e}", out_path.display()))?;
     } else {
         let mut stdout = io::stdout().lock();
-        stdout
-            .write_all(html.as_bytes())
-            .map_err(|e| format!("failed to write HTML to stdout: {e}"))?;
+        if let Err(e) = stdout.write_all(html.as_bytes()) {
+            if e.kind() != io::ErrorKind::BrokenPipe {
+                return Err(format!("failed to write HTML to stdout: {e}"));
+            }
+        }
     }
     Ok(())
 }
@@ -1081,21 +1093,23 @@ pub fn run_args(args: &[String]) -> i32 {
         Ok(Some(c)) => c,
         Ok(None) => return 0,
         Err(e) => {
-            eprintln!("{bin}: {e}");
+            write_stderr_line(&format!("{bin}: {e}"));
             return 2;
         }
     };
 
     if let Some((cols, rows)) = cli.dump_html {
         if let Err(e) = run_dump_html(&cli, cols, rows) {
-            eprintln!("{bin}: {e}");
+            write_stderr_line(&format!("{bin}: {e}"));
             return 1;
         }
         return 0;
     }
 
     if !io::stdout().is_terminal() {
-        eprintln!("{bin}: stdout is not a TTY; run interactively in a terminal.");
+        write_stderr_line(&format!(
+            "{bin}: stdout is not a TTY; run interactively in a terminal."
+        ));
         return 1;
     }
 
@@ -1883,7 +1897,7 @@ pub fn run_args(args: &[String]) -> i32 {
     drop(colab_handle);
     drop(gpu_handle);
     if let Some(cmd) = print_on_exit {
-        println!("{cmd}");
+        write_stdout_line(&cmd);
     }
     0
 }

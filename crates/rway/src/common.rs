@@ -1515,6 +1515,26 @@ pub fn killpg(pid: i32, sig: i32) {
         libc::killpg(pid, sig);
     }
 }
+/// Write `data` to a child process's stdin pipe without letting a fast-exiting child
+/// terminate the current process via `SIGPIPE` when foreground CLI commands have reset
+/// `SIGPIPE` to `SIG_DFL`.
+pub fn write_child_stdin<W: io::Write>(mut stdin: W, data: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    struct SigpipeIgnoreGuard(libc::sighandler_t);
+    #[cfg(unix)]
+    impl Drop for SigpipeIgnoreGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::signal(libc::SIGPIPE, self.0);
+            }
+        }
+    }
+    #[cfg(unix)]
+    let _guard = unsafe { SigpipeIgnoreGuard(libc::signal(libc::SIGPIPE, libc::SIG_IGN)) };
+    let res = stdin.write_all(data);
+    drop(stdin);
+    res
+}
 pub fn pid_alive(pid: i32) -> bool {
     if pid <= 0 {
         return false;
@@ -2834,5 +2854,21 @@ mod git_lock_tests {
         env::remove_var(&rway_k);
         env::remove_var(&del_k);
         env::remove_var(&pi_k);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_child_stdin_returns_broken_pipe_instead_of_dying() {
+        let mut child = Command::new("/bin/true")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn /bin/true");
+        let stdin = child.stdin.take().expect("child stdin");
+        let _ = child.wait();
+        let payload = vec![b'x'; 256 * 1024];
+        let err = write_child_stdin(stdin, &payload).expect_err("expected broken pipe");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }

@@ -3,7 +3,6 @@
 use crate::common::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -280,10 +279,13 @@ pub fn existing_objects(git_dir: &Path, oids: &[&str]) -> BTreeSet<String> {
     let Ok(mut child) = cmd.spawn() else {
         return found;
     };
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(stdin) = child.stdin.take() {
+        let mut payload = String::new();
         for oid in &fallback {
-            let _ = writeln!(stdin, "{oid}");
+            payload.push_str(oid);
+            payload.push('\n');
         }
+        let _ = crate::common::write_child_stdin(stdin, payload.as_bytes());
     }
     let Ok(output) = child.wait_with_output() else {
         return found;
@@ -315,8 +317,8 @@ fn update_refs(git_dir: &Path, instructions: &str) {
     let Ok(mut child) = cmd.spawn() else {
         return;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(instructions.as_bytes());
+    if let Some(stdin) = child.stdin.take() {
+        let _ = crate::common::write_child_stdin(stdin, instructions.as_bytes());
     }
     let _ = child.wait();
 }

@@ -287,7 +287,7 @@ class DelegateCliErgonomicsTests(unittest.TestCase):
 
         # Deterministically close the pipe read end before spawning so the very first
         # stdout write hits EPIPE/SIGPIPE rather than fitting inside the kernel pipe buffer.
-        for argv in (("status",), ("help",)):
+        for argv in (("status",), ("help",), ("wait", "--help")):
             r_fd, w_fd = os.pipe()
             os.close(r_fd)
             try:
@@ -305,6 +305,34 @@ class DelegateCliErgonomicsTests(unittest.TestCase):
             self.assertEqual(proc_broken.returncode, -signal.SIGPIPE, (argv, proc_broken.stderr))
             self.assertNotIn("panicked at", proc_broken.stderr)
             self.assertNotIn("Broken pipe", proc_broken.stderr)
+
+        # TUI non-interactive entrypoints (`tui --help`/`--version` and `rway-tui --help`)
+        # keep SIG_IGN for interactive pager/clipboard pipes, yet must still handle closed
+        # stdout pipes cleanly without Rust println! panic / SIGABRT crash dumps.
+        tui_link = repo / "rway-tui"
+        tui_link.symlink_to(fixtures.DELEGATE)
+        for cmd in (
+            [str(fixtures.DELEGATE), "tui", "--help"],
+            [str(fixtures.DELEGATE), "tui", "--version"],
+            [str(tui_link), "--help"],
+        ):
+            r_fd, w_fd = os.pipe()
+            os.close(r_fd)
+            try:
+                proc_tui = subprocess.run(
+                    cmd,
+                    cwd=repo,
+                    stdout=w_fd,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=self.env,
+                    timeout=15,
+                )
+            finally:
+                os.close(w_fd)
+            self.assertEqual(proc_tui.returncode, 0, (cmd, proc_tui.stderr))
+            self.assertNotIn("panicked at", proc_tui.stderr)
+            self.assertNotIn("Broken pipe", proc_tui.stderr)
 
     def test_done_work_hides_cleaned_todo_from_status_and_note_wxx_and_amend_note_hint(self):
         repo = self.repo({"a.txt": "v0\n"})

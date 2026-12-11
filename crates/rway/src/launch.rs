@@ -1567,8 +1567,8 @@ pub(crate) fn apply_patch_onto_base(
                 .stderr(Stdio::piped());
             let mut child = cmd.spawn().map_err(|e| e.to_string())?;
             if let Some(bytes) = stdin_data {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = std::io::Write::write_all(&mut stdin, bytes);
+                if let Some(stdin) = child.stdin.take() {
+                    let _ = crate::common::write_child_stdin(stdin, bytes);
                 }
             }
             let out = child.wait_with_output().map_err(|e| e.to_string())?;

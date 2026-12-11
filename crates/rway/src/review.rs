@@ -2706,9 +2706,8 @@ fn git_ignored_paths(top: &Path, candidates: &[String]) -> BTreeSet<String> {
     else {
         return BTreeSet::new();
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        let _ = stdin.write_all(candidates.join("\0").as_bytes());
+    if let Some(stdin) = child.stdin.take() {
+        let _ = crate::common::write_child_stdin(stdin, candidates.join("\0").as_bytes());
     }
     let Ok(out) = child.wait_with_output() else {
         return BTreeSet::new();

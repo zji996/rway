@@ -178,8 +178,8 @@ fn write_archive_segment(dir: &Path, from_seq: u64, to_seq: u64, content: &[u8])
             .stdout(std::process::Stdio::from(output))
             .stderr(std::process::Stdio::null())
             .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(content)?;
+        if let Some(stdin) = child.stdin.take() {
+            crate::common::write_child_stdin(stdin, content)?;
         }
         let status = child.wait()?;
         if status.success() {

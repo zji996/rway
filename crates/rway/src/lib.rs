@@ -2285,11 +2285,7 @@ fn filter_patch_bytes(data: &[u8], paths: &[String]) -> Res<Vec<u8>> {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| e.to_string())?;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&block)
+        crate::common::write_child_stdin(child.stdin.take().unwrap(), &block)
             .map_err(|e| e.to_string())?;
         let out = child.wait_with_output().map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -2340,11 +2336,7 @@ fn print_archived_diff(run: &Path, paths: &[String], stat_only: bool) -> Res<i32
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| e.to_string())?;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&filtered)
+        crate::common::write_child_stdin(child.stdin.take().unwrap(), &filtered)
             .map_err(|e| e.to_string())?;
         let out = child.wait_with_output().map_err(|e| e.to_string())?;
         if out.status.success() {

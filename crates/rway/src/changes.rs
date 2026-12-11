@@ -2,7 +2,6 @@ use crate::common::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -86,12 +85,11 @@ pub fn snapshot(top: &Path, scratch: &Path, exclude: &[String]) -> Option<Value>
                 .stdout(Stdio::piped())
                 .spawn()
                 .map_err(|e| e.to_string())?;
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(present.join("\0").as_bytes())
-                .map_err(|e| e.to_string())?;
+            crate::common::write_child_stdin(
+                child.stdin.take().unwrap(),
+                present.join("\0").as_bytes(),
+            )
+            .map_err(|e| e.to_string())?;
             ignored.extend(zstrings(
                 &child.wait_with_output().map_err(|e| e.to_string())?.stdout,
             ));
