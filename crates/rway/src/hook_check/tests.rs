@@ -2117,6 +2117,7 @@ fn stop_hook_table_alerts_priority_isolation_stale_claim_snooze_and_cooldown() {
         "title": "训练队列母卡",
         "repo": cur_str,
         "state": "active",
+        "brief": "docs/w416.md",
         "caller": ctrl_cur,
         "createdAt": fresh_ts,
         "updatedAt": fresh_ts,
@@ -3251,6 +3252,186 @@ fn stop_hook_same_terminal_empty_repo_claimed_and_missing_run_events_isolated() 
     assert!(!out.items.iter().any(|i| i.target_id == "20261209-090000-archived"), "missing run_obj cross-repo event must not leak");
     assert!(!out.claimed_items.iter().any(|c| c.target == "W803"), "claimed_items must exclude other-repo other-caller items");
     assert!(out.claimed_items.iter().any(|c| c.target == "W804"), "claimed_items must keep current-repo items");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_brief_downstream_unlock_respects_state_since_grace_and_skips_tier4_work_ready() {
+    let _env_guard = HOOK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = env::temp_dir().join(format!(
+        "rway-hook-w820-missing-brief-{}-{}",
+        std::process::id(),
+        now_ns()
+    ));
+    let state = dir.join("state");
+    let cache = dir.join("cache");
+    let repo = dir.join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let repo_str = repo.to_string_lossy().into_owned();
+
+    let caller = "agy:conv-w820";
+    let now = iso_epoch("2026-12-11T12:00:00Z").unwrap();
+    let created_2h_ago = "2026-12-11T10:00:00Z";
+    let created_3h_ago = "2026-12-11T09:00:00Z";
+    let ready_65m_ago = "2026-12-11T10:55:00Z";
+    let unlocked_60s_ago = "2026-12-11T11:59:00Z";
+
+    write_json(
+        state.join("cursors.json"),
+        &json!({"callers": {caller: {"seq": 10, "updatedAt": unlocked_60s_ago, "readRuns": {}}}}),
+    )
+    .unwrap();
+
+    // 1. Downstream card created 2h ago, unlocked 60s ago, no brief & no auto_dispatch,
+    //    with an unread `work_ready` event -> must NOT block in Stop hook.
+    let w821 = json!({
+        "id": "W821",
+        "title": "无 brief 刚解锁下游卡",
+        "repo": repo_str,
+        "state": "ready",
+        "caller": caller,
+        "createdAt": created_2h_ago,
+        "updatedAt": unlocked_60s_ago,
+        "stateSince": unlocked_60s_ago,
+    });
+    fs::write(state.join("work.jsonl"), format!("{w821}\n")).unwrap();
+    fs::write(
+        state.join("events.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "seq": 11,
+                "at": unlocked_60s_ago,
+                "run": "",
+                "repo": repo_str,
+                "kind": "work_ready",
+                "payload": {"workId": "W821", "name": "无 brief 刚解锁下游卡"},
+            })
+        ),
+    )
+    .unwrap();
+    fs::write(state.join("events.seq"), "11\n").unwrap();
+
+    let payload = json!({"cwd": repo_str, "session_id": caller});
+    let out1 = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+    assert!(
+        out1.items.is_empty(),
+        "newly unlocked missing-brief card with work_ready event must not block, got: {:?}",
+        out1.items
+            .iter()
+            .map(|i| (i.priority_tier, i.category, &i.target_id))
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Downstream card WITH brief (W822) and card WITH autoDispatch (W823) still surface
+    //    their Tier 4 `work_ready` unread_event promptly.
+    let w822 = json!({
+        "id": "W822",
+        "title": "有 brief 刚解锁下游卡",
+        "repo": repo_str,
+        "state": "ready",
+        "brief": "docs/w822.md",
+        "caller": caller,
+        "createdAt": created_2h_ago,
+        "updatedAt": unlocked_60s_ago,
+        "stateSince": unlocked_60s_ago,
+    });
+    let w823 = json!({
+        "id": "W823",
+        "title": "开启 auto_dispatch 刚解锁下游卡",
+        "repo": repo_str,
+        "state": "ready",
+        "autoDispatch": {"promptFile": "docs/w823.md", "startArgs": [], "cwd": repo_str, "repo": repo_str, "runsDir": "", "caller": caller, "dispatchedRun": ""},
+        "caller": caller,
+        "createdAt": created_2h_ago,
+        "updatedAt": unlocked_60s_ago,
+        "stateSince": unlocked_60s_ago,
+    });
+    fs::write(state.join("work.jsonl"), format!("{w821}\n{w822}\n{w823}\n")).unwrap();
+    let evs2 = [
+        json!({"seq": 11, "at": unlocked_60s_ago, "run": "", "repo": repo_str, "kind": "work_ready", "payload": {"workId": "W821", "name": "无 brief 刚解锁下游卡"}}),
+        json!({"seq": 12, "at": unlocked_60s_ago, "run": "", "repo": repo_str, "kind": "work_ready", "payload": {"workId": "W822", "name": "有 brief 刚解锁下游卡"}}),
+        json!({"seq": 13, "at": unlocked_60s_ago, "run": "", "repo": repo_str, "kind": "work_ready", "payload": {"workId": "W823", "name": "开启 auto_dispatch 刚解锁下游卡"}}),
+    ];
+    fs::write(
+        state.join("events.jsonl"),
+        evs2.iter().map(|v| format!("{v}\n")).collect::<String>(),
+    )
+    .unwrap();
+    fs::write(state.join("events.seq"), "13\n").unwrap();
+
+    let out2 = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+    assert!(
+        !out2.items.iter().any(|i| i.target_id == "W821"),
+        "W821 must stay suppressed during 1h grace"
+    );
+    assert!(
+        out2.items
+            .iter()
+            .any(|i| i.priority_tier == 4 && i.category == "unread_event" && i.target_id == "W822"),
+        "W822 (with brief) must surface Tier 4 work_ready"
+    );
+    assert!(
+        out2.items
+            .iter()
+            .any(|i| i.priority_tier == 4 && i.category == "unread_event" && i.target_id == "W823"),
+        "W823 (with auto_dispatch) must surface Tier 4 work_ready"
+    );
+
+    // 3. Missing-brief card in `ready` for >1h (stateSince = 65m ago, createdAt = 3h ago)
+    //    must surface as Tier 8 `work_missing_brief` with wait_secs measured from stateSince (65m).
+    //    Also verify fallback to createdAt when stateSince is empty (W825).
+    let w824 = json!({
+        "id": "W824",
+        "title": "超 1h 宽限期无 brief 卡",
+        "repo": repo_str,
+        "state": "ready",
+        "caller": caller,
+        "createdAt": created_3h_ago,
+        "updatedAt": ready_65m_ago,
+        "stateSince": ready_65m_ago,
+    });
+    let w825 = json!({
+        "id": "W825",
+        "title": "缺 stateSince 回退 createdAt 卡",
+        "repo": repo_str,
+        "state": "ready",
+        "caller": caller,
+        "createdAt": created_2h_ago,
+        "updatedAt": created_2h_ago,
+    });
+    fs::write(state.join("work.jsonl"), format!("{w824}\n{w825}\n")).unwrap();
+    fs::write(
+        state.join("events.jsonl"),
+        format!(
+            "{}\n",
+            json!({"seq": 14, "at": ready_65m_ago, "run": "", "repo": repo_str, "kind": "work_ready", "payload": {"workId": "W824", "name": "超 1h 宽限期无 brief 卡"}})
+        ),
+    )
+    .unwrap();
+    fs::write(state.join("events.seq"), "14\n").unwrap();
+
+    let out3 = evaluate_core(&state, &cache, &payload, &repo_str, now, EvalMode::Check);
+    let w824_item = out3
+        .items
+        .iter()
+        .find(|i| i.target_id == "W824")
+        .expect("W824 past 1h ready grace must surface in Tier 8");
+    assert_eq!(w824_item.priority_tier, 8);
+    assert_eq!(w824_item.category, "work_missing_brief");
+    assert_eq!(w824_item.wait_secs, 65 * 60);
+
+    let w825_item = out3
+        .items
+        .iter()
+        .find(|i| i.target_id == "W825")
+        .expect("W825 without stateSince must fall back to createdAt");
+    assert_eq!(w825_item.priority_tier, 8);
+    assert_eq!(w825_item.category, "work_missing_brief");
+    assert_eq!(w825_item.wait_secs, 2 * 3600);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -960,21 +960,12 @@ pub(super) fn evaluate_core(
         let item_repo_path =
             (!item.repo.trim().is_empty()).then(|| PathBuf::from(item.repo.trim()));
 
-        let since_raw = if !item.state_since.trim().is_empty() {
-            item.state_since.trim()
-        } else {
-            item.created_at.trim()
-        };
-        let since_ts = iso_epoch(since_raw);
+        let since_ts = (!item.state_since.trim().is_empty())
+            .then(|| iso_epoch(item.state_since.trim()))
+            .flatten()
+            .or_else(|| iso_epoch(item.created_at.trim()));
         let age_secs = since_ts.map_or(0, |ts| (now - ts).max(0));
         let wait_mins = (age_secs / 60) as u64;
-
-        let created_raw = if !item.created_at.trim().is_empty() {
-            item.created_at.trim()
-        } else {
-            item.state_since.trim()
-        };
-        let created_age_secs = iso_epoch(created_raw).map_or(0, |ts| (now - ts).max(0));
 
         if mode == EvalMode::Check && !is_apply_conflict && !is_goal_idle {
             if let Some(&last_rem) = remind_map.get(&item.id).and_then(|m| m.get(caller_key)) {
@@ -1226,14 +1217,14 @@ pub(super) fn evaluate_core(
         } else {
             let brief = item.brief.trim();
             if brief.is_empty() && item.goal.is_none() {
-                // Requirement D: 1h grace period for missing-brief ready items!
-                (created_age_secs >= missing_brief_grace_secs || item.transient_woken.is_some())
+                // Requirement D: 1h grace period for missing-brief ready items (measured from entering `ready`).
+                (age_secs >= missing_brief_grace_secs || item.transient_woken.is_some())
                     .then(|| {
                         let tpl = TemplateKind::WorkMissingBrief {
                             wid: item.id.clone(),
                             title: title_raw.clone(),
                         };
-                        ("work_missing_brief", "缺说明", created_age_secs, "没有任务说明".into(), tpl)
+                        ("work_missing_brief", "缺说明", age_secs, "没有任务说明".into(), tpl)
                     })
             } else if item.goal.is_none()
                 && (age_secs >= ready_stale_secs || item.transient_woken.is_some())
@@ -2393,6 +2384,13 @@ pub(super) fn collect_unread_events(
         let wid = s(pl, "workId").trim();
         if !wid.is_empty() && covered_work_ids.contains(wid) {
             continue;
+        }
+        if kind == "work_ready" && !wid.is_empty() {
+            if let Some(w) = work_by_id.get(wid) {
+                if w.brief.trim().is_empty() && w.auto_dispatch.is_none() {
+                    continue;
+                }
+            }
         }
         if matches!(kind, "work_stale" | "work_defer_expired" | "work_woken") && !wid.is_empty() {
             if let Some(w) = work_by_id.get(wid) {

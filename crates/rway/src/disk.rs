@@ -225,6 +225,16 @@ impl DiskLevel {
             DiskLevel::Critical => "critical",
         }
     }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "ok" => Some(DiskLevel::Ok),
+            "warn" => Some(DiskLevel::Warn),
+            "high" => Some(DiskLevel::High),
+            "critical" => Some(DiskLevel::Critical),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3529,6 +3539,12 @@ impl DiskHealthSummary {
         p.max(o)
     }
 
+    pub fn max_used_pct(&self) -> f64 {
+        let p = self.primary.as_ref().map_or(0.0, |v| v.space.used_pct());
+        let o = self.overflow.as_ref().map_or(0.0, |v| v.space.used_pct());
+        p.max(o)
+    }
+
     pub fn apply_prune_report_space(&mut self, report: &PruneReport) {
         if let (Some(ref mut p), Some(after)) = (&mut self.primary, report.primary_after) {
             p.space = after;
@@ -3709,6 +3725,59 @@ impl DiskHealthSummary {
         } else {
             Some(segs.join("；"))
         }
+    }
+
+    pub fn format_stop_reminder_throttled(
+        &self,
+        state_root: &Path,
+        now_epoch: i64,
+        auto_prune: Option<&AutoPruneOutcome>,
+    ) -> Option<String> {
+        let level = self.worst_level();
+        if level < DiskLevel::High {
+            let p = disk_remind_file(state_root);
+            if p.exists() {
+                let _ = fs::remove_file(&p);
+            }
+            return self.format_stop_reminder_with_prune(auto_prune);
+        }
+
+        let used_pct = self.max_used_pct();
+        let largest_target = self
+            .largest_target
+            .as_ref()
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
+        let freed_bytes = match auto_prune {
+            Some(AutoPruneOutcome::Pruned { report, .. }) => report.total_freed_bytes(),
+            _ => 0,
+        };
+
+        let should_emit = match load_disk_remind(state_root) {
+            None => true,
+            Some(prev) => {
+                prev.level == DiskLevel::Ok
+                    || level > prev.level
+                    || (used_pct - prev.used_pct) >= (DISK_REMIND_PCT_DELTA - 1e-9)
+                    || freed_bytes > 0
+                    || now_epoch.saturating_sub(prev.epoch) >= DISK_REMIND_COOLDOWN_SECS
+                    || largest_target != prev.largest_target
+            }
+        };
+
+        if !should_emit {
+            return None;
+        }
+
+        let msg = self.format_stop_reminder_with_prune(auto_prune)?;
+        let next = DiskRemindState {
+            epoch: now_epoch,
+            level,
+            used_pct,
+            largest_target,
+        };
+        let _ = write_json(disk_remind_file(state_root), &next.to_json());
+        Some(msg)
     }
 
     pub fn to_json(&self) -> Value {
@@ -3961,6 +4030,59 @@ pub fn should_auto_trigger(cfg: &DiskConfig) -> bool {
 
 pub fn prune_lock_path(state_root: &Path) -> PathBuf {
     state_root.join(".disk-prune.lock")
+}
+
+pub const DISK_REMIND_COOLDOWN_SECS: i64 = 6 * 3600;
+pub const DISK_REMIND_PCT_DELTA: f64 = 3.0;
+
+pub fn disk_remind_file(state_root: &Path) -> PathBuf {
+    state_root.join("disk-remind.json")
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DiskRemindState {
+    epoch: i64,
+    level: DiskLevel,
+    used_pct: f64,
+    largest_target: String,
+}
+
+impl DiskRemindState {
+    fn from_json(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let epoch = obj.get("epoch")?.as_i64()?;
+        let level = DiskLevel::from_str_opt(obj.get("level")?.as_str()?)?;
+        let used_pct = obj.get("used_pct")?.as_f64()?;
+        let largest_target = obj
+            .get("largest_target")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Some(Self {
+            epoch,
+            level,
+            used_pct,
+            largest_target,
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "epoch": self.epoch,
+            "level": self.level.as_str(),
+            "used_pct": self.used_pct,
+            "largest_target": self.largest_target,
+        })
+    }
+}
+
+fn load_disk_remind(state_root: &Path) -> Option<DiskRemindState> {
+    let p = disk_remind_file(state_root);
+    if !p.is_file() {
+        return None;
+    }
+    let v = json(&p);
+    DiskRemindState::from_json(&v)
 }
 
 pub fn auto_prune_state_file(state_root: &Path) -> PathBuf {
@@ -5898,6 +6020,191 @@ mod tests {
         assert!(old_rlib.exists(), "OtherBuild .rlib must not be age-evicted");
         assert!(!at_old.exists(), ">24h idle apply-target must be removed");
         assert!(at_fresh.exists(), "fresh apply-target must stay");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stop_reminder_throttled_dedups_and_retriggers_properly() {
+        let base = temp_dir("rway-disk-remind-throttle");
+        let state = base.join("state");
+        fs::create_dir_all(&state).unwrap();
+
+        let mk_summary = |level: DiskLevel, used_pct_num: u64, largest: Option<TargetUsage>| {
+            let total = 100 * GIB;
+            let avail = total.saturating_sub(used_pct_num * GIB);
+            DiskHealthSummary {
+                configured: true,
+                primary: Some(VolumeHealth {
+                    root: PathBuf::from("/mnt/primary"),
+                    space: DiskSpace::from_total_avail(total, avail),
+                    level,
+                    high_pct: 85,
+                    target_pct: 70,
+                    min_free_bytes: 50 * GIB,
+                }),
+                overflow: None,
+                total_slots: 0,
+                overflow_slots: Vec::new(),
+                stale_runs: Vec::new(),
+                last_prune_at: Some("2026-11-29T13:20:00Z".to_string()),
+                last_prune_epoch: Some(1_795_000_000),
+                last_prune_recent: false,
+                last_prune_freed_bytes: Some(0),
+                last_prune_busy_targets: Vec::new(),
+                largest_target: largest,
+                config_error: None,
+            }
+        };
+        let mk_report = |freed: u64, level: DiskLevel| PruneReport {
+            generated_at: "2026-11-29T13:20:00Z".to_string(),
+            generated_epoch: 1_795_000_000,
+            dry_run: false,
+            primary_root: PathBuf::from("/mnt/primary"),
+            primary_before: None,
+            primary_after: None,
+            primary_level: level,
+            overflow_root: None,
+            overflow_before: None,
+            overflow_after: None,
+            overflow_level: None,
+            overflow_slots: Vec::new(),
+            busy_targets: Vec::new(),
+            largest_target: None,
+            l0_bytes: freed,
+            l0_idle_incremental_bytes: 0,
+            l0_items: usize::from(freed > 0),
+            lru_bytes: 0,
+            lru_items: 0,
+            overflow_lru_bytes: 0,
+            overflow_lru_items: 0,
+            entries: Vec::new(),
+            migrations: Vec::new(),
+            stale_runs: Vec::new(),
+            diagnostic_path: None,
+        };
+
+        let target_a = TargetUsage {
+            id: "extra:/data/repo-a/target".to_string(),
+            path: PathBuf::from("/data/repo-a/target"),
+            bytes: 90 * GIB,
+            busy: true,
+            busy_reason: Some("cargo_flock".to_string()),
+        };
+        let target_b = TargetUsage {
+            id: "extra:/data/repo-b/target".to_string(),
+            path: PathBuf::from("/data/repo-b/target"),
+            bytes: 95 * GIB,
+            busy: true,
+            busy_reason: Some("cargo_flock".to_string()),
+        };
+
+        let t0 = 1_795_000_100i64;
+        let s87_a = mk_summary(DiskLevel::High, 87, Some(target_a.clone()));
+
+        // 1. First High -> emits and writes disk-remind.json.
+        let r1 = s87_a.format_stop_reminder_throttled(&state, t0, None);
+        assert!(r1.is_some(), "first High must emit reminder");
+        let saved = json(disk_remind_file(&state));
+        assert_eq!(saved["epoch"].as_i64(), Some(t0));
+        assert_eq!(saved["level"].as_str(), Some("high"));
+        assert!((saved["used_pct"].as_f64().unwrap() - 87.0).abs() < 1e-6);
+        assert_eq!(saved["largest_target"].as_str(), Some("extra:/data/repo-a/target"));
+
+        // 2. Immediate repeat at 87% and 89% (+2% < 3%) -> suppressed, baseline preserved.
+        assert!(
+            s87_a
+                .format_stop_reminder_throttled(&state, t0 + 60, None)
+                .is_none(),
+            "repeat at same usage must be silenced"
+        );
+        let s89_a = mk_summary(DiskLevel::High, 89, Some(target_a.clone()));
+        assert!(
+            s89_a
+                .format_stop_reminder_throttled(&state, t0 + 120, None)
+                .is_none(),
+            "+2% usage increase must stay silenced"
+        );
+
+        // 3. Usage jumps >= 3% from baseline (87 -> 90) -> re-triggers.
+        let s90_a = mk_summary(DiskLevel::High, 90, Some(target_a.clone()));
+        assert!(
+            s90_a
+                .format_stop_reminder_throttled(&state, t0 + 180, None)
+                .is_some(),
+            ">= 3% jump must re-trigger"
+        );
+
+        // 4. Level escalates High -> Critical even with +1% -> re-triggers.
+        let s91_crit = mk_summary(DiskLevel::Critical, 91, Some(target_a.clone()));
+        assert!(
+            s91_crit
+                .format_stop_reminder_throttled(&state, t0 + 240, None)
+                .is_some(),
+            "High -> Critical escalation must re-trigger"
+        );
+
+        // 5. largest_target changes -> re-triggers.
+        let s91_crit_b = mk_summary(DiskLevel::Critical, 91, Some(target_b.clone()));
+        assert!(
+            s91_crit_b
+                .format_stop_reminder_throttled(&state, t0 + 300, None)
+                .is_some(),
+            "largest_target change must re-trigger"
+        );
+
+        // 6. Auto-prune freed > 0 bytes -> re-triggers.
+        let pruned_pos = AutoPruneOutcome::Pruned {
+            reason: AutoPruneReason::HighWatermark,
+            report: Box::new(mk_report(2 * GIB, DiskLevel::Critical)),
+        };
+        assert!(
+            s91_crit_b
+                .format_stop_reminder_throttled(&state, t0 + 360, Some(&pruned_pos))
+                .is_some(),
+            "freed_bytes > 0 must re-trigger"
+        );
+
+        // 7. Cooldown >= 6h (21600s) -> re-triggers.
+        assert!(
+            s91_crit_b
+                .format_stop_reminder_throttled(&state, t0 + 360 + DISK_REMIND_COOLDOWN_SECS - 1, None)
+                .is_none(),
+            "just before 6h cooldown must stay silenced"
+        );
+        assert!(
+            s91_crit_b
+                .format_stop_reminder_throttled(&state, t0 + 360 + DISK_REMIND_COOLDOWN_SECS, None)
+                .is_some(),
+            "at 6h cooldown must re-trigger"
+        );
+
+        // 8. Recovery (< High) clears disk-remind.json; next High immediately re-triggers.
+        let s60_ok = mk_summary(DiskLevel::Ok, 60, None);
+        assert!(
+            s60_ok
+                .format_stop_reminder_throttled(&state, t0 + 30_000, None)
+                .is_none()
+        );
+        assert!(
+            !disk_remind_file(&state).exists(),
+            "recovery below High must clear disk-remind.json"
+        );
+        assert!(
+            s87_a
+                .format_stop_reminder_throttled(&state, t0 + 30_060, None)
+                .is_some(),
+            "High after recovery must immediately re-trigger"
+        );
+
+        // 9. Corrupted disk-remind.json degrades safely to unreminded.
+        fs::write(disk_remind_file(&state), "{not-json").unwrap();
+        assert!(
+            s87_a
+                .format_stop_reminder_throttled(&state, t0 + 30_120, None)
+                .is_some(),
+            "corrupted disk-remind.json must safely fall back to emitting"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

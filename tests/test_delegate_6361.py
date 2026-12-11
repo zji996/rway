@@ -280,7 +280,7 @@ class Delegate6361Tests(unittest.TestCase):
         self.assertEqual(self.run_delegate(["work", "add", "上游", "--repo", str(repo)], repo, env).returncode, 0)
         for title in ("将关闭项", "将放弃项", "将进验证项", "仍就绪项"):
             res = self.run_delegate(
-                ["work", "add", title, "--repo", str(repo), "--after-work", "W001"],
+                ["work", "add", title, "--repo", str(repo), "--after-work", "W001", "--brief", f"处理 {title}"],
                 repo,
                 env,
             )

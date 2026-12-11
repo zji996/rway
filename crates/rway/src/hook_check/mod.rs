@@ -661,7 +661,7 @@ pub fn check_cmd(args: &[String]) -> Res<i32> {
         }
     }
     let disk_note = if out.allow_cross_session {
-        disk_health.format_stop_reminder_with_prune(auto_prune.as_ref())
+        disk_health.format_stop_reminder_throttled(&state, now, auto_prune.as_ref())
     } else {
         None
     };

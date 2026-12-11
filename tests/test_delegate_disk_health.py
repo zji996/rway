@@ -427,6 +427,92 @@ class DelegateDiskHealthTests(unittest.TestCase):
         self.assertFalse(at_old.exists(), ">24h idle apply-target must be removed")
         self.assertTrue(at_fresh.exists(), "fresh apply-target must survive")
 
+    def test_stop_hook_disk_reminder_throttling(self):
+        primary_root = self.work / "throttle-primary-disk"
+        extra_target = self.work / "throttle-main-repo" / "target"
+        primary_root.mkdir(parents=True, exist_ok=True)
+        repo = self.repo({"a.txt": "x\n"})
+
+        extra_idle = extra_target / "debug" / "incremental" / "old_crate-111" / "s-a1"
+        extra_idle.mkdir(parents=True, exist_ok=True)
+        f_idle = extra_idle / "dep-graph.bin"
+        f_idle.write_bytes(b"x" * (256 * 1024))
+        old_ts = time.time() - (30 * 3600)
+        os.utime(f_idle, (old_ts, old_ts))
+        cargo_lock_path = extra_target / "debug" / ".cargo-build-lock"
+        cargo_lock_path.write_text("")
+
+        self.write_user_config({
+            "disk": {
+                "primaryRoot": str(primary_root),
+                "extraTargets": [str(extra_target)],
+                "highPct": 85,
+                "targetPct": 70,
+                "minFreeGib": 0,
+                "idleIncrementalHours": 24,
+            }
+        })
+        for k in list(fixtures.CALLER_ENV) + [
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_AGENT",
+            "PI_DELEGATE_ACTIVE",
+            "DELEGATE_AGENT",
+        ]:
+            self.env.pop(k, None)
+
+        state_dir = Path(self.env["XDG_STATE_HOME"]) / "delegate"
+        remind_file = state_dir / "disk-remind.json"
+        total = 100 * 1024 * 1024
+
+        lock_fd = open(cargo_lock_path, "r+")
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            # 1. First Stop Hook at 88% (High) -> emits diskReminder and writes disk-remind.json.
+            self.env["DELEGATE_DISK_PRIMARY_FAKE_SPACE"] = f"{total}:{12 * 1024 * 1024}"
+            hk1 = self.cli("hook", "check", "--format", "json", "--cwd", str(repo))
+            self.assertEqual(hk1.returncode, 0, hk1.stderr)
+            doc1 = json.loads(hk1.stdout)
+            self.assertIn("清理后仍超水位", doc1.get("diskReminder", ""))
+            self.assertEqual(doc1["diskHealth"]["level"], "high")
+            self.assertTrue(remind_file.is_file(), "disk-remind.json must be created")
+
+            # 2. Immediate second Stop Hook at 89% (+1% < 3%) -> silenced, diskHealth still intact.
+            self.env["DELEGATE_DISK_PRIMARY_FAKE_SPACE"] = f"{total}:{11 * 1024 * 1024}"
+            hk2 = self.cli("hook", "check", "--format", "json", "--cwd", str(repo))
+            self.assertEqual(hk2.returncode, 0, hk2.stderr)
+            doc2 = json.loads(hk2.stdout)
+            self.assertEqual(doc2.get("diskReminder", ""), "", f"expected silenced reminder, got {doc2}")
+            self.assertEqual(doc2["diskHealth"]["level"], "high")
+
+            # 3. Usage jumps >= 3% from baseline (88% -> 91%) -> re-emits diskReminder.
+            self.env["DELEGATE_DISK_PRIMARY_FAKE_SPACE"] = f"{total}:{9 * 1024 * 1024}"
+            hk3 = self.cli("hook", "check", "--format", "json", "--cwd", str(repo))
+            self.assertEqual(hk3.returncode, 0, hk3.stderr)
+            doc3 = json.loads(hk3.stdout)
+            self.assertIn("清理后仍超水位", doc3.get("diskReminder", ""))
+            self.assertEqual(doc3["diskHealth"]["level"], "high")
+
+            # 4. Recovery below High (60% -> Ok) -> clears disk-remind.json.
+            self.env["DELEGATE_DISK_PRIMARY_FAKE_SPACE"] = f"{total}:{40 * 1024 * 1024}"
+            hk4 = self.cli("hook", "check", "--format", "json", "--cwd", str(repo))
+            self.assertEqual(hk4.returncode, 0, hk4.stderr)
+            doc4 = json.loads(hk4.stdout)
+            self.assertEqual(doc4.get("diskReminder", ""), "")
+            self.assertEqual(doc4["diskHealth"]["level"], "ok")
+            self.assertFalse(remind_file.exists(), "recovery must clear disk-remind.json")
+
+            # 5. Return to High (88%) after recovery -> immediately re-emits diskReminder.
+            self.env["DELEGATE_DISK_PRIMARY_FAKE_SPACE"] = f"{total}:{12 * 1024 * 1024}"
+            hk5 = self.cli("hook", "check", "--format", "json", "--cwd", str(repo))
+            self.assertEqual(hk5.returncode, 0, hk5.stderr)
+            doc5 = json.loads(hk5.stdout)
+            self.assertIn("清理后仍超水位", doc5.get("diskReminder", ""))
+            self.assertEqual(doc5["diskHealth"]["level"], "high")
+        finally:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+            lock_fd.close()
+
 
 if __name__ == "__main__":
     unittest.main()
