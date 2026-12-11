@@ -43,6 +43,34 @@ pub fn validate_work_id(raw: &str) -> Res<WorkItem> {
     })
 }
 
+/// Extract all linked work IDs from run `meta.json`: prefers `meta["workIds"]` array,
+/// falls back to `[meta["workId"]]`, preserving order and deduplicating.
+pub fn meta_work_ids(meta: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(arr) = meta.get("workIds").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(raw) = v.as_str() {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let id = normalize_work_id(trimmed).unwrap_or_else(|| trimmed.to_string());
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        let raw = s(meta, "workId").trim();
+        if !raw.is_empty() {
+            let id = normalize_work_id(raw).unwrap_or_else(|| raw.to_string());
+            out.push(id);
+        }
+    }
+    out
+}
+
 /// Create a new `Wxxx` work item for `delegate start --card` or automatic write-task carding.
 /// Created with `needs_verify = false` and no `owner` so successful `apply`/`land` closes it automatically.
 pub fn create_auto_card_in(
@@ -124,12 +152,22 @@ pub fn rollback_auto_card(work_id: &str) {
 
 pub fn on_run_started(work_id: &str, run: &Path, meta: &Value) {
     let state = state_dir();
-    let Some(norm) = normalize_work_id(work_id) else {
+    let mut target_wids = meta_work_ids(meta);
+    if let Some(norm) = normalize_work_id(work_id) {
+        if !target_wids.contains(&norm) {
+            target_wids.insert(0, norm);
+        }
+    }
+    if target_wids.is_empty() {
         return;
-    };
-    let updated_item = {
+    }
+    let updated_items = {
         let Ok(_guard) = crate::locks::acquire_state(&state) else {
-            eprintln!("{cli}: work table lock failed on start ({norm})", cli = crate::common::cli_name());
+            eprintln!(
+                "{cli}: work table lock failed on start ({})",
+                target_wids.join(","),
+                cli = crate::common::cli_name()
+            );
             return;
         };
         let mut items = load_raw(&state);
@@ -137,80 +175,87 @@ pub fn on_run_started(work_id: &str, run: &Path, meta: &Value) {
         let rid = events::run_id_for(run, meta);
         let repo = events::repo_for_meta(meta);
         let now_iso = iso();
-        let mut updated = None;
-        if let Some(w) = items.iter_mut().find(|w| w.id == norm) {
+        let run_caller = s(meta, "caller").trim();
+        let eff_caller = if !run_caller.is_empty() {
+            Some(run_caller.to_string())
+        } else {
+            caller()
+        };
+        let mut snaps: Vec<WorkItem> = Vec::new();
+        for w in &mut items {
+            if !target_wids.contains(&w.id) {
+                continue;
+            }
             w.add_run(&rid, Some(run), Some(&repo));
-            let run_caller = s(meta, "caller").trim();
-            let eff_caller = if !run_caller.is_empty() {
-                Some(run_caller.to_string())
-            } else {
-                caller()
-            };
-            if let Some(c) = eff_caller {
-                w.caller = c;
+            if let Some(ref c) = eff_caller {
+                w.caller = c.clone();
             }
             w.cleaned = false;
             w.apply_conflicts.clear();
             w.defer_streak = 0;
             w.set_state("active", &now_iso);
-            let snap = w.clone();
+            snaps.push(w.clone());
+        }
+        if !snaps.is_empty() {
             if let Err(err) = save_raw(&state, &items) {
-                eprintln!("{cli}: work table write failed on start ({norm}): {err}", cli = crate::common::cli_name());
-            } else {
-                updated = Some(snap);
+                eprintln!(
+                    "{cli}: work table write failed on start ({}): {err}",
+                    target_wids.join(","),
+                    cli = crate::common::cli_name()
+                );
+                snaps.clear();
             }
         }
-        updated
+        snaps
     };
-    if let Some(w) = updated_item {
-        emit_work_updated(&state, &w);
-    }
+    emit_work_updated_many(&state, &updated_items);
 }
 
 pub fn on_run_finished(run: &Path, meta: &Value, summary: &Value) {
     let state = state_dir();
     let rid = events::run_id_for(run, meta);
-    let work_id = s(meta, "workId").to_string();
+    let work_ids = meta_work_ids(meta);
     let prefetch = prefetch_reconcile_for_state(&state, &[]);
     let (outcome, updated_items) = {
         let Ok(_guard) = crate::locks::acquire_state(&state) else {
             return;
         };
         let mut items = load_raw(&state);
-        if items.is_empty() && work_id.is_empty() {
+        if items.is_empty() && work_ids.is_empty() {
             return;
         }
         let mut changed = migrate_legacy_locked(&state, &mut items);
         let now_iso = iso();
         let st = s(summary, "state");
         let is_question = b(summary, "question");
-        let mut touched_id: Option<String> = None;
-
-        if let Some(w) = items
-            .iter_mut()
-            .find(|w| (!work_id.is_empty() && w.id == work_id) || w.matches_run(&rid))
+        let mut touched_ids: Vec<String> = Vec::new();
+        let repo = events::repo_for_meta(meta);
+        let next_st: Option<&str> = if is_question
+            || b(summary, "policyRefused")
+            || matches!(
+                st,
+                "rejected" | "failed" | "launch_failed" | "malformed" | "timeout" | "stalled" | "killed" | "crashed"
+            )
+            || (st == "delivered"
+                && s(meta, "mode") == "write"
+                && delivered_pending_files(run, meta, summary) > 0)
+            || st == "answered"
         {
-            let repo = events::repo_for_meta(meta);
+            Some("attention")
+        } else {
+            None
+        };
+
+        for w in &mut items {
+            let matched = work_ids.contains(&w.id) || w.matches_run(&rid);
+            if !matched {
+                continue;
+            }
             w.add_run(&rid, Some(run), Some(&repo));
-            let next_st: Option<&str> = if is_question
-                || b(summary, "policyRefused")
-                || matches!(
-                    st,
-                    "rejected" | "failed" | "launch_failed" | "malformed" | "timeout" | "stalled" | "killed" | "crashed"
-                )
-                || (st == "delivered"
-                    && s(meta, "mode") == "write"
-                    && delivered_pending_files(run, meta, summary) > 0)
-                || st == "answered"
-            {
-                Some("attention")
-            } else {
-                None
-            };
             if let Some(ns) = next_st {
                 if w.state != "done" && w.set_state(ns, &now_iso) {
                     changed = true;
-                    touched_id = Some(w.id.clone());
+                    touched_ids.push(w.id.clone());
                 }
             }
         }
@@ -227,7 +272,7 @@ pub fn on_run_finished(run: &Path, meta: &Value, summary: &Value) {
         let mut updated: Vec<WorkItem> = Vec::new();
         if changed || rec.changed {
             let _ = save_raw(&state, &items);
-            if let Some(tid) = touched_id {
+            for tid in touched_ids {
                 if let Some(w) = items.iter().find(|w| w.id == tid) {
                     updated.push(w.clone());
                 }
@@ -277,7 +322,7 @@ pub fn on_run_result_read(run: &Path, meta: &Value) {
         return;
     }
     let rid = events::run_id_for(run, meta);
-    let work_id = s(meta, "workId").to_string();
+    let work_ids = meta_work_ids(meta);
     let sum = json(run.join("summary.json"));
     if s(&sum, "state") != "answered"
         || b(&sum, "question")
@@ -294,21 +339,34 @@ pub fn on_run_result_read(run: &Path, meta: &Value) {
         let mut items = load_raw(&state);
         let mut changed = false;
         let now_iso = iso();
-        let mut touched_id: Option<String> = None;
-        if let Some(w) = items
-            .iter_mut()
-            .find(|w| (!work_id.is_empty() && w.id == work_id) || w.matches_run(&rid))
-        {
-            if w.state == "attention" {
+        let mut touched_ids: Vec<String> = Vec::new();
+        for w in &mut items {
+            let matched = work_ids.contains(&w.id) || w.matches_run(&rid);
+            if !matched || w.state != "attention" {
+                continue;
+            }
+            let mut item_changed = false;
+            if w.origin == "materialize" {
                 if w.has_open_closure() {
-                    w.set_state("verify", &now_iso);
-                } else {
+                    item_changed = w.set_state("verify", &now_iso);
+                } else if w.owner.is_none() {
                     w.closed_kind = "auto".into();
                     w.close_evidence = format!("read-only answered ({rid})");
                     w.set_state("done", &now_iso);
+                    item_changed = true;
                 }
+            } else if w.owner.is_none() {
+                let target = if (w.applied && w.apply_conflicts.is_empty()) || w.has_open_closure()
+                {
+                    "verify"
+                } else {
+                    "ready"
+                };
+                item_changed = w.set_state(target, &now_iso);
+            }
+            if item_changed {
                 changed = true;
-                touched_id = Some(w.id.clone());
+                touched_ids.push(w.id.clone());
             }
         }
         let run_repo = crate::repo_scope::repo_key_from_meta(meta);
@@ -323,7 +381,7 @@ pub fn on_run_result_read(run: &Path, meta: &Value) {
         let mut updated: Vec<WorkItem> = Vec::new();
         if changed || rec.changed {
             let _ = save_raw(&state, &items);
-            if let Some(tid) = touched_id {
+            for tid in touched_ids {
                 if let Some(w) = items.iter().find(|w| w.id == tid) {
                     updated.push(w.clone());
                 }
@@ -754,7 +812,7 @@ pub(super) fn other_active_or_question_run_reasons(
     for parent_dir in extra_runs_dirs {
         for cand in runs::all_runs_in(parent_dir) {
             let m = json(cand.join("meta.json"));
-            if s(&m, "workId") != w.id {
+            if !meta_work_ids(&m).contains(&w.id) {
                 continue;
             }
             let cand_id = events::run_id_for(&cand, &m);
@@ -798,7 +856,7 @@ pub fn on_runs_applied_with_options(
 
     struct EffectiveRun {
         rid: String,
-        wid: String,
+        wids: Vec<String>,
         rdir: Option<PathBuf>,
         head: String,
         chain_ids: Vec<String>,
@@ -814,7 +872,7 @@ pub fn on_runs_applied_with_options(
     for (run_dir, meta, applied_json) in applied_runs {
         let rid = events::run_id_for(run_dir, meta);
         let head = s(applied_json, "head").to_string();
-        let wid = s(meta, "workId").to_string();
+        let wids = meta_work_ids(meta);
         let chain_ids = run_chain_ids_from_dir(run_dir, &state);
         for cid in &chain_ids {
             all_applied_ids.insert(cid.clone());
@@ -842,7 +900,7 @@ pub fn on_runs_applied_with_options(
             .unwrap_or_else(|| run_conflict_markers(run_dir));
         effective_runs.push(EffectiveRun {
             rid: rid.clone(),
-            wid,
+            wids,
             rdir: Some(run_dir.clone()),
             head: head.clone(),
             chain_ids,
@@ -864,7 +922,7 @@ pub fn on_runs_applied_with_options(
                 }
                 let src_dir = parent_runs.join(src_id);
                 let src_meta = json(src_dir.join("meta.json"));
-                let src_wid = s(&src_meta, "workId").to_string();
+                let src_wids = meta_work_ids(&src_meta);
                 let src_chain = if src_dir.is_dir() {
                     run_chain_ids_from_dir(&src_dir, &state)
                 } else {
@@ -889,7 +947,7 @@ pub fn on_runs_applied_with_options(
                     });
                 effective_runs.push(EffectiveRun {
                     rid: src_id.to_string(),
-                    wid: src_wid,
+                    wids: src_wids,
                     rdir: src_dir.is_dir().then_some(src_dir),
                     head: head.clone(),
                     chain_ids: src_chain,
@@ -928,16 +986,45 @@ pub fn on_runs_applied_with_options(
         let mut handled_work_ids: HashSet<String> = HashSet::new();
 
         for er in &effective_runs {
-            let Some(pos) = items.iter().position(|w| {
-                (!er.wid.is_empty() && w.id == er.wid)
-                    || er.chain_ids.iter().any(|cid| w.matches_run(cid))
-            }) else {
-                continue;
-            };
-            let w = &mut items[pos];
-            if !er.conflict_markers.is_empty() {
-                w.applied = false;
-                w.apply_conflicts = er.conflict_markers.clone();
+            let matched_positions: Vec<usize> = items
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| {
+                    er.wids.contains(&w.id)
+                        || er.chain_ids.iter().any(|cid| w.matches_run(cid))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for pos in matched_positions {
+                let w = &mut items[pos];
+                if !er.conflict_markers.is_empty() {
+                    w.applied = false;
+                    w.apply_conflicts = er.conflict_markers.clone();
+                    w.defer_streak = 0;
+                    w.run_defers.remove(&er.rid);
+                    w.clear_claims_for_run(&er.rid);
+                    for cid in &er.chain_ids {
+                        w.run_defers.remove(cid);
+                        w.clear_claims_for_run(cid);
+                    }
+                    w.clear_claim();
+                    if let Some(dir) = &er.rdir {
+                        w.add_run(&er.rid, Some(dir), None);
+                    }
+                    changed = true;
+                    if !handled_work_ids.insert(w.id.clone()) {
+                        continue;
+                    }
+                    if w.owner.is_none() {
+                        w.set_state("attention", &now_iso);
+                    }
+                    conflict_stays.push((w.clone(), er.rid.clone(), er.conflict_markers.clone()));
+                    continue;
+                }
+                if w.goal.is_none() {
+                    w.applied = true;
+                }
+                w.apply_conflicts.clear();
                 w.defer_streak = 0;
                 w.run_defers.remove(&er.rid);
                 w.clear_claims_for_run(&er.rid);
@@ -953,80 +1040,56 @@ pub fn on_runs_applied_with_options(
                 if !handled_work_ids.insert(w.id.clone()) {
                     continue;
                 }
-                if w.owner.is_none() {
-                    w.set_state("attention", &now_iso);
+                let explicit_close = closes_norm.as_deref() == Some(w.id.as_str());
+                let evidence = format_apply_evidence(&er.rid, &er.head, er.committed);
+
+                if explicit_close {
+                    w.closed_kind = "closed".into();
+                    w.close_evidence = evidence;
+                    w.set_state("done", &now_iso);
+                    closed.push(w.clone());
+                    continue;
                 }
-                conflict_stays.push((w.clone(), er.rid.clone(), er.conflict_markers.clone()));
-                continue;
-            }
-            if w.goal.is_none() {
-                w.applied = true;
-            }
-            w.apply_conflicts.clear();
-            w.defer_streak = 0;
-            w.run_defers.remove(&er.rid);
-            w.clear_claims_for_run(&er.rid);
-            for cid in &er.chain_ids {
-                w.run_defers.remove(cid);
-                w.clear_claims_for_run(cid);
-            }
-            w.clear_claim();
-            if let Some(dir) = &er.rdir {
-                w.add_run(&er.rid, Some(dir), None);
-            }
-            changed = true;
-            if !handled_work_ids.insert(w.id.clone()) {
-                continue;
-            }
-            let explicit_close = closes_norm.as_deref() == Some(w.id.as_str());
-            let evidence = format_apply_evidence(&er.rid, &er.head, er.committed);
 
-            if explicit_close {
-                w.closed_kind = "closed".into();
-                w.close_evidence = evidence;
-                w.set_state("done", &now_iso);
-                closed.push(w.clone());
-                continue;
-            }
-
-            // Collect all structured reasons that prevent automatic closure.
-            let mut block_reasons: Vec<String> = Vec::new();
-            if w.owner.is_some() {
-                block_reasons.push("所有者项需人工闭环".to_string());
-            }
-            if w.goal.is_some() {
-                block_reasons.push("目标项需通过 work probe 验收闭环".to_string());
-            }
-            if opts.keep_open {
-                block_reasons.push("指定了 apply --keep-open".to_string());
-            }
-            if let Some(rej_reason) = run_rejected_or_failed_reason(
-                &er.rid,
-                er.rdir.as_deref(),
-                er.verify_failed,
-                opts.forced,
-            ) {
-                block_reasons.push(rej_reason);
-            }
-            let active_reasons = other_active_or_question_run_reasons(
-                w,
-                &all_applied_ids,
-                &extra_runs_dirs,
-                &state,
-            );
-            block_reasons.extend(active_reasons);
-
-            if !w.has_open_closure() && block_reasons.is_empty() {
-                w.closed_kind = "auto".into();
-                w.close_evidence = evidence;
-                w.set_state("done", &now_iso);
-                closed.push(w.clone());
-            } else {
-                if w.owner.is_none() && w.goal.is_none() {
-                    w.set_state("verify", &now_iso);
+                // Collect all structured reasons that prevent automatic closure.
+                let mut block_reasons: Vec<String> = Vec::new();
+                if w.owner.is_some() {
+                    block_reasons.push("所有者项需人工闭环".to_string());
                 }
-                let full_reasons = verify_reasons_with_extra(w, &block_reasons);
-                stays.push((w.clone(), full_reasons));
+                if w.goal.is_some() {
+                    block_reasons.push("目标项需通过 work probe 验收闭环".to_string());
+                }
+                if opts.keep_open {
+                    block_reasons.push("指定了 apply --keep-open".to_string());
+                }
+                if let Some(rej_reason) = run_rejected_or_failed_reason(
+                    &er.rid,
+                    er.rdir.as_deref(),
+                    er.verify_failed,
+                    opts.forced,
+                ) {
+                    block_reasons.push(rej_reason);
+                }
+                let active_reasons = other_active_or_question_run_reasons(
+                    w,
+                    &all_applied_ids,
+                    &extra_runs_dirs,
+                    &state,
+                );
+                block_reasons.extend(active_reasons);
+
+                if !w.has_open_closure() && block_reasons.is_empty() {
+                    w.closed_kind = "auto".into();
+                    w.close_evidence = evidence;
+                    w.set_state("done", &now_iso);
+                    closed.push(w.clone());
+                } else {
+                    if w.owner.is_none() && w.goal.is_none() {
+                        w.set_state("verify", &now_iso);
+                    }
+                    let full_reasons = verify_reasons_with_extra(w, &block_reasons);
+                    stays.push((w.clone(), full_reasons));
+                }
             }
         }
 
@@ -1315,11 +1378,11 @@ pub fn on_run_cleaned(run: &Path, meta: &Value) -> Option<String> {
         return None;
     }
     let rid = events::run_id_for(run, meta);
-    let wid = s(meta, "workId").to_string();
+    let wids = meta_work_ids(meta);
     let parent_dir = run.parent();
 
     let prefetch = prefetch_reconcile_for_state(&state, &[]);
-    let (snapshot, outcome, changed) = {
+    let (snapshots, outcome, changed) = {
         let Ok(_guard) = crate::locks::acquire_state(&state) else {
             return None;
         };
@@ -1332,14 +1395,14 @@ pub fn on_run_cleaned(run: &Path, meta: &Value) -> Option<String> {
             && (run.join(".applied").exists()
                 || run.join(".applied-cleaned").exists()
                 || !s(meta, "appliedAt").is_empty());
-        let mut snap: Option<WorkItem> = None;
         let mut changed = false;
-        let mut target_pos: Option<usize> = None;
-        if let Some(pos) = items
+        let target_positions: Vec<usize> = items
             .iter()
-            .position(|w| (!wid.is_empty() && w.id == wid) || w.matches_run(&rid))
-        {
-            target_pos = Some(pos);
+            .enumerate()
+            .filter(|(_, w)| wids.contains(&w.id) || w.matches_run(&rid))
+            .map(|(i, _)| i)
+            .collect();
+        for &pos in &target_positions {
             let entry = &mut items[pos];
             if is_applied {
                 entry.applied = true;
@@ -1356,13 +1419,13 @@ pub fn on_run_cleaned(run: &Path, meta: &Value) -> Option<String> {
                 entry.cleaned = true;
                 entry.clear_all_claims();
             }
-            entry.updated_at = now_iso;
+            entry.updated_at = now_iso.clone();
             changed = true;
         }
         // Reconcile immediately treating `rid` as already cleaned (before trash rename),
         // so cleaned runs never keep a work item stuck in `attention` and applied runs
         // unlock downstream `run_applied:<rid>` dependencies right away.
-        let outcome = if is_applied || target_pos.is_some() {
+        let outcome = if is_applied || !target_positions.is_empty() {
             let run_repo = crate::repo_scope::repo_key_from_meta(meta);
             let idle_scope = idle_scope_for_repos(&[run_repo.as_str()]);
             let o = reconcile_all_locked_scoped(
@@ -1379,33 +1442,30 @@ pub fn on_run_cleaned(run: &Path, meta: &Value) -> Option<String> {
         } else {
             None
         };
-        if let Some(pos) = target_pos {
-            snap = Some(items[pos].clone());
-        }
+        let snaps: Vec<WorkItem> = target_positions
+            .into_iter()
+            .map(|pos| items[pos].clone())
+            .collect();
         if changed {
             let _ = save_raw(&state, &items);
         }
-        (snap, outcome, changed)
+        (snaps, outcome, changed)
     };
     if let Some(o) = &outcome {
         let _ = emit_reconcile_events_and_dispatch(&state, o);
     }
     if changed {
-        if let Some(ref w) = snapshot {
-            emit_work_updated(&state, w);
-        }
+        emit_work_updated_many(&state, &snapshots);
     }
 
-    if let Some(snapshot) = snapshot {
-        if snapshot.state != "done" {
-            return Some(format!(
-                "工作项保留：[{}] {}（{} · 卡片：{cli} work show {}）",
-                snapshot.id,
-                clip_chars(&snapshot.title, 22),
-                snapshot.state,
-                snapshot.id, cli = crate::common::cli_name()
-            ));
-        }
+    if let Some(snapshot) = snapshots.into_iter().find(|w| w.state != "done") {
+        return Some(format!(
+            "工作项保留：[{}] {}（{} · 卡片：{cli} work show {}）",
+            snapshot.id,
+            clip_chars(&snapshot.title, 22),
+            snapshot.state,
+            snapshot.id, cli = crate::common::cli_name()
+        ));
     }
     None
 }
@@ -1425,8 +1485,8 @@ pub fn on_run_replied(parent: &Path, child: &Path) {
     let child_meta = json(child.join("meta.json"));
     let parent_id = events::run_id_for(parent, &parent_meta);
     let child_id = events::run_id_for(child, &child_meta);
-    let parent_wid = s(&parent_meta, "workId").to_string();
-    let child_wid = s(&child_meta, "workId").to_string();
+    let parent_wids = meta_work_ids(&parent_meta);
+    let child_wids = meta_work_ids(&child_meta);
     let repo = events::repo_for_meta(&child_meta);
     let chain_ids = run_chain_ids_from_dir(parent, &state);
 
@@ -1462,8 +1522,8 @@ pub fn on_run_replied(parent: &Path, child: &Path) {
             if w.state == "done" {
                 continue;
             }
-            let matched = (!parent_wid.is_empty() && w.id == parent_wid)
-                || (!child_wid.is_empty() && w.id == child_wid)
+            let matched = parent_wids.contains(&w.id)
+                || child_wids.contains(&w.id)
                 || w.matches_run(&parent_id)
                 || chain_ids.iter().any(|cid| w.matches_run(cid));
             if !matched {
@@ -1484,8 +1544,8 @@ pub fn on_run_replied(parent: &Path, child: &Path) {
             if w.clear_claim() {
                 item_changed = true;
             }
-            let is_explicit_tracking = (!child_wid.is_empty() && w.id == child_wid)
-                || (!parent_wid.is_empty() && w.id == parent_wid)
+            let is_explicit_tracking = child_wids.contains(&w.id)
+                || parent_wids.contains(&w.id)
                 || w.origin != "materialize";
             if !is_explicit_tracking && w.owner.is_none() && !w.has_open_closure() {
                 w.closed_kind = "auto".into();
@@ -1553,7 +1613,7 @@ pub fn on_run_stopped(run: &Path) {
     }
     let meta = json(run.join("meta.json"));
     let rid = events::run_id_for(run, &meta);
-    let wid = s(&meta, "workId").to_string();
+    let wids = meta_work_ids(&meta);
     let chain_ids = run_chain_ids_from_dir(run, &state);
     let updated_items = {
         let Ok(_guard) = crate::locks::acquire_state(&state) else {
@@ -1567,7 +1627,7 @@ pub fn on_run_stopped(run: &Path) {
             if w.state == "done" {
                 continue;
             }
-            let matched = (!wid.is_empty() && w.id == wid)
+            let matched = wids.contains(&w.id)
                 || w.matches_run(&rid)
                 || chain_ids.iter().any(|cid| w.matches_run(cid));
             if !matched {
@@ -1617,7 +1677,11 @@ pub fn on_scout_adopted(scout_dir: &Path, writer_id: Option<&str>) {
         let mut changed = false;
         let mut updated: Vec<WorkItem> = Vec::new();
         for w in &mut items {
-            if w.state == "done" || w.owner.is_some() || w.has_open_closure() {
+            if w.state == "done"
+                || w.origin != "materialize"
+                || w.owner.is_some()
+                || w.has_open_closure()
+            {
                 continue;
             }
             if !w.matches_run(&sid) {
@@ -1641,5 +1705,98 @@ pub fn on_scout_adopted(scout_dir: &Path, writer_id: Option<&str>) {
         updated
     };
     emit_work_updated_many(&state, &updated_items);
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn meta_work_ids_prefers_array_falls_back_to_single_and_dedups() {
+        assert_eq!(
+            meta_work_ids(&json!({"workId": "W001", "workIds": ["W001", "w2", "W001", " "]})),
+            vec!["W001", "W002"]
+        );
+        assert_eq!(meta_work_ids(&json!({"workId": "w7"})), vec!["W007"]);
+        assert!(meta_work_ids(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn reconcile_adopted_scout_closes_materialize_only_not_manual() {
+        let dir = std::env::temp_dir().join(format!(
+            "rway-adopted-scout-origin-{}-{}",
+            std::process::id(),
+            epoch() as u64
+        ));
+        let state = dir.join("state");
+        let repo = dir.join("repo");
+        let runs_dir = repo.join(".local/run/delegate");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&runs_dir).unwrap();
+
+        let ts = iso();
+        let s1_id = "20261211-100000-scout-manual";
+        let s1 = runs_dir.join(s1_id);
+        fs::create_dir_all(&s1).unwrap();
+        write_json(
+            s1.join("meta.json"),
+            &json!({
+                "run": s1_id,
+                "name": "scout-manual",
+                "mode": "read-only",
+                "workdir": repo,
+                "startedAt": ts,
+                "scoutAdoptedBy": "20261211-100100-write-x",
+                "resultReadAt": ts,
+            }),
+        )
+        .unwrap();
+        write_json(
+            s1.join("summary.json"),
+            &json!({"state": "answered", "scoutAdopted": true}),
+        )
+        .unwrap();
+        fs::write(s1.join("exit_code"), "0\n").unwrap();
+        touch(s1.join(".delivered"));
+
+        let mut manual = WorkItem {
+            id: "W501".into(),
+            title: "手工卡不应因地图采用自动关".into(),
+            repo: repo.to_string_lossy().into_owned(),
+            state: "attention".into(),
+            origin: "manual".into(),
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+            state_since: ts.clone(),
+            ..Default::default()
+        };
+        manual.add_run(s1_id, Some(&s1), Some(&repo.to_string_lossy()));
+
+        let mut mat = WorkItem {
+            id: "W502".into(),
+            title: "临时物化探路卡仍自动关".into(),
+            repo: repo.to_string_lossy().into_owned(),
+            state: "attention".into(),
+            origin: "materialize".into(),
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+            state_since: ts.clone(),
+            ..Default::default()
+        };
+        mat.add_run(s1_id, Some(&s1), Some(&repo.to_string_lossy()));
+
+        let mut items = vec![manual, mat];
+        let _rec = reconcile_all_locked_full(&state, &mut items, None, None, false);
+
+        assert_eq!(items[0].state, "ready", "manual item must return to ready, not done");
+        assert!(items[0].closed_kind.is_empty());
+        assert_eq!(items[0].runs, vec![s1_id]);
+
+        assert_eq!(items[1].state, "done", "materialize item must still auto-close");
+        assert_eq!(items[1].closed_kind, "auto");
+        assert!(items[1].close_evidence.contains("地图已采用"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 

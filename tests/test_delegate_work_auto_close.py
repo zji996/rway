@@ -374,6 +374,137 @@ class DelegateWorkAutoCloseTests(unittest.TestCase):
         self.assertEqual(pm_leaf["status"], "ready")
         self.assertEqual(pm_early["status"], "ready")
 
+    def test_readonly_scout_does_not_auto_close_manual_work_item_but_closes_materialize(self):
+        repo = self.repo({"a.txt": "v0\n", "b.txt": "v0\n"})
+
+        # 1) Manual work item W001 bound to a read-only scout run
+        self.assertEqual(
+            self.cli("work", "add", "手工卡片先探路", "--repo", repo, human=True).returncode,
+            0,
+        )
+        self.fake_pi([fixtures.answer("scout findings for W001"), fixtures.SETTLED])
+        scout = self.outcome(
+            self.cli("start", "--read-only", "--workdir", repo, "--work", "W001", "investigate a.txt")
+        )
+        w_wait = self.cli("wait", scout["run"], human=True)
+        self.assertEqual(w_wait.returncode, 0, w_wait.stdout + w_wait.stderr)
+        # Wait hint guides next write task with --map or manual close
+        self.assertIn(f"start --tier write --work W001 --map {scout['run']}", w_wait.stdout)
+        self.assertIn("work close W001 --evidence", w_wait.stdout)
+
+        # Manual W001 must NOT auto-close to done; it returns to ready with run retained
+        w1 = self.work_show_json("W001")
+        self.assertEqual(w1["state"], "ready")
+        self.assertEqual(w1.get("closedKind", ""), "")
+        self.assertIn(scout["run"], w1.get("runs", []))
+
+        # 2) Manual work item W002 with already-applied change (needs_verify -> verify) returns to verify after read-only
+        self.assertEqual(
+            self.cli("work", "add", "已合入待验卡再复核", "--repo", repo, "--needs-verify", human=True).returncode,
+            0,
+        )
+        self.fake_pi([fixtures.answer("edit b"), fixtures.SETTLED], pre="echo v1 > b.txt")
+        w2_write = self.outcome(
+            self.cli("run", "--worktree", "--workdir", repo, "--work", "W002", "--accept", "true", "edit b")
+        )
+        self.assertEqual(self.cli("apply", w2_write["run"], human=True).returncode, 0)
+        self.assertEqual(self.work_show_json("W002")["state"], "verify")
+        self.fake_pi([fixtures.answer("review ok"), fixtures.SETTLED])
+        w2_rev = self.outcome(
+            self.cli("start", "--read-only", "--workdir", repo, "--work", "W002", "review b")
+        )
+        self.assertEqual(self.cli("wait", w2_rev["run"], human=True).returncode, 0)
+        self.assertEqual(self.work_show_json("W002")["state"], "verify")
+
+        # 3) Materialize work item still auto-closes to done when read-only result is read
+        state_dir = Path(self.env["XDG_STATE_HOME"]) / "delegate"
+        work_file = state_dir / "work.jsonl"
+        self.fake_pi([fixtures.answer("ephemeral scout answer"), fixtures.SETTLED])
+        mat_run = self.outcome(
+            self.cli("start", "--read-only", "--workdir", repo, "ephemeral scout")
+        )
+        self.until(
+            lambda: self.outcome(self.cli("status", mat_run["run"])).get("state") == "answered",
+            10,
+        )
+        # Inject a materialized card attached to mat_run in `attention` state
+        mat_card = {
+            "id": "W099",
+            "title": "临时物化探路",
+            "repo": str(repo.resolve()),
+            "state": "attention",
+            "origin": "materialize",
+            "runs": [mat_run["run"]],
+            "runDirs": {mat_run["run"]: mat_run["dir"]},
+            "createdAt": "2026-12-11T00:00:00Z",
+            "updatedAt": "2026-12-11T00:00:00Z",
+            "stateSince": "2026-12-11T00:00:00Z",
+        }
+        with work_file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(mat_card) + "\n")
+        res_mat = self.cli("result", mat_run["run"], human=True)
+        self.assertEqual(res_mat.returncode, 0, res_mat.stdout + res_mat.stderr)
+        w99 = self.work_show_json("W099")
+        self.assertEqual(w99["state"], "done")
+        self.assertEqual(w99["closedKind"], "auto")
+        self.assertIn("read-only answered", w99["closeEvidence"])
+
+    def test_multi_work_comma_and_repeated_sync_lifecycle_and_apply_close(self):
+        repo = self.repo({"c1.txt": "v0\n", "c2.txt": "v0\n"})
+
+        for title in ["耦合卡一", "耦合卡二", "耦合卡三", "耦合卡四"]:
+            self.assertEqual(
+                self.cli("work", "add", title, "--repo", repo, human=True).returncode,
+                0,
+            )
+
+        # 1) Comma-separated --work W001,W002
+        self.fake_pi([fixtures.answer("done 1+2"), fixtures.SETTLED], pre="echo v1 > c1.txt")
+        r12 = self.outcome(
+            self.cli("run", "--worktree", "--workdir", repo, "--work", "W001,W002", "--accept", "true", "fix 1 and 2")
+        )
+        meta12 = json.loads((Path(r12["dir"]) / "meta.json").read_text())
+        self.assertEqual(meta12["workId"], "W001")
+        self.assertEqual(meta12["workIds"], ["W001", "W002"])
+        self.assertEqual(self.work_show_json("W001")["state"], "attention")
+        self.assertEqual(self.work_show_json("W002")["state"], "attention")
+        self.assertIn(r12["run"], self.work_show_json("W001")["runs"])
+        self.assertIn(r12["run"], self.work_show_json("W002")["runs"])
+
+        # Reply inherits both workIds
+        self.fake_pi([fixtures.answer("round 2 for 1+2"), fixtures.SETTLED], pre="echo v2 > c1.txt")
+        r12_reply = self.outcome(self.cli("reply", "--wait", r12["run"], "refine 1 and 2"))
+        meta12_reply = json.loads((Path(r12_reply["dir"]) / "meta.json").read_text())
+        self.assertEqual(meta12_reply["workId"], "W001")
+        self.assertEqual(meta12_reply["workIds"], ["W001", "W002"])
+
+        ap12 = self.cli("apply", r12_reply["run"], human=True)
+        self.assertEqual(ap12.returncode, 0, ap12.stdout + ap12.stderr)
+        self.assertEqual(self.work_show_json("W001")["state"], "done")
+        self.assertEqual(self.work_show_json("W002")["state"], "done")
+        self.assertEqual(self.work_show_json("W001")["closedKind"], "auto")
+        self.assertEqual(self.work_show_json("W002")["closedKind"], "auto")
+
+        # 2) Repeated --work W003 --work W004
+        self.fake_pi([fixtures.answer("done 3+4"), fixtures.SETTLED], pre="echo v1 > c2.txt")
+        r34 = self.outcome(
+            self.cli(
+                "run", "--worktree", "--workdir", repo,
+                "--work", "W003", "--work", "W004",
+                "--accept", "true", "fix 3 and 4",
+            )
+        )
+        meta34 = json.loads((Path(r34["dir"]) / "meta.json").read_text())
+        self.assertEqual(meta34["workId"], "W003")
+        self.assertEqual(meta34["workIds"], ["W003", "W004"])
+        self.assertEqual(self.work_show_json("W003")["state"], "attention")
+        self.assertEqual(self.work_show_json("W004")["state"], "attention")
+
+        ap34 = self.cli("apply", r34["run"], human=True)
+        self.assertEqual(ap34.returncode, 0, ap34.stdout + ap34.stderr)
+        self.assertEqual(self.work_show_json("W003")["state"], "done")
+        self.assertEqual(self.work_show_json("W004")["state"], "done")
+
 
 if __name__ == "__main__":
     unittest.main()

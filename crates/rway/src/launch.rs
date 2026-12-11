@@ -74,7 +74,7 @@ pub struct Options {
     pub over_limit: Option<String>,
     pub rework: Option<Value>,
     pub max_answer: Option<u64>,
-    pub work: Option<String>,
+    pub work: Vec<String>,
     pub card: Option<String>,
     pub no_card: bool,
     pub no_remote: bool,
@@ -341,7 +341,23 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
                 "--in" => o.in_run = Some(v),
                 "--map" if !reply => o.map = Some(v),
                 "--over-limit" if reply => o.over_limit = Some(v),
-                "--work" => o.work = Some(v),
+                "--work" => {
+                    let mut pushed = false;
+                    for part in v.split(',') {
+                        let trimmed = part.trim();
+                        if !trimmed.is_empty() {
+                            pushed = true;
+                            if !o.work.iter().any(|existing| existing == trimmed) {
+                                o.work.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                    if !pushed {
+                        return Err(
+                            "--work requires at least one work id (e.g. W001 or W001,W002)".into(),
+                        );
+                    }
+                }
                 "--gpu" => {
                     let trimmed = v.trim();
                     if trimmed.is_empty() {
@@ -468,7 +484,7 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
     if o.in_run.is_some() && o.in_place {
         return Err("--in and --in-place contradict each other".into());
     }
-    if o.card.is_some() && o.work.is_some() {
+    if o.card.is_some() && !o.work.is_empty() {
         return Err("--card and --work are mutually exclusive; pass --name \"<title>\" to name the run".into());
     }
     if o.card.is_some() && o.no_card {
@@ -613,8 +629,9 @@ fn apply_tier_model(o: &mut Options, config: &Value) -> Res<Value> {
     if o.agent_pinned {
         let name = o.model.as_deref().unwrap_or("");
         let model = models::resolve_model(name, config, &listed)?;
-        o.model_name = Some(name.into());
-        o.thinking = models::thinking(thinking_override.as_deref(), &json!(name), config)?;
+        let normalized = models::normalize_model_name(name, config);
+        o.model_name = Some(normalized.into());
+        o.thinking = models::thinking(thinking_override.as_deref(), &json!(normalized), config)?;
         o.model = Some(model);
     } else if let Some((class_name, configured)) = o.class.as_deref().and_then(|class| {
         config
@@ -626,8 +643,9 @@ fn apply_tier_model(o: &mut Options, config: &Value) -> Res<Value> {
     }) {
         let model = models::resolve_model(configured, config, &listed)
             .map_err(|e| format!("classModels.{class_name}: {e}"))?;
-        o.model_name = Some(configured.into());
-        o.thinking = models::thinking(thinking_override.as_deref(), &json!(configured), config)?;
+        let normalized = models::normalize_model_name(configured, config);
+        o.model_name = Some(normalized.into());
+        o.thinking = models::thinking(thinking_override.as_deref(), &json!(normalized), config)?;
         o.model = Some(model);
         o.class_model_picked = true;
         o.tier_picked = false;
@@ -2195,7 +2213,7 @@ fn resolve_reused_map(
 }
 
 pub(crate) fn should_auto_card(o: &Options, config_value: &Value) -> bool {
-    if o.work.is_some() || o.no_card || o.read_only {
+    if !o.work.is_empty() || o.no_card || o.read_only {
         return false;
     }
     if o.card.is_some() {
@@ -2226,16 +2244,38 @@ pub(crate) fn auto_card_title(explicit_card: Option<&str>, name: Option<&str>, p
     "write task".to_string()
 }
 
+fn validate_and_dedup_work_ids(raw_ids: &[String]) -> Res<Vec<crate::work::WorkItem>> {
+    let mut items = Vec::new();
+    for raw in raw_ids {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let item = crate::work::validate_work_id(trimmed)?;
+            if !items
+                .iter()
+                .any(|existing: &crate::work::WorkItem| existing.id == item.id)
+            {
+                items.push(item);
+            }
+        }
+    }
+    Ok(items)
+}
+
 pub fn start(mut o: Options) -> Res<PathBuf> {
     if let Some(e) = nesting_error() {
         return Err(e);
     }
-    let mut work_item: Option<crate::work::WorkItem> = None;
-    if let Some(raw_w) = o.work.clone() {
-        let item = crate::work::validate_work_id(&raw_w)?;
-        o.work = Some(item.id.clone());
-        work_item = Some(item);
-    }
+    let work_items = if o.work.is_empty() {
+        Vec::new()
+    } else {
+        let validated = validate_and_dedup_work_ids(&o.work)?;
+        o.work = validated.iter().map(|w| w.id.clone()).collect();
+        validated
+    };
+    let work_item = work_items.first().cloned();
     choose_tier(&mut o)?;
     let prompt = read_prompt(&mut o)?;
     if o.name.as_deref().is_none_or(str::is_empty) && o.card.is_none() {
@@ -2356,7 +2396,7 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
         defaults["keepCommits"] = value.clone();
     }
     if !o.read_only {
-        if let Some(ref wi) = work_item {
+        for wi in &work_items {
             for p in crate::work::inherited_goal_protect(wi, &state_dir()) {
                 if !o.protect.contains(&p) {
                     o.protect.push(p);
@@ -2718,7 +2758,7 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
         let origin = if o.card.is_some() { "manual" } else { "auto" };
         let card_repo = repo.as_deref().unwrap_or(&workdir);
         let created = crate::work::create_auto_card(&title, card_repo, origin)?;
-        o.work = Some(created.id.clone());
+        o.work = vec![created.id.clone()];
         created_auto_card = Some((created.id, created.title));
     }
     let run = match launch(o, &prompt, &workdir, mode, &extra, None) {
@@ -3045,14 +3085,11 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     let accept_timeout_overridden = o.accept_timeout.is_some();
     let parent = runs::latest(runs::resolve(o.run.as_deref().unwrap_or("last"))?);
     let meta = json(parent.join("meta.json"));
-    if o.work.is_none() {
-        let parent_work = s(&meta, "workId");
-        if !parent_work.is_empty() {
-            o.work = Some(parent_work.to_string());
-        }
-    } else if let Some(raw_w) = o.work.clone() {
-        let item = crate::work::validate_work_id(&raw_w)?;
-        o.work = Some(item.id);
+    if o.work.is_empty() {
+        o.work = crate::work::meta_work_ids(&meta);
+    } else {
+        let validated = validate_and_dedup_work_ids(&o.work)?;
+        o.work = validated.into_iter().map(|w| w.id).collect();
     }
     o.share = strings(&meta["share"]);
     if active(&state(&parent)) {
@@ -3170,16 +3207,18 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
         })
         .unwrap_or_default();
     if !o.read_only {
-        if let Some(ref wid) = o.work {
+        let mut added_protect = false;
+        for wid in &o.work {
             let inherited = crate::work::inherited_goal_protect_for_id(wid, &state_dir());
-            if !inherited.is_empty() {
-                for p in inherited {
-                    if !o.protect.contains(&p) {
-                        o.protect.push(p);
-                    }
+            for p in inherited {
+                if !o.protect.contains(&p) {
+                    o.protect.push(p);
+                    added_protect = true;
                 }
-                normalize_protect(&mut o.protect)?;
             }
+        }
+        if added_protect {
+            normalize_protect(&mut o.protect)?;
         }
     }
     o.protect_reasons = meta["protectReasons"]
@@ -5154,8 +5193,11 @@ pub fn launch(
     } else if !s(parent, "class").is_empty() {
         meta["class"] = parent["class"].clone();
     }
-    if let Some(wid) = &o.work {
-        meta["workId"] = json!(wid);
+    if let Some(first_wid) = o.work.first() {
+        meta["workId"] = json!(first_wid);
+        if o.work.len() > 1 {
+            meta["workIds"] = json!(&o.work);
+        }
     }
     if let Some(exp) = &area_experiment {
         meta["area"] = exp["area"].clone();
@@ -5281,8 +5323,8 @@ pub fn launch(
     // Single short-lived `.state.lock` commit for work table, repo registry, event, and index (<3ms).
     {
         let _state_lock = crate::locks::acquire_state(&slots).map_err(|e| e.to_string())?;
-        if let Some(wid) = &o.work {
-            crate::work::on_run_started(wid, &run, &meta);
+        if let Some(first_wid) = o.work.first() {
+            crate::work::on_run_started(first_wid, &run, &meta);
         }
         crate::notes::register_repo();
         if deferred {
@@ -5326,6 +5368,9 @@ pub fn launch(
             if !val.is_empty() {
                 initial_status[key] = json!(val);
             }
+        }
+        if meta["workIds"].is_array() {
+            initial_status["workIds"] = meta["workIds"].clone();
         }
         crate::index::upsert_run_locked(
             &slots,
@@ -6140,5 +6185,27 @@ mod purpose_tests {
         let mut o_write = o.clone();
         o_write.read_only = false;
         assert!(!should_scout_high_cost_review(&o_write, None, &cfg));
+    }
+
+    #[test]
+    fn multi_work_parsing_comma_and_repeated_and_card_conflict() {
+        let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        let o_comma = parse_launch(&sv(&["--work", "W797, W815, W797", "do both"]), false, false).unwrap();
+        assert_eq!(o_comma.work, vec!["W797", "W815"]);
+
+        let o_rep = parse_launch(
+            &sv(&["--work", "W797", "--work", "W815", "--work", "W816,W797", "do all"]),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(o_rep.work, vec!["W797", "W815", "W816"]);
+
+        assert!(parse_launch(&sv(&["--work", " , ", "empty"]), false, false).is_err());
+        assert!(
+            parse_launch(&sv(&["--card", "title", "--work", "W797,W815", "conflict"]), false, false)
+                .is_err()
+        );
     }
 }

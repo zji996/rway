@@ -85,6 +85,51 @@ pub fn model_cost<'a>(alias_or_model: &str, config: &'a Value) -> Option<&'a str
     config["models"].get(alias).and_then(alias_cost)
 }
 
+/// Parse `<backend>/<alias>` display syntax (e.g. `agy/neon-med` or `pi/sol`).
+/// Matches ONLY when `<backend>` is `agy` or `pi` AND `<alias>` exists in `config["models"]`.
+/// Enforces strict backend consistency: `agy` requires `agy::is_agy(id)` and `pi` requires
+/// `!agy::is_agy(id)`; conflicts return `Some(Err(...))` without silent fallback.
+fn parse_backend_alias<'a>(
+    input: &str,
+    config: &'a Value,
+) -> Option<Res<(&'a str, &'a str)>> {
+    let (backend_raw, alias_raw) = input.split_once('/')?;
+    let backend = backend_raw.to_ascii_lowercase();
+    if backend != "agy" && backend != "pi" {
+        return None;
+    }
+    let aliases = config["models"].as_object()?;
+    let (alias_name, val) = aliases
+        .get_key_value(alias_raw)
+        .or_else(|| {
+            aliases
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(alias_raw))
+        })?;
+    let id = alias_model(val)?;
+    let is_agy_model = crate::agy::is_agy(id);
+    if backend == "agy" && !is_agy_model {
+        return Some(Err(format!(
+            "--model {input}: backend mismatch ('agy' requested, but alias '{alias_name}' maps to non-agy model '{id}')"
+        )));
+    }
+    if backend == "pi" && is_agy_model {
+        return Some(Err(format!(
+            "--model {input}: backend mismatch ('pi' requested, but alias '{alias_name}' maps to agy model '{id}')"
+        )));
+    }
+    Some(Ok((alias_name.as_str(), id)))
+}
+
+/// Normalize `<backend>/<alias>` display syntax (e.g. `agy/neon-med` -> `neon-med`)
+/// for storing in `meta["modelName"]`, while preserving explicit `provider/id` inputs.
+pub fn normalize_model_name<'a>(input: &'a str, config: &'a Value) -> &'a str {
+    if let Some(Ok((alias, _))) = parse_backend_alias(input, config) {
+        return alias;
+    }
+    input
+}
+
 /// Preserve exact aliases (including distinct defaults for the same model),
 /// otherwise map the resolved identity back to a registered alias.
 pub fn selected_alias<'a>(input: &'a str, config: &'a Value) -> &'a str {
@@ -100,6 +145,9 @@ pub fn selected_alias<'a>(input: &'a str, config: &'a Value) -> &'a str {
     {
         return name;
     }
+    if let Some(Ok((name, _))) = parse_backend_alias(input, config) {
+        return name;
+    }
     let Ok(id) = resolve_model(input, config, &[]) else {
         return input;
     };
@@ -113,6 +161,10 @@ pub fn resolve_model(input: &str, config: &Value, listed: &[PiModel]) -> Res<Str
     validate_model(input)?;
     let aliases = config["models"].as_object();
     if let Some(id) = aliases.and_then(|a| a.get(input)).and_then(alias_model) {
+        return check_full(id, listed);
+    }
+    if let Some(res) = parse_backend_alias(input, config) {
+        let (_, id) = res?;
         return check_full(id, listed);
     }
     let entries = aliases
@@ -544,6 +596,67 @@ mod tests {
         assert_eq!(
             s(&next_candidate("p/a", &repeated, 2).unwrap(), "model"),
             "p/c"
+        );
+    }
+    #[test]
+    fn backend_prefixed_alias_resolution_thinking_and_strict_backend_check() {
+        let _guard = ENV.lock().unwrap();
+        std::env::remove_var("DELEGATE_THINKING");
+        let c = json!({
+            "models": {
+                "neon": {"model": "agy/gemini-4-neon", "thinking": "high"},
+                "neon-med": {"model": "agy/gemini-4-neon", "thinking": "medium"},
+                "sol": {"model": "provider/gpt-sol", "thinking": "high"},
+                "sol-low": {"model": "provider/gpt-sol", "thinking": "low"}
+            },
+            "thinking": "high"
+        });
+        let pi = listed();
+
+        // agy/<alias> resolves to underlying agy model and preserves exact alias + thinking
+        assert_eq!(
+            resolve_model("agy/neon-med", &c, &pi).unwrap(),
+            "agy/gemini-4-neon"
+        );
+        assert_eq!(selected_alias("agy/neon-med", &c), "neon-med");
+        assert_eq!(
+            thinking(None, &json!("agy/neon-med"), &c).unwrap().as_deref(),
+            Some("medium")
+        );
+        assert_eq!(selected_alias("agy/NEON-MED", &c), "neon-med");
+        assert_eq!(
+            thinking(None, &json!("agy/neon"), &c).unwrap().as_deref(),
+            Some("high")
+        );
+
+        // pi/<alias> resolves to underlying pi model and preserves exact alias + thinking
+        assert_eq!(
+            resolve_model("pi/sol-low", &c, &pi).unwrap(),
+            "provider/gpt-sol"
+        );
+        assert_eq!(selected_alias("pi/sol-low", &c), "sol-low");
+        assert_eq!(
+            thinking(None, &json!("pi/sol-low"), &c).unwrap().as_deref(),
+            Some("low")
+        );
+
+        // Backend conflicts fail closed (never silently downgrade)
+        let err_pi_on_agy = resolve_model("pi/neon-med", &c, &pi).unwrap_err();
+        assert!(err_pi_on_agy.contains("backend mismatch"), "{err_pi_on_agy}");
+        let err_agy_on_pi = resolve_model("agy/sol", &c, &pi).unwrap_err();
+        assert!(err_agy_on_pi.contains("backend mismatch"), "{err_agy_on_pi}");
+
+        // Direct full agy model ID still works as before
+        assert_eq!(
+            resolve_model("agy/gemini-4-neon", &c, &pi).unwrap(),
+            "agy/gemini-4-neon"
+        );
+        // normalize_model_name strips <backend>/ for registered aliases but preserves explicit provider/id
+        assert_eq!(normalize_model_name("agy/neon-med", &c), "neon-med");
+        assert_eq!(normalize_model_name("pi/sol-low", &c), "sol-low");
+        assert_eq!(
+            normalize_model_name("provider/gpt-sol", &c),
+            "provider/gpt-sol"
         );
     }
 }

@@ -1359,11 +1359,11 @@ use lifecycle::other_active_or_question_run_reasons;
 #[allow(unused_imports)]
 pub use lifecycle::{
     blocked_downstream_for_run, blocked_downstream_for_run_with_items, blocked_downstream_in,
-    create_auto_card, create_auto_card_in, on_run_cleaned, on_run_finished, on_run_replied,
-    on_run_result_read, on_run_started, on_run_stopped, on_runs_adopted, on_runs_applied,
-    on_runs_applied_with_options, on_scout_adopted, ready_command_for, rollback_auto_card,
-    rollback_auto_card_in, run_chain_ids_for_ref, run_chain_ids_from_dir, validate_work_id,
-    ApplyWorkOptions,
+    create_auto_card, create_auto_card_in, meta_work_ids, on_run_cleaned, on_run_finished,
+    on_run_replied, on_run_result_read, on_run_started, on_run_stopped, on_runs_adopted,
+    on_runs_applied, on_runs_applied_with_options, on_scout_adopted, ready_command_for,
+    rollback_auto_card, rollback_auto_card_in, run_chain_ids_for_ref, run_chain_ids_from_dir,
+    validate_work_id, ApplyWorkOptions,
 };
 pub use notes_backend::{
     note_add_for_run, note_chain_for_run, note_chain_for_run_with_items,

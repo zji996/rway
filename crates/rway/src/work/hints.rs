@@ -102,31 +102,48 @@ pub fn hints_for_wait(settled_runs: &[PathBuf]) -> Vec<String> {
             for run_dir in settled_runs {
                 let meta = json(run_dir.join("meta.json"));
                 let rid = events::run_id_for(run_dir, &meta);
-                let wid = s(&meta, "workId");
+                let wids = meta_work_ids(&meta);
                 let chain_ids = run_chain_ids_from_dir(run_dir, &state);
+                let sum = json(run_dir.join("summary.json"));
+                let is_readonly_answered = s(&meta, "mode") != "write"
+                    && s(&sum, "state") == "answered"
+                    && !b(&sum, "question")
+                    && !b(&sum, "policyRefused");
 
-                // 1. Owning work item (1 line, matching across the full parent chain)
-                let mut owning_wids: HashSet<String> = HashSet::new();
-                if !wid.is_empty() {
-                    owning_wids.insert(wid.to_string());
-                }
-                if let Some(w) = items.iter().find(|w| {
-                    (!wid.is_empty() && w.id == wid) || chain_ids.iter().any(|cid| w.matches_run(cid))
+                // 1. Owning work items (matching across meta workIds and the full parent chain)
+                let mut owning_wids: HashSet<String> = wids.iter().cloned().collect();
+                for w in items.iter().filter(|w| {
+                    wids.contains(&w.id)
+                        || chain_ids.iter().any(|cid| w.matches_run(cid))
                 }) {
                     owning_wids.insert(w.id.clone());
                     if seen_work.insert(w.id.clone()) {
+                        let cli = crate::common::cli_name();
                         let ptr = if !w.brief.is_empty() {
-                            format!("卡片：{cli} work show {} · 说明：{}", w.id, w.brief, cli = crate::common::cli_name())
+                            format!("卡片：{cli} work show {} · 说明：{}", w.id, w.brief)
                         } else {
-                            format!("卡片：{cli} work show {}", w.id, cli = crate::common::cli_name())
+                            format!("卡片：{cli} work show {}", w.id)
                         };
-                        hints.push(format!(
-                            "所属工作项：[{}] {}（{} · {}）",
-                            w.id,
-                            clip_chars(&w.title, 30),
-                            w.state,
-                            ptr
-                        ));
+                        if is_readonly_answered && w.origin != "materialize" && w.state != "done" {
+                            hints.push(format!(
+                                "所属工作项：[{}] {}（{} · 下一步：{cli} start --tier write --work {} --map {} · 若纯调研可直接结项：{cli} work close {} --evidence \"…\" · {}）",
+                                w.id,
+                                clip_chars(&w.title, 30),
+                                w.state,
+                                w.id,
+                                rid,
+                                w.id,
+                                ptr
+                            ));
+                        } else {
+                            hints.push(format!(
+                                "所属工作项：[{}] {}（{} · {}）",
+                                w.id,
+                                clip_chars(&w.title, 30),
+                                w.state,
+                                ptr
+                            ));
+                        }
                     }
                     if w.owner.is_none() && w.state != "done" {
                         let sole_q = if w.state == "verify" && !w.verify_on.is_empty() {

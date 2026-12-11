@@ -731,7 +731,8 @@ pub(super) fn reconcile_all_locked_core(
                         && (rdir.join(".applied").exists() || rdir.join(".applied-cleaned").exists());
 
                     if let Some(writer_id) = adopted_writer {
-                        if item.owner.is_none()
+                        if item.origin == "materialize"
+                            && item.owner.is_none()
                             && !item.has_open_closure()
                             && item.active_claim(now_epoch).is_none()
                         {

@@ -1311,8 +1311,10 @@ fn merge_fallback_options(saved: &Value) -> Res<launch::Options> {
         if next.over_limit.is_some() {
             merged.over_limit = next.over_limit;
         }
-        if next.work.is_some() {
-            merged.work = next.work;
+        for wid in next.work {
+            if !merged.work.contains(&wid) {
+                merged.work.push(wid);
+            }
         }
         for img in next.images {
             if !merged.images.contains(&img) {
