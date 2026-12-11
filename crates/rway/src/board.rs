@@ -1888,6 +1888,11 @@ mod tests {
         fs::create_dir_all(&cache).unwrap();
 
         let now = iso_epoch("2026-12-01T12:00:00Z").unwrap();
+        let future_defer = format_epoch(
+            (epoch() as i64).max(now) + 86400 * 30,
+            false,
+            "%Y-%m-%dT%H:%M:%SZ",
+        );
         let work_lines = [
             json!({
                 "id": "D001",
@@ -1931,7 +1936,7 @@ mod tests {
                 "repo": "/tmp/demo-repo",
                 "state": "deferred",
                 "deferReason": "等下周",
-                "deferUntil": "2026-12-10T00:00:00Z",
+                "deferUntil": future_defer,
                 "owner": {"kind": "nod", "ask": "下周是否上线？", "recommendation": "建议"},
                 "createdAt": "2026-12-01T00:00:00Z",
                 "stateSince": "2026-12-01T00:00:00Z",
@@ -2119,14 +2124,14 @@ mod tests {
         let run_b = dir.join("runs/20261209-100000-poly");
         fs::create_dir_all(&run_b).unwrap();
         write_json(
-            &run_b.join("meta.json"),
+            run_b.join("meta.json"),
             &json!({"run":"20261209-100000-poly","name":"poly-run","top":repo_b_str,"startedAt":ts,"startedEpoch":now - 60,"pid":std::process::id()}),
         )
         .unwrap();
         fs::write(run_b.join("launch.pid"), format!("{}\n", std::process::id())).unwrap();
 
         let scope_a = crate::repo_scope::RepoScope::CurrentCanonical(repo_a_str.clone());
-        let scoped = build_resume_summary_scoped_in(&state, &cache, &[run_b.clone()], now, &scope_a);
+        let scoped = build_resume_summary_scoped_in(&state, &cache, std::slice::from_ref(&run_b), now, &scope_a);
         assert_eq!(scoped.active_cards.len(), 1);
         assert_eq!(scoped.active_cards[0].id, "W001");
         assert_eq!(scoped.owner_items.len(), 1);
