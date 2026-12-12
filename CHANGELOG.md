@@ -2,12 +2,14 @@
 
 ## Unreleased
 
-- `rway`：新增一等公民 `codex/` 同事后端（`W856`）——引入三态 `BackendKind` 与独立 `codex.rs` 驱动，支持 `codex exec --json` / `codex exec --color never resume`（含运行中附图 `in_run` 追加）、`SHELL=/bin/bash` 与 `<run>/bash-env` 在外部 `BASH_ENV` 之后重钉 shim `PATH` 防 `bash -lc` 绕过 `agentDeny`、按 `thread_id` 拆非缓存输入并减基线的累计用量统计（`isAgy: false`）、Codex 审查员与 Radar Scout 的 `ro_workspace` 隔离及同目录热缓存续审（`reviewContinuationAgent: "codex"`）、`--ephemeral --sandbox read-only` 零残留 `probe` 探活、Codex 瞬时/永久错误分类，以及 `rway init` 仅装 `codex` 时的 `codex_fallback` 兜底提示。
-- `rway`：修复非登录 SSH 下验收、核验和同事找不到 Go 等工具的问题，保留 shim 与原 PATH 顺序后补齐已有工具目录。
-- `rway`：修复 `wait` 在任务退出后因 supervisor 持锁超时仍阻塞，以及 `wait --since` 在收尾时跳过新事件的问题。
+## rway 7.4.0 - 2026-12-13
+
+- `rway` 7.4.0：新增一等公民 `codex/` 同事后端（`W856`）——引入三态 `BackendKind` 与独立 `codex.rs` 驱动，支持 `codex exec --json` / `codex exec --color never resume`（含运行中附图 `in_run` 追加）、`SHELL=/bin/bash` 与 `<run>/bash-env` 在外部 `BASH_ENV` 之后重钉 shim `PATH` 防 `bash -lc` 绕过 `agentDeny`、按 `thread_id` 拆非缓存输入并减基线的累计用量统计（`isAgy: false`）、Codex 审查员与 Radar Scout 的 `ro_workspace` 隔离及同目录热缓存续审（`reviewContinuationAgent: "codex"`）、`--ephemeral --sandbox read-only` 零残留 `probe` 探活、Codex 瞬时/永久错误分类，以及 `rway init` 仅装 `codex` 时的 `codex_fallback` 兜底提示。
+- `rway` 7.4.0：修复非登录 SSH 下验收、核验和同事找不到 Go 等工具的问题，保留 shim 与原 PATH 顺序后补齐已有工具目录。
+- `rway` 7.4.0：修复 `wait` 在任务退出后因 supervisor 持锁超时仍阻塞，以及 `wait --since` 在收尾时跳过新事件的问题。
 - `rway tui`：过滤输入支持终端常用的 `Ctrl-U` 清空和 `Ctrl-W` 删除前一个词，并在底部提示与快捷键帮助中明确显示，减少主控反复修改搜索条件的按键成本。
-- `rway`：修复旧版 `claude-code-background.py` 兼容钩子未显式锁定 Claude 协议的问题；当主控进程同时带有 Codex/Agy 会话标记时，前台 `wait` 不再误按其它宿主规则放行，混合命令继续返回 Claude 的阻断 JSON。
-- `rway`：修复 `rway _gpu` / `_remote` GPU lane 在 `maxConcurrent=1` 下同 run 兄弟子进程并发调用（如 `accept` 阶段同时拉起后台 `python3` 服务与前台探测）的自死锁（W841）——GPU 槽位按去重 `run` 计数并允许同 `run` 并发各自持独立 flock `.ticket` 放行，跨 run 仍严格排队互斥直至持槽 run 全部进程退出；同步修复 `ActiveGpuGuard` 在仍有同 run 活票时提前删除 `gpu-active.json` 及 `evaluate_nodes` 重复统计同 run 并发票的问题。
+- `rway` 7.4.0：修复旧版 `claude-code-background.py` 兼容钩子未显式锁定 Claude 协议的问题；当主控进程同时带有 Codex/Agy 会话标记时，前台 `wait` 不再误按其它宿主规则放行，混合命令继续返回 Claude 的阻断 JSON。
+- `rway` 7.4.0：修复 `rway _gpu` / `_remote` GPU lane 在 `maxConcurrent=1` 下同 run 兄弟子进程并发调用（如 `accept` 阶段同时拉起后台 `python3` 服务与前台探测）的自死锁（W841）——GPU 槽位按去重 `run` 计数并允许同 `run` 并发各自持独立 flock `.ticket` 放行，跨 run 仍严格排队互斥直至持槽 run 全部进程退出；同步修复 `ActiveGpuGuard` 在仍有同 run 活票时提前删除 `gpu-active.json` 及 `evaluate_nodes` 重复统计同 run 并发票的问题。
 
 ## rway 7.3.1 - 2026-12-12
 
