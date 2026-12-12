@@ -1,5 +1,9 @@
 # rway
 
+## 一等公民 `codex/` 同事后端（执行、审查复用、零残留探活与累计用量）
+
+- 登记 `codex/<model>` 别名（支持 `--model codex/<alias>` 三方一致校验、`DELEGATE_CODEX_BIN` 覆盖与 `rway protocol`/`tiers` 展示）并派发 scout/review/write 任务：经 `codex exec --json --color never --disable hooks --disable shell_snapshot --dangerously-bypass-approvals-and-sandbox` 执行（`-i` 置于 `--skip-git-repo-check` 前、`off|minimal|low` 统一映为 `model_reasoning_effort="low"`），设 `SHELL=/bin/bash` 并由 `<run>/bash-env` 在外部 `BASH_ENV` 之后把 shim 目录重钉在 `PATH` 最前防 `/bin/bash -lc` 绕过 `agentDeny`；`reply` 与运行中带图 `in_run` 追加走 `codex exec --color never resume <thread_id> -`，三轮累计用量扣除 `cached_input_tokens` 与会话基线且 `isAgy: false`（`rway usage --all` 可查）；`codex/` 审查员与 Radar Scout 均隔离在 `ro_workspace`，同目录 `<300s` 续审持久化 `reviewContinuationAgent: "codex"`、跨目录强制开新会话；`rway probe` 使用 `--ephemeral --sandbox read-only -c approval_policy="never"` 零残留探活并容忍 `Reconnecting...`/`item.completed(error)`；仅装 `codex` 机器运行 `rway init` 报 `codex_fallback` 而非 `no_backend`。First-class `codex/` colleague backend supporting `codex exec` / `codex exec --color never resume` (including in-run appends with `--image`), `SHELL=/bin/bash` + `<run>/bash-env` shim PATH re-pinning after external `BASH_ENV`, per-thread cumulative usage delta subtraction (`isAgy: false`), `ro_workspace` isolation & same-workdir-only review continuation (`reviewContinuationAgent: "codex"`), zero-residue `--ephemeral --sandbox read-only` probe, and `rway init` `codex_fallback` detection.
+
 ## 非登录 SSH 验收与等待
 
 - 以 `PATH=/usr/local/bin:/usr/bin:/bin` 启动 `rway run --accept 'go test ./...'`，已安装的 `/usr/local/go/bin/go` 可用。自定义 PATH 中的同名工具优先，同事的 `agentDeny` 仍先拦截，验收不继承同事禁令。Non-login SSH toolchain fallback.

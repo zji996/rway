@@ -981,7 +981,7 @@ fn resolve_scout_config(config_val: &Value) -> Res<Value> {
         )?;
         (pick.model, pick.name, pick.thinking)
     };
-    let colleague = crate::agy::colleague(&model);
+    let colleague = agents::colleague(&model);
     let (agent_bin, agent_version) = agents::agent_identity(colleague)?;
     Ok(json!({
         "tier": tier,
@@ -1041,13 +1041,13 @@ fn run_scout_agent(
     work_dir: &Path,
     prompt_file: &Path,
 ) -> Res<String> {
-    let is_agy = crate::agy::is_agy(s(scout_cfg, "model"));
+    let needs_ro = agents::BackendKind::from_model(s(scout_cfg, "model")).needs_ro_workspace();
     let ro_workspace = work_dir.join("ro-workspace");
     let excludes: Vec<String> = Vec::new();
     let head_tree = git_text(repo, &["rev-parse", "HEAD^{tree}"]).unwrap_or_default();
 
     let (agent_workdir, before_pi_snap, before_agy_manifest) =
-        if is_agy && !head_tree.is_empty() {
+        if needs_ro && !head_tree.is_empty() {
             review::prepare_ro_workspace(repo, &head_tree, &ro_workspace, work_dir)?;
             let manifest = review::dir_manifest_for_repo(&ro_workspace, repo)?;
             (ro_workspace.clone(), None, Some(manifest))

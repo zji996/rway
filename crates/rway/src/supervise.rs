@@ -145,7 +145,7 @@ pub(crate) fn drain_pi_appends(
     grace: Arc<std::sync::Mutex<Option<f64>>>,
 ) -> (String, String, i64) {
     let (mut verdict, mut answer, mut attempts) = first;
-    if crate::agy::is_agy(s(meta, "model"))
+    if agents::BackendKind::from_meta(meta).supports_live_stdin_append()
         || b(meta, "isReviewer")
         || b(meta, "isRework")
         || b(meta, "noAppend")
@@ -1159,7 +1159,7 @@ pub(crate) fn resume_transient(
             let bin = Some(s(meta, "agentBin"))
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from)
-                .or_else(|| agents::agent_bin(crate::agy::colleague(s(meta, "model"))));
+                .or_else(|| agents::agent_bin(agents::colleague(s(meta, "model"))));
             let pinned_acct = {
                 let disk = json(run.join("meta.json"));
                 let d = s(&disk, "agyAccount");
@@ -1246,7 +1246,7 @@ pub(crate) fn resume_transient(
         let bin = Some(s(meta, "agentBin"))
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
-            .or_else(|| agents::agent_bin(crate::agy::colleague(s(meta, "model"))));
+            .or_else(|| agents::agent_bin(agents::colleague(s(meta, "model"))));
         let down = match bin {
             Some(bin) => probe::recovered(
                 &bin,
@@ -1351,8 +1351,8 @@ fn escalate(
     meta["thinking"] = next["thinking"].clone();
     meta["fork"] = Value::Null;
     meta["freshAgySession"] = json!(true);
-    // The next model may run on the other colleague (Pi or agy); a fresh session there.
-    let colleague = crate::agy::colleague(s(meta, "model"));
+    // The next model may run on another colleague (Pi, agy, or codex); a fresh session there.
+    let colleague = agents::colleague(s(meta, "model"));
     if s(meta, "agent") != colleague {
         let (bin, version) = agents::agent_identity(colleague)?;
         meta["agent"] = json!(colleague);
@@ -1717,7 +1717,7 @@ pub(crate) fn resolve_rework_escalation_spec(
                 _ => return None,
             }
         }
-        let col = crate::agy::colleague(&resolved);
+        let col = agents::colleague(&resolved);
         let alias = crate::models::selected_alias(raw_alias, config).to_string();
         Some(ReworkEscalationSpec {
             model: resolved,
@@ -4197,12 +4197,12 @@ fn compute_tokens_from_events(
     session_id: &str,
 ) -> (Value, Option<Value>) {
     let turns: Vec<&Value> = evs.iter().filter(|x| s(x, "e") == "turn").collect();
-    let is_agy_meta = crate::agy::is_agy(s(meta, "model"))
+    let is_cumulative_meta = agents::BackendKind::from_meta(meta).reports_cumulative_usage()
         || turns
             .last()
-            .is_some_and(|x| s(x, "provider") == crate::agy::BIN);
+            .is_some_and(|x| matches!(s(x, "provider"), crate::agy::BIN | crate::codex::BIN));
 
-    if !is_agy_meta {
+    if !is_cumulative_meta {
         let mut tokens = json!({});
         for key in ["input", "output", "cacheRead"] {
             tokens[key] = json!(turns.iter().map(|x| n(&x["usage"], key)).sum::<i64>());
@@ -4210,10 +4210,10 @@ fn compute_tokens_from_events(
         return (tokens, None);
     }
 
-    // Group `agy` turns by active session ID in chronological order so each session takes its
-    // own last cumulative turn, while any Pi turns (e.g. mixed escalation) are summed directly.
+    // Group cumulative-usage turns (`agy` / `codex`) by active session ID in chronological order
+    // so each session takes its own last cumulative turn, while Pi turns are summed directly.
     let mut current_sess = String::new();
-    let mut agy_segments: Vec<(String, crate::usage::TokenCounts)> = Vec::new();
+    let mut cumulative_segments: Vec<(String, crate::usage::TokenCounts)> = Vec::new();
     let mut pi_extra = crate::usage::TokenCounts::default();
     for ev in evs {
         match s(ev, "e") {
@@ -4225,15 +4225,18 @@ fn compute_tokens_from_events(
             }
             "turn" => {
                 let prov = s(ev, "provider");
-                let turn_is_agy = prov == crate::agy::BIN || prov.is_empty();
+                let turn_is_cumulative =
+                    matches!(prov, crate::agy::BIN | crate::codex::BIN | "");
                 let tc = crate::usage::TokenCounts::from_json(&ev["usage"]);
-                if turn_is_agy {
-                    if let Some((_, last_tc)) =
-                        agy_segments.iter_mut().rev().find(|(sid, _)| sid == &current_sess)
+                if turn_is_cumulative {
+                    if let Some((_, last_tc)) = cumulative_segments
+                        .iter_mut()
+                        .rev()
+                        .find(|(sid, _)| sid == &current_sess)
                     {
                         *last_tc = tc;
                     } else {
-                        agy_segments.push((current_sess.clone(), tc));
+                        cumulative_segments.push((current_sess.clone(), tc));
                     }
                 } else {
                     pi_extra.add(tc);
@@ -4244,14 +4247,14 @@ fn compute_tokens_from_events(
     }
 
     let mut total = pi_extra;
-    for (_, seg) in &agy_segments {
+    for (_, seg) in &cumulative_segments {
         total.add(*seg);
     }
 
     // Subtract ancestor session baseline only for segments matching an ancestor run's session.
     let mut matched_ancestor = false;
     let mut delta_total = pi_extra;
-    for (sid, seg) in &agy_segments {
+    for (sid, seg) in &cumulative_segments {
         let lookup_sid = if !sid.is_empty() { sid.as_str() } else { session_id };
         if let Some(pu) = crate::usage::ancestor_session_usage(run, meta, lookup_sid) {
             matched_ancestor = true;
@@ -4345,6 +4348,40 @@ mod token_tests {
         // Fresh session (`reply --fresh`) -> different session id -> no subtraction delta.
         let (_, fresh_delta) = compute_tokens(&child, &child_meta, &[&ct], "conv-99");
         assert!(fresh_delta.is_none());
+
+        // Codex cumulative turns also take the last turn per session and subtract ancestor baseline.
+        let codex_parent = base.join("codex-parent");
+        let codex_child = base.join("codex-child");
+        fs::create_dir_all(&codex_parent).unwrap();
+        fs::create_dir_all(&codex_child).unwrap();
+        write_json(
+            codex_parent.join("summary.json"),
+            &json!({"session":"01a26b84-8ddd-7eb0-bce8-331ebf2f4f2c","tokens":{"input":1211,"output":48,"cacheRead":19968}}),
+        )
+        .unwrap();
+        write(
+            codex_parent.join("events.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"e":"session","id":"01a26b84-8ddd-7eb0-bce8-331ebf2f4f2c"}),
+                json!({"e":"turn","provider":"codex","usage":{"input":1211,"output":48,"cacheRead":19968}}),
+                json!({"e":"turn","provider":"codex","usage":{"input":1253,"output":57,"cacheRead":30592}})
+            ),
+        )
+        .unwrap();
+        let codex_t3 = json!({"e":"turn","provider":"codex","usage":{"input":2606,"output":100,"cacheRead":50688}});
+        let codex_child_meta = json!({"model":"codex/gpt-6.3-astra","parent":"codex-parent"});
+        let (ctok, cdelta) = compute_tokens(
+            &codex_child,
+            &codex_child_meta,
+            &[&codex_t3],
+            "01a26b84-8ddd-7eb0-bce8-331ebf2f4f2c",
+        );
+        assert_eq!(ctok, json!({"input": 2606, "output": 100, "cacheRead": 50688}));
+        assert_eq!(
+            cdelta,
+            Some(json!({"input": 1353, "output": 43, "cacheRead": 20096}))
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

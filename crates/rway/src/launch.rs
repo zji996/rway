@@ -1984,7 +1984,7 @@ fn launch_scout_for_write(
     scout_o.name = Some(scout_name_for_write(preferred_name.as_deref(), raw_brief));
     choose_tier(&mut scout_o)?;
     let tier_models = apply_tier_model(&mut scout_o, &config.value)?;
-    scout_o.agent = crate::agy::colleague(scout_o.model.as_deref().unwrap_or("")).into();
+    scout_o.agent = agents::colleague(scout_o.model.as_deref().unwrap_or("")).into();
     missing_tools(&scout_o.agent)?;
     let defaults = effective_defaults(&mut scout_o, config);
     let capacities = crate::config::capacities(&config.value)?;
@@ -2388,7 +2388,7 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
         }
     }
     let tier_models = apply_tier_model(&mut o, &config.value)?;
-    o.agent = crate::agy::colleague(o.model.as_deref().unwrap_or("")).into();
+    o.agent = agents::colleague(o.model.as_deref().unwrap_or("")).into();
     missing_tools(&o.agent)?;
     let defaults = effective_defaults(&mut o, &config);
     let mut defaults = defaults;
@@ -2960,7 +2960,8 @@ pub(crate) fn has_continuable_session_readonly(run: &Path, meta: &Value, sum: &V
             return true;
         }
     }
-    if !crate::agy::is_agy(s(meta, "model")) {
+    let backend = agents::BackendKind::from_meta(meta);
+    if backend.uses_session_files() {
         let sdir = s(meta, "sessionDir");
         if !sdir.is_empty() {
             for f in agents::session_files(Path::new(sdir)).into_iter().rev() {
@@ -2976,7 +2977,7 @@ pub(crate) fn has_continuable_session_readonly(run: &Path, meta: &Value, sum: &V
     }
     let fork = s(meta, "fork");
     if !fork.is_empty() {
-        if crate::agy::is_agy(s(meta, "model")) {
+        if !backend.uses_session_files() {
             return true;
         } else if Path::new(fork).is_file() {
             if let Some(fname) = Path::new(fork).file_name() {
@@ -3057,7 +3058,8 @@ pub(crate) fn check_reply_continuable(parent: &Path, o: &Options, is_active: boo
         }
     }
 
-    let legacy = ![agents::AGENT, crate::agy::BIN].contains(&s(&meta, "agent"));
+    let legacy = agents::BackendKind::from_agent(s(&meta, "agent")).is_none()
+        || (s(&meta, "agent") == crate::codex::BIN && !crate::codex::is_codex(s(&meta, "model")));
     if !o.fresh && !legacy && !after_apply && !scout_question {
         if is_active {
             if !has_continuable_session_readonly(parent, &meta, &summary) {
@@ -3142,11 +3144,12 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     {
         return Err(format!("{READS_ONLY}; this conversation writes"));
     }
-    let legacy = ![agents::AGENT, crate::agy::BIN].contains(&s(&meta, "agent"));
+    let legacy = agents::BackendKind::from_agent(s(&meta, "agent")).is_none()
+        || (s(&meta, "agent") == crate::codex::BIN && !crate::codex::is_codex(s(&meta, "model")));
     if legacy && !o.fresh {
         o.fresh = true;
         eprintln!(
-            "{cli}: {} 的会话无法由 Pi 或 agy 续接，已开新会话",
+            "{cli}: {} 的会话无法由 Pi / agy / codex 续接，已开新会话",
             s(&meta, "agent"), cli = crate::common::cli_name()
         );
     }
@@ -3323,14 +3326,16 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
         choose_tier(&mut o)?;
         apply_tier_model(&mut o, &config.value)?
     } else {
-        let listed = if s(&meta, "agentBin").is_empty() {
-            agents::pi_models()
-        } else {
+        let listed = if agents::BackendKind::from_meta(&meta) == agents::BackendKind::Pi
+            && !s(&meta, "agentBin").is_empty()
+        {
             agents::pi_models_for(Path::new(s(&meta, "agentBin")))
+        } else {
+            agents::pi_models()
         };
         require_models(&config.value, &listed)?
     };
-    o.agent = crate::agy::colleague(o.model.as_deref().unwrap_or("")).into();
+    o.agent = agents::colleague(o.model.as_deref().unwrap_or("")).into();
     missing_tools(&o.agent)?;
     if !switching {
         // Ordinary reply keeps the captured level; only env/CLI/--class may override it.
@@ -3391,7 +3396,7 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
                 o.model = Some(s(tgt, "model").to_string());
                 o.model_name = Some(s(tgt, "modelName").to_string());
                 o.thinking = tgt["thinking"].as_str().map(str::to_string);
-                o.agent = crate::agy::colleague(o.model.as_deref().unwrap_or("")).into();
+                o.agent = agents::colleague(o.model.as_deref().unwrap_or("")).into();
                 missing_tools(&o.agent)?;
             }
         }
@@ -3472,7 +3477,7 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
         };
         let is_sticky_agy = !o.fresh
             && session.is_some()
-            && crate::agy::colleague(s(&meta, "model")) == crate::agy::BIN
+            && agents::colleague(s(&meta, "model")) == crate::agy::BIN
             && !inherited.is_empty();
         crate::agy_accounts::preflight_agy_model_for_dispatch(
             target_model,
@@ -3558,13 +3563,18 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
         }
         prompt = updated_prompt;
     }
-    // A conversation continues only on the colleague that holds it (Pi or agy).
+    // A conversation continues only on the colleague that holds it (Pi, agy, or codex).
+    let parent_colleague = {
+        let a = s(&meta, "agent");
+        if !a.is_empty() {
+            a
+        } else {
+            agents::colleague(s(&meta, "model"))
+        }
+    };
     let session = match session {
-        Some(_)
-            if crate::agy::colleague(o.model.as_deref().unwrap_or(""))
-                != crate::agy::colleague(s(&meta, "model")) =>
-        {
-            eprintln!("{cli}: 换到另一个同事（Pi / agy），会话无法续接，已开新会话", cli = crate::common::cli_name());
+        Some(_) if agents::colleague(o.model.as_deref().unwrap_or("")) != parent_colleague => {
+            eprintln!("{cli}: 换到另一个同事（Pi / agy / codex），会话无法续接，已开新会话", cli = crate::common::cli_name());
             None
         }
         other => other,
@@ -4356,7 +4366,7 @@ pub fn launch(
     } else {
         slug
     };
-    let pre_colleague = crate::agy::colleague(o.model.as_deref().unwrap_or("")).to_string();
+    let pre_colleague = agents::colleague(o.model.as_deref().unwrap_or("")).to_string();
     let pre_fork = extra
         .get("session")
         .and_then(Value::as_str)
@@ -4468,7 +4478,7 @@ pub fn launch(
             "dir": run,
             "workdir": workdir,
             "mode": mode,
-            "agent": crate::agy::colleague(o.model.as_deref().unwrap_or("")),
+            "agent": agents::colleague(o.model.as_deref().unwrap_or("")),
             "tier": o.tier,
             "name": display_name,
             "caller": caller(),
@@ -4889,9 +4899,9 @@ pub fn launch(
     if let (true, Some(fork_id), true) = (
         parent.is_object(),
         fork,
-        crate::agy::is_agy(s(parent, "model")),
+        !agents::BackendKind::from_meta(parent).uses_session_files(),
     ) {
-        // agy keeps the conversation itself; the reply continues it by id.
+        // agy and codex keep the conversation themselves; the reply continues it by id.
         fork_value = Some(fork_id.to_string());
     } else if let (true, Some(fork_id)) = (parent.is_object(), fork) {
         let source = session_file(s(parent, "sessionDir"), fork_id)
@@ -5001,7 +5011,7 @@ pub fn launch(
     } else {
         String::new()
     };
-    let mut meta = json!({"run":run.file_name().unwrap_or_default().to_string_lossy(),"dir":run,"workdir":wd,"mode":mode,"agent":crate::agy::colleague(o.model.as_deref().unwrap_or("")),"tier":o.tier,"name":o.name.clone().unwrap_or_else(||if parent.is_object(){format!("reply to {}",s(parent,"name"))}else{name}),"caller":caller(),"callerSource":caller_source().map(|(_, source)| source),"provider":o.provider,"model":o.model,"thinking":o.thinking,"timeout":o.timeout,"timeoutSeconds":timeout_seconds,"accept":o.accept,"acceptTimeoutSeconds":accept_timeout_seconds,"retries":o.retries,"images":o.images,"protect":o.protect,"top":if top.as_os_str().is_empty(){Value::Null}else{json!(top)},"base":Value::Null,"snapshotExclude":exclude,"worktree":tree,"env":extra.get("env").cloned().unwrap_or(json!({})),"chainBase":chain_base,"appliedBase":applied_base,"sessionDir":run.join("session"),"parent":if parent.is_object(){parent["run"].clone()}else{Value::Null},"fork":fork_value,"parallel":o.parallel,"startedAt":started_at,"startedEpoch":started_epoch,"startedNs":started_ns,"phase":"preparing","pendingPrepare":true,"newTree":new_tree});
+    let mut meta = json!({"run":run.file_name().unwrap_or_default().to_string_lossy(),"dir":run,"workdir":wd,"mode":mode,"agent":agents::colleague(o.model.as_deref().unwrap_or("")),"tier":o.tier,"name":o.name.clone().unwrap_or_else(||if parent.is_object(){format!("reply to {}",s(parent,"name"))}else{name}),"caller":caller(),"callerSource":caller_source().map(|(_, source)| source),"provider":o.provider,"model":o.model,"thinking":o.thinking,"timeout":o.timeout,"timeoutSeconds":timeout_seconds,"accept":o.accept,"acceptTimeoutSeconds":accept_timeout_seconds,"retries":o.retries,"images":o.images,"protect":o.protect,"top":if top.as_os_str().is_empty(){Value::Null}else{json!(top)},"base":Value::Null,"snapshotExclude":exclude,"worktree":tree,"env":extra.get("env").cloned().unwrap_or(json!({})),"chainBase":chain_base,"appliedBase":applied_base,"sessionDir":run.join("session"),"parent":if parent.is_object(){parent["run"].clone()}else{Value::Null},"fork":fork_value,"parallel":o.parallel,"startedAt":started_at,"startedEpoch":started_epoch,"startedNs":started_ns,"phase":"preparing","pendingPrepare":true,"newTree":new_tree});
     if pending_fork.is_object() {
         meta["pendingFork"] = pending_fork;
     }

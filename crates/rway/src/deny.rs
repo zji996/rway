@@ -425,7 +425,7 @@ pub fn resource_path(meta: &Value, run: &Path) -> Res<Option<OsString>> {
     command_path(paths, &meta["env"]).map(Some)
 }
 
-pub fn inject(command: &mut Command, meta: &Value, run: &Path) -> Res<()> {
+pub fn shim_dirs(run: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for name in ["measure-shims", "agent-shims", "resource-shims"] {
         let dir = run.join(name);
@@ -433,7 +433,11 @@ pub fn inject(command: &mut Command, meta: &Value, run: &Path) -> Res<()> {
             paths.push(dir);
         }
     }
-    command.env("PATH", command_path(paths, &meta["env"])?);
+    paths
+}
+
+pub fn inject(command: &mut Command, meta: &Value, run: &Path) -> Res<()> {
+    command.env("PATH", command_path(shim_dirs(run), &meta["env"])?);
     Ok(())
 }
 

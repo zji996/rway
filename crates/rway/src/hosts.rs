@@ -170,10 +170,11 @@ pub enum StopDecision {
 /// Parent-controller session variables stripped when launching colleagues so nested
 /// Claude / Codex / Pi / rpi invocations never cross-talk with the parent session identity.
 /// Antigravity runtime variables (`ANTIGRAVITY_*`) are stripped by prefix.
-pub const CONTROLLER_STRIP_ENV: [&str; 6] = [
+pub const CONTROLLER_STRIP_ENV: [&str; 7] = [
     "CLAUDE_CODE_SESSION_ID",
     "CODEX_THREAD_ID",
     "CODEX_SESSION_ID",
+    "CODEX_VERSION",
     "PI_SESSION_ID",
     "RPI_SESSION_ID",
     "DELEGATE_CALLER",

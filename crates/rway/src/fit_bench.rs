@@ -1082,7 +1082,7 @@ pub fn command(args: &[String], config: &Value) -> Res<i32> {
     }
 
     // Confirmed execution (`--yes`): resolve agent binary and replay each selected run.
-    let colleague = crate::agy::colleague(&resolved_model);
+    let colleague = crate::agents::colleague(&resolved_model);
     let (agent_bin, agent_version) = crate::agents::agent_identity(colleague)?;
     let review_cfg = json!({
         "tier": "review",

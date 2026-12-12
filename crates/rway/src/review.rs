@@ -600,7 +600,7 @@ pub fn resolve_launch_config(
 
     let mut fallback_json: Option<Value> = None;
     if let (Some(fb_model), Some(fb_name)) = (&sel.fallback_model, &sel.fallback_name) {
-        let fb_colleague = crate::agy::colleague(fb_model);
+        let fb_colleague = agents::colleague(fb_model);
         if let Ok((fb_bin, fb_ver)) = agents::agent_identity(fb_colleague) {
             fallback_json = Some(json!({
                 "tier": sel.tier,
@@ -614,7 +614,7 @@ pub fn resolve_launch_config(
         }
     }
 
-    let primary_colleague = crate::agy::colleague(&model);
+    let primary_colleague = agents::colleague(&model);
     let (colleague, agent_bin, agent_version) = match agents::agent_identity(primary_colleague) {
         Ok((bin, ver)) => (primary_colleague, bin, ver),
         Err(err) => {
@@ -632,7 +632,7 @@ pub fn resolve_launch_config(
                     "toModel": model,
                     "reason": format!("启动失败：{}", clip(&err, 80)),
                 }));
-                let fb_col = crate::agy::colleague(&model);
+                let fb_col = agents::colleague(&model);
                 (
                     fb_col,
                     PathBuf::from(s(&fb, "agentBin")),
@@ -716,7 +716,7 @@ pub fn resolve_launch_config(
                 .ok()
                 .flatten()
                 .or_else(|| Some(explicit_hr_thinking.to_string()));
-                let hr_col = crate::agy::colleague(&hr_resolved);
+                let hr_col = agents::colleague(&hr_resolved);
                 if let Ok((hr_bin, hr_ver)) = agents::agent_identity(hr_col) {
                     let hr_alias = models::selected_alias(hr_raw, config_val).to_string();
                     out["highRisk"] = json!({
@@ -747,7 +747,7 @@ pub fn resolve_launch_config(
         if !em_raw.is_empty() && !on.is_empty() {
             match models::resolve_model(em_raw, config_val, &listed).and_then(|resolved| {
                 let think = models::thinking(em_thinking, &json!(em_raw), config_val)?;
-                let col = crate::agy::colleague(&resolved);
+                let col = agents::colleague(&resolved);
                 let (bin, ver) = agents::agent_identity(col)?;
                 Ok((resolved, think, col, bin, ver))
             }) {
@@ -2894,8 +2894,8 @@ fn find_session_continuation(dir: &Path, meta: &Value) -> Option<String> {
     agents::continuation_target(meta, &id)
 }
 
-fn copy_pi_fork_if_needed(target: &str, dest_dir: &Path, is_agy: bool) -> Res<String> {
-    if is_agy {
+fn copy_pi_fork_if_needed(target: &str, dest_dir: &Path, uses_session_files: bool) -> Res<String> {
+    if !uses_session_files {
         return Ok(target.to_string());
     }
     let src = Path::new(target);
@@ -2933,24 +2933,24 @@ pub(crate) const REVIEW_HOT_CACHE_MAX_SECS: f64 = 300.0;
 
 /// Whether the reviewer can safely continue the previous review session on `current_workdir`.
 ///
-/// - Different colleague drivers (`agy` vs Pi) can never share a session.
+/// - Different colleague drivers (`pi` vs `agy` vs `codex`) can never share a session.
 /// - If more than `REVIEW_HOT_CACHE_MAX_SECS` (300s) have elapsed since the previous review
 ///   round finished, the prompt KV cache has expired; start a fresh compact incremental session
 ///   instead of re-paying the full prior conversation prefix.
-/// - `agy --conversation <id>` keeps the conversation's original Command Working Directory;
-///   if `current_workdir` changed (e.g. a reply run using a new `review-ro/<run_id>` after the
-///   parent run cleaned up its snapshot), continuing the old conversation causes `run_command`
-///   to fail with `no such directory`. Start a fresh incremental session instead.
+/// - `agy --conversation <id>` and `codex exec resume <id>` both bind the session to its original
+///   working directory; if `current_workdir` changed (e.g. a reply run using a new
+///   `review-ro/<run_id>` after the parent run cleaned up its snapshot), continuing the old
+///   session fails with `no such directory`. Start a fresh incremental session instead.
 /// - Pi `--fork <session_file>` uses the spawned process's `current_dir`, so it can safely
 ///   switch to the new snapshot path (with the prompt explicitly naming the new path).
 pub(crate) fn can_continue_review_session(
-    is_agy_reviewer: bool,
-    prev_continuation_is_agy: bool,
+    reviewer_kind: agents::BackendKind,
+    prev_kind: agents::BackendKind,
     prev_workdir: Option<&Path>,
     current_workdir: &Path,
     elapsed_since_prev_review_secs: Option<f64>,
 ) -> bool {
-    if prev_continuation_is_agy != is_agy_reviewer {
+    if prev_kind != reviewer_kind {
         return false;
     }
     if elapsed_since_prev_review_secs
@@ -2958,7 +2958,10 @@ pub(crate) fn can_continue_review_session(
     {
         return false;
     }
-    if is_agy_reviewer {
+    if matches!(
+        reviewer_kind,
+        agents::BackendKind::Agy | agents::BackendKind::Codex
+    ) {
         return prev_workdir == Some(current_workdir);
     }
     true
@@ -3394,7 +3397,7 @@ struct InheritedReviewState {
     verdict_file: Option<String>,
     verdict_text: String,
     continuation: Option<String>,
-    continuation_is_agy: bool,
+    continuation_kind: agents::BackendKind,
     review_workdir: Option<PathBuf>,
     review_finished_epoch: Option<f64>,
     agy_account: Option<String>,
@@ -3501,15 +3504,28 @@ fn load_inherited_review(run: &Path, meta: &Value) -> Option<InheritedReviewStat
                 let c = s(&rev, "reviewContinuation");
                 (!c.is_empty()).then(|| c.to_string())
             };
-            let continuation_is_agy = rev["reviewContinuationIsAgy"]
-                .as_bool()
-                .unwrap_or_else(|| crate::agy::is_agy(s(&rev, "model")));
+            let continuation_kind =
+                agents::BackendKind::from_agent(s(&rev, "reviewContinuationAgent")).unwrap_or_else(
+                    || {
+                        if let Some(is_agy) = rev["reviewContinuationIsAgy"].as_bool() {
+                            if is_agy {
+                                agents::BackendKind::Agy
+                            } else if crate::codex::is_codex(s(&rev, "model")) {
+                                agents::BackendKind::Codex
+                            } else {
+                                agents::BackendKind::Pi
+                            }
+                        } else {
+                            agents::BackendKind::from_model(s(&rev, "model"))
+                        }
+                    },
+                );
             if continuation.is_none() {
                 let last_round = n(&rev, "round");
                 if last_round > 0 {
                     let rdir = anc.join("review").join(format!("round-{last_round}"));
                     let probe_meta = json!({
-                        "agent": if continuation_is_agy { "agy" } else { agents::AGENT },
+                        "agent": continuation_kind.bin(),
                         "model": rev["model"],
                         "sessionDir": rdir.join("session"),
                     });
@@ -3542,7 +3558,7 @@ fn load_inherited_review(run: &Path, meta: &Value) -> Option<InheritedReviewStat
                 verdict_file,
                 verdict_text,
                 continuation,
-                continuation_is_agy,
+                continuation_kind,
                 review_workdir,
                 review_finished_epoch,
                 agy_account,
@@ -4198,9 +4214,9 @@ pub fn run_accept_and_review(
     let mut prev_review_continuation: Option<String> = inherited_review
         .as_ref()
         .and_then(|inh| inh.continuation.clone());
-    let mut prev_continuation_is_agy: bool = inherited_review
+    let mut prev_continuation_kind = inherited_review
         .as_ref()
-        .is_some_and(|inh| inh.continuation_is_agy);
+        .map_or(agents::BackendKind::Pi, |inh| inh.continuation_kind);
     let mut prev_review_workdir: Option<PathBuf> = inherited_review
         .as_ref()
         .and_then(|inh| inh.review_workdir.clone());
@@ -4218,7 +4234,7 @@ pub fn run_accept_and_review(
     let _extra_ro_cleanup = CleanupDir(extra_ro_workspace.clone());
 
     loop {
-        let mut is_agy_reviewer = crate::agy::is_agy(s(&active_review_cfg, "model"));
+        let mut reviewer_kind = agents::BackendKind::from_model(s(&active_review_cfg, "model"));
         if lane::stopped() {
             *state = "stopped".into();
             sum["state"] = json!("stopped");
@@ -4316,7 +4332,9 @@ pub fn run_accept_and_review(
                     }
                     if let Some(cont) = &prev_review_continuation {
                         final_doc["reviewContinuation"] = json!(cont);
-                        final_doc["reviewContinuationIsAgy"] = json!(prev_continuation_is_agy);
+                        final_doc["reviewContinuationAgent"] = json!(prev_continuation_kind.bin());
+                        final_doc["reviewContinuationIsAgy"] =
+                            json!(prev_continuation_kind == agents::BackendKind::Agy);
                     }
                     attach_review_model_fields(
                         &mut final_doc,
@@ -4429,7 +4447,9 @@ pub fn run_accept_and_review(
             }
             if let Some(cont) = &inh.continuation {
                 final_doc["reviewContinuation"] = json!(cont);
-                final_doc["reviewContinuationIsAgy"] = json!(inh.continuation_is_agy);
+                final_doc["reviewContinuationAgent"] = json!(inh.continuation_kind.bin());
+                final_doc["reviewContinuationIsAgy"] =
+                    json!(inh.continuation_kind == agents::BackendKind::Agy);
             }
             if let Some(wd) = &inh.review_workdir {
                 final_doc["reviewWorkdir"] = json!(wd.to_string_lossy());
@@ -4630,7 +4650,7 @@ pub fn run_accept_and_review(
                     }
                 }
                 active_review_cfg["escalatedBy"] = json!(reasons);
-                is_agy_reviewer = crate::agy::is_agy(s(&active_review_cfg, "model"));
+                reviewer_kind = agents::BackendKind::from_model(s(&active_review_cfg, "model"));
             }
             ReviewRouteDecision::Standard { risk_level } => {
                 active_review_cfg["riskLevel"] = json!(risk_level);
@@ -4675,12 +4695,12 @@ pub fn run_accept_and_review(
             }),
         );
 
-        // Prepare isolated read-only workspace whenever running agy OR running in parallel with slow accept.
+        // Prepare isolated read-only workspace whenever running agy/codex OR running in parallel with slow accept.
         // Do this BEFORE building the prompt and deciding session continuation so we know the exact
         // workdir for this round and fail closed as `ENV_ERROR` (not `NEEDS_CONTROLLER`) if missing.
         let parallel_with_slow = !plan.slow.is_empty();
         let excludes = strings(&meta["snapshotExclude"]);
-        let use_ro_workspace = (is_agy_reviewer || parallel_with_slow)
+        let use_ro_workspace = (reviewer_kind.needs_ro_workspace() || parallel_with_slow)
             && top.is_dir()
             && !after_tree.is_empty();
         let ro_prep_result =
@@ -4847,15 +4867,18 @@ pub fn run_accept_and_review(
             prev_review_finished_epoch.map(|prev_ep| (epoch() - prev_ep).max(0.0));
         let can_continue = incremental
             && can_continue_review_session(
-                is_agy_reviewer,
-                prev_continuation_is_agy,
+                reviewer_kind,
+                prev_continuation_kind,
                 prev_review_workdir.as_deref(),
                 &reviewer_workdir,
                 elapsed_since_prev_review_secs,
             );
         let fork_target = if can_continue {
             match prev_review_continuation.as_deref() {
-                Some(prev) => copy_pi_fork_if_needed(prev, &round_dir, is_agy_reviewer).ok(),
+                Some(prev) => {
+                    copy_pi_fork_if_needed(prev, &round_dir, reviewer_kind.uses_session_files())
+                        .ok()
+                }
                 None => None,
             }
         } else {
@@ -5250,7 +5273,7 @@ pub fn run_accept_and_review(
             // Reviewers NEVER use writer handoff; if the primary agy reviewer hits hard quota
             // exhaustion and another non-Red account is available, retry ONCE on the other account
             // with the FULL review template (`fork_target = None`) before considering `review.fallback`.
-            if is_agy_reviewer
+            if reviewer_kind == agents::BackendKind::Agy
                 && !rev_cancel.load(Ordering::SeqCst)
                 && !lane::stopped()
                 && crate::agy_accounts::is_auto_mode_enabled()
@@ -5422,19 +5445,22 @@ pub fn run_accept_and_review(
                         "reason": reason,
                     }));
                     active_review_cfg = apply_fallback_cfg(&active_review_cfg, &fb_cfg);
-                    is_agy_reviewer = crate::agy::is_agy(s(&active_review_cfg, "model"));
+                    reviewer_kind = agents::BackendKind::from_model(s(&active_review_cfg, "model"));
                     let fallback_dir = round_dir.join("fallback");
                     if fs::create_dir_all(&fallback_dir).is_ok() {
+                        let fb_needs_ro = reviewer_kind.needs_ro_workspace()
+                            && top.is_dir()
+                            && !after_tree.is_empty();
                         let fb_workdir = if use_ro_workspace {
                             ro_workspace.clone()
-                        } else if is_agy_reviewer && top.is_dir() && !after_tree.is_empty() {
+                        } else if fb_needs_ro {
                             let _ = prepare_ro_workspace(&top, &after_tree, &ro_workspace, &fallback_dir);
                             ro_workspace.clone()
                         } else {
                             reviewer_workdir.clone()
                         };
                         let fb_workdir_note = format_review_workdir_note(
-                            use_ro_workspace || (is_agy_reviewer && top.is_dir() && !after_tree.is_empty()),
+                            use_ro_workspace || fb_needs_ro,
                             &fb_workdir,
                             prev_review_workdir.as_deref(),
                             false,
@@ -5960,7 +5986,7 @@ pub fn run_accept_and_review(
 
         if let Some(cont) = rev_outcome.next_continuation {
             prev_review_continuation = Some(cont);
-            prev_continuation_is_agy = is_agy_reviewer;
+            prev_continuation_kind = reviewer_kind;
         }
 
         // Write exact raw reviewer verdict file (never modified or paraphrased).
@@ -6305,7 +6331,9 @@ pub fn run_accept_and_review(
             });
             if let Some(cont) = &prev_review_continuation {
                 final_doc["reviewContinuation"] = json!(cont);
-                final_doc["reviewContinuationIsAgy"] = json!(prev_continuation_is_agy);
+                final_doc["reviewContinuationAgent"] = json!(prev_continuation_kind.bin());
+                final_doc["reviewContinuationIsAgy"] =
+                    json!(prev_continuation_kind == agents::BackendKind::Agy);
             }
             final_doc["reviewWorkdir"] = json!(reviewer_workdir.to_string_lossy());
             attach_review_model_fields(&mut final_doc, &active_review_cfg, active_fallback.as_ref());
@@ -6400,7 +6428,9 @@ pub fn run_accept_and_review(
             }
             if let Some(cont) = &prev_review_continuation {
                 final_doc["reviewContinuation"] = json!(cont);
-                final_doc["reviewContinuationIsAgy"] = json!(prev_continuation_is_agy);
+                final_doc["reviewContinuationAgent"] = json!(prev_continuation_kind.bin());
+                final_doc["reviewContinuationIsAgy"] =
+                    json!(prev_continuation_kind == agents::BackendKind::Agy);
             }
             final_doc["reviewWorkdir"] = json!(reviewer_workdir.to_string_lossy());
             attach_review_model_fields(&mut final_doc, &active_review_cfg, active_fallback.as_ref());
@@ -6467,7 +6497,9 @@ pub fn run_accept_and_review(
         });
         if let Some(cont) = &prev_review_continuation {
             reworking_doc["reviewContinuation"] = json!(cont);
-            reworking_doc["reviewContinuationIsAgy"] = json!(prev_continuation_is_agy);
+            reworking_doc["reviewContinuationAgent"] = json!(prev_continuation_kind.bin());
+            reworking_doc["reviewContinuationIsAgy"] =
+                json!(prev_continuation_kind == agents::BackendKind::Agy);
         }
         reworking_doc["reviewWorkdir"] = json!(reviewer_workdir.to_string_lossy());
         prev_review_workdir = Some(reviewer_workdir.clone());
@@ -6615,7 +6647,9 @@ pub fn run_accept_and_review(
             }
             if let Some(cont) = &prev_review_continuation {
                 final_doc["reviewContinuation"] = json!(cont);
-                final_doc["reviewContinuationIsAgy"] = json!(prev_continuation_is_agy);
+                final_doc["reviewContinuationAgent"] = json!(prev_continuation_kind.bin());
+                final_doc["reviewContinuationIsAgy"] =
+                    json!(prev_continuation_kind == agents::BackendKind::Agy);
             }
             final_doc["reviewWorkdir"] = json!(reviewer_workdir.to_string_lossy());
             attach_review_model_fields(&mut final_doc, &active_review_cfg, active_fallback.as_ref());
@@ -6755,7 +6789,9 @@ pub fn run_accept_and_review(
             }
             if let Some(cont) = &prev_review_continuation {
                 final_doc["reviewContinuation"] = json!(cont);
-                final_doc["reviewContinuationIsAgy"] = json!(prev_continuation_is_agy);
+                final_doc["reviewContinuationAgent"] = json!(prev_continuation_kind.bin());
+                final_doc["reviewContinuationIsAgy"] =
+                    json!(prev_continuation_kind == agents::BackendKind::Agy);
             }
             final_doc["reviewWorkdir"] = json!(reviewer_workdir.to_string_lossy());
             attach_review_model_fields(&mut final_doc, &active_review_cfg, active_fallback.as_ref());
@@ -7844,21 +7880,40 @@ mod tests {
     }
 
     #[test]
-    fn can_continue_review_session_blocks_agy_across_changed_ro_workspace() {
+    fn can_continue_review_session_blocks_agy_and_codex_across_changed_ro_workspace_and_backends() {
+        use agents::BackendKind::{Agy, Codex, Pi};
         let ro1 = Path::new("/tmp/review-ro/run-1");
         let ro2 = Path::new("/tmp/review-ro/run-2");
-        assert!(can_continue_review_session(true, true, Some(ro1), ro1, Some(60.0)));
-        assert!(can_continue_review_session(true, true, Some(ro1), ro1, Some(300.0)));
-        assert!(can_continue_review_session(true, true, Some(ro1), ro1, None));
-        assert!(!can_continue_review_session(true, true, Some(ro1), ro1, Some(300.1)));
-        assert!(!can_continue_review_session(true, true, Some(ro1), ro1, Some(600.0)));
-        assert!(!can_continue_review_session(true, true, Some(ro1), ro1, Some(f64::NAN)));
-        assert!(!can_continue_review_session(true, true, Some(ro1), ro2, Some(10.0)));
-        assert!(!can_continue_review_session(true, true, None, ro2, Some(10.0)));
-        assert!(can_continue_review_session(false, false, Some(ro1), ro2, Some(120.0)));
-        assert!(!can_continue_review_session(false, false, Some(ro1), ro2, Some(301.0)));
-        assert!(!can_continue_review_session(true, false, Some(ro1), ro1, Some(10.0)));
-        assert!(!can_continue_review_session(false, true, Some(ro1), ro1, Some(10.0)));
+
+        // Same-backend matrix: Pi / Agy / Codex
+        // Agy & Codex: allowed on identical ro_workspace within 300s; blocked on changed ro_workspace or >300s.
+        for kind in [Agy, Codex] {
+            assert!(can_continue_review_session(kind, kind, Some(ro1), ro1, Some(60.0)));
+            assert!(can_continue_review_session(kind, kind, Some(ro1), ro1, Some(300.0)));
+            assert!(can_continue_review_session(kind, kind, Some(ro1), ro1, None));
+            assert!(!can_continue_review_session(kind, kind, Some(ro1), ro1, Some(300.1)));
+            assert!(!can_continue_review_session(kind, kind, Some(ro1), ro1, Some(600.0)));
+            assert!(!can_continue_review_session(kind, kind, Some(ro1), ro1, Some(f64::NAN)));
+            assert!(!can_continue_review_session(kind, kind, Some(ro1), ro2, Some(10.0)));
+            assert!(!can_continue_review_session(kind, kind, None, ro2, Some(10.0)));
+        }
+
+        // Pi: allowed across changed ro_workspace within 300s; blocked after 300s.
+        assert!(can_continue_review_session(Pi, Pi, Some(ro1), ro1, Some(60.0)));
+        assert!(can_continue_review_session(Pi, Pi, Some(ro1), ro2, Some(120.0)));
+        assert!(!can_continue_review_session(Pi, Pi, Some(ro1), ro2, Some(301.0)));
+
+        // Cross-backend 3x3 off-diagonal pairs must ALWAYS return false (even same workdir & <300s).
+        for curr in [Pi, Agy, Codex] {
+            for prev in [Pi, Agy, Codex] {
+                if curr != prev {
+                    assert!(
+                        !can_continue_review_session(curr, prev, Some(ro1), ro1, Some(10.0)),
+                        "expected cross-backend {prev:?} -> {curr:?} to force fresh session"
+                    );
+                }
+            }
+        }
 
         let note_switched = format_review_workdir_note(true, ro2, Some(ro1), true);
         assert!(note_switched.contains("/tmp/review-ro/run-2"), "{note_switched}");

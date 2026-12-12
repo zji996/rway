@@ -83,7 +83,7 @@ SSH host 只认用户配置；仓库 `remote.host` 始终报错。
 
 默认按完整 argv 大小写敏感前缀匹配；`exact: true` 要求 argv 完全相等（不忽略或重排 `+toolchain`/`--locked`）。规则 `argv` 非空、首项为程序名、`hint` 非空、无 NUL，同程序按序匹配首条。
 
-启动时在 `agent-shims/` 生成 shell shim 并插入同事 PATH 前端（reply 继承）；命中输出 hint 到 stderr 并退出 77，未命中透传 exec。同事的 `lane` 同样继承 shim PATH。`denied.log` 累计次数，结论记 `denied: N`；进程匹配三个 shim 始终生成。验收、证据、setup、生成核对、apply 与主控 `lane` 不注入 shim。威胁模型是防误用，非安全沙箱。
+启动时在 `agent-shims/` 生成 shell shim 并插入同事 PATH 前端（reply 继承）；存在任意 shim 目录时同时注入 `<run>/bash-env`（`BASH_ENV`），在加载外部 `BASH_ENV` 之后把 shim 目录重钉到 `PATH` 最前（`codex` 同事另设 `SHELL=/bin/bash` 与 `--disable shell_snapshot`，防止 `/bin/bash -lc` 读 `~/.profile` 将 `~/.local/bin` 顶到 shim 之前）；命中输出 hint 到 stderr 并退出 77，未命中透传 exec。同事的 `lane` 同样继承 shim PATH。`denied.log` 累计次数，结论记 `denied: N`；进程匹配三个 shim 始终生成。验收、证据、setup、生成核对、apply 与主控 `lane` 不注入 shim。威胁模型是防误用，非安全沙箱。
 
 - `stall`：`{"idle":"30m","command":"90m","accept":"10m"}`，`"0"` 关闭；`DELEGATE_STALL_IDLE`/`COMMAND`/`ACCEPT` 优先，均只发 `stall_warning` 不杀进程。远端 `ssh` / `remoteExec` 执行不以本地 `ssh` 进程 CPU `<1%` 判卡，改按远端输出流/心跳与显著放宽的静默阈值判定（`DELEGATE_LANE_REMOTE_STALL_SILENT`，默认 ≥30m，`"0"` 关闭）。
 - `autoCard` / `work.autoCard`（用户与仓库均支持，仓库优先，`DELEGATE_AUTO_CARD` 覆盖）：控制写任务未传 `--work`/`--no-card` 时是否自动创建 `Wxxx` 工作项（合入后自动关闭）；未显式配置时对 `--card "<标题>"` 与 `--tier write` 自动建卡。

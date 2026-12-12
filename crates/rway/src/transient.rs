@@ -76,7 +76,16 @@ pub fn kind(text: &str) -> Option<Kind> {
     // ("HTTP 502: Upstream access forbidden"): the request never reached the model.
     if has(
         &text,
-        &["bad gateway", "service unavailable", "gateway timeout"],
+        &[
+            "bad gateway",
+            "service unavailable",
+            "gateway timeout",
+            "server_overloaded",
+            "server overloaded",
+            "service overloaded",
+            "policy_capacity_unavailable",
+            "internal_server_error",
+        ],
     ) || ["502", "503", "504"].iter().any(|code| status(&text, code))
     {
         return Some(Kind::Gateway);
@@ -113,14 +122,24 @@ pub fn kind(text: &str) -> Option<Kind> {
                 "invalid request",
                 "invalid_request",
                 "model not found",
+                "model_not_found",
                 "no such model",
                 "unknown model",
                 "unsupported model",
                 "does not exist",
+                "not logged in",
+                "login required",
+                "usage_limit_exceeded",
+                "hit your usage limit",
+                "usage limit reached",
+                "spend_limit_exceeded",
+                "session_budget_exceeded",
                 "insufficient_quota",
                 "quota exceeded",
                 "insufficient credit",
                 "context length",
+                "context_length_exceeded",
+                "context_window_exceeded",
                 "content policy",
             ],
         )
@@ -140,6 +159,8 @@ pub fn kind(text: &str) -> Option<Kind> {
             "error reading sse body",
             "error decoding response body",
             "unexpected eof",
+            "stream disconnected",
+            "stream closed before",
         ],
     ) {
         return Some(Kind::Stream);
@@ -170,6 +191,10 @@ pub fn kind(text: &str) -> Option<Kind> {
             "broken pipe",
             "epipe",
             "use of closed network connection",
+            "transport channel closed",
+            "reset without closing handshake",
+            "websocket protocol error",
+            "reconnecting...",
             "tls: failed to verify certificate",
             "x509: certificate",
             "certificate signed by unknown authority",
@@ -336,6 +361,24 @@ mod tests {
         assert_eq!(kind("parse error: eof_marker missing"), None);
         // A number that only looks like a status code is not one.
         assert_eq!(kind("stopped after 1401 tokens"), None);
+
+        // Codex permanent plan/budget/auth/model/context errors must NOT retry even with 429.
+        assert_eq!(kind("HTTP 429 usage_limit_exceeded: You've hit your usage limit"), None);
+        assert_eq!(kind("429: spend_limit_exceeded"), None);
+        assert_eq!(kind("session_budget_exceeded"), None);
+        assert_eq!(kind("model_not_found: nonexistent-model-xyz"), None);
+        assert_eq!(kind("context_window_exceeded"), None);
+        assert_eq!(kind("Not logged in. Run codex login."), None);
+
+        // Codex transient transport / gateway errors must classify as retryable.
+        assert_eq!(
+            kind("stream disconnected before completion: websocket closed by server"),
+            Some(Kind::Stream)
+        );
+        assert_eq!(kind("transport channel closed"), Some(Kind::Connection));
+        assert_eq!(kind("reset without closing handshake"), Some(Kind::Connection));
+        assert_eq!(kind("server_overloaded"), Some(Kind::Gateway));
+        assert_eq!(kind("policy_capacity_unavailable"), Some(Kind::Gateway));
     }
 
     #[test]

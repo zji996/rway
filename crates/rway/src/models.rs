@@ -85,19 +85,16 @@ pub fn model_cost<'a>(alias_or_model: &str, config: &'a Value) -> Option<&'a str
     config["models"].get(alias).and_then(alias_cost)
 }
 
-/// Parse `<backend>/<alias>` display syntax (e.g. `agy/neon-med` or `pi/sol`).
-/// Matches ONLY when `<backend>` is `agy` or `pi` AND `<alias>` exists in `config["models"]`.
-/// Enforces strict backend consistency: `agy` requires `agy::is_agy(id)` and `pi` requires
-/// `!agy::is_agy(id)`; conflicts return `Some(Err(...))` without silent fallback.
+/// Parse `<backend>/<alias>` display syntax (e.g. `agy/neon-med`, `codex/astra`, or `pi/sol`).
+/// Matches ONLY when `<backend>` is `agy`, `codex`, or `pi` AND `<alias>` exists in `config["models"]`.
+/// Enforces strict backend consistency; conflicts return `Some(Err(...))` without silent fallback.
 fn parse_backend_alias<'a>(
     input: &str,
     config: &'a Value,
 ) -> Option<Res<(&'a str, &'a str)>> {
     let (backend_raw, alias_raw) = input.split_once('/')?;
     let backend = backend_raw.to_ascii_lowercase();
-    if backend != "agy" && backend != "pi" {
-        return None;
-    }
+    let requested = crate::agents::BackendKind::from_agent(&backend)?;
     let aliases = config["models"].as_object()?;
     let (alias_name, val) = aliases
         .get_key_value(alias_raw)
@@ -107,15 +104,12 @@ fn parse_backend_alias<'a>(
                 .find(|(name, _)| name.eq_ignore_ascii_case(alias_raw))
         })?;
     let id = alias_model(val)?;
-    let is_agy_model = crate::agy::is_agy(id);
-    if backend == "agy" && !is_agy_model {
+    let actual = crate::agents::BackendKind::from_model(id);
+    if requested != actual {
         return Some(Err(format!(
-            "--model {input}: backend mismatch ('agy' requested, but alias '{alias_name}' maps to non-agy model '{id}')"
-        )));
-    }
-    if backend == "pi" && is_agy_model {
-        return Some(Err(format!(
-            "--model {input}: backend mismatch ('pi' requested, but alias '{alias_name}' maps to agy model '{id}')"
+            "--model {input}: backend mismatch ('{}' requested, but alias '{alias_name}' maps to {} model '{id}')",
+            requested.bin(),
+            actual.bin(),
         )));
     }
     Some(Ok((alias_name.as_str(), id)))
@@ -218,8 +212,11 @@ fn check_full(id: &str, listed: &[PiModel]) -> Res<String> {
     if !id.contains('/') {
         return Err(format!("{id}: alias must map to provider/id"));
     }
-    // agy models are not in Pi's table; agy itself refuses an unknown one.
-    if !crate::agy::is_agy(id) && !listed.is_empty() && !listed.iter().any(|m| m.name == id) {
+    // agy and codex models are not in Pi's table; each backend refuses an unknown one itself.
+    if crate::agents::BackendKind::from_model(id) == crate::agents::BackendKind::Pi
+        && !listed.is_empty()
+        && !listed.iter().any(|m| m.name == id)
+    {
         return Err(format!(
             "{id} is not among Pi's models (pi --offline --list-models)"
         ));
@@ -658,5 +655,33 @@ mod tests {
             normalize_model_name("provider/gpt-sol", &c),
             "provider/gpt-sol"
         );
+
+        // codex/<alias> resolves cleanly, skips Pi model table, and enforces 3-way mismatch.
+        let c_codex = json!({
+            "models": {
+                "astra": {"model": "codex/gpt-6.3-astra", "thinking": "high"},
+                "neon": {"model": "agy/gemini-4-neon", "thinking": "high"},
+                "sol": {"model": "provider/gpt-sol", "thinking": "low"},
+            }
+        });
+        assert_eq!(
+            resolve_model("codex/astra", &c_codex, &pi).unwrap(),
+            "codex/gpt-6.3-astra"
+        );
+        assert_eq!(
+            resolve_model("codex/gpt-6.3-astra", &c_codex, &pi).unwrap(),
+            "codex/gpt-6.3-astra"
+        );
+        assert_eq!(selected_alias("codex/astra", &c_codex), "astra");
+        assert_eq!(normalize_model_name("codex/astra", &c_codex), "astra");
+        for bad in [
+            "codex/neon",
+            "codex/sol",
+            "agy/astra",
+            "pi/astra",
+        ] {
+            let err = resolve_model(bad, &c_codex, &pi).unwrap_err();
+            assert!(err.contains("backend mismatch"), "{bad}: {err}");
+        }
     }
 }

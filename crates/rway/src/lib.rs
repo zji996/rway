@@ -10,6 +10,7 @@ mod card;
 mod changes;
 mod cleanup;
 mod cmd_out;
+mod codex;
 mod colab;
 mod common;
 mod completion;
@@ -2045,7 +2046,8 @@ fn recover_session_id(run: &Path, meta: &Value) -> Option<String> {
             return Some(id);
         }
     }
-    if !crate::agy::is_agy(s(meta, "model")) {
+    let backend = agents::BackendKind::from_meta(meta);
+    if backend.uses_session_files() {
         let sdir = s(meta, "sessionDir");
         if !sdir.is_empty() {
             for f in agents::session_files(Path::new(sdir)).into_iter().rev() {
@@ -2061,7 +2063,7 @@ fn recover_session_id(run: &Path, meta: &Value) -> Option<String> {
     }
     let fork = s(meta, "fork");
     if !fork.is_empty() {
-        if crate::agy::is_agy(s(meta, "model")) {
+        if !backend.uses_session_files() {
             return Some(fork.to_string());
         } else if Path::new(fork).is_file() {
             let sdir = Path::new(s(meta, "sessionDir"));
@@ -5430,6 +5432,8 @@ fn tiers(args: &[String]) -> Res<i32> {
             let conditions = agents::describe_tier(&json!([rule.clone()])).unwrap_or_default();
             let default_thinking = if crate::agy::is_agy(&pick.model) {
                 "agy default"
+            } else if crate::codex::is_codex(&pick.model) {
+                "codex default"
             } else {
                 "backend default"
             };
@@ -5483,6 +5487,21 @@ fn tiers(args: &[String]) -> Res<i32> {
                         "cost": cost,
                         "backend": "agy",
                         "context": "agy",
+                        "images": true,
+                        "thinking": true,
+                    }),
+                );
+            } else if crate::codex::is_codex(id) {
+                alias_lines.push(format!(
+                    "  {name} → {id} | {cost_display} | codex | true | true"
+                ));
+                aliases_json.insert(
+                    name.clone(),
+                    json!({
+                        "model": id,
+                        "cost": cost,
+                        "backend": "codex",
+                        "context": "codex",
                         "images": true,
                         "thinking": true,
                     }),

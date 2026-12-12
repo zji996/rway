@@ -35,18 +35,95 @@ struct WatchState {
     command_warned_at: Option<Instant>,
 }
 
-fn is_command_output_event(on_agy: bool, event: &Value) -> bool {
-    if on_agy {
-        if s(event, "event") != "step_update" {
-            return false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    Pi,
+    Agy,
+    Codex,
+}
+
+impl BackendKind {
+    pub fn from_model(model: &str) -> Self {
+        if crate::agy::is_agy(model) {
+            Self::Agy
+        } else if crate::codex::is_codex(model) {
+            Self::Codex
+        } else {
+            Self::Pi
         }
-        let u = &event["step_update"];
-        s(u, "step_type") == "tool"
-            && s(u, "tool_name") == "run_command"
-            && s(u, "state") == "ACTIVE"
-    } else {
-        s(event, "type") == "tool_execution_update"
-            && matches!(s(event, "toolName"), "bash" | "")
+    }
+
+    pub fn from_agent(agent: &str) -> Option<Self> {
+        match agent {
+            AGENT => Some(Self::Pi),
+            crate::agy::BIN => Some(Self::Agy),
+            crate::codex::BIN => Some(Self::Codex),
+            _ => None,
+        }
+    }
+
+    pub fn from_meta(meta: &Value) -> Self {
+        let m = s(meta, "model");
+        if !m.is_empty() {
+            Self::from_model(m)
+        } else {
+            Self::from_agent(s(meta, "agent")).unwrap_or(Self::Pi)
+        }
+    }
+
+    pub fn bin(self) -> &'static str {
+        match self {
+            Self::Pi => AGENT,
+            Self::Agy => crate::agy::BIN,
+            Self::Codex => crate::codex::BIN,
+        }
+    }
+
+    /// Only Pi uses local `sessionDir/*.jsonl` session files and `--fork` file copies;
+    /// Agy and Codex continue remote/daemon sessions by ID.
+    pub fn uses_session_files(self) -> bool {
+        matches!(self, Self::Pi)
+    }
+
+    /// Agy and Codex both bypass their CLI built-in sandbox, so read-only reviewers and
+    /// Radar scouts isolate them inside `ro_workspace` snapshots.
+    pub fn needs_ro_workspace(self) -> bool {
+        matches!(self, Self::Agy | Self::Codex)
+    }
+
+    /// Agy and Codex report cumulative token usage across turns in the same session,
+    /// so per-round usage subtracts the session high-water baseline.
+    pub fn reports_cumulative_usage(self) -> bool {
+        matches!(self, Self::Agy | Self::Codex)
+    }
+
+    /// Only Agy consumes in-run appends over a persistent live stdin pipe inside one process;
+    /// Pi (print) and Codex drain appends between rounds via `drain_pi_appends`.
+    pub fn supports_live_stdin_append(self) -> bool {
+        matches!(self, Self::Agy)
+    }
+}
+
+/// The colleague executable a model runs on (`agy`, `codex`, or `pi`).
+pub fn colleague(model: &str) -> &'static str {
+    BackendKind::from_model(model).bin()
+}
+
+fn is_command_output_event(backend: BackendKind, event: &Value) -> bool {
+    match backend {
+        BackendKind::Agy => {
+            if s(event, "event") != "step_update" {
+                return false;
+            }
+            let u = &event["step_update"];
+            s(u, "step_type") == "tool"
+                && s(u, "tool_name") == "run_command"
+                && s(u, "state") == "ACTIVE"
+        }
+        BackendKind::Codex => crate::codex::is_command_output_event(event),
+        BackendKind::Pi => {
+            s(event, "type") == "tool_execution_update" && matches!(s(event, "toolName"), "bash" | "")
+        }
     }
 }
 
@@ -424,7 +501,7 @@ fn loop_threshold(meta: &Value) -> usize {
 /// Optional ADR 0120 colleague-invisible background fork self-check on a copied Pi session file.
 /// Never mutates the live session and never kills the colleague; records a `loop_review` event.
 fn spawn_isolated_loop_review(meta: &Value, run: &Path, cmd: &str, count: usize) {
-    if crate::agy::is_agy(s(meta, "model")) {
+    if BackendKind::from_meta(meta) != BackendKind::Pi {
         return;
     }
     let enabled = setting("LOOP_REVIEW", "") == "1" || b(&meta["loop"], "review");
@@ -1151,6 +1228,8 @@ pub fn tiers_guide(config: &Value) -> String {
                 )
             } else if crate::agy::is_agy(id) {
                 format!("  {alias} → {id}  backend agy  images true  thinking true")
+            } else if crate::codex::is_codex(id) {
+                format!("  {alias} → {id}  backend codex  images true  thinking true")
             } else {
                 format!("  {alias} → {id}  capabilities unknown")
             }
@@ -1215,13 +1294,19 @@ pub fn agent_available(agent: &str) -> bool {
 pub fn pi_bin() -> String {
     setting("PI_BIN", AGENT)
 }
+/// The Codex executable on PATH; `DELEGATE_CODEX_BIN` overrides it with another name or path.
+pub fn codex_bin() -> String {
+    setting("CODEX_BIN", crate::codex::BIN)
+}
 fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
-/// The colleague's executable name for `agent` (the configured Pi for `pi`).
+/// The colleague's executable name for `agent` (respecting `DELEGATE_PI_BIN` / `DELEGATE_CODEX_BIN`).
 fn bin_name(agent: &str) -> String {
     if agent == AGENT {
         pi_bin()
+    } else if agent == crate::codex::BIN {
+        codex_bin()
     } else {
         agent.to_string()
     }
@@ -1284,6 +1369,8 @@ pub fn protocol() -> Value {
     let version = agent_identity(AGENT).ok().and_then(|(_, v)| v);
     let agy_bins = agent_bins(crate::agy::BIN);
     let agy_version = agent_identity(crate::agy::BIN).ok().and_then(|(_, v)| v);
+    let codex_bins = agent_bins(crate::codex::BIN);
+    let codex_version = agent_identity(crate::codex::BIN).ok().and_then(|(_, v)| v);
     let models: serde_json::Map<String, Value> = ALL_TIERS
         .iter()
         .map(|tier| (tier.to_string(), json!(tier_model(&config, tier))))
@@ -1311,6 +1398,15 @@ pub fn protocol() -> Value {
                 "bin": agy_bins.first().map(|(_, real)| real),
                 "version": agy_version,
                 "shadowed": agy_bins.iter().skip(1).map(|(path, _)| path).collect::<Vec<_>>(),
+            },
+            {
+                "name": crate::codex::BIN,
+                "tiers": TIERS,
+                "models": models,
+                "available": !codex_bins.is_empty(),
+                "bin": codex_bins.first().map(|(_, real)| real),
+                "version": codex_version,
+                "shadowed": codex_bins.iter().skip(1).map(|(path, _)| path).collect::<Vec<_>>(),
             }
         ],
         "capacityDefaults": {"maxActive": 32, "maxHeavy": crate::lane::default_local_max_heavy(), "repoMaxActive": 0},
@@ -1974,9 +2070,9 @@ pub fn session_file(dir: &str, id: &str) -> Option<PathBuf> {
             .is_some_and(|n| n.to_string_lossy().ends_with(&format!("_{id}.jsonl")))
     })
 }
-/// What a reply or resume continues: Pi's saved session file, or agy's conversation id.
+/// What a reply or resume continues: Pi's saved session file, or agy/codex's session/thread id.
 pub fn continuation_target(meta: &Value, id: &str) -> Option<String> {
-    if crate::agy::is_agy(s(meta, "model")) {
+    if !BackendKind::from_meta(meta).uses_session_files() {
         Some(id.to_string()).filter(|id| !id.is_empty())
     } else {
         session_file(s(meta, "sessionDir"), id).map(|p| p.to_string_lossy().into())
@@ -2077,13 +2173,15 @@ pub fn run_agent_cancellable(
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
         return Ok(("cancelled".into(), String::new()));
     }
-    if ![AGENT, crate::agy::BIN].contains(&s(meta, "agent")) {
+    if BackendKind::from_agent(s(meta, "agent")).is_none() {
         return Err(format!(
-            "{} runs are no longer supported; delegate runs Pi or agy",
+            "{} runs are no longer supported; delegate runs Pi, agy or codex",
             s(meta, "agent")
         ));
     }
-    let on_agy = crate::agy::is_agy(s(meta, "model"));
+    let backend = BackendKind::from_meta(meta);
+    let on_agy = backend == BackendKind::Agy;
+    let on_codex = backend == BackendKind::Codex;
     let uuid = format!(
         "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
         now_ns() as u32,
@@ -2092,9 +2190,9 @@ pub fn run_agent_cancellable(
         0u16,
         (now_ns() >> 8) as u64 & 0xffffffffffff
     );
-    // agy names its own conversation (reported in its first event); a fork there is the
-    // conversation id to continue.
-    let session = if !s(meta, "fork").is_empty() || on_agy {
+    // agy and codex name their own conversation/thread (reported in their first event); a fork
+    // there is the session/thread id to continue.
+    let session = if !s(meta, "fork").is_empty() || !backend.uses_session_files() {
         None
     } else {
         Some(uuid)
@@ -2116,18 +2214,17 @@ pub fn run_agent_cancellable(
         agent_bin(AGENT)
     };
     let pi_ver = Some(s(meta, "agentVersion")).filter(|v| !v.is_empty());
-    let on_pi_rpc = !on_agy
+    let on_pi_rpc = backend == BackendKind::Pi
         && allow_append
         && !has_images
         && pi_bin_path
             .as_deref()
             .is_some_and(|p| pi_supports_rpc_steer(p, pi_ver));
-    let mut args = if on_agy {
-        crate::agy::command(meta, Some(s(meta, "fork")))
-    } else if on_pi_rpc {
-        command_pi_rpc(meta, session.as_deref())
-    } else {
-        command_pi(meta, session.as_deref())
+    let mut args = match backend {
+        BackendKind::Agy => crate::agy::command(meta, Some(s(meta, "fork"))),
+        BackendKind::Codex => crate::codex::command(meta, Some(s(meta, "fork"))),
+        BackendKind::Pi if on_pi_rpc => command_pi_rpc(meta, session.as_deref()),
+        BackendKind::Pi => command_pi(meta, session.as_deref()),
     };
     if !s(meta, "agentBin").is_empty() {
         args[0] = s(meta, "agentBin").to_string();
@@ -2137,6 +2234,7 @@ pub fn run_agent_cancellable(
         .map(PathBuf::from)
         .unwrap_or_else(|| run.join("prompt.md"));
     let agy_input_log = run.join(format!("agy-input-{attempt}.jsonl"));
+    let codex_input_log = run.join(format!("codex-input-{attempt}.md"));
     let pi_rpc_input_log = run.join(format!("pi-rpc-input-{attempt}.jsonl"));
     let (prompt_file_stdin, initial_agy_line, initial_pi_rpc_line) = if on_agy {
         // agy takes the prompt as one stream-json message; the addendum Pi gets as a
@@ -2156,6 +2254,17 @@ pub fn run_agent_cancellable(
                 .map_err(|e| format!("failed to open {}: {e}", agy_input_log.display()))?;
             (Some(f), None, None)
         }
+    } else if on_codex {
+        let task = fs::read_to_string(&prompt_path)
+            .map_err(|e| format!("failed to read {}: {e}", prompt_path.display()))?;
+        let addendum = if s(meta, "fork").is_empty() { addendum_text } else { "" };
+        let body = crate::codex::input(addendum, &task);
+        write(&codex_input_log, &body)?;
+        let f = OpenOptions::new()
+            .read(true)
+            .open(&codex_input_log)
+            .map_err(|e| format!("failed to open {}: {e}", codex_input_log.display()))?;
+        (Some(f), None, None)
     } else if on_pi_rpc {
         let task = fs::read_to_string(&prompt_path)
             .map_err(|e| format!("failed to read {}: {e}", prompt_path.display()))?;
@@ -2442,6 +2551,11 @@ pub fn run_agent_cancellable(
     );
     crate::deny::inject(&mut c, meta, run)?;
     crate::source_guard::inject(&mut c, meta, run)?;
+    if on_codex && Path::new("/bin/bash").is_file() {
+        // Force Bash so Codex's login shell reads `<run>/bash-env` via `BASH_ENV`,
+        // preventing non-Bash user shells (e.g. zsh) from bypassing shim PATH pinning.
+        c.env("SHELL", "/bin/bash");
+    }
     c.env("DELEGATE_AGENT", s(meta, "agent"))
         .env("DELEGATE_RUN_DIR", s(meta, "dir"));
     c.env("PI_DELEGATE_ACTIVE", "1");
@@ -2774,7 +2888,8 @@ pub fn run_agent_cancellable(
     let mut settled = false;
     let mut current_round = crate::runs::max_round_result_num(run) + 1;
     let mut agy_filter = crate::agy::Filter::default();
-    let mut agy_session = String::new();
+    let mut codex_filter = crate::codex::Filter::default();
+    let mut remote_session = String::new();
     let is_reviewer = b(meta, "isReviewer");
     let mut loop_detector = LoopDetector::new(loop_threshold(meta), is_reviewer);
     let mut loop_stopped = false;
@@ -2933,48 +3048,84 @@ pub fn run_agent_cancellable(
                     }
                 }
             }
-            let items = if on_agy {
-                if agy_session.is_empty() {
-                    if let Some(id) = crate::agy::conversation(&event) {
-                        agy_session = id.to_string();
-                        usage_tracker.observe_session(id);
-                        let _ = writeln!(
-                            log,
-                            "{}",
-                            json!({"e":"session","id":id,"attempt":attempt,"at":iso()})
-                        );
+            let items = match backend {
+                BackendKind::Agy => {
+                    if remote_session.is_empty() {
+                        if let Some(id) = crate::agy::conversation(&event) {
+                            remote_session = id.to_string();
+                            usage_tracker.observe_session(id);
+                            let _ = writeln!(
+                                log,
+                                "{}",
+                                json!({"e":"session","id":id,"attempt":attempt,"at":iso()})
+                            );
+                        }
                     }
+                    if let Some(raw_u) = crate::agy::extract_usage(&event) {
+                        usage_tracker.observe_live_usage(crate::usage::TokenCounts::from_tuple(raw_u));
+                    }
+                    agy_filter.events(&event)
                 }
-                if let Some(raw_u) = crate::agy::extract_usage(&event) {
-                    usage_tracker.observe_live_usage(crate::usage::TokenCounts::from_tuple(raw_u));
+                BackendKind::Codex => {
+                    if remote_session.is_empty() {
+                        if let Some(id) = crate::codex::thread_id(&event) {
+                            remote_session = id.to_string();
+                            usage_tracker.observe_session(id);
+                            let _ = writeln!(
+                                log,
+                                "{}",
+                                json!({"e":"session","id":id,"attempt":attempt,"at":iso()})
+                            );
+                        }
+                    }
+                    if let Some(raw_u) = crate::codex::extract_usage(&event) {
+                        usage_tracker.observe_live_usage(crate::usage::TokenCounts::from_tuple(raw_u));
+                    }
+                    codex_filter.events(&event)
                 }
-                agy_filter.events(&event)
-            } else {
-                filter_pi(&event)
+                BackendKind::Pi => filter_pi(&event),
             };
             if items.iter().any(|item| s(item, "e") == "bash") {
-                let raw_cmd = if on_agy {
-                    crate::agy::raw_bash_command(&event)
-                } else {
-                    let cmd = s(&event["args"], "command");
-                    (!cmd.is_empty()).then_some(cmd)
+                let raw_cmd: Option<std::borrow::Cow<'_, str>> = match backend {
+                    BackendKind::Agy => {
+                        crate::agy::raw_bash_command(&event).map(std::borrow::Cow::Borrowed)
+                    }
+                    BackendKind::Codex => crate::codex::raw_bash_command(&event),
+                    BackendKind::Pi => {
+                        let cmd = s(&event["args"], "command");
+                        (!cmd.is_empty()).then_some(std::borrow::Cow::Borrowed(cmd))
+                    }
                 };
                 if let Some(cmd) = raw_cmd {
                     if cmd.chars().count() > 180 || cmd.trim_start().starts_with("node -e") {
-                        crate::source_watch::record_bash_if_source(meta, run, cmd);
+                        crate::source_watch::record_bash_if_source(meta, run, cmd.as_ref());
                     }
                 }
             }
-            if items.is_empty() && is_command_output_event(on_agy, &event) {
-                let (mutex, changed) = &*watch;
-                let mut state = mutex.lock().unwrap();
-                if state.commands > 0 {
-                    state.command_output_at = Some(Instant::now());
-                    state.command_output_queued = lane::queued_seconds(run);
-                    if state.command_warned_at.take().is_some() {
-                        clear_stall_warning_for_kind(run, "command");
+            if items.is_empty() {
+                let is_cmd_out = is_command_output_event(backend, &event);
+                if is_cmd_out || on_codex {
+                    let (mutex, changed) = &*watch;
+                    let mut state = mutex.lock().unwrap();
+                    let mut notify = false;
+                    if is_cmd_out && state.commands > 0 {
+                        state.command_output_at = Some(Instant::now());
+                        state.command_output_queued = lane::queued_seconds(run);
+                        if state.command_warned_at.take().is_some() {
+                            clear_stall_warning_for_kind(run, "command");
+                        }
+                        notify = true;
                     }
-                    changed.notify_one();
+                    if on_codex && state.commands == 0 {
+                        state.last = Instant::now();
+                        if state.idle_warned_at.take().is_some() {
+                            clear_stall_warning_for_kind(run, "idle");
+                        }
+                        notify = true;
+                    }
+                    if notify {
+                        changed.notify_one();
+                    }
                 }
             }
             let mut bash_done_in_batch: Option<(String, String, bool, String)> = None;
@@ -3046,7 +3197,7 @@ pub fn run_agent_cancellable(
                         turn = item;
                         answer.clear();
                     }
-                    "result" | "message" if on_agy => {
+                    "result" | "message" if matches!(backend, BackendKind::Agy | BackendKind::Codex) => {
                         answer = crate::agy::relative_links(s(&item, "text"), s(meta, "workdir"))
                     }
                     "result" | "message" => answer = s(&item, "text").into(),
@@ -3128,7 +3279,7 @@ pub fn run_agent_cancellable(
             // At each agy turn boundary (`result` / `settled`), drain any appended follow-up
             // messages over the live stdin pipe, or mark the in-run channel closed and drop stdin
             // so agy finishes cleanly while later arrivals fall back to `_reply-pending`.
-            if on_agy && allow_append && settled && agy_stdin.is_some() {
+            if backend.supports_live_stdin_append() && allow_append && settled && agy_stdin.is_some() {
                 let is_ok_turn = s(&turn, "stopReason") == "stop"
                     && !lane::stopped()
                     && !cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
@@ -3333,7 +3484,7 @@ pub fn run_agent_cancellable(
     }
     drop(agy_overlay);
     let _ = fs::remove_file(run.join("agy_home"));
-    if !on_agy {
+    if backend.uses_session_files() {
         let created = session_files(session_dir)
             .into_iter()
             .filter(|x| !known.contains(x))
@@ -4056,31 +4207,40 @@ mod tests {
     }
 
     #[test]
-    fn command_output_event_matches_pi_and_agy_streaming_updates() {
+    fn command_output_event_matches_pi_agy_and_codex_streaming_updates() {
         assert!(is_command_output_event(
-            false,
+            BackendKind::Pi,
             &json!({"type": "tool_execution_update", "toolName": "bash", "partialResult": {"content": [{"text": "step 1"}]}})
         ));
         assert!(!is_command_output_event(
-            false,
+            BackendKind::Pi,
             &json!({"type": "tool_execution_update", "toolName": "read"})
         ));
         assert!(!is_command_output_event(
-            false,
+            BackendKind::Pi,
             &json!({"type": "tool_execution_start", "toolName": "bash"})
         ));
 
         assert!(is_command_output_event(
-            true,
+            BackendKind::Agy,
             &json!({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "run_command", "state": "ACTIVE"}})
         ));
         assert!(!is_command_output_event(
-            true,
+            BackendKind::Agy,
             &json!({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "run_command", "state": "DONE"}})
         ));
         assert!(!is_command_output_event(
-            true,
+            BackendKind::Agy,
             &json!({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "hi"}})
+        ));
+
+        assert!(is_command_output_event(
+            BackendKind::Codex,
+            &json!({"type": "item.updated", "item": {"id": "item_1", "type": "command_execution", "status": "in_progress"}})
+        ));
+        assert!(!is_command_output_event(
+            BackendKind::Codex,
+            &json!({"type": "item.completed", "item": {"id": "item_1", "type": "command_execution", "status": "completed"}})
         ));
     }
 

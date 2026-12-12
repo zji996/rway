@@ -49,4 +49,8 @@ rway tiers \
 
 ## agy 同事
 
-别名映射到 `agy/<agy 模型 id>`（如 `{"neon":{"model":"agy/gemini-4-neon","thinking":"high"}}`，id 见 `agy models`）的任务由 Antigravity CLI 执行，其余仍是 Pi。和 Pi 一样全权限（`--dangerously-skip-permissions`，只读任务照旧在快照工作树里）；提示经 stdin 以 stream-json 传入，固定附言放在首条消息开头；`--thinking` 映射为 `--effort`，off/minimal 取 low（每次调用都思考）。reply 用 `--conversation` 续接同一会话；换到另一个同事（Pi↔agy）时开新会话。agy 的命令是它自己的子进程，进程范围、按 pid 结束和 bash 守卫不变；`probe` 也走 agy。
+别名映射到 `agy/<agy 模型 id>`（如 `{"neon":{"model":"agy/gemini-4-neon","thinking":"high"}}`，id 见 `agy models`）的任务由 Antigravity CLI 执行。和 Pi 一样全权限（`--dangerously-skip-permissions`，只读任务照旧在快照工作树里）；提示经 stdin 以 stream-json 传入，固定附言放在首条消息开头；`--thinking` 映射为 `--effort`，off/minimal 取 low（每次调用都思考）。reply 用 `--conversation` 续接同一会话；换到另一个同事（Pi↔agy↔codex）时开新会话。agy 的命令是它自己的子进程，进程范围、按 pid 结束和 bash 守卫不变；`probe` 也走 agy。
+
+## codex 同事
+
+别名映射到 `codex/<codex 模型 id>`（如 `{"astra":{"model":"codex/gpt-6.3-astra","thinking":"high"}}`）的任务由 OpenAI Codex CLI（`codex exec --json`，支持 `DELEGATE_CODEX_BIN` 覆盖路径）执行，也支持 `--model codex/<别名>` 展示语法（三方后端不一致严格报错）。全权限运行（`--dangerously-bypass-approvals-and-sandbox --disable hooks --disable shell_snapshot`），只读审查与 Radar 侦察统一在 `ro_workspace` 快照目录隔离；`--thinking` 映射为 `-c model_reasoning_effort="<level>"`（`off|minimal|low` 统一为 `low`），`--image` 原生经 `-i` 传入。`reply` 与运行中追加均经 `codex exec --color never resume <thread_id> -` 续接同一线程（支持追问附图）；跨 `review-ro` 目录的审查自动开新会话以避免锁定旧 `cwd`。累计用量按 `thread_id` 自动扣除基线并拆分非缓存输入（`isAgy: false`，`rway usage --all` 可查）；`probe` 使用 `--ephemeral --sandbox read-only -c approval_policy="never"` 零残留探活。

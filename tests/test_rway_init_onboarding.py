@@ -772,6 +772,33 @@ class RwayInitOnboardingTests(unittest.TestCase):
         self.assertIn("新会话选号 [Gemini]：host", pick_res.stdout)
         self.assertNotIn("固定号（none", pick_res.stdout)
 
+    def test_init_codex_only_machine_reports_codex_fallback_instead_of_no_backend(self):
+        fake_codex = self.tmp / "codex-only-bin" / "codex"
+        fake_codex.parent.mkdir(parents=True, exist_ok=True)
+        fake_codex.write_text(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.177.3'; exit 0; fi\nexit 0\n",
+            encoding="utf-8",
+        )
+        fake_codex.chmod(0o755)
+        env_codex = self._clean_env(
+            path_dirs=["/usr/bin", "/bin"],
+            extra={"DELEGATE_CODEX_BIN": str(fake_codex)},
+        )
+        res = self._run_rway("init", "--auto", "--json", env=env_codex)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        doc = json.loads(res.stdout)
+        self.assertTrue(doc["ok"])
+        self.assertFalse(doc["agyAvailable"])
+        self.assertEqual(doc["account"]["status"], "codex_fallback")
+        self.assertIn("tiers --alias astra=codex/<model>", doc["account"]["detail"])
+
+        # Text mode (`rway init --auto`) must show actionable next step instead of false "就绪："
+        res_txt = self._run_rway("init", "--auto", env=env_codex)
+        self.assertEqual(res_txt.returncode, 0, res_txt.stdout + res_txt.stderr)
+        self.assertNotIn("就绪：", res_txt.stdout)
+        self.assertIn("下一步：", res_txt.stdout)
+        self.assertIn("tiers --alias astra=codex/<model>", res_txt.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

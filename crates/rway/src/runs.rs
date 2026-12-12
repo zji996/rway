@@ -1066,7 +1066,7 @@ pub fn next_step(
             shell_quote(&script.to_string()),
             shell_quote(&name),
             if sum["session"].as_str().is_none_or(str::is_empty)
-                || ([crate::agents::AGENT, crate::agy::BIN].contains(&s(meta, "agent"))
+                || (crate::agents::BackendKind::from_agent(s(meta, "agent")).is_some()
                     && crate::agents::continuation_target(meta, s(sum, "session")).is_none())
             {
                 "--fresh "

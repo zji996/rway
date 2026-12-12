@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `rway`：新增一等公民 `codex/` 同事后端（`W856`）——引入三态 `BackendKind` 与独立 `codex.rs` 驱动，支持 `codex exec --json` / `codex exec --color never resume`（含运行中附图 `in_run` 追加）、`SHELL=/bin/bash` 与 `<run>/bash-env` 在外部 `BASH_ENV` 之后重钉 shim `PATH` 防 `bash -lc` 绕过 `agentDeny`、按 `thread_id` 拆非缓存输入并减基线的累计用量统计（`isAgy: false`）、Codex 审查员与 Radar Scout 的 `ro_workspace` 隔离及同目录热缓存续审（`reviewContinuationAgent: "codex"`）、`--ephemeral --sandbox read-only` 零残留 `probe` 探活、Codex 瞬时/永久错误分类，以及 `rway init` 仅装 `codex` 时的 `codex_fallback` 兜底提示。
 - `rway`：修复非登录 SSH 下验收、核验和同事找不到 Go 等工具的问题，保留 shim 与原 PATH 顺序后补齐已有工具目录。
 - `rway`：修复 `wait` 在任务退出后因 supervisor 持锁超时仍阻塞，以及 `wait --since` 在收尾时跳过新事件的问题。
 - `rway tui`：过滤输入支持终端常用的 `Ctrl-U` 清空和 `Ctrl-W` 删除前一个词，并在底部提示与快捷键帮助中明确显示，减少主控反复修改搜索条件的按键成本。

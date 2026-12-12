@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"01a26b84-8ddd-7eb0-bce8-331ebf2f4f2c"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"CODEX_FIXTURE_OK","phase":"final_answer"}}
+{"type":"turn.completed","usage":{"input_tokens":31845,"cached_input_tokens":30592,"cache_write_input_tokens":0,"output_tokens":57,"reasoning_output_tokens":0}}

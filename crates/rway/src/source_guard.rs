@@ -407,7 +407,9 @@ pub fn command(args: &[String]) -> Res<i32> {
 
 pub fn inject(command: &mut Command, meta: &Value, run: &Path) -> Res<()> {
     let source = s(&meta["worktree"], "source");
-    if !Path::new(source).is_absolute() || source == s(&meta["worktree"], "path") {
+    let guard_source = Path::new(source).is_absolute() && source != s(&meta["worktree"], "path");
+    let shims = crate::deny::shim_dirs(run);
+    if !guard_source && shims.is_empty() {
         return Ok(());
     }
     let env = run.join("bash-env");
@@ -419,10 +421,23 @@ pub fn inject(command: &mut Command, meta: &Value, run: &Path) -> Res<()> {
     if let Some(previous) = previous.filter(|p| Path::new(p) != env) {
         body.push_str(&format!("[ ! -f {0} ] || . {0}\n", shell_quote(&previous)));
     }
-    body.push_str(&format!(
-        "__delegate_source_check() {{\n case \"$PWD/\" in {source}/*) ;; *) case \"$1\" in *{source}*|ln\\ *|*/ln\\ *|*\\ ln\\ *) ;; *) return 0;; esac;; esac\n {binary} _source-check {run} \"$1\" \"$PWD\" || exit 77\n}}\ntrap '__delegate_source_check \"$BASH_COMMAND\"' DEBUG\n",
-        source=shell_quote(source), binary=shell_quote(&script().to_string_lossy()), run=shell_quote(&run.to_string_lossy())
-    ));
+    if !shims.is_empty() {
+        let prefix = shims
+            .iter()
+            .map(|d| d.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(":");
+        body.push_str(&format!(
+            "export PATH={}\"${{PATH:+:$PATH}}\"\n",
+            shell_quote(&prefix)
+        ));
+    }
+    if guard_source {
+        body.push_str(&format!(
+            "__delegate_source_check() {{\n case \"$PWD/\" in {source}/*) ;; *) case \"$1\" in *{source}*|ln\\ *|*/ln\\ *|*\\ ln\\ *) ;; *) return 0;; esac;; esac\n {binary} _source-check {run} \"$1\" \"$PWD\" || exit 77\n}}\ntrap '__delegate_source_check \"$BASH_COMMAND\"' DEBUG\n",
+            source=shell_quote(source), binary=shell_quote(&script().to_string_lossy()), run=shell_quote(&run.to_string_lossy())
+        ));
+    }
     write(&env, body)?;
     command.env("BASH_ENV", env);
     Ok(())
@@ -588,5 +603,116 @@ mod tests {
             assert!(refused(&cmd, &tree, &source).is_some(), "expected refuse from worktree: {cmd}");
             assert!(refused(&cmd, &source, &source).is_some(), "expected refuse inside source: {cmd}");
         }
+    }
+
+    #[test]
+    fn bash_env_repins_agent_shims_ahead_of_login_profile_local_bin() {
+        use std::os::unix::fs::PermissionsExt;
+        if !Path::new("/bin/bash").is_file() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "delegate-bash-env-pin-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let fake_home = base.join("home");
+        let local_bin = fake_home.join(".local/bin");
+        let run = base.join("run");
+        let shims = run.join("agent-shims");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&shims).unwrap();
+
+        // Simulate ~/.profile prepending ~/.local/bin onto PATH on login shells.
+        std::fs::write(
+            fake_home.join(".profile"),
+            "export PATH=\"$HOME/.local/bin:$PATH\"\n",
+        )
+        .unwrap();
+        let real_tool = local_bin.join("deniedtool");
+        std::fs::write(&real_tool, "#!/bin/sh\necho REAL_TOOL\nexit 0\n").unwrap();
+        std::fs::set_permissions(&real_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shim_tool = shims.join("deniedtool");
+        std::fs::write(&shim_tool, "#!/bin/sh\necho SHIM_BLOCKED >&2\nexit 77\n").unwrap();
+        std::fs::set_permissions(&shim_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Even without a worktree (guard_source == false), shim_dirs must inject bash-env.
+        let meta = serde_json::json!({"env": {}});
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["-lc", "deniedtool"]);
+        cmd.env("HOME", &fake_home);
+        crate::deny::inject(&mut cmd, &meta, &run).unwrap();
+        inject(&mut cmd, &meta, &run).unwrap();
+
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(77), "stdout={:?} stderr={:?}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("SHIM_BLOCKED"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bash_env_repins_shims_after_existing_external_bash_env() {
+        use std::os::unix::fs::PermissionsExt;
+        if !Path::new("/bin/bash").is_file() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "delegate-bash-env-prev-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let user_bin = base.join("user-bin");
+        let run = base.join("run");
+        let shims = run.join("agent-shims");
+        std::fs::create_dir_all(&user_bin).unwrap();
+        std::fs::create_dir_all(&shims).unwrap();
+
+        let user_tool = user_bin.join("deniedtool");
+        std::fs::write(&user_tool, "#!/bin/sh\necho USER_TOOL\nexit 0\n").unwrap();
+        std::fs::set_permissions(&user_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shim_tool = shims.join("deniedtool");
+        std::fs::write(&shim_tool, "#!/bin/sh\necho SHIM_WINS >&2\nexit 77\n").unwrap();
+        std::fs::set_permissions(&shim_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Simulate a user's existing BASH_ENV that prepends user_bin onto PATH.
+        let prev_env = base.join("user-bash-env.sh");
+        std::fs::write(
+            &prev_env,
+            format!("export PATH=\"{}:$PATH\"\n", user_bin.display()),
+        )
+        .unwrap();
+
+        let meta = serde_json::json!({
+            "env": {
+                "BASH_ENV": prev_env.to_string_lossy(),
+            }
+        });
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["-lc", "deniedtool"]);
+        crate::deny::inject(&mut cmd, &meta, &run).unwrap();
+        inject(&mut cmd, &meta, &run).unwrap();
+
+        let generated = std::fs::read_to_string(run.join("bash-env")).unwrap();
+        let prev_pos = generated.find("user-bash-env.sh").expect("sources previous BASH_ENV");
+        let export_pos = generated.find("export PATH=").expect("pins shim PATH");
+        assert!(
+            prev_pos < export_pos,
+            "export PATH must come AFTER sourcing previous BASH_ENV:\n{generated}"
+        );
+
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(77),
+            "stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("SHIM_WINS"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

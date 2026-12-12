@@ -190,6 +190,48 @@ fn push_agy_event(seen: &mut Seen, value: &Value, at: f64) {
     }
 }
 
+fn push_codex_event(seen: &mut Seen, value: &Value, at: f64) {
+    match s(value, "type") {
+        "item.started" | "item.updated" | "item.completed" => {
+            // Non-fatal warnings (`item.completed` with `item.type == "error"`) are ignored.
+            if s(&value["item"], "type") == "error" {
+                return;
+            }
+            if seen.first.is_none() {
+                seen.first = Some(at);
+            }
+        }
+        "turn.completed" => {
+            if seen.first.is_none() {
+                seen.first = Some(at);
+            }
+            seen.ok = true;
+        }
+        "turn.failed" => {
+            seen.ok = false;
+            let detail = [s(&value["error"], "message"), s(value, "message")]
+                .into_iter()
+                .find(|text| !text.is_empty())
+                .unwrap_or("error");
+            seen.error = detail.lines().next().unwrap_or("").trim().to_string();
+        }
+        "error" => {
+            let msg = s(value, "message");
+            if msg
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("reconnecting...")
+            {
+                return;
+            }
+            seen.ok = false;
+            let detail = if msg.is_empty() { "error" } else { msg };
+            seen.error = detail.lines().next().unwrap_or("").trim().to_string();
+        }
+        _ => {}
+    }
+}
+
 fn push_event(seen: &mut Seen, value: &Value, at: f64) {
     if !s(value, "event").is_empty() {
         return push_agy_event(seen, value, at);
@@ -300,7 +342,9 @@ fn probe_one_for_account(
     let Ok(stderr) = fs::File::create(&stderr_path) else {
         return result(false, "cannot create stderr log".into(), None);
     };
-    let agy = crate::agy::is_agy(model_id(pattern));
+    let kind = agents::BackendKind::from_model(model_id(pattern));
+    let agy = kind == agents::BackendKind::Agy;
+    let codex = kind == agents::BackendKind::Codex;
     if agy {
         if let Err(e) = write(&prompt, crate::agy::input("", PROMPT, &[])) {
             return result(false, e.to_string(), None);
@@ -322,22 +366,49 @@ fn probe_one_for_account(
         None
     };
     let mut command = Command::new(bin);
-    if agy {
-        // Lowest effort keeps the probe cheap; agy always thinks.
-        let meta = serde_json::json!({"model": model_id(pattern), "thinking": "low", "agy": agy_cfg});
-        command.args(&crate::agy::command(&meta, None)[1..]);
-    } else {
-        command
-            .arg("--session-dir")
-            .arg(dir.join("session"))
-            .arg("--mode")
-            .arg("json")
-            .arg("--model")
-            .arg(model_id(pattern));
-        if thinking_off {
-            command.args(["--thinking", "off"]);
+    match kind {
+        agents::BackendKind::Agy => {
+            // Lowest effort keeps the probe cheap; agy always thinks.
+            let meta =
+                serde_json::json!({"model": model_id(pattern), "thinking": "low", "agy": agy_cfg});
+            command.args(&crate::agy::command(&meta, None)[1..]);
         }
-        command.arg("-p");
+        agents::BackendKind::Codex => {
+            command.args([
+                "exec",
+                "--json",
+                "--color",
+                "never",
+                "--ephemeral",
+                "--sandbox",
+                "read-only",
+                "-c",
+                "approval_policy=\"never\"",
+                "--disable",
+                "hooks",
+                "--disable",
+                "shell_snapshot",
+                "--skip-git-repo-check",
+            ]);
+            let cid = crate::codex::model_id(model_id(pattern));
+            if !cid.is_empty() {
+                command.args(["-m", cid]);
+            }
+            command.args(["-c", "model_reasoning_effort=\"low\"", "-"]);
+        }
+        agents::BackendKind::Pi => {
+            command
+                .arg("--session-dir")
+                .arg(dir.join("session"))
+                .arg("--mode")
+                .arg("json")
+                .arg("--model")
+                .arg(model_id(pattern));
+            if thinking_off {
+                command.args(["--thinking", "off"]);
+            }
+            command.arg("-p");
+        }
     }
     command
         .current_dir(dir)
@@ -348,8 +419,11 @@ fn probe_one_for_account(
     if let Some(ref overlay) = agy_overlay {
         overlay.apply_env(&mut command);
     }
+    if codex && Path::new("/bin/bash").is_file() {
+        command.env("SHELL", "/bin/bash");
+    }
     command
-        .env("DELEGATE_AGENT", agents::AGENT)
+        .env("DELEGATE_AGENT", kind.bin())
         .env("PI_DELEGATE_ACTIVE", "1");
     group(&mut command);
     let mut child = match command.spawn() {
@@ -390,7 +464,10 @@ fn probe_one_for_account(
             Ok(line) => {
                 let at = started.elapsed().as_secs_f64();
                 match serde_json::from_str::<Value>(&line) {
-                    Ok(event) => push_event(&mut seen, &event, at),
+                    Ok(event) => match kind {
+                        agents::BackendKind::Codex => push_codex_event(&mut seen, &event, at),
+                        _ => push_event(&mut seen, &event, at),
+                    },
                     Err(_) if seen.stray.is_empty() => {
                         if !line.trim().is_empty() {
                             seen.stray = line.trim().to_string();
@@ -555,10 +632,15 @@ pub fn command(args: &[String]) -> Res<i32> {
     }
     let pi = agents::agent_bin(agents::AGENT);
     let agy = agents::agent_bin(crate::agy::BIN);
+    let codex = agents::agent_bin(crate::codex::BIN);
     let bin_for = |model: &str| -> Res<std::path::PathBuf> {
-        let name = crate::agy::colleague(model_id(model));
-        let found = if name == crate::agy::BIN { agy.clone() } else { pi.clone() };
-        found.ok_or_else(|| format!("missing required tools: {name}"))
+        let kind = agents::BackendKind::from_model(model_id(model));
+        let found = match kind {
+            agents::BackendKind::Agy => agy.clone(),
+            agents::BackendKind::Codex => codex.clone(),
+            agents::BackendKind::Pi => pi.clone(),
+        };
+        found.ok_or_else(|| format!("missing required tools: {}", kind.bin()))
     };
     for model in &jobs {
         bin_for(model)?;
@@ -732,5 +814,57 @@ mod tests {
         assert!(parse_ok(&["--tier", "huge"]).is_err());
         assert!(parse_ok(&["--tier", "scout", "--model", "p/m"]).is_err());
         assert!(parse_ok(&["surprise"]).is_err());
+    }
+
+    #[test]
+    fn push_codex_event_handles_real_fixtures_success_reconnect_and_turn_failed() {
+        const EXEC_TOOL: &str =
+            include_str!("../../../tests/fixtures/codex-0.177.3/exec_tool.jsonl");
+        const ERROR_MODEL: &str =
+            include_str!("../../../tests/fixtures/codex-0.177.3/error_model.jsonl");
+
+        // 1. Real `exec_tool.jsonl`: records first-byte latency on first non-error item and succeeds.
+        let mut ok_seen = Seen::default();
+        for (idx, line) in EXEC_TOOL.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            let ev: Value = serde_json::from_str(line).unwrap();
+            push_codex_event(&mut ok_seen, &ev, (idx + 1) as f64);
+        }
+        assert!(ok_seen.ok);
+        assert!(ok_seen.error.is_empty());
+        assert_eq!(ok_seen.first, Some(3.0)); // item_0 agent_message on line 3
+
+        // 2. Non-fatal warnings + `Reconnecting...` followed by recovery `turn.completed` must pass.
+        let mut recovered = Seen::default();
+        for (idx, line) in ERROR_MODEL
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .take(8) // thread.started, item.completed(error), turn.started, 4x Reconnecting..., item.completed(error)
+            .enumerate()
+        {
+            let ev: Value = serde_json::from_str(line).unwrap();
+            push_codex_event(&mut recovered, &ev, (idx + 1) as f64 * 0.1);
+        }
+        assert!(recovered.error.is_empty(), "warnings/reconnecting must not fail probe: {}", recovered.error);
+        assert!(recovered.first.is_none());
+        push_codex_event(
+            &mut recovered,
+            &json!({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}),
+            1.2,
+        );
+        assert!(recovered.ok);
+        assert_eq!(recovered.first, Some(1.2));
+
+        // 3. Full `error_model.jsonl` ending in `turn.failed` fails and extracts error detail.
+        let mut failed_seen = Seen::default();
+        for (idx, line) in ERROR_MODEL.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            let ev: Value = serde_json::from_str(line).unwrap();
+            push_codex_event(&mut failed_seen, &ev, (idx + 1) as f64 * 0.1);
+        }
+        assert!(!failed_seen.ok);
+        assert!(
+            failed_seen.error.contains("nonexistent-model-xyz"),
+            "unexpected error detail: {}",
+            failed_seen.error
+        );
     }
 }

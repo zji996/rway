@@ -18,9 +18,9 @@ state 通常描述答复。普通只读写文件仍是 `answered`（`--shell` �
 
 `busy <资源>` 是独立查询：占用时退出 0 并打印占用者，空闲退出 1 且不输出；它不改变任务验收判定。`acceptBlind` 命中只提示验收盲区，不改变 `delivered`。
 
-`probe` 是派发前的连通检查：models 别名表里已登记的每个模型（按完整名去重）用与 `start` 相同的 Pi 可执行文件、环境与 provider 配置并行发一条极短请求（能关就关思考），每个模型一行给出 ok/FAIL、总耗时与首字、在哪些档与规则此刻是否命中（窗口与 maxActive 占用）、失败时 Pi 报错的第一行原文；末行是不带 `--tier` 时 `start` 会选的模型。不建 worktree、不写 run 目录、不占名额；推断用途会选的模型失败退出 1，全通过 0，参数错误 2。不要用裸 HTTP 代替：上游可能只拒绝探测器的 User-Agent，而 Pi 的请求正常。
+`probe` 是派发前的连通检查：models 别名表里已登记的每个模型（按完整名去重）用与 `start` 相同的同事可执行文件（Pi、`agy` 或 `codex`，`codex` 启用 `--ephemeral --sandbox read-only` 零落盘残留）、环境与 provider 配置并行发一条极短请求（能关就关思考），每个模型一行给出 ok/FAIL、总耗时与首字、在哪些档与规则此刻是否命中（窗口与 maxActive 占用）、失败时同事报错的第一行原文；末行是不带 `--tier` 时 `start` 会选的模型。不建 worktree、不写 run 目录、不占名额；推断用途会选的模型失败退出 1，全通过 0，参数错误 2。不要用裸 HTTP 代替：上游可能只拒绝探测器的 User-Agent，而真实 CLI 请求正常。
 
-上游瞬时中断（回答流被切断、连接重置或超时、502/503/504、Pi 自己没重试的 429）不算任务失败：按 15s、45s、120s 退避，每次先用 `probe` 同款请求确认该模型恢复，再让同一会话（`--fork`）接着做——同模型、同 worktree，已读与已改都在，最多 3 次；用尽后照常判失败（只读或未改文件的仍升档）。等待期间 `status` 显示“上游中断，第 n 次续做，等待 Ns”；结论 JSON 带 `resumes` 与 `transientError`（最后一次瞬时错误原文），短行也显示。鉴权失败、400、模型不存在不续做，手动 `stop` 不续做；`DELEGATE_RESUME_BACKOFF` 改退避列表（`0` 关闭）。
+上游瞬时中断（回答流被切断、WebSocket/传输通道重置或超时、502/503/504、服务端过载或未由 CLI 重试的 429）不算任务失败：按 15s、45s、120s 退避，每次先用 `probe` 同款请求确认该模型恢复，再让同一会话（Pi `--fork`、`agy --conversation` 或 `codex exec --color never resume`）接着做——同模型、同 worktree，已读与已改都在，最多 3 次；用尽后照常判失败（只读或未改文件的仍升档）。等待期间 `status` 显示“上游中断，第 n 次续做，等待 Ns”；结论 JSON 带 `resumes` 与 `transientError`（最后一次瞬时错误原文），短行也显示。鉴权/未登录、400、模型不存在、上下文超窗以及套餐/预算硬上限（如 `usage_limit_exceeded`）不续做，手动 `stop` 不续做；`DELEGATE_RESUME_BACKOFF` 改退避列表（`0` 关闭）。
 
 `agentDeny` 默认按 argv 前缀拦截，`exact: true` 仅拦完全相等的参数；同事及其 `lane` 命中退出 `77` 并给替代提示，结论带 `denied`。同事跑相关检查，主控合入一批后跑全量；验收、证据、setup、apply 生成与复验、主控 lane 用原 PATH。
 

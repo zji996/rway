@@ -151,13 +151,10 @@ pub fn is_agy(model: &str) -> bool {
     model.starts_with(PREFIX)
 }
 
-/// The colleague executable a model runs on: `agy` for `agy/…`, otherwise Pi.
+/// The colleague executable a model runs on (`agy`, `codex`, or `pi`).
+#[allow(dead_code)]
 pub fn colleague(model: &str) -> &'static str {
-    if is_agy(model) {
-        BIN
-    } else {
-        crate::agents::AGENT
-    }
+    crate::agents::BackendKind::from_model(model).bin()
 }
 
 /// agy's model id without the registry prefix.

@@ -4,10 +4,10 @@
 
 | 命令 | 作用 |
 |---|---|
-| `init [--auto\|--yes\|--preset agy\|--reset-preset\|--dry-run\|--json]` | 首次上手一键初始化：自动探测并收编本机已登录 `agy`（支持 `~/.gemini` 文件与桌面钥匙串/Keychain/ADC `mode="host"` 双轨直通），按需写入推荐路由预设 `config.json` 与 `fit.json`（不覆盖已有配置） |
+| `init [--auto\|--yes\|--preset agy\|--reset-preset\|--dry-run\|--json]` | 首次上手一键初始化：自动探测并收编本机已登录 `agy`（支持 `~/.gemini` 文件与桌面钥匙串/Keychain/ADC `mode="host"` 双轨直通），按需写入推荐路由预设 `config.json` 与 `fit.json`（不覆盖已有配置）；未装 `agy` 时自动检测 Pi 模型（`pi_fallback`）或本机 `codex`（`codex_fallback`）并给配置指引 |
 | `start [选项] [任务说明]` | 后台启动，立即返回一行状态；派发前预检路径与符号印 stderr，`--no-brief-check` 可关；`--worktree` 写任务以及路由到 `cost:high` 模型（无 `--image`/`--in`）的只读审阅默认先派只读探路出 `≤6 KB` 签名锚点地图（`--no-scout`、`.delegate.json` `"scoutFirst": false` 例外），未传 `--map`/`--no-scout` 时自动扫描近 24h 同仓热图，高置信命中（已完成且精确路径重叠、无重叠漂移）直接自动复用免重跑探路，其余候选在 stderr 提醒；`--map <run-id\|文件>` 直接复用既有侦察/审查结果、共享等待同仓运行中/排队中的只读 `scout`/`review`/`探路-*`（1 路画图→N 路写手共享，目标失败/取消/空结果时写手失败关闭）或复用本地地图文件并跳过自起探路（开工检基线漂移并注入 `git diff --stat` 摘要；无 `--map` 只读审阅读文件超过 25 步在交付摘要与审查卡给温和提醒），`queue add` 透传 `--no-scout` 与 `--map` |
 | `run [选项] [--max <时长>]` | 启动并等到结论 |
-| `reply <run> [消息] [--now] [--wait] [--fresh] [--sync\|--sync=agent\|--no-sync] [--allow <path>] [--when-done]` | 续接最新一轮会话后台启动（运行中默认直接追加：Pi 支持 RPC `steer` 时轮中即注入，否则同 `agy` 本轮末同会话合并接着答，收尾后退回新 round，`status`/`card`/TUI 显「已追加 N 条，待投递 M 条」，`stop` 取消待投递并报告丢弃条数与 `appends.json` 路径，`--when-done` 兼容）；`--now` 立即停掉运行中的当前轮、将未投递追加按原顺序与本条合成一条在同会话同工作树续下一轮（保留改动，用于方向变化需立即停手，代价为当前步作废；可配 `--wait`，与 `--when-done` 互斥，对已结束 run 等同普通 reply 并提示，状态/`card`/TUI 标明被 `--now` 打断）；`--wait` 等到结论。写入 worktree 续做默认三方同步到当前源快照（保池槽 `target/`，冲突时保旧基线并在 stderr 列重叠文件）；`--no-sync` 跳过、`--sync` 遇冲突拒收、`--sync=agent` 留文本标记交同事先解（未清标记拒收；子模块 gitlink 冲突默认取主干、`.delegate.json` 生成文件冲突提示重生，其余二进制/结构冲突仍拒收）。`--allow` 在保护范围内按链开放路径；`--fresh` 开新会话。验收/证据默认沿用，可覆盖或关闭 |
+| `reply <run> [消息] [--now] [--wait] [--fresh] [--sync\|--sync=agent\|--no-sync] [--allow <path>] [--when-done]` | 续接最新一轮会话后台启动（运行中默认直接追加：Pi 支持 RPC `steer` 时轮中即注入，否则同 `agy`/`codex` 本轮末同会话合并接着答，其中 `codex` 经 `exec --color never resume` 投递且原生支持追问 `--image`，收尾后退回新 round，`status`/`card`/TUI 显「已追加 N 条，待投递 M 条」，`stop` 取消待投递并报告丢弃条数与 `appends.json` 路径，`--when-done` 兼容）；`--now` 立即停掉运行中的当前轮、将未投递追加按原顺序与本条合成一条在同会话同工作树续下一轮（保留改动，用于方向变化需立即停手，代价为当前步作废；可配 `--wait`，与 `--when-done` 互斥，对已结束 run 等同普通 reply 并提示，状态/`card`/TUI 标明被 `--now` 打断）；`--wait` 等到结论。写入 worktree 续做默认三方同步到当前源快照（保池槽 `target/`，冲突时保旧基线并在 stderr 列重叠文件）；`--no-sync` 跳过、`--sync` 遇冲突拒收、`--sync=agent` 留文本标记交同事先解（未清标记拒收；子模块 gitlink 冲突默认取主干、`.delegate.json` 生成文件冲突提示重生，其余二进制/结构冲突仍拒收）。`--allow` 在保护范围内按链开放路径；`--fresh` 开新会话。验收/证据默认沿用，可覆盖或关闭 |
 | `card <run>` | L1 一屏审查卡（摘要与各轮原文、实际工作树路径/已清理归档、风险项、测试与验收、预合并状态、折叠改动、本机试跑命令）；L2 风险 hunk 用 `diff <run> --risky`，L3 完整改动用 `diff <run>`，详见 [审查卡与预合并](review-card.md) |
 | `patch <run> [-- <path>…]` | 打印保留的完整补丁，可按精确路径/目录前缀过滤，供 `git apply --3way` 恢复 |
 | `diff [<run>] [--stat] [--total] [路径...]` | 以 `git diff` 输出该轮的改动；`--total` 为整段对话；终端下带颜色 |
@@ -40,7 +40,7 @@
 | `result [<run>] [--round N\|--all\|--rounds] [--path] [--no-mark] [--json]` | 输出答复；`--round N`/`--all`/`--rounds` 查单轮、全部或索引 |
 | `stop <run>...` | 终止任务及其 scope、进程组；若丢弃未投递追加，输出丢弃条数与 `appends.json` 原文路径 |
 | `clean <run>...\|--finished [--force] [--sync]` | 删除已结束任务（默认原子移入 trash 异步回收，`--sync` 同步；清理前先归档全文与补丁，并检测是否已进 HEAD 以解锁 `run_applied`）；`.truncated` 不阻止清理，`--finished` 默认保留未合入工作树与未回报结果 |
-| `probe` | 走 Pi/agy 本身测各档已登记模型连通性，不建任务、不占名额 |
+| `probe` | 走 Pi/`agy`/`codex` 本身测各档已登记模型连通性（`codex` 用 `--ephemeral --sandbox read-only` 零盘上残留），不建任务、不占名额 |
 | `tui` | 终端看板（`1` 总览 / `2` 工作 / `3` 额度 / `4` 事件，`Q` 刷新额度，`g` 展 GPU 节点 L2 详情浮层，`Enter`/`a`/`u`/`m` 切号） |
 | `eta [<run>\|<Wxx>\|--work\|--queue]` | 查进度预估与停表归责（`status`/`work`/`queue`/`wait` 已直显），见 [容量与工期](capacity.md) |
 | `disk [status\|prune] [--dry-run] [--json]` | 查看主盘/溢出盘水位、溢出槽数与超 24h 占槽提醒（`status`），或按三信号在用判活执行零代价清理、整盘水位全局 LRU 与冷槽溢出/回迁并写 `<state>/disk-health.json`（`prune`，见 [磁盘健康](disk-health.md)） |

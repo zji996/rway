@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"01a26b84-8ddd-7eb0-bce8-331ebf2f4f2c"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll run the command and check the output.","phase":"commentary"}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/bash -lc 'echo CODEX_FIXTURE_OK'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/bash -lc 'echo CODEX_FIXTURE_OK'","aggregated_output":"CODEX_FIXTURE_OK\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"DONE","phase":"final_answer"}}
+{"type":"turn.completed","usage":{"input_tokens":21179,"cached_input_tokens":19968,"cache_write_input_tokens":0,"output_tokens":48,"reasoning_output_tokens":0}}

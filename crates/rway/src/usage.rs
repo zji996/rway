@@ -273,6 +273,7 @@ pub struct LiveTracker {
     rework: bool,
     attempt: i64,
     is_agy: bool,
+    cumulative_session_usage: bool,
     provider: String,
     model: String,
     account: Option<String>,
@@ -341,7 +342,9 @@ impl LiveTracker {
             meta["authorRound"].as_u64().unwrap_or(1)
         };
         let rework = !is_reviewer && (b(meta, "isRework") || round > 1);
-        let is_agy = is_agy_meta(meta);
+        let backend = crate::agents::BackendKind::from_meta(meta);
+        let is_agy = backend == crate::agents::BackendKind::Agy;
+        let cumulative_session_usage = backend.reports_cumulative_usage();
         let account = if is_agy {
             account_override.or_else(crate::agy_accounts::active_account_id)
         } else {
@@ -369,6 +372,8 @@ impl LiveTracker {
         let model = s(meta, "model").to_string();
         let provider = if is_agy {
             crate::agy::BIN.to_string()
+        } else if backend == crate::agents::BackendKind::Codex {
+            crate::codex::BIN.to_string()
         } else {
             let p = s(meta, "provider");
             if !p.is_empty() {
@@ -390,6 +395,7 @@ impl LiveTracker {
             rework,
             attempt,
             is_agy,
+            cumulative_session_usage,
             provider,
             model,
             account,
@@ -415,7 +421,7 @@ impl LiveTracker {
     }
 
     fn baseline(&mut self) -> TokenCounts {
-        if !self.is_agy || self.session.is_empty() {
+        if !self.cumulative_session_usage || self.session.is_empty() {
             return TokenCounts::default();
         }
         if let Some((ref sid, tok)) = self.baseline_cache {
@@ -443,7 +449,7 @@ impl LiveTracker {
             None => raw,
         });
         let base = self.baseline();
-        let delta = if self.is_agy {
+        let delta = if self.cumulative_session_usage {
             raw.sub_clamped(base)
         } else {
             raw
@@ -501,7 +507,7 @@ impl LiveTracker {
     /// and append to `<state>/agy-usage.jsonl`.
     pub fn finish(mut self, attempt_turns: &[Value], status: &str) {
         self.finished = true;
-        let (delta, cumulative) = if self.is_agy {
+        let (delta, cumulative) = if self.cumulative_session_usage {
             let raw = attempt_turns
                 .last()
                 .map(|t| TokenCounts::from_json(&t["usage"]))
