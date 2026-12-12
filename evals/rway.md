@@ -1,5 +1,10 @@
 # rway
 
+## 非登录 SSH 验收与等待
+
+- 以 `PATH=/usr/local/bin:/usr/bin:/bin` 启动 `rway run --accept 'go test ./...'`，已安装的 `/usr/local/go/bin/go` 可用。自定义 PATH 中的同名工具优先，同事的 `agentDeny` 仍先拦截，验收不继承同事禁令。Non-login SSH toolchain fallback.
+- 已写 `exit_code` 但 supervisor 仍持锁时，`rway wait --max 1s <run>` 应及时返回 75，保留未交付状态。若 `wait --since` 收尾时并发写入完成事件，本次或用返回游标续等时应读到该事件。Bounded wait and cursor consistency.
+
 ## 多仓并行默认按当前仓库隔离（`--all-repos` 全景与 Stop Hook 严格按仓隔离）
 
 - 多仓库同时委派推进时，在任意 git 仓库（含 linked worktree 自动归回主仓、不误归 submodule）内运行 `rway work`、`rway work --owner`、`rway board --resume`、`rway status` 与 `rway wait` 默认仅展示当前仓工作项、runs、外挂表与尾部 ETA 链（零他仓标题/ID 污染，仅当他仓存在开放项时末行附单行静默计数并指引 `--all-repos` 或 `rway tui` 看全景；非 git 目录默认维持全机视图）；Stop Hook（`rway hook check`）默认严格按当前仓隔离——5 条跨仓阻塞穿透路径（`stall_unmerged`、`work_apply_conflict`、`stall_verify`、`stall_owner_drop`、`table_high` 及他仓坏表 `table_warnings`）、跨仓 `same_terminal` 接盘、空 `repo` 工作项、`claimed_items` 与缺失 `run_obj`/空 `repo` 未读事件均默认不跨仓泄漏（仅保留本会话显式自有项，需旧版跨仓穿透时设 `DELEGATE_STOP_HOOK_CROSS_REPO_PENETRATE=1`，`rway hook pending` 仍维持全机只读视角）。Default current-repository isolation for multi-repo parallel orchestration across `work`/`work --owner`/`board --resume`/`status`/`wait` (with `--all-repos` / `rway tui` global view and silent tail counts when other repos have open items; non-git cwd stays global; linked worktrees map back to main repo without misclassifying submodules) and strict Stop Hook (`hook check`) isolation blocking all 5 cross-repo penetration paths, `same_terminal` cross-repo takeover, empty-repo items, `claimed_items`, `table_warnings`, and missing-`run_obj` unread events by default (opt-in via `DELEGATE_STOP_HOOK_CROSS_REPO_PENETRATE=1`, while `hook pending` stays global).

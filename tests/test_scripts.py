@@ -1007,6 +1007,31 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(decision("rway wait", background=True), "allow")
         self.assertEqual(decision(f"{d} wait", tool="Read"), "allow")
 
+    def test_background_hook_defaults_to_claude_protocol_with_codex_markers(self):
+        hook_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("PI_DELEGATE_ACTIVE", "DELEGATE_AGENT")
+        }
+        hook_env["DELEGATE_BIN"] = str(_delegate_bin())
+        # A Codex parent must not turn the legacy Claude hook's default protocol into
+        # Codex's foreground-wait policy. The shim itself is the Claude compatibility
+        # entry point and must stay deniable/output-compatible when no --format is given.
+        hook_env["CODEX_THREAD_ID"] = "codex-parent-marker"
+        payload = json.dumps({
+            "tool_name": "Bash",
+            "tool_input": {"command": "rway wait --any"},
+        })
+        result = subprocess.run(
+            [sys.executable, str(BACKGROUND_HOOK)],
+            input=payload,
+            env=hook_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
     def test_background_hook_reply_message_is_not_command_or_option(self):
         hook_env = {k: v for k, v in os.environ.items() if k not in ("PI_DELEGATE_ACTIVE", "DELEGATE_AGENT")}
         hook_env["DELEGATE_BIN"] = str(_delegate_bin())

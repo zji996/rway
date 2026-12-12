@@ -1730,9 +1730,10 @@ fn run_shell_inner(
         );
     }
     let meta = json(run.join("meta.json"));
-    if let Some(path) = crate::deny::shell_path_with(&meta, run, force_local)? {
-        c.env("PATH", path);
-    }
+    c.env(
+        "PATH",
+        crate::deny::shell_path_with(&meta, run, force_local, extra)?,
+    );
     let remote_status = cleanup_dir.join(format!("{role}.remote.json"));
     let _ = fs::remove_file(&remote_status);
     c.env("DELEGATE_SHELL_STATUS", &remote_status);

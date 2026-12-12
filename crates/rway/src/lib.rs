@@ -668,38 +668,22 @@ fn progress(run: &Path, tag: &str) {
     }
     let _ = write(marker, evs.len().to_string());
 }
-fn sleep_on_supervisors(runs: &[PathBuf], timeout: Option<f64>) -> bool {
-    let locks: Vec<_> = runs
-        .iter()
-        .filter(|run| runs::active(&runs::state(run)))
-        .map(|run| run.join("supervisor.lock"))
-        .collect();
-    if locks.iter().any(|lock| !lock.is_file()) {
-        return false;
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
-    let count = locks.len();
-    for path in locks {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let _guard = common::lock(&path, false, false);
-            let _ = tx.send(());
-        });
-    }
-    drop(tx);
-    let start = Instant::now();
-    for _ in 0..count {
-        if let Some(seconds) = timeout {
-            let left = (seconds - start.elapsed().as_secs_f64()).max(0.0);
-            if rx.recv_timeout(Duration::from_secs_f64(left)).is_err() {
-                break;
-            }
-        } else if rx.recv().is_err() {
-            break;
-        }
-    }
-    true
+// exit_code is published before events/work/index. A stuck supervisor must
+// neither block delivery forever nor let us mark an unfinished handoff read.
+fn bookkeeping_pending(run: &Path, timeout: Duration) -> bool {
+    let lock = run.join("supervisor.lock");
+    run.join("exit_code").is_file()
+        && lock.is_file()
+        && locks::try_acquire_for(
+            locks::LockKind::RunLocal,
+            &lock,
+            false,
+            timeout,
+            Duration::from_millis(10),
+        )
+        .is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock)
 }
+
 fn collect(
     runs: &[PathBuf],
     max: Option<f64>,
@@ -734,6 +718,16 @@ fn collect_timed(
 ) -> i32 {
     let begin = Instant::now();
     let poll = setting("POLL", "1").parse::<f64>().unwrap_or(1.0).max(0.01);
+    // Watch before checking state. Waiting on supervisor locks alone misses
+    // exit_code if post-exit bookkeeping stalls while holding the lock.
+    let mut watcher = runs
+        .first()
+        .and_then(|run| inotify::StateWatcher::watch_run_dir(run));
+    if let Some(w) = &mut watcher {
+        for run in runs.iter().skip(1) {
+            w.add_run_dir(run);
+        }
+    }
     loop {
         let mut active = false;
         for run in runs {
@@ -753,36 +747,39 @@ fn collect_timed(
             break;
         }
         let left = max.map(|m| (m - begin.elapsed().as_secs_f64()).max(0.0));
-        if show_progress || !sleep_on_supervisors(runs, left) {
-            std::thread::sleep(Duration::from_secs_f64(left.unwrap_or(poll).min(poll)));
-        }
-    }
-    let timed_out = max.is_some_and(|m| begin.elapsed().as_secs_f64() >= m);
-    let mut code = 0;
-    let mut glanced = false;
-    let mut settled_for_hints: Vec<PathBuf> = Vec::new();
-    for run in runs {
-        if run.join("exit_code").is_file() {
-            let lock = run.join("supervisor.lock");
-            if lock.is_file() {
-                // Wait briefly for `_supervise` to finish post-exit_code bookkeeping (events/work/index).
-                let _ = common::lock(&lock, false, false);
-            }
-        }
-        let state = runs::state(run);
-        if timed_out && runs::active(&state) {
-            glanced = true;
-            println!("{}", glance_line(run, next));
+        let interval = if show_progress || watcher.is_none() {
+            poll.min(5.0)
         } else {
-            println!(
-                "{}",
-                outcome_line(run, already.map(|a| completion_timing(a, run)))
+            5.0
+        };
+        let delay = Duration::from_secs_f64(left.unwrap_or(interval).min(interval));
+        inotify::wait_or_sleep(watcher.as_ref(), delay);
+    }
+    let mut code = 0;
+    let mut pending = Vec::new();
+    let mut settled_for_hints: Vec<PathBuf> = Vec::new();
+    // Share a short grace period across the batch, within the caller's --max.
+    let grace = max.map_or(2.0, |m| (m - begin.elapsed().as_secs_f64()).clamp(0.0, 2.0));
+    let deadline = Instant::now() + Duration::from_secs_f64(grace);
+    for run in runs {
+        let state = runs::state(run);
+        if runs::active(&state)
+            || bookkeeping_pending(run, deadline.saturating_duration_since(Instant::now()))
+        {
+            pending.push(
+                run.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
             );
-        }
-        if runs::active(&state) {
+            println!("{}", glance_line(run, next));
             code = 75;
             continue;
         }
+        println!(
+            "{}",
+            outcome_line(run, already.map(|a| completion_timing(a, run)))
+        );
         let summary = json(run.join("summary.json"));
         if (!["delivered", "answered"].contains(&state.as_str()) || b(&summary, "policyRefused"))
             && code == 0
@@ -898,20 +895,8 @@ fn collect_timed(
             println!("{hint}");
         }
     }
-    if glanced {
+    if !pending.is_empty() {
         print_continue(next);
-    }
-    if code == 75 {
-        let pending = runs
-            .iter()
-            .filter(|r| runs::active(&runs::state(r)))
-            .map(|r| {
-                r.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect::<Vec<_>>();
         eprintln!(
             "{cli}: still running ({}); call wait again (exit 75)",
             pending.join(", "), cli = crate::common::cli_name()
@@ -1490,7 +1475,14 @@ fn wait_each(
                     .filter(|r| !reported.contains(*r) && !runs::active(&runs::state(r)))
                     .cloned()
                     .collect::<Vec<_>>();
-                code = collect_timed(&settled[..1], None, false, full, show_result, Some(&already), next);
+                if settled.is_empty() {
+                    continue;
+                }
+                let left = max.map(|m| (m - begin.elapsed().as_secs_f64()).max(0.0));
+                code = collect_timed(&settled[..1], left, false, full, show_result, Some(&already), next);
+                if code == 75 {
+                    break;
+                }
                 reported.insert(settled[0].clone());
                 // Pick up any sibling run that settled while the first answer was printed.
                 rescan_into(&mut list, &mut covered, &mut claims);
@@ -6368,6 +6360,48 @@ mod check_in_tests {
         assert!(!should_reset_sigpipe(&["_gc-worker".into()]));
         assert!(!should_reset_sigpipe(&["_relay".into()]));
         assert!(!should_reset_sigpipe(&["_gpu".into()]));
+    }
+
+    #[test]
+    fn wait_max_bounds_post_exit_supervisor_lock() {
+        let run = env::temp_dir().join(format!("rway-wait-{}-{}", std::process::id(), now_ns()));
+        fs::create_dir_all(&run).unwrap();
+        let guard = locks::try_acquire(
+            locks::LockKind::RunLocal,
+            &run.join("supervisor.lock"),
+            true,
+        )
+        .unwrap();
+        write_json(run.join("summary.json"), &json!({"state": "answered"})).unwrap();
+        write(run.join("exit_code"), "0").unwrap();
+
+        // Keep the exclusive lock until the waiter returns, with a safety
+        // timeout so a regression cannot hang the test suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target = run.clone();
+        let waiter = std::thread::spawn(move || {
+            let code = wait_each(
+                vec![target],
+                None,
+                Some(0.02),
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+                "wait",
+            );
+            let _ = tx.send(code);
+        });
+        let result = rx.recv_timeout(Duration::from_secs(1));
+        drop(guard);
+        waiter.join().unwrap();
+        assert_eq!(result.unwrap(), 75);
+        assert!(!run.join(".delivered").exists());
+        assert!(!bookkeeping_pending(&run, Duration::ZERO));
+        fs::remove_dir_all(run).unwrap();
     }
 
     #[test]

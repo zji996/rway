@@ -2,6 +2,7 @@ use crate::common::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -61,11 +62,36 @@ pub fn validate_config(value: Option<&Value>, repo: bool) -> Res<Value> {
     Ok(value.clone())
 }
 
-fn original_path(meta: &Value) -> std::ffi::OsString {
-    meta["env"]["PATH"]
+fn original_path(extra: &Value) -> OsString {
+    extra["PATH"]
         .as_str()
         .map(Into::into)
         .unwrap_or_else(|| env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()))
+}
+
+// Non-login SSH often supplies only system directories. Keep the entire caller
+// PATH (including repeated, empty and non-UTF-8 components) behind the shims.
+fn command_path(mut paths: Vec<PathBuf>, extra: &Value) -> Res<OsString> {
+    paths.extend(env::split_paths(&original_path(extra)));
+    let mut append = |dir: PathBuf| {
+        if !paths.contains(&dir) && dir.is_dir() {
+            paths.push(dir);
+        }
+    };
+    append(PathBuf::from("/usr/local/go/bin"));
+    let home = extra["HOME"]
+        .as_str()
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(PathBuf::from));
+    // Never add relative search paths or split a HOME containing ':' into entries.
+    if let Some(home) =
+        home.filter(|p| p.is_absolute() && !p.as_os_str().as_encoded_bytes().contains(&b':'))
+    {
+        for suffix in ["go/bin", ".cargo/bin", ".local/bin"] {
+            append(home.join(suffix));
+        }
+    }
+    env::join_paths(paths).map_err(|e| e.to_string())
 }
 
 fn resolve(program: &str, path: &std::ffi::OsStr, cwd: &Path) -> Option<PathBuf> {
@@ -129,13 +155,16 @@ pub fn prepare(meta: &Value, run: &Path) -> Res<()> {
     for program in measures.keys() {
         programs.entry((*program).to_string()).or_default();
     }
-    let path = original_path(meta);
+    // Optional cmdOut discovery stays limited to the original PATH. Wrappers
+    // that must forward commands need the same fallback lookup as the child.
+    let path = original_path(&meta["env"]);
     let workdir = Path::new(s(meta, "workdir"));
     for program in cmd_outs.keys() {
         if programs.contains_key(program) || resolve(program, &path, workdir).is_some() {
             programs.entry(program.clone()).or_default();
         }
     }
+    let path = command_path(Vec::new(), &meta["env"])?;
     let dir = run.join("agent-shims");
     fs::create_dir(&dir).map_err(|e| e.to_string())?;
     let resource_dir = run.join("resource-shims");
@@ -330,7 +359,7 @@ pub fn prepare(meta: &Value, run: &Path) -> Res<()> {
     }
     Ok(())
 }
-pub fn shell_path_with(meta: &Value, run: &Path, force_local: bool) -> Res<Option<std::ffi::OsString>> {
+pub fn shell_path_with(meta: &Value, run: &Path, force_local: bool, extra: &Value) -> Res<OsString> {
     if !force_local && crate::remote::enabled(&meta["remote"]) {
         let dir = run.join("remote-shims");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -348,9 +377,7 @@ pub fn shell_path_with(meta: &Value, run: &Path, force_local: bool) -> Res<Optio
             fs::set_permissions(shim, fs::Permissions::from_mode(0o700))
                 .map_err(|e| e.to_string())?;
         }
-        let mut paths = vec![dir];
-        paths.extend(env::split_paths(&original_path(meta)));
-        return Ok(Some(env::join_paths(paths).map_err(|e| e.to_string())?));
+        return command_path(vec![dir], extra);
     }
     if !force_local && crate::gpu::router::is_local_gpu_enabled(meta) {
         let gpu_progs = crate::gpu::router::local_gpu_programs(meta);
@@ -371,45 +398,42 @@ pub fn shell_path_with(meta: &Value, run: &Path, force_local: bool) -> Res<Optio
                 fs::set_permissions(shim, fs::Permissions::from_mode(0o700))
                     .map_err(|e| e.to_string())?;
             }
-            let mut paths = vec![dir];
-            paths.extend(env::split_paths(&original_path(meta)));
-            return Ok(Some(env::join_paths(paths).map_err(|e| e.to_string())?));
+            return command_path(vec![dir], extra);
         }
     }
-    resource_path(meta, run)
+    command_path(resource_shims(run), extra)
 }
-pub fn resource_path(meta: &Value, run: &Path) -> Res<Option<std::ffi::OsString>> {
+
+fn resource_shims(run: &Path) -> Vec<PathBuf> {
     let dir = run.join("resource-shims");
     let measure = run.join("measure-shims");
     if !dir.is_dir() && !measure.is_dir() {
-        return Ok(None);
+        return Vec::new();
     }
     let mut paths = vec![dir];
     if measure.is_dir() {
         paths.insert(0, measure);
     }
-    paths.extend(env::split_paths(&original_path(meta)));
-    Ok(Some(env::join_paths(paths).map_err(|e| e.to_string())?))
+    paths
+}
+
+pub fn resource_path(meta: &Value, run: &Path) -> Res<Option<OsString>> {
+    let paths = resource_shims(run);
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    command_path(paths, &meta["env"]).map(Some)
 }
 
 pub fn inject(command: &mut Command, meta: &Value, run: &Path) -> Res<()> {
-    let dir = run.join("agent-shims");
-    let resource = run.join("resource-shims");
-    let measure = run.join("measure-shims");
-    if dir.is_dir() || resource.is_dir() || measure.is_dir() {
-        let mut paths = Vec::new();
+    let mut paths = Vec::new();
+    for name in ["measure-shims", "agent-shims", "resource-shims"] {
+        let dir = run.join(name);
         if dir.is_dir() {
             paths.push(dir);
         }
-        if resource.is_dir() {
-            paths.push(resource);
-        }
-        if measure.is_dir() {
-            paths.insert(0, measure);
-        }
-        paths.extend(env::split_paths(&original_path(meta)));
-        command.env("PATH", env::join_paths(paths).map_err(|e| e.to_string())?);
     }
+    command.env("PATH", command_path(paths, &meta["env"])?);
     Ok(())
 }
 
@@ -484,6 +508,88 @@ pub fn count(run: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_path_appends_only_missing_toolchain_dirs_after_caller_entries() {
+        let home = env::temp_dir().join(format!(
+            "rway-shell-path-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let cargo = home.join(".cargo/bin");
+        let go = home.join("go/bin");
+        let local = home.join(".local/bin");
+        fs::create_dir_all(&cargo).unwrap();
+        fs::create_dir_all(&go).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        let caller = "/usr/local/bin:/usr/bin:/bin";
+        let extra = json!({"HOME": home, "PATH": caller});
+        let mut expected = env::split_paths(caller).collect::<Vec<_>>();
+        let system_go = PathBuf::from("/usr/local/go/bin");
+        if system_go.is_dir() {
+            expected.push(system_go);
+        }
+        expected.extend([go.clone(), cargo.clone(), local.clone()]);
+        let path = shell_path_with(&Value::Null, &home, false, &extra).unwrap();
+        assert_eq!(env::split_paths(&path).collect::<Vec<_>>(), expected);
+
+        fs::remove_dir(&go).unwrap();
+        fs::remove_dir(&local).unwrap();
+        write(&local, "file").unwrap();
+        let custom = format!("/custom::/custom:{}/:/usr/local/go/bin:", cargo.display());
+        let extra = json!({"HOME": home, "PATH": custom});
+        assert_eq!(
+            shell_path_with(&Value::Null, &home, true, &extra).unwrap(),
+            OsString::from(custom)
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn agent_shims_take_precedence_and_forward_to_fallback_tools() {
+        let run = env::temp_dir().join(format!(
+            "rway-agent-path-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let bin = run.join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join("rway-test-tool");
+        write(&tool, "#!/bin/sh\necho fallback\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        let meta = json!({
+            "workdir": run,
+            "env": {"HOME": run, "PATH": "/custom:/usr/bin:/bin:/usr/local/go/bin"},
+            "agentDeny": [{"argv": ["rway-test-tool", "blocked"], "hint": "denied"}]
+        });
+        prepare(&meta, &run).unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        inject(&mut cmd, &meta, &run).unwrap();
+        let path = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .unwrap()
+            .1
+            .unwrap();
+        let mut expected = vec![
+            run.join("measure-shims"),
+            run.join("agent-shims"),
+            run.join("resource-shims"),
+        ];
+        expected.extend(env::split_paths(meta["env"]["PATH"].as_str().unwrap()));
+        expected.push(bin);
+        assert_eq!(env::split_paths(path).collect::<Vec<_>>(), expected);
+        expected.remove(1); // Acceptance keeps measure/resource shims, never agentDeny.
+        let path = shell_path_with(&meta, &run, false, &meta["env"]).unwrap();
+        assert_eq!(env::split_paths(&path).collect::<Vec<_>>(), expected);
+        let output = cmd
+            .args(["-c", "rway-test-tool allowed && rway-test-tool blocked"])
+            .output()
+            .unwrap();
+        assert_eq!(output.stdout, b"fallback\n");
+        assert_eq!(output.status.code(), Some(EXIT_DENIED));
+        fs::remove_dir_all(run).unwrap();
+    }
 
     #[test]
     fn prepare_wraps_cmd_out_only_when_enabled_in_write_mode() {

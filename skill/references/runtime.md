@@ -2,6 +2,12 @@
 
 `XDG_STATE_HOME` 未设时使用系统约定的用户状态目录。
 
+## 非登录 SSH 与等待
+
+本机验收、核验等 shell 和同事进程按原顺序优先使用各自的 shim 与配置的 `env.PATH`（未配置时继承调用方 PATH），再依次追加存在且尚未列出的 `/usr/local/go/bin`、`$HOME/go/bin`、`$HOME/.cargo/bin`、`$HOME/.local/bin`。不加载登录脚本。其他工具目录（例如 nvm 的版本目录）需放入调用方 PATH 或 `env.PATH`。
+
+`wait` 收取答复时，任务已写 `exit_code` 但 supervisor 仍在收尾，本批最多再等 2 秒，并受剩余 `--max` 限制。仍持锁则退出 75，保留未交付状态，可再次 `wait <run>`。`wait --since` 只按本次读到的事件推进游标，读取后新写入的事件留给下次续等。
+
 ## 重任务队列（lane）
 
 `status`/`wait` 默认只展示决策所需的状态、同事与档位、耗时、文件数与增删行、前三个目录、最近命令（运行中，最多 100 字符）、验收与下一步，文件路径相对仓库；默认 status 不做工作树快照或 diff（已结束任务用 summary，老记录缺 finalEntries 不补算），运行中的源差异用 supervisor 定期缓存；容量/源观察锁只非阻塞尝试，繁忙显示 busy 与缓存，不等待编译/apply。队列人数在锁空闲时轻量更新，不扫描整机进程。`wait` 仍随后附答复。脚本用 `--json` 读取原有完整结构，`start`/`run`/`reply`/`stop` 也支持此选项；`result`、`diff` 输出不变；apply 人读末行给验收提醒，`--json` 保留既有结论。JSON 的运行目录、worktree、结果位置仍保留可直接访问的绝对路径。

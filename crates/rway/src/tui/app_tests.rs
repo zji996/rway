@@ -116,6 +116,36 @@ fn key_a_guards_already_auto_and_fewer_than_two_available_slots() {
 }
 
 #[test]
+fn filter_input_supports_terminal_word_editing_shortcuts() {
+    let mut app = App::new(
+        AppSnapshot::default(),
+        PathBuf::from("rway"),
+        PathBuf::from("."),
+        5,
+    );
+
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)),
+        AppAction::Redraw
+    );
+    for c in "alpha beta".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(
+        KeyCode::Char('w'),
+        KeyModifiers::CONTROL,
+    ));
+    assert_eq!(app.filter, "alpha ");
+
+    app.handle_key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    ));
+    assert!(app.filter.is_empty());
+    assert!(app.filter_mode);
+}
+
+#[test]
 fn key_m_and_c_handle_host_switch_force_and_rate_shift_ack() {
     let bare_proc = RunningAgyProc {
         pid: 9001,

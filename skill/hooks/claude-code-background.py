@@ -76,8 +76,15 @@ def main(argv: list[str] | None = None) -> int:
     bin_path = find_rway_bin()
     if not bin_path:
         return _fail_open(args)
+    # This file is the legacy Claude hook entry point.  Keep its protocol stable even
+    # when the parent process also carries a Codex or Agy session marker.  Native
+    # installs pass an explicit format themselves, while old hook configurations call
+    # this shim without one.
+    hook_args = list(args)
+    if _requested_format(hook_args) is None:
+        hook_args.extend(["--format", "claude"])
     try:
-        res = subprocess.run([bin_path, "hook", "pre-tool-use", *args], check=False)
+        res = subprocess.run([bin_path, "hook", "pre-tool-use", *hook_args], check=False)
         return 0 if res.returncode == 0 else _fail_open(args)
     except OSError:
         return _fail_open(args)

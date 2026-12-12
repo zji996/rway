@@ -3493,6 +3493,33 @@ impl App {
                 self.dirty = true;
                 AppAction::Redraw
             }
+            // Keep the filter input compatible with the line-editing shortcuts people
+            // already use in shells and terminal editors.  Crossterm reports these as
+            // `Char` plus CONTROL, so they must be handled before the plain character arm.
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let prev = self.selected_run().map(|r| (r.repo_path.clone(), r.run.clone()));
+                self.filter.clear();
+                self.rebuild_rows(prev);
+                self.dirty = true;
+                AppAction::Redraw
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let prev = self.selected_run().map(|r| (r.repo_path.clone(), r.run.clone()));
+                while self.filter.ends_with(char::is_whitespace) {
+                    self.filter.pop();
+                }
+                while self
+                    .filter
+                    .chars()
+                    .last()
+                    .is_some_and(|c| !c.is_whitespace())
+                {
+                    self.filter.pop();
+                }
+                self.rebuild_rows(prev);
+                self.dirty = true;
+                AppAction::Redraw
+            }
             KeyCode::Char(c) => {
                 let prev = self.selected_run().map(|r| (r.repo_path.clone(), r.run.clone()));
                 self.filter.push(c);

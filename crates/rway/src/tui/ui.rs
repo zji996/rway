@@ -1171,6 +1171,13 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
 
     // Line 2: filter prompt, toast, or quiet keybind strip
     let line2 = if app.filter_mode {
+        let filter_hint = if w >= 72 {
+            "Ctrl-U 清空 · Ctrl-W 删词 · Enter 确认 · Esc 清除"
+        } else if w >= 48 {
+            "^U 清空 · ^W 删词 · Enter 确认 · Esc 清除"
+        } else {
+            "Enter 确认 · Esc 清除"
+        };
         Line::from(vec![
             Span::styled(
                 " /过滤 ",
@@ -1179,7 +1186,7 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                     .add_modifier(Modifier::REVERSED | Modifier::BOLD),
             ),
             Span::styled(format!(" {}█ ", app.filter), bold_primary()),
-            Span::styled("Enter 确认 · Esc 清除", muted()),
+            Span::styled(filter_hint, muted()),
         ])
     } else if let Some((msg, _)) = &app.toast {
         Line::from(Span::styled(

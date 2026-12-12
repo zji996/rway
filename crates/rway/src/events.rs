@@ -854,14 +854,18 @@ pub fn mark_run_read(run_id: &str) {
 }
 
 pub fn mark_runs_read(run_ids: &[String]) {
+    mark_runs_read_through(run_ids, u64::MAX);
+}
+
+fn mark_runs_read_through(run_ids: &[String], through: u64) {
     if run_ids.is_empty() {
         return;
     }
     touch_caller_session();
-    mark_runs_read_in(&state_dir(), caller().as_deref(), run_ids);
+    mark_runs_read_in(&state_dir(), caller().as_deref(), run_ids, through);
 }
 
-pub fn mark_runs_read_in(state: &Path, caller_id: Option<&str>, run_ids: &[String]) {
+fn mark_runs_read_in(state: &Path, caller_id: Option<&str>, run_ids: &[String], through: u64) {
     if run_ids.is_empty() || fs::create_dir_all(state).is_err() {
         return;
     }
@@ -884,7 +888,10 @@ pub fn mark_runs_read_in(state: &Path, caller_id: Option<&str>, run_ids: &[Strin
         entry["readRuns"] = json!({});
     }
     let cur_seq = entry["seq"].as_u64().unwrap_or(0);
-    let events = read_since_in(state, cur_seq);
+    let mut events = read_since_in(state, cur_seq);
+    if through != u64::MAX {
+        events.retain(|ev| ev["seq"].as_u64().is_some_and(|seq| seq <= through));
+    }
 
     // Find max seq per requested run id.
     let target_set: HashSet<&str> = run_ids.iter().map(String::as_str).collect();
@@ -2253,6 +2260,26 @@ pub fn command(args: &[String]) -> Res<i32> {
     Ok(0)
 }
 
+// Never acknowledge an event appended after the read, even on timeout or
+// when the last run finishes between checking the log and checking its state.
+fn read_wait_batch(
+    state: &Path,
+    since: u64,
+    matches: impl Fn(&Value) -> bool,
+) -> (Vec<Value>, u64) {
+    let mut events = read_since_in(state, since);
+    let last_seen = events
+        .last()
+        .and_then(|e| e["seq"].as_u64())
+        .unwrap_or(since);
+    events.retain(matches);
+    let cursor = events
+        .last()
+        .and_then(|e| e["seq"].as_u64())
+        .unwrap_or(last_seen);
+    (events, cursor)
+}
+
 /// Cursor-based wait: `delegate wait --since SEQ [runs...] [--max DURATION] [--ignore-stall] [--json]`
 pub fn wait_since(
     since: u64,
@@ -2298,29 +2325,17 @@ pub fn wait_since(
         base_poll
     };
     let begin = Instant::now();
-    let mut collected: Vec<Value>;
     let mut last_ev_sig: Option<Option<(i64, i64, u64)>> = None;
 
     loop {
         let cur_sig = file_sig(&ev_path);
         if last_ev_sig != Some(cur_sig) {
             last_ev_sig = Some(cur_sig);
-            let all_after = read_since_in(&state, since);
-            collected = all_after
-                .into_iter()
-                .filter(&matches_filter)
-                .collect();
-            if !collected.is_empty() {
-                // Brief coalesce window to pick up paired events written back-to-back (e.g. accept + delivered).
+            if read_since_in(&state, since).iter().any(&matches_filter) {
+                // Coalesce paired events (e.g. accept + delivered) before the final read.
                 crate::inotify::wait_or_sleep(watcher.as_ref(), Duration::from_millis(30));
-                collected = read_since_in(&state, since)
-                    .into_iter()
-                    .filter(&matches_filter)
-                    .collect();
                 break;
             }
-        } else {
-            collected = Vec::new();
         }
         if max.is_some_and(|m| begin.elapsed().as_secs_f64() >= m) {
             break;
@@ -2363,11 +2378,7 @@ pub fn wait_since(
         }
     }
 
-    let new_cursor = collected
-        .iter()
-        .filter_map(|e| e["seq"].as_u64())
-        .max()
-        .unwrap_or_else(|| latest_seq().max(since));
+    let (collected, new_cursor) = read_wait_batch(&state, since, matches_filter);
 
     // Record cursor when waiting unfiltered, or mark filtered runs read.
     if resolved_ids.is_empty() {
@@ -2378,7 +2389,7 @@ pub fn wait_since(
             .map(|e| s(e, "run").to_string())
             .filter(|r| !r.is_empty())
             .collect();
-        mark_runs_read(&ids);
+        mark_runs_read_through(&ids, new_cursor);
     }
 
     let timed_out = collected.is_empty() && max.is_some_and(|m| begin.elapsed().as_secs_f64() >= m);
@@ -2444,6 +2455,27 @@ mod tests {
     }
 
     #[test]
+    fn wait_cursor_never_skips_completion_during_shutdown() {
+        let state = temp_dir("wait-cursor");
+        let started = emit_in(&state, "r1", "/repo", "started", json!({})).unwrap();
+        let (empty, cursor) = read_wait_batch(&state, started, |_| true);
+        assert!(empty.is_empty());
+        assert_eq!(cursor, started);
+
+        // The supervisor appends a completion after the waiter read its batch,
+        // but before it records the cursor or marks a filtered run read.
+        let finished = emit_in(&state, "r1", "/repo", "delivered", json!({})).unwrap();
+        mark_runs_read_in(&state, Some("s1"), &["r1".into()], cursor);
+        let doc = load_cursors_doc(&state);
+        assert_eq!(doc["callers"]["s1"]["seq"], cursor);
+        let (batch, next) = read_wait_batch(&state, cursor, |_| true);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0]["kind"], "delivered");
+        assert_eq!(next, finished);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
     fn monotonic_seq_and_read_since() {
         let state = temp_dir("mono");
         let s1 = emit_in(&state, "r1", "/repo/a", "started", json!({"name": "a"})).unwrap();
@@ -2480,13 +2512,13 @@ mod tests {
         let _ = emit_in(&state, "r2", "/repo", "delivered", json!({})).unwrap(); // 3
 
         // Reading r2 first must not skip r1 (seq 2).
-        mark_runs_read_in(&state, Some("s1"), &["r2".to_string()]);
+        mark_runs_read_in(&state, Some("s1"), &["r2".to_string()], u64::MAX);
         let doc = load_cursors_doc(&state);
         assert_eq!(doc["callers"]["s1"]["seq"], json!(1));
         assert_eq!(doc["callers"]["s1"]["readRuns"]["r2"], json!(3));
 
         // Reading r1 now advances seq all the way to 3 and clears readRuns.
-        mark_runs_read_in(&state, Some("s1"), &["r1".to_string()]);
+        mark_runs_read_in(&state, Some("s1"), &["r1".to_string()], u64::MAX);
         let doc = load_cursors_doc(&state);
         assert_eq!(doc["callers"]["s1"]["seq"], json!(3));
         assert!(doc["callers"]["s1"]["readRuns"]
