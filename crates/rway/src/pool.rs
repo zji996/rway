@@ -373,6 +373,112 @@ pub fn attach_target(slot: &Path) -> Result<(), String> {
     )
 }
 
+/// Whether `slot` needs a Cargo `target/` symlink mounted by `rway`.
+///
+/// Only Rust workspaces/crates (`Cargo.toml` at repo root) or repositories that explicitly
+/// declare `"target"` in `.delegate.json` `sourceBuild.paths` should receive a managed
+/// `<slot>/target` symlink. Bare non-git directories (used by unit tests) keep returning `true`.
+pub fn slot_needs_cargo_target(slot: &Path) -> bool {
+    if slot.join("Cargo.toml").is_file() {
+        return true;
+    }
+    if !slot.join(".git").exists() {
+        return true;
+    }
+    let cfg_path = slot.join(".delegate.json");
+    if let Ok(raw) = fs::read_to_string(&cfg_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(paths) = val
+                .get("sourceBuild")
+                .and_then(|sb| sb.get("paths"))
+                .and_then(|p| p.as_array())
+            {
+                if paths.iter().any(|item| {
+                    item.as_str()
+                        .map(|s| s.trim().trim_matches('/'))
+                        .is_some_and(|s| s == "target")
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Ensure a managed `<slot>/target` symlink never shows up as an untracked file in `git status`
+/// or colleague diffs, even when a Rust repo forgot to list `/target` in `.gitignore`.
+pub fn ensure_git_excludes_target(slot: &Path) {
+    if !slot.join(".git").exists() {
+        return;
+    }
+    let ignored = git_command()
+        .arg("-C")
+        .arg(slot)
+        .args(["check-ignore", "-q", "target"])
+        .status()
+        .is_ok_and(|st| st.success());
+    if ignored {
+        return;
+    }
+    let Ok(out) = git_command()
+        .arg("-C")
+        .arg(slot)
+        .args(["rev-parse", "--git-path", "info/exclude"])
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if rel.is_empty() {
+        return;
+    }
+    let exclude_path = {
+        let p = PathBuf::from(&rel);
+        if p.is_absolute() { p } else { slot.join(p) }
+    };
+    let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
+    if existing.lines().any(|l| {
+        let trimmed = l.trim();
+        trimmed == "/target" || trimmed == "target" || trimmed == "/target/" || trimmed == "target/"
+    }) {
+        return;
+    }
+    if let Some(parent) = exclude_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str("/target\n");
+    let _ = fs::write(&exclude_path, updated);
+}
+
+fn is_managed_target_symlink(slot: &Path, link: &Path, cfg: &DiskConfig) -> bool {
+    if !link.is_symlink() {
+        return false;
+    }
+    let Ok(raw) = fs::read_link(link) else {
+        return false;
+    };
+    let dest = if raw.is_absolute() { raw } else { slot.join(raw) };
+    let under = |root: &Path| {
+        if dest.starts_with(root) {
+            return true;
+        }
+        if let (Ok(dc), Ok(rc)) = (fs::canonicalize(&dest), fs::canonicalize(root)) {
+            return dc.starts_with(rc);
+        }
+        false
+    };
+    cfg.primary_root.as_deref().is_some_and(under)
+        || cfg.overflow_root.as_deref().is_some_and(under)
+}
+
 pub fn attach_target_with(
     slot: &Path,
     cfg: &DiskConfig,
@@ -382,9 +488,17 @@ pub fn attach_target_with(
     lane_dir: &Path,
     slot_held_fn: &dyn Fn(&Path) -> bool,
 ) -> Result<(), String> {
+    let link = slot.join("target");
+    if !slot_needs_cargo_target(slot) {
+        // Non-Rust repository: never inject a Cargo `target` symlink, and clean up any
+        // leftover managed symlink from an earlier rway version without touching user files.
+        if is_managed_target_symlink(slot, &link, cfg) {
+            fs::remove_file(&link).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
     let decision =
         disk::decide_slot_target(slot, cfg, probe, pool_root, proc_root, lane_dir, slot_held_fn);
-    let link = slot.join("target");
     match decision {
         TargetDecision::Local => {
             if link.is_symlink() {
@@ -395,6 +509,7 @@ pub fn attach_target_with(
         TargetDecision::Primary(dest) | TargetDecision::Overflow(dest) => {
             if link.is_symlink() && fs::read_link(&link).is_ok_and(|to| to == dest) {
                 fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+                ensure_git_excludes_target(slot);
                 return Ok(());
             }
             fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
@@ -404,7 +519,9 @@ pub fn attach_target_with(
                 // Builds moved off this disk: the old local cache is not carried over.
                 fs::remove_dir_all(&link).map_err(|e| e.to_string())?;
             }
-            std::os::unix::fs::symlink(&dest, &link).map_err(|e| e.to_string())
+            std::os::unix::fs::symlink(&dest, &link).map_err(|e| e.to_string())?;
+            ensure_git_excludes_target(slot);
+            Ok(())
         }
         TargetDecision::ReturnToPrimary {
             new_dest,
@@ -413,6 +530,7 @@ pub fn attach_target_with(
             if let Some(dest) = new_dest {
                 fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
                 disk::atomic_replace_symlink(&dest, &link)?;
+                ensure_git_excludes_target(slot);
             } else if link.is_symlink() {
                 fs::remove_file(&link).map_err(|e| e.to_string())?;
             }
@@ -729,6 +847,143 @@ mod tests {
 
         assert!(release_with(&slot, &r3, &cfg, &probe, &pool));
         assert!(!owner_file.exists(), "reply descendant must release ancestor-owned slot");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn init_git_worktree_pair(base: &Path, name: &str, with_cargo_toml: bool) -> (std::path::PathBuf, std::path::PathBuf) {
+        let origin = base.join(format!("{name}-origin"));
+        let slot = base.join(format!("{name}-1"));
+        fs::create_dir_all(&origin).unwrap();
+        assert!(git_command().arg("-C").arg(&origin).args(["init", "-q"]).status().unwrap().success());
+        assert!(git_command().arg("-C").arg(&origin).args(["config", "user.email", "t@example.com"]).status().unwrap().success());
+        assert!(git_command().arg("-C").arg(&origin).args(["config", "user.name", "Test"]).status().unwrap().success());
+        fs::write(origin.join("README.md"), "hello\n").unwrap();
+        if with_cargo_toml {
+            fs::write(origin.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+        }
+        assert!(git_command().arg("-C").arg(&origin).args(["add", "."]).status().unwrap().success());
+        assert!(git_command().arg("-C").arg(&origin).args(["commit", "-q", "-m", "init"]).status().unwrap().success());
+        assert!(git_command()
+            .arg("-C")
+            .arg(&origin)
+            .args(["worktree", "add", "-q", "--detach", &slot.to_string_lossy(), "HEAD"])
+            .status()
+            .unwrap()
+            .success());
+        (origin, slot)
+    }
+
+    #[test]
+    fn non_rust_git_worktree_skips_target_symlink_and_cleans_managed_residue() {
+        let base = std::env::temp_dir().join(format!("delegate-nonrust-wt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (_origin, slot) = init_git_worktree_pair(&base, "pyrepo", false);
+        let primary = base.join("primary-pool");
+        let cfg = DiskConfig {
+            primary_root: Some(primary.clone()),
+            min_free_gib: 0,
+            ..Default::default()
+        };
+        let probe = FixedProbe {
+            primary: DiskSpace::from_total_avail(1000, 600),
+            overflow: DiskSpace::from_total_avail(1000, 800),
+        };
+
+        attach_target_with(&slot, &cfg, &probe, &base, Path::new("/nonexistent"), &base, &|_| false)
+            .unwrap();
+        assert!(!slot.join("target").exists() && !slot.join("target").is_symlink());
+        let st = git_command().arg("-C").arg(&slot).args(["status", "--porcelain"]).output().unwrap();
+        assert!(st.stdout.is_empty(), "expected clean git status, got {:?}", String::from_utf8_lossy(&st.stdout));
+
+        // Simulate a leftover managed symlink from an earlier rway version -> must be cleaned.
+        let legacy_dest = primary.join("pyrepo-1/target");
+        fs::create_dir_all(&legacy_dest).unwrap();
+        std::os::unix::fs::symlink(&legacy_dest, slot.join("target")).unwrap();
+        attach_target_with(&slot, &cfg, &probe, &base, Path::new("/nonexistent"), &base, &|_| false)
+            .unwrap();
+        assert!(!slot.join("target").is_symlink(), "managed leftover symlink should be removed");
+
+        // User-owned unmanaged symlink must NOT be touched.
+        let user_dir = base.join("user-own-dir");
+        fs::create_dir_all(&user_dir).unwrap();
+        std::os::unix::fs::symlink(&user_dir, slot.join("target")).unwrap();
+        attach_target_with(&slot, &cfg, &probe, &base, Path::new("/nonexistent"), &base, &|_| false)
+            .unwrap();
+        assert_eq!(fs::read_link(slot.join("target")).unwrap(), user_dir);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rust_git_worktree_attaches_target_and_excludes_from_git_status() {
+        let base = std::env::temp_dir().join(format!("delegate-rust-wt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (_origin, slot) = init_git_worktree_pair(&base, "rsrepo", true);
+        let primary = base.join("primary-pool");
+        let cfg = DiskConfig {
+            primary_root: Some(primary.clone()),
+            min_free_gib: 0,
+            ..Default::default()
+        };
+        let probe = FixedProbe {
+            primary: DiskSpace::from_total_avail(1000, 600),
+            overflow: DiskSpace::from_total_avail(1000, 800),
+        };
+
+        attach_target_with(&slot, &cfg, &probe, &base, Path::new("/nonexistent"), &base, &|_| false)
+            .unwrap();
+        assert_eq!(fs::read_link(slot.join("target")).unwrap(), primary.join("rsrepo-1/target"));
+
+        // Repo has no .gitignore at all, yet git status must remain completely clean via info/exclude.
+        let st = git_command().arg("-C").arg(&slot).args(["status", "--porcelain"]).output().unwrap();
+        assert!(st.stdout.is_empty(), "expected clean git status, got {:?}", String::from_utf8_lossy(&st.stdout));
+
+        // Second attach must be idempotent and not duplicate /target lines.
+        attach_target_with(&slot, &cfg, &probe, &base, Path::new("/nonexistent"), &base, &|_| false)
+            .unwrap();
+        let ex_out = git_command()
+            .arg("-C")
+            .arg(&slot)
+            .args(["rev-parse", "--git-path", "info/exclude"])
+            .output()
+            .unwrap();
+        let ex_rel = String::from_utf8_lossy(&ex_out.stdout).trim().to_string();
+        let ex_path = if Path::new(&ex_rel).is_absolute() {
+            std::path::PathBuf::from(ex_rel)
+        } else {
+            slot.join(ex_rel)
+        };
+        let count = fs::read_to_string(&ex_path)
+            .unwrap()
+            .lines()
+            .filter(|l| l.trim() == "/target")
+            .count();
+        assert_eq!(count, 1, "info/exclude should contain /target exactly once");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn non_rust_worktree_with_explicit_source_build_target_still_attaches() {
+        let base = std::env::temp_dir().join(format!("delegate-sb-target-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (_origin, slot) = init_git_worktree_pair(&base, "hybrid", false);
+        fs::write(slot.join(".delegate.json"), r#"{"sourceBuild":{"paths":["target"]}}"#).unwrap();
+        let primary = base.join("primary-pool");
+        let cfg = DiskConfig {
+            primary_root: Some(primary.clone()),
+            min_free_gib: 0,
+            ..Default::default()
+        };
+        let probe = FixedProbe {
+            primary: DiskSpace::from_total_avail(1000, 600),
+            overflow: DiskSpace::from_total_avail(1000, 800),
+        };
+
+        attach_target_with(&slot, &cfg, &probe, &base, Path::new("/nonexistent"), &base, &|_| false)
+            .unwrap();
+        assert_eq!(fs::read_link(slot.join("target")).unwrap(), primary.join("hybrid-1/target"));
+
         let _ = fs::remove_dir_all(&base);
     }
 }

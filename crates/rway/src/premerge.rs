@@ -1409,6 +1409,9 @@ fn clean_integration_worktree(wt_path: &Path, head: &str, managed: &[String]) ->
 /// watermark, and `overflowRoot` is on a different filesystem with headroom.
 /// Never calls `pool::attach_target` and never moves a premerge target back to `primaryRoot`.
 fn maybe_attach_premerge_overflow_target(source: &Path, wt_path: &Path) {
+    if !crate::pool::slot_needs_cargo_target(wt_path) {
+        return;
+    }
     let Ok(cfg) = crate::disk::load_config() else {
         return;
     };
@@ -1436,8 +1439,10 @@ fn maybe_attach_premerge_overflow_target(source: &Path, wt_path: &Path) {
     if link.exists() {
         return;
     }
-    if fs::create_dir_all(&ov_target).is_ok() {
-        let _ = crate::disk::atomic_replace_symlink(&ov_target, &link);
+    if fs::create_dir_all(&ov_target).is_ok()
+        && crate::disk::atomic_replace_symlink(&ov_target, &link).is_ok()
+    {
+        crate::pool::ensure_git_excludes_target(wt_path);
     }
 }
 

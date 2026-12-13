@@ -75,6 +75,7 @@ class DelegateDiskHealthTests(unittest.TestCase):
         })
         repo = self.repo({
             ".gitignore": "target/\n",
+            "Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
             "a.txt": "v0\n",
             ".delegate.json": json.dumps({"worktree": {"pool": 1}}),
         })
@@ -91,6 +92,23 @@ class DelegateDiskHealthTests(unittest.TestCase):
         meta = json.loads((Path(r1["dir"]) / "meta.json").read_text())
         self.assertGreaterEqual(meta.get("targetBytes", 0), 512 * 1024)
         self.assertGreaterEqual(meta.get("worktreeBytes", 0), 512 * 1024)
+
+    def test_non_rust_repo_pool_slot_skips_target_symlink_and_stays_clean(self):
+        primary_root = self.work / "primary-disk"
+        self.write_user_config({
+            "disk": {
+                "primaryRoot": str(primary_root),
+                "minFreeGib": 0,
+            }
+        })
+        repo = self.repo({
+            "a.txt": "v0\n",
+            ".delegate.json": json.dumps({"worktree": {"pool": 1}}),
+        })
+        r1 = self.run_write(repo, "echo v1 > a.txt", "non-rust-clean")
+        slot = Path(r1["worktree"])
+        self.assertFalse((slot / "target").exists() or (slot / "target").is_symlink())
+        self.assertEqual(r1["commitsDiffer"], ["a.txt"])
 
     def test_disk_prune_cli_and_visibility_in_status_snapshot_and_stop_hook(self):
         primary_root = self.work / "primary-disk"
