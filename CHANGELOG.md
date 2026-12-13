@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `rway`：修复全局配置 `disk.primaryRoot` 时非 Rust 仓库的 worktree pool 与 premerge 集成槽位误挂 Cargo `target` 软链导致未跟踪符号链接触发审查假阳性返工的问题——仅在存在 `Cargo.toml` 或 `.delegate.json` 显式配置 `sourceBuild.paths` 含 `target` 时挂载并幂等写入 `info/exclude`，非 Rust 仓库自动跳过并清理历史残留托管软链。
+## rway 7.4.1 - 2026-12-14
+
+- `rway` 7.4.1：修复全局配置 `disk.primaryRoot` 时非 Rust 仓库的 worktree pool 与 premerge 集成槽位误挂 Cargo `target` 软链导致未跟踪符号链接触发审查假阳性返工的问题——仅在存在 `Cargo.toml` 或 `.delegate.json` 显式配置 `sourceBuild.paths` 含 `target` 时挂载并幂等写入 `info/exclude`，非 Rust 仓库自动跳过并清理历史残留托管软链。
 
 ## rway 7.4.0 - 2026-12-13
 
