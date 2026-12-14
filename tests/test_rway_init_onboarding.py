@@ -841,6 +841,154 @@ class RwayInitOnboardingTests(unittest.TestCase):
         self.assertEqual(doc_both["account"]["status"], "codex_fallback")
         self.assertIn("tiers --alias astra=codex/<model>", doc_both["account"]["detail"])
 
+    def test_init_agy_codex_adaptive_preset_explicit_flag_export_and_privacy(self):
+        fake_agy = _write_fake_agy(self.tmp / "bin-dual/agy")
+        fake_codex = self.tmp / "bin-dual/codex"
+        fake_codex.write_text(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.177.3'; exit 0; fi\nexit 0\n",
+            encoding="utf-8",
+        )
+        fake_codex.chmod(0o755)
+
+        def _make_home_env(name: str, *, with_codex: bool = False) -> tuple[Path, dict[str, str]]:
+            h = self.tmp / name
+            h.mkdir(parents=True, exist_ok=True)
+            extra = {"DELEGATE_AGY_BIN": str(fake_agy)}
+            if with_codex:
+                extra["DELEGATE_CODEX_BIN"] = str(fake_codex)
+            env = {
+                **self._clean_env(path_dirs=["/usr/bin", "/bin"], extra=extra),
+                "HOME": str(h),
+                "XDG_CONFIG_HOME": str(h / ".config"),
+                "XDG_STATE_HOME": str(h / ".local/state"),
+                "XDG_CACHE_HOME": str(h / ".cache"),
+            }
+            return h, env
+
+        # 1a) Pure agy (no codex) -> recommended-agy.json (hard=neon, design=carbon) + upgrade hint
+        h_pure, env_pure = _make_home_env("home-pure-agy", with_codex=False)
+        res_pure = self._run_rway("init", "--auto", env=env_pure)
+        self.assertEqual(res_pure.returncode, 0, res_pure.stdout + res_pure.stderr)
+        cfg_pure = json.loads((h_pure / ".config/delegate/config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg_pure["classModels"]["hard"], "neon")
+        self.assertEqual(cfg_pure["classModels"]["design"], "carbon")
+        self.assertNotIn("astra", cfg_pure["models"])
+        self.assertIn("可选升级", res_pure.stdout)
+        self.assertIn("--preset agy-codex", res_pure.stdout)
+
+        # 1b) agy + codex installed WITHOUT ~/.codex/config.toml or auth.json -> still pure agy preset
+        h_unauth, env_unauth = _make_home_env("home-codex-unauth", with_codex=True)
+        (h_unauth / ".codex/skills/rway").mkdir(parents=True, exist_ok=True)
+        res_unauth = self._run_rway("init", "--auto", env=env_unauth)
+        self.assertEqual(res_unauth.returncode, 0, res_unauth.stdout + res_unauth.stderr)
+        cfg_unauth = json.loads((h_unauth / ".config/delegate/config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg_unauth["classModels"]["hard"], "neon")
+        self.assertEqual(cfg_unauth["classModels"]["design"], "carbon")
+        self.assertNotIn("astra", cfg_unauth["models"])
+        self.assertIn("可选升级", res_unauth.stdout)
+
+        # 2a) agy + configured codex (~/.codex/config.toml) -> auto-selects agy-codex + fit.json
+        h_dual, env_dual = _make_home_env("home-dual-config", with_codex=True)
+        (h_dual / ".codex").mkdir(parents=True, exist_ok=True)
+        (h_dual / ".codex/config.toml").write_text('model = "gpt-6.3-astra"\n', encoding="utf-8")
+        res_dual = self._run_rway("init", "--auto", "--json", env=env_dual)
+        self.assertEqual(res_dual.returncode, 0, res_dual.stdout + res_dual.stderr)
+        doc_dual = json.loads(res_dual.stdout)
+        self.assertEqual(doc_dual["preset"]["name"], "agy-codex")
+
+        cfg_dual = json.loads((h_dual / ".config/delegate/config.json").read_text(encoding="utf-8"))
+        fit_dual = json.loads((h_dual / ".config/delegate/fit.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            cfg_dual["models"]["astra"],
+            {"model": "codex/gpt-6.3-astra", "thinking": "high", "cost": "high"},
+        )
+        self.assertEqual(cfg_dual["tiers"]["scout"], "neon-med")
+        self.assertEqual(cfg_dual["tiers"]["review"], "neon-med")
+        self.assertEqual(cfg_dual["tiers"]["write"], "neon-med")
+        self.assertEqual(cfg_dual["classModels"]["build"], "neon-med")
+        self.assertEqual(cfg_dual["classModels"]["hard"], "astra")
+        self.assertEqual(cfg_dual["classModels"]["design"], "astra")
+        self.assertEqual(cfg_dual["classModels"]["review"], "neon-med")
+        self.assertEqual(fit_dual["build"]["neon-med"]["verdict"], "first")
+        self.assertEqual(fit_dual["build"]["neon"]["verdict"], "ok")
+        self.assertEqual(fit_dual["build"]["astra"]["verdict"], "ok")
+        self.assertEqual(fit_dual["hard"]["astra"]["verdict"], "first")
+        self.assertEqual(fit_dual["hard"]["neon"]["verdict"], "ok")
+        self.assertEqual(fit_dual["design"]["astra"]["verdict"], "first")
+        self.assertEqual(fit_dual["design"]["carbon"]["verdict"], "ok")
+        self.assertEqual(fit_dual["review"]["neon-med"]["verdict"], "first")
+        self.assertEqual(fit_dual["review"]["hydrogen"]["verdict"], "ok")
+        self.assertEqual(fit_dual["review"]["astra"]["verdict"], "ok")
+
+        # 2b) agy + configured codex (~/.codex/auth.json) -> also auto-selects agy-codex
+        h_auth, env_auth = _make_home_env("home-dual-auth", with_codex=True)
+        (h_auth / ".codex").mkdir(parents=True, exist_ok=True)
+        (h_auth / ".codex/auth.json").write_text('{"tokens": {}}\n', encoding="utf-8")
+        res_auth = self._run_rway("init", "--auto", "--json", env=env_auth)
+        self.assertEqual(res_auth.returncode, 0, res_auth.stdout + res_auth.stderr)
+        self.assertEqual(json.loads(res_auth.stdout)["preset"]["name"], "agy-codex")
+
+        # 3) Explicit `--preset agy-codex` works even without codex installed; `tiers --json` has zero hints
+        h_exp, env_exp = _make_home_env("home-explicit-dual", with_codex=False)
+        res_exp = self._run_rway("init", "--preset", "agy-codex", "--no-probe", env=env_exp)
+        self.assertEqual(res_exp.returncode, 0, res_exp.stdout + res_exp.stderr)
+        self.assertIn("hard=astra / design=astra", res_exp.stdout)
+        cfg_exp_path = h_exp / ".config/delegate/config.json"
+        cfg_exp = json.loads(cfg_exp_path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_exp["classModels"]["hard"], "astra")
+        self.assertEqual(cfg_exp["classModels"]["design"], "astra")
+        self.assertEqual(self._run_rway("config", env=env_exp).returncode, 0)
+        tiers_exp = self._run_rway("tiers", "--json", env=env_exp)
+        self.assertEqual(tiers_exp.returncode, 0, tiers_exp.stderr)
+        self.assertEqual(json.loads(tiers_exp.stdout)["hints"], [])
+
+        # 4) `--export-preset` whitelist allows `astra` and blocks private fields / paths / IPs
+        dirty = json.loads(cfg_exp_path.read_text(encoding="utf-8"))
+        dirty["maxActive"] = 12
+        dirty["gpus"] = [{"id": "gpu0", "host": "10.0.0.9"}]
+        dirty["remote"] = {"host": "dev@192.168.1.50"}
+        dirty["models"]["private_internal"] = {"model": "codex/internal-only", "thinking": "high"}
+        dirty["models"]["astra"]["apiKey"] = "sk-secret-key-should-never-export"
+        dirty["review"]["rubric"] = "/home/dev/private-rubric.md"
+        dirty["defaults"]["workdir"] = "/mnt/optane/private-repo"
+        cfg_exp_path.write_text(json.dumps(dirty), encoding="utf-8")
+
+        exported_res = self._run_rway("init", "--export-preset", env=env_exp)
+        self.assertEqual(exported_res.returncode, 0, exported_res.stderr)
+        exported = json.loads(exported_res.stdout)
+        self.assertEqual(
+            exported["models"]["astra"],
+            {"model": "codex/gpt-6.3-astra", "thinking": "high", "cost": "high"},
+        )
+        self.assertEqual(exported["classModels"]["hard"], "astra")
+        self.assertEqual(exported["classModels"]["design"], "astra")
+        self.assertNotIn("private_internal", exported["models"])
+        for leak in (
+            "maxActive",
+            "gpus",
+            "remote",
+            "10.0.0.9",
+            "192.168.1.50",
+            "private_internal",
+            "sk-secret-key",
+            "/home/dev",
+            "/mnt/optane",
+        ):
+            self.assertNotIn(leak, exported_res.stdout)
+
+        # 5) Static privacy gate on presets/recommended-agy-codex.json
+        preset_file = ROOT / "presets" / "recommended-agy-codex.json"
+        preset_raw = preset_file.read_text(encoding="utf-8")
+        preset_doc = json.loads(preset_raw)
+        self.assertEqual(preset_doc["models"]["astra"]["model"], "codex/gpt-6.3-astra")
+        self.assertIsNone(
+            re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", preset_raw),
+            f"unexpected IPv4 address in {preset_file}",
+        )
+        self.assertIsNone(API_KEY_RE.search(preset_raw), f"possible API key in {preset_file}")
+        for forbidden in (*PRIVACY_BLACKLIST_STRICT, "/home/", "/Users/", "/mnt/", "~/", "@", "://"):
+            self.assertNotIn(forbidden, preset_raw, f"privacy leak {forbidden!r} in {preset_file}")
+
 
 if __name__ == "__main__":
     unittest.main()

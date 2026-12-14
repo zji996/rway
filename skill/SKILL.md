@@ -31,7 +31,7 @@ $D colab status                                               # Colab 多账号�
 
 ## 规则
 
-1. 推荐预设默认三档均走 `neon-med`（常规写/探路/自动审查），复杂任务用 `--class hard` 升 `neon(high)`、高杠杆设计/架构审阅用 `--class design`（`carbon`）；自动审查按分级漏斗路由（`<50` 行零风险且验收通过免 LLM 直通，高危规则命中自动升 `neon(high)`，绝不按行数自动升 `carbon`），多行说明用 `--prompt-file -` 加 heredoc。
+1. 推荐预设默认三档均走 `neon-med`（常规写/探路/自动审查）；纯 `agy` 预设下 `--class hard` 走 `neon(high)`、`--class design` 走 `carbon`，若同时装并登录了 `codex`，`rway init` 自动启用 `agy-codex` 双后端预设（`--class hard` / `--class design` 均优先 `astra`，`carbon` 保留为异构第二意见备选）；自动审查按分级漏斗路由（`<50` 行零风险且验收通过免 LLM 直通，高危规则命中自动升 `neon(high)`，绝不按行数自动升 `carbon`/`astra`），多行说明用 `--prompt-file -` 加 heredoc。
 2. 同事看不到你的上下文：写清目标、范围、验收命令和已知事实；看到 `提问` 状态用 `reply` 回答（不算返工）。
 3. `land`/`apply` 末行是结论，`FAILED（未合入）` 按提示处理，勿在旧代码上跑测试，勿套短 `timeout`。
 4. 主控亲自排查某条 run/工作项时用 `$D work claim <run|Wxx> --note "<在做什么>"` 暂标「主控处理中」（免 Stop 催促，合入/续作/结项或 `work unclaim` 自动清除）。

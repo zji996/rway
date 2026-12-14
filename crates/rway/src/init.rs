@@ -24,18 +24,23 @@ pub struct PresetWriteReport {
 /// Single source of truth for the recommended `agy` routing preset.
 pub const RECOMMENDED_AGY_PRESET_JSON: &str = include_str!("../../../presets/recommended-agy.json");
 
+/// Single source of truth for the recommended dual-backend `agy-codex` routing preset.
+pub const RECOMMENDED_AGY_CODEX_PRESET_JSON: &str =
+    include_str!("../../../presets/recommended-agy-codex.json");
+
 /// Parse the embedded `presets/recommended-agy.json` single source of truth.
 pub fn recommended_agy_preset() -> Value {
     serde_json::from_str(RECOMMENDED_AGY_PRESET_JSON)
         .expect("presets/recommended-agy.json must be valid JSON")
 }
 
-/// Build the sanitized recommended `agy` strategy config.json from `presets/recommended-agy.json`.
-/// When `available_models` is non-empty, optional `sonnet`/`opus` aliases are kept only if
-/// the account's catalog exposes matching model families; core routing aliases (`neon`,
-/// `neon-med`, `carbon`, `hydrogen`) are always preserved so tiers/review/classModels stay valid.
-pub fn build_agy_preset_config(available_models: Option<&[AgyModelEntry]>) -> Value {
-    let mut doc = recommended_agy_preset();
+/// Parse the embedded `presets/recommended-agy-codex.json` single source of truth.
+pub fn recommended_agy_codex_preset() -> Value {
+    serde_json::from_str(RECOMMENDED_AGY_CODEX_PRESET_JSON)
+        .expect("presets/recommended-agy-codex.json must be valid JSON")
+}
+
+fn filter_optional_claude_models(doc: &mut Value, available_models: Option<&[AgyModelEntry]>) {
     let (include_sonnet, include_opus) = match available_models {
         Some(list) if !list.is_empty() => {
             let has_sonnet = list.iter().any(|m| {
@@ -58,29 +63,63 @@ pub fn build_agy_preset_config(available_models: Option<&[AgyModelEntry]>) -> Va
             models.remove("opus");
         }
     }
+}
+
+/// Build the sanitized recommended `agy` strategy config.json from `presets/recommended-agy.json`.
+/// When `available_models` is non-empty, optional `sonnet`/`opus` aliases are kept only if
+/// the account's catalog exposes matching model families; core routing aliases (`neon`,
+/// `neon-med`, `carbon`, `hydrogen`) are always preserved so tiers/review/classModels stay valid.
+pub fn build_agy_preset_config(available_models: Option<&[AgyModelEntry]>) -> Value {
+    let mut doc = recommended_agy_preset();
+    filter_optional_claude_models(&mut doc, available_models);
     doc
+}
+
+/// Build the sanitized recommended dual-backend `agy-codex` strategy config.json from
+/// `presets/recommended-agy-codex.json`.
+pub fn build_agy_codex_preset_config(available_models: Option<&[AgyModelEntry]>) -> Value {
+    let mut doc = recommended_agy_codex_preset();
+    filter_optional_claude_models(&mut doc, available_models);
+    doc
+}
+
+fn contains_ipv4(val: &str) -> bool {
+    for token in val.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_safe_preset_str(val: &str) -> bool {
     let trimmed = val.trim();
     !trimmed.is_empty()
         && !trimmed.contains('@')
+        && !trimmed.contains("://")
         && !trimmed.starts_with('/')
         && !trimmed.starts_with("~/")
         && !trimmed.contains("/home/")
         && !trimmed.contains("/Users/")
+        && !trimmed.contains("/mnt/")
         && !trimmed.contains('\\')
+        && !contains_ipv4(trimmed)
 }
 
 /// Export a shareable preset JSON using a strict field whitelist (never blacklist stripping),
 /// ensuring `maxActive`, private aliases, accounts/emails, local paths, and machine-specific
 /// blocks (`gpus`, `remote`, `agy`, `review.rubric`, etc.) can never leak.
 pub fn export_sanitized_preset(source: &Value) -> Value {
-    let baseline = recommended_agy_preset();
-    let standard_aliases: std::collections::BTreeSet<&str> = baseline["models"]
+    let baseline_agy = recommended_agy_preset();
+    let baseline_agy_codex = recommended_agy_codex_preset();
+    let mut standard_aliases: std::collections::BTreeSet<&str> = baseline_agy["models"]
         .as_object()
         .map(|m| m.keys().map(String::as_str).collect())
         .unwrap_or_default();
+    if let Some(m) = baseline_agy_codex["models"].as_object() {
+        standard_aliases.extend(m.keys().map(String::as_str));
+    }
 
     let mut out = serde_json::Map::new();
 
@@ -317,17 +356,121 @@ pub fn build_agy_preset_fit() -> Res<Value> {
     Ok(card)
 }
 
-pub fn write_agy_preset(
+/// Build the baseline suitability card (`fit.json`) aligned with
+/// `presets/recommended-agy-codex.json` (`neon-med` workhorse + `astra` hard/design lead).
+pub fn build_agy_codex_preset_fit() -> Res<Value> {
+    let preset = recommended_agy_codex_preset();
+    let build_first = preset["classModels"]["build"]
+        .as_str()
+        .or_else(|| preset["tiers"]["write"].as_str())
+        .unwrap_or("neon-med");
+    let hard_first = preset["classModels"]["hard"]
+        .as_str()
+        .unwrap_or("astra");
+    let review_first = preset["review"]["model"]
+        .as_str()
+        .or_else(|| preset["tiers"]["review"].as_str())
+        .unwrap_or("neon-med");
+    let design_first = preset["classModels"]["design"]
+        .as_str()
+        .unwrap_or("astra");
+
+    let mut card = json!({});
+    fit::set(
+        &mut card,
+        "build",
+        build_first,
+        "first",
+        "推荐预设：常规按规格实现、改代码与补测试默认主力（neon-med）",
+        None,
+    )?;
+    if build_first != "neon" {
+        fit::set(
+            &mut card,
+            "build",
+            "neon",
+            "ok",
+            "推荐预设：高思考写手备选（复杂实现或返工升档）",
+            None,
+        )?;
+    }
+    fit::set(
+        &mut card,
+        "build",
+        "astra",
+        "ok",
+        "关键复杂模块与3D核心实现可靠；日常批量实现交 neon",
+        None,
+    )?;
+    fit::set(
+        &mut card,
+        "hard",
+        hard_first,
+        "first",
+        "推荐预设：疑难根因、状态机并发与安全审计首选，先探路再上",
+        None,
+    )?;
+    fit::set(
+        &mut card,
+        "hard",
+        "neon",
+        "ok",
+        "推荐预设：高思考攻坚备选（常规复杂排障与返工升档）",
+        None,
+    )?;
+    fit::set(
+        &mut card,
+        "design",
+        design_first,
+        "first",
+        "推荐预设：3D/交互与复杂系统设计定案首选；纯平面排版或第二意见可备选 carbon",
+        None,
+    )?;
+    fit::set(
+        &mut card,
+        "design",
+        "carbon",
+        "ok",
+        "推荐预设：纯平面排版或异构第二意见审阅备选",
+        None,
+    )?;
+    fit::set(
+        &mut card,
+        "review",
+        review_first,
+        "first",
+        "推荐预设：常规写任务交付自动只读审查默认模型（neon-med）",
+        None,
+    )?;
+    fit::set(
+        &mut card,
+        "review",
+        "hydrogen",
+        "ok",
+        "推荐预设：低成本只读复核与轻量审查备选",
+        None,
+    )?;
+    fit::set(
+        &mut card,
+        "review",
+        "astra",
+        "ok",
+        "高危架构与安全终审参照；成本较高仅用于核心模块深度审计",
+        None,
+    )?;
+    Ok(card)
+}
+
+fn write_preset_docs(
+    cfg_doc: &Value,
+    fit_doc: &Value,
     reset_preset: bool,
-    available_models: Option<&[AgyModelEntry]>,
     dry_run: bool,
 ) -> Res<PresetWriteReport> {
     let cfg_path = config::user_path();
     let fit_path = fit::path();
 
-    let cfg_doc = build_agy_preset_config(available_models);
-    config::validate(&cfg_doc, &cfg_path, false)?;
-    let fit_doc = build_agy_preset_fit()?;
+    config::validate(cfg_doc, &cfg_path, false)?;
 
     let cfg_existed = cfg_path.is_file();
     let config_action = if cfg_existed && !reset_preset {
@@ -344,7 +487,7 @@ pub fn write_agy_preset(
         }
         atomic_write(
             &cfg_path,
-            format!("{}\n", serde_json::to_string_pretty(&cfg_doc).unwrap()),
+            format!("{}\n", serde_json::to_string_pretty(cfg_doc).unwrap()),
         )?;
         if cfg_existed {
             "reset"
@@ -364,7 +507,7 @@ pub fn write_agy_preset(
         }
         atomic_write(
             &fit_path,
-            format!("{}\n", serde_json::to_string_pretty(&fit_doc).unwrap()),
+            format!("{}\n", serde_json::to_string_pretty(fit_doc).unwrap()),
         )?;
         if fit_existed {
             "reset"
@@ -379,6 +522,26 @@ pub fn write_agy_preset(
         config_path: cfg_path,
         fit_path,
     })
+}
+
+pub fn write_agy_preset(
+    reset_preset: bool,
+    available_models: Option<&[AgyModelEntry]>,
+    dry_run: bool,
+) -> Res<PresetWriteReport> {
+    let cfg_doc = build_agy_preset_config(available_models);
+    let fit_doc = build_agy_preset_fit()?;
+    write_preset_docs(&cfg_doc, &fit_doc, reset_preset, dry_run)
+}
+
+pub fn write_agy_codex_preset(
+    reset_preset: bool,
+    available_models: Option<&[AgyModelEntry]>,
+    dry_run: bool,
+) -> Res<PresetWriteReport> {
+    let cfg_doc = build_agy_codex_preset_config(available_models);
+    let fit_doc = build_agy_codex_preset_fit()?;
+    write_preset_docs(&cfg_doc, &fit_doc, reset_preset, dry_run)
 }
 
 fn has_non_skills_entries(dir: &Path) -> bool {
@@ -424,6 +587,11 @@ fn has_real_codex_state(home_dir: &Path) -> bool {
     agents::agent_available("codex") || has_non_skills_entries(&home_dir.join(".codex"))
 }
 
+fn has_configured_codex_home(home_dir: &Path) -> bool {
+    let codex_dir = home_dir.join(".codex");
+    codex_dir.join("config.toml").is_file() || codex_dir.join("auth.json").is_file()
+}
+
 fn detect_installed_hosts(home_dir: &Path, agy_available: bool) -> Vec<&'static str> {
     let mut hosts = Vec::new();
     if has_real_gemini_state(home_dir, agy_available) {
@@ -441,22 +609,22 @@ fn detect_installed_hosts(home_dir: &Path, agy_available: bool) -> Vec<&'static 
 fn print_init_help() {
     let cli = crate::common::cli_name();
     println!(
-        "usage: {cli} init [--auto] [--yes] [--preset agy] [--reset-preset] [--export-preset] [--no-probe] [--dry-run] [--import-agy-swap] [--agy-bin PATH] [--json]\n\n\
+        "usage: {cli} init [--auto] [--yes] [--preset agy|agy-codex] [--reset-preset] [--export-preset] [--no-probe] [--dry-run] [--import-agy-swap] [--agy-bin PATH] [--json]\n\n\
          Initialize {cli} on a fresh machine with zero guesswork:\n\
          \x20 - Detect/import existing `agy` login (disk ~/.gemini or desktop Keyring/Keychain/ADC)\n\
-         \x20 - Write the recommended `agy` routing preset (`config.json` + `fit.json`) without overwriting existing user config\n\
+         \x20 - Write the recommended `agy` or `agy-codex` routing preset (`config.json` + `fit.json`) without overwriting existing user config\n\
          \x20 - Never creates `~/.rpi` or requires Pi/rpi when `agy` is available\n\n\
          Options:\n\
-         \x20 --auto             Non-interactive idempotent mode (called by install.sh)\n\
-         \x20 --yes              Accept recommended defaults without prompting\n\
-         \x20 --preset agy       Explicitly apply the recommended agy strategy preset\n\
-         \x20 --reset-preset     Backup existing config.json to config.json.bak and rewrite preset\n\
-         \x20 --export-preset    Print a strictly whitelisted, sanitized preset JSON from current user config (or built-in preset)\n\
-         \x20 --no-probe         Skip the lightweight post-init write-tier probe\n\
-         \x20 --import-agy-swap  Import legacy ~/.gemini/agy-swap vault and enable auto mode when >=2 slots\n\
-         \x20 --agy-bin PATH     Explicit path to executable `agy`\n\
-         \x20 --dry-run          Show planned actions without modifying any files\n\
-         \x20 --json             Print structured JSON summary"
+         \x20 --auto                     Non-interactive idempotent mode (called by install.sh)\n\
+         \x20 --yes                      Accept recommended defaults without prompting\n\
+         \x20 --preset agy|agy-codex     Explicitly apply the pure `agy` or dual-backend `agy-codex` strategy preset\n\
+         \x20 --reset-preset             Backup existing config.json to config.json.bak and rewrite preset\n\
+         \x20 --export-preset            Print a strictly whitelisted, sanitized preset JSON from current user config (or built-in preset)\n\
+         \x20 --no-probe                 Skip the lightweight post-init write-tier probe\n\
+         \x20 --import-agy-swap          Import legacy ~/.gemini/agy-swap vault and enable auto mode when >=2 slots\n\
+         \x20 --agy-bin PATH             Explicit path to executable `agy`\n\
+         \x20 --dry-run                  Show planned actions without modifying any files\n\
+         \x20 --json                     Print structured JSON summary"
     );
 }
 
@@ -471,7 +639,7 @@ pub fn command(args: &[String]) -> Res<i32> {
 
     let cli = crate::common::cli_name();
     let usage = format!(
-        "{cli} init [--auto] [--yes] [--preset agy] [--reset-preset] [--export-preset] [--no-probe] [--dry-run] [--import-agy-swap] [--agy-bin PATH] [--json]"
+        "{cli} init [--auto] [--yes] [--preset agy|agy-codex] [--reset-preset] [--export-preset] [--no-probe] [--dry-run] [--import-agy-swap] [--agy-bin PATH] [--json]"
     );
     let (pos, flags, kv) = parse_simple(
         &usage,
@@ -517,13 +685,18 @@ pub fn command(args: &[String]) -> Res<i32> {
     let json_out = has(&flags, "--json") || crate::output::json_enabled();
     let preset = value(&kv, "--preset");
     if let Some(p) = preset {
-        if p != "agy" {
-            return Err(format!("unknown preset {p:?} (supported: agy)"));
+        if !matches!(p, "agy" | "agy-codex") {
+            return Err(format!("unknown preset {p:?} (supported: agy, agy-codex)"));
         }
     }
     if export_preset {
-        let src = config::read_file(&config::user_path())?
-            .unwrap_or_else(recommended_agy_preset);
+        let src = config::read_file(&config::user_path())?.unwrap_or_else(|| {
+            if preset == Some("agy-codex") {
+                recommended_agy_codex_preset()
+            } else {
+                recommended_agy_preset()
+            }
+        });
         let sanitized = export_sanitized_preset(&src);
         println!(
             "{}",
@@ -744,17 +917,33 @@ pub fn command(args: &[String]) -> Res<i32> {
         }
     }
 
-    // Step 2: Generate recommended config.json + fit.json when preset=agy or agy is present.
-    let should_apply_preset = preset == Some("agy")
+    // Step 2: Generate recommended config.json + fit.json when preset is explicit or agy is present.
+    // Auto-select `agy-codex` only when both `codex` binary is installed AND `~/.codex` has
+    // `config.toml` or `auth.json` (so an unauthenticated shell-only `codex` never breaks `--class hard/design`).
+    let codex_installed = agents::agent_available(crate::codex::BIN);
+    let codex_configured = codex_installed && has_configured_codex_home(&home_dir);
+    let should_apply_preset = matches!(preset, Some("agy") | Some("agy-codex"))
         || agy_available
         || matches!(
             account_status,
             "imported" | "host_mode" | "dry_run_host" | "logged_in" | "existing" | "selected" | "imported_agy_swap"
         );
-    let preset_report = if should_apply_preset {
-        write_agy_preset(reset_preset, probed_models.as_deref(), dry_run)?
+    let selected_preset: Option<&'static str> = if !should_apply_preset {
+        None
     } else {
-        PresetWriteReport {
+        match preset {
+            Some("agy-codex") => Some("agy-codex"),
+            Some("agy") => Some("agy"),
+            _ if codex_configured => Some("agy-codex"),
+            _ => Some("agy"),
+        }
+    };
+    let preset_report = match selected_preset {
+        Some("agy-codex") => {
+            write_agy_codex_preset(reset_preset, probed_models.as_deref(), dry_run)?
+        }
+        Some("agy") => write_agy_preset(reset_preset, probed_models.as_deref(), dry_run)?,
+        _ => PresetWriteReport {
             config_action: if config::user_path().is_file() {
                 "kept"
             } else {
@@ -767,7 +956,7 @@ pub fn command(args: &[String]) -> Res<i32> {
             },
             config_path: config::user_path(),
             fit_path: fit::path(),
-        }
+        },
     };
 
     // Step 3: Optional lightweight write-tier probe in explicit interactive init.
@@ -807,6 +996,7 @@ pub fn command(args: &[String]) -> Res<i32> {
                     "agySwapHint": agy_swap_hint,
                 },
                 "preset": {
+                    "name": selected_preset,
                     "configAction": preset_report.config_action,
                     "fitAction": preset_report.fit_action,
                     "configPath": preset_report.config_path.display().to_string(),
@@ -831,15 +1021,23 @@ pub fn command(args: &[String]) -> Res<i32> {
     } else {
         account_detail.clone()
     };
-    let policy_line = match preset_report.config_action {
-        "written" | "reset" => {
+    let policy_line = match (selected_preset, preset_report.config_action) {
+        (Some("agy-codex"), "written" | "reset") => {
+            "scout/write/review=neon-med / hard=astra / design=astra（已写入 agy-codex 双后端推荐预设）"
+                .to_string()
+        }
+        (Some("agy-codex"), "dry_run") => {
+            "将写入 agy-codex 双后端推荐预设（scout/write/review=neon-med / hard=astra / design=astra）"
+                .to_string()
+        }
+        (_, "written" | "reset") => {
             "scout/write/review=neon-med / hard=neon / design=carbon（已写入推荐预设）".to_string()
         }
-        "dry_run" => {
+        (_, "dry_run") => {
             "将写入推荐预设（scout/write/review=neon-med / hard=neon / design=carbon）".to_string()
         }
-        "kept" => "保留已有用户配置（未覆盖）".to_string(),
-        _ => format!("暂未写入（可运行 `{cli} init --preset agy`）"),
+        (_, "kept") => "保留已有用户配置（未覆盖）".to_string(),
+        _ => format!("暂未写入（可运行 `{cli} init --preset agy` 或 `{cli} init --preset agy-codex`）"),
     };
 
     println!("[{cli} init] 宿主环境：{hosts_line}");
@@ -875,6 +1073,17 @@ pub fn command(args: &[String]) -> Res<i32> {
         }
         _ => {
             println!("就绪：打开面板 `{cli} tui` · 首条任务 `{cli} start --accept \"<测试命令>\" \"<目标>\"`");
+        }
+    }
+    if preset.is_none() && agy_available && selected_preset == Some("agy") {
+        if codex_installed {
+            println!(
+                "可选升级：检测到 codex 但 ~/.codex 尚未配置登录态；登录后可运行 `{cli} init --preset agy-codex --reset-preset` 启用双后端预设（hard/design=astra）。"
+            );
+        } else {
+            println!(
+                "可选升级：安装并登录 codex 后可运行 `{cli} init --preset agy-codex --reset-preset` 启用双后端预设（hard/design=astra）。"
+            );
         }
     }
     Ok(0)
@@ -992,6 +1201,131 @@ mod tests {
         assert_eq!(exported["checkIn"], "30m");
 
         for forbidden in ["private_alias", "secret-token-value", "secret@example.com", "/home/alice", "10.0.0.5", "maxActive"] {
+            assert!(!text.contains(forbidden), "leaked {forbidden} in exported preset: {text}");
+        }
+    }
+
+    #[test]
+    fn recommended_agy_codex_preset_loads_validates_and_has_zero_leaks() {
+        let cfg = build_agy_codex_preset_config(None);
+        config::validate(&cfg, Path::new("presets/recommended-agy-codex.json"), false)
+            .expect("embedded agy-codex preset must pass config::validate");
+
+        assert_eq!(cfg["models"]["astra"]["model"], "codex/gpt-6.3-astra");
+        assert_eq!(cfg["models"]["astra"]["thinking"], "high");
+        assert_eq!(cfg["models"]["astra"]["cost"], "high");
+        for alias in ["neon", "neon-med", "carbon", "hydrogen", "sonnet", "opus"] {
+            assert!(cfg["models"].get(alias).is_some(), "missing standard alias {alias}");
+        }
+        assert_eq!(cfg["tiers"]["scout"], "neon-med");
+        assert_eq!(cfg["tiers"]["review"], "neon-med");
+        assert_eq!(cfg["tiers"]["write"], "neon-med");
+        assert_eq!(cfg["classModels"]["build"], "neon-med");
+        assert_eq!(cfg["classModels"]["hard"], "astra");
+        assert_eq!(cfg["classModels"]["design"], "astra");
+        assert_eq!(cfg["classModels"]["review"], "neon-med");
+
+        let agy_cfg = recommended_agy_preset();
+        assert_eq!(cfg["review"], agy_cfg["review"]);
+        assert_eq!(cfg["defaults"], agy_cfg["defaults"]);
+        assert_eq!(cfg["checkIn"], agy_cfg["checkIn"]);
+
+        let fit_doc = build_agy_codex_preset_fit().expect("agy-codex fit card must build");
+        assert_eq!(fit_doc["build"]["neon-med"]["verdict"], "first");
+        assert_eq!(fit_doc["build"]["neon"]["verdict"], "ok");
+        assert_eq!(fit_doc["build"]["astra"]["verdict"], "ok");
+        assert_eq!(fit_doc["hard"]["astra"]["verdict"], "first");
+        assert_eq!(fit_doc["hard"]["neon"]["verdict"], "ok");
+        assert_eq!(fit_doc["design"]["astra"]["verdict"], "first");
+        assert_eq!(fit_doc["design"]["carbon"]["verdict"], "ok");
+        assert_eq!(fit_doc["review"]["neon-med"]["verdict"], "first");
+        assert_eq!(fit_doc["review"]["hydrogen"]["verdict"], "ok");
+        assert_eq!(fit_doc["review"]["astra"]["verdict"], "ok");
+
+        // Static privacy guard: zero internal IPs, local paths, emails, or URLs.
+        assert!(
+            !contains_ipv4(RECOMMENDED_AGY_CODEX_PRESET_JSON),
+            "preset must not contain IPv4 addresses"
+        );
+        for forbidden in ["/home/", "/Users/", "/mnt/", "~/", "@", "://", "\\"] {
+            assert!(
+                !RECOMMENDED_AGY_CODEX_PRESET_JSON.contains(forbidden),
+                "preset must not contain {forbidden:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn has_configured_codex_home_requires_config_or_auth() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-init-codex-home-test-{}-{}",
+            std::process::id(),
+            crate::common::epoch()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".codex/skills/rway")).unwrap();
+        assert!(!has_configured_codex_home(&tmp));
+
+        fs::write(tmp.join(".codex/config.toml"), "model = \"gpt-6.3-astra\"\n").unwrap();
+        assert!(has_configured_codex_home(&tmp));
+
+        fs::remove_file(tmp.join(".codex/config.toml")).unwrap();
+        assert!(!has_configured_codex_home(&tmp));
+
+        fs::write(tmp.join(".codex/auth.json"), "{}\n").unwrap();
+        assert!(has_configured_codex_home(&tmp));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn export_sanitized_preset_allows_astra_and_blocks_private_leaks() {
+        let dirty = json!({
+            "maxActive": 6,
+            "gpus": [{"id": "g0", "host": "192.168.1.9"}],
+            "remote": {"host": "dev@10.0.0.8"},
+            "models": {
+                "neon-med": {"model": "agy/gemini-4-neon", "thinking": "medium", "cost": "main"},
+                "astra": {"model": "codex/gpt-6.3-astra", "thinking": "high", "cost": "high", "baseUrl": "http://10.0.0.8:8080"},
+                "carbon": {"model": "http://192.168.1.9/private-model", "thinking": "medium", "cost": "high"},
+                "private_codex": {"model": "codex/private-internal", "thinking": "high"}
+            },
+            "tiers": {
+                "scout": "neon-med",
+                "review": "neon-med",
+                "write": "neon-med"
+            },
+            "classModels": {
+                "build": "neon-med",
+                "hard": "astra",
+                "design": "astra",
+                "review": "neon-med"
+            },
+            "review": {
+                "enabled": true,
+                "model": "neon-med",
+                "thinking": "medium",
+                "rubric": "/mnt/private/rubric.md"
+            },
+            "defaults": {
+                "worktree": true,
+                "workdir": "/home/bob/repo"
+            },
+            "checkIn": "30m"
+        });
+        let exported = export_sanitized_preset(&dirty);
+        let text = serde_json::to_string_pretty(&exported).unwrap();
+
+        assert_eq!(exported["models"]["astra"]["model"], "codex/gpt-6.3-astra");
+        assert_eq!(exported["models"]["astra"]["thinking"], "high");
+        assert_eq!(exported["models"]["astra"]["cost"], "high");
+        assert!(exported["models"]["astra"].get("baseUrl").is_none());
+        assert!(exported["models"].get("carbon").is_none(), "IP/URL model value must be dropped");
+        assert!(exported["models"].get("private_codex").is_none());
+        assert_eq!(exported["classModels"]["hard"], "astra");
+        assert_eq!(exported["classModels"]["design"], "astra");
+
+        for forbidden in ["private_codex", "192.168.1.9", "10.0.0.8", "/mnt/private", "/home/bob", "maxActive", "baseUrl"] {
             assert!(!text.contains(forbidden), "leaked {forbidden} in exported preset: {text}");
         }
     }

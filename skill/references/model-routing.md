@@ -54,3 +54,8 @@ rway tiers \
 ## codex 同事
 
 别名映射到 `codex/<codex 模型 id>`（如 `{"astra":{"model":"codex/gpt-6.3-astra","thinking":"high"}}`）的任务由 OpenAI Codex CLI（`codex exec --json`，支持 `DELEGATE_CODEX_BIN` 覆盖路径）执行，也支持 `--model codex/<别名>` 展示语法（三方后端不一致严格报错）。全权限运行（`--dangerously-bypass-approvals-and-sandbox --disable hooks --disable shell_snapshot`），只读审查与 Radar 侦察统一在 `ro_workspace` 快照目录隔离；`--thinking` 映射为 `-c model_reasoning_effort="<level>"`（`off|minimal|low` 统一为 `low`），`--image` 原生经 `-i` 传入。`reply` 与运行中追加均经 `codex exec --color never resume <thread_id> -` 续接同一线程（支持追问附图）；跨 `review-ro` 目录的审查自动开新会话以避免锁定旧 `cwd`。累计用量按 `thread_id` 自动扣除基线并拆分非缓存输入（`isAgy: false`，`rway usage --all` 可查）；`probe` 使用 `--ephemeral --sandbox read-only -c approval_policy="never"` 零残留探活。
+
+## 双后端推荐预设（`agy-codex`）
+
+- **`--preset agy`**（`presets/recommended-agy.json`）：纯 `agy` 环境默认预设，三档（`scout`/`review`/`write`）与 `build`/`review` 均走 `neon-med`，`hard` 走 `neon(high)`、`design` 走 `carbon`。
+- **`--preset agy-codex`**（`presets/recommended-agy-codex.json`）：当 `rway init` 检测到 `agy` 可用、且 `codex` 已安装并在 `~/.codex` 存在 `config.toml` 或 `auth.json` 时自动启用（也可显式传 `--preset agy-codex`）。保留 `neon-med` 作为大规模常规实现、探路与自动审查主力，将 `--class hard`（疑难根因、状态机并发与安全审计）与 `--class design`（3D/交互与复杂系统设计定案）优先路由至 `astra`（`codex/gpt-6.3-astra`，`thinking: "high"`、`cost: "high"`），`carbon` 保留作为纯平面排版或异构第二意见备选（`astra > carbon`）。

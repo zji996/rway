@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `rway`：新增开源双后端推荐预设 `presets/recommended-agy-codex.json`（`neon-med` 主力 + `astra` 负责 `--class hard/design`、`carbon` 保留备选），`rway init` 支持 `--preset agy-codex` 并在检测到 `agy` 与已配置 `~/.codex` 的 `codex` 时自动启用（未配置时仍用纯 `agy` 预设并给升级提示），同步对齐 `fit.json` 基准、`--export-preset` 严格白名单与零内网泄露守门测试。
 - `rway`：修复 `compress_answer` 续跑复用 `continuation_with_file` 清理 `images` 与 `freshAgySession` 等临时字段并在瞬时恢复/追加排空后统一收口压缩、`rway init` 无 `agy` 时回退优先级改为 `codex > pi`、已登记完整模型 ID 优先于 `<backend>/<alias>` 解析并拒绝 `codex/` 等空 ID 且 `guard_images` 仅限 Pi，以及 `probe` 诊断信息改用实际 `kind.bin()`。
 - `rway`：加固审查与 Radar 只读隔离及失败关闭路径（W190）——`changes::try_snapshot`/`try_record` 与 `review::generate_reviewer_diff` 返回 `Result` 区分合法空 diff 与读取失败，审查入口遇缺 `after_tree`、快照/清单或 diff 失败统一 fail-closed 为 `ENV_ERROR`（禁止小改免审 PASS 与回退作者目录）；Radar 对 `agy`/`codex` 缺 `HEAD` 或只读快照准备失败直接终止；抽取主审/fallback/extra 共用只读工作区与前后清单核对 helper（fallback 刷新 prompt 与 `reviewWorkdir`，extra 补齐前后清单比对）；审查与 Radar 继承作者/合并配置中的 `agentDeny` 规则并保留审查员独立环境过滤。
 
