@@ -182,12 +182,13 @@ pub fn ancestor_session_usage(run: &Path, meta: &Value, session_id: &str) -> Opt
             });
         let pdir = parent_dir?;
         let psum = json(pdir.join("summary.json"));
+        let pevents = runs::events(&pdir);
         let psession = {
             let ps = s(&psum, "session");
             if !ps.is_empty() {
                 ps.to_string()
             } else {
-                runs::events(&pdir)
+                pevents
                     .iter()
                     .rev()
                     .find(|e| s(e, "e") == "session" && !s(e, "id").is_empty())
@@ -195,16 +196,41 @@ pub fn ancestor_session_usage(run: &Path, meta: &Value, session_id: &str) -> Opt
                     .unwrap_or_default()
             }
         };
-        if psession == session_id {
-            let parent_usage = runs::events(&pdir)
-                .into_iter()
-                .rev()
-                .find(|e| s(e, "e") == "turn")
-                .map(|e| e["usage"].clone())
-                .filter(Value::is_object)
-                .or_else(|| psum["tokens"].is_object().then(|| psum["tokens"].clone()));
-            if let Some(pu) = parent_usage {
-                return Some(TokenCounts::from_json(&pu));
+        let mut cur_sess = String::new();
+        let mut last_non_zero: Option<TokenCounts> = None;
+        for ev in &pevents {
+            match s(ev, "e") {
+                "session" => {
+                    let id = s(ev, "id");
+                    if !id.is_empty() {
+                        cur_sess = id.to_string();
+                    }
+                }
+                "turn" => {
+                    let matches_sess =
+                        cur_sess == session_id || (cur_sess.is_empty() && psession == session_id);
+                    if !matches_sess {
+                        continue;
+                    }
+                    let prov = s(ev, "provider");
+                    if !prov.is_empty() && !matches!(prov, crate::agy::BIN | crate::codex::BIN) {
+                        continue;
+                    }
+                    let tc = TokenCounts::from_json(&ev["usage"]);
+                    if !tc.is_zero() {
+                        last_non_zero = Some(tc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(pu) = last_non_zero {
+            return Some(pu);
+        }
+        if psession == session_id && psum["tokens"].is_object() {
+            let tc = TokenCounts::from_json(&psum["tokens"]);
+            if !tc.is_zero() {
+                return Some(tc);
             }
         }
         let pmeta = json(pdir.join("meta.json"));
@@ -240,8 +266,10 @@ pub fn session_baseline_for_run(
                 } else {
                     TokenCounts::from_json(&v["tokens"])
                 };
-                best = best.max_each(cum);
-                found_local = true;
+                if !cum.is_zero() {
+                    best = best.max_each(cum);
+                    found_local = true;
+                }
             }
         }
     }
@@ -509,9 +537,10 @@ impl LiveTracker {
         self.finished = true;
         let (delta, cumulative) = if self.cumulative_session_usage {
             let raw = attempt_turns
-                .last()
+                .iter()
+                .rev()
                 .map(|t| TokenCounts::from_json(&t["usage"]))
-                .filter(|t| !t.is_zero())
+                .find(|t| !t.is_zero())
                 .or(self.last_observed_cum);
             match raw {
                 Some(cum) => {
@@ -762,7 +791,10 @@ pub fn summarize_run_into_summary(run: &Path, meta: &Value, sum: &mut Value) {
     // source of truth (`tokensDelta` for same-session agy replies, else `tokens`), falling back
     // to summed `usage-rounds.jsonl` only if `summary.json` has no author tokens block yet.
     if let Some(canon) = runs::effective_tokens_delta(sum) {
-        author_total = TokenCounts::from_json(&canon);
+        let canon_tc = TokenCounts::from_json(&canon);
+        if !canon_tc.is_zero() || author_total.is_zero() {
+            author_total = canon_tc;
+        }
     } else if !had_author_rounds {
         author_total = TokenCounts::default();
     }
@@ -3573,6 +3605,126 @@ mod tests {
         map.insert(id.clone(), raw);
         let resolved = resolve_scout_run_map(map);
         assert_eq!(resolved[&id].group, "reused-map");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ancestor_and_local_baseline_skip_zero_usage_failed_turns() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-usage-zero-skip-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let grand = base.join("run-grand");
+        let parent = base.join("run-parent");
+        let child = base.join("run-child");
+        fs::create_dir_all(&grand).unwrap();
+        fs::create_dir_all(&parent).unwrap();
+        fs::create_dir_all(&child).unwrap();
+
+        let sid = "01a26b84-8ddd-7eb0-bce8-331ebf2f4f2c";
+        // Grandparent succeeded with cumulative usage, then had a trailing failed turn with empty usage `{}`.
+        write_json(
+            grand.join("summary.json"),
+            &json!({"session": sid, "tokens": {"input": 1253, "output": 57, "cacheRead": 30592}}),
+        )
+        .unwrap();
+        write(
+            grand.join("events.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"e":"session","id":sid}),
+                json!({"e":"turn","provider":"codex","usage":{"input":1253,"output":57,"cacheRead":30592}}),
+                json!({"e":"turn","provider":"codex","stopReason":"error","usage":{}})
+            ),
+        )
+        .unwrap();
+
+        // Parent failed on the same session and only recorded empty/zero usage.
+        write_json(parent.join("meta.json"), &json!({"parent": "run-grand"})).unwrap();
+        write_json(
+            parent.join("summary.json"),
+            &json!({"session": sid, "tokens": {"input": 0, "output": 0, "cacheRead": 0}}),
+        )
+        .unwrap();
+        write(
+            parent.join("events.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"e":"session","id":sid}),
+                json!({"e":"turn","provider":"codex","stopReason":"error","usage":{}})
+            ),
+        )
+        .unwrap();
+
+        // Child also has a local failed zero-usage round in usage-rounds.jsonl.
+        write(
+            child.join("usage-rounds.jsonl"),
+            format!(
+                "{}\n",
+                json!({"role":"author","session":sid,"tokens":{"input":0,"output":0,"cacheRead":0},"status":"failed"})
+            ),
+        )
+        .unwrap();
+        let child_meta = json!({"parent": "run-parent", "model": "codex/gpt-6.3-astra"});
+
+        // Ancestor lookup must skip parent's empty/zero turn and resolve grandparent's last non-zero turn.
+        let anc = ancestor_session_usage(&child, &child_meta, sid).expect("grandparent baseline");
+        assert_eq!(
+            anc,
+            TokenCounts {
+                input: 1253,
+                output: 57,
+                cache_read: 30592
+            }
+        );
+
+        // Local zero-only round must NOT block falling back to ancestor lookup.
+        let base_tok = session_baseline_for_run(&child, &child_meta, sid, false);
+        assert_eq!(base_tok, anc);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn live_tracker_finish_ignores_trailing_empty_failed_turn() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-usage-finish-zero-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state_root = base.join("state");
+        let run = base.join("run-codex");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        let _state_guard = crate::common::override_test_state_dir(state_root);
+
+        let meta = json!({
+            "run": "run-codex",
+            "dir": run,
+            "repo": base,
+            "mode": "write",
+            "agent": "codex",
+            "model": "codex/gpt-6.3-astra",
+        });
+        let mut tracker = LiveTracker::start_with_account(&meta, &run, 1, None);
+        tracker.observe_session("thread-fail-tail");
+        let turns = vec![
+            json!({"e":"turn","provider":"codex","usage":{"input":1211,"output":48,"cacheRead":19968}}),
+            json!({"e":"turn","provider":"codex","stopReason":"error","usage":{}}),
+        ];
+        tracker.finish(&turns, "failed");
+
+        let live = json(run.join("live-usage.json"));
+        assert_eq!(
+            live["cumulativeTokens"],
+            json!({"input": 1211, "output": 48, "cacheRead": 19968})
+        );
+        assert_eq!(
+            live["tokens"],
+            json!({"input": 1211, "output": 48, "cacheRead": 19968})
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

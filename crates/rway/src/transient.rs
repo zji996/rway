@@ -30,7 +30,7 @@ pub fn probe_timeout() -> f64 {
 }
 
 /// The failure a resume can wait out.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     /// The answer stream stopped in the middle.
     Stream,
@@ -68,10 +68,126 @@ fn has_eof(text: &str) -> bool {
         })
 }
 
-/// The kind of upstream failure `text` reports, or `None` when the task itself has to change.
-/// Case-insensitive: Pi, rpi and the gateways in front of them word the same failure differently.
-pub fn kind(text: &str) -> Option<Kind> {
+/// Three-way error classification: retryable upstream outage, explicit permanent failure
+/// (stops further fallback scanning), or unknown/informational text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Class {
+    Transient(Kind),
+    Permanent,
+    Unknown,
+}
+
+const STDERR_OFFSETS_FILE: &str = "stderr-offsets.json";
+
+/// Record the starting byte offset in `stderr.log` before launching `attempt`, so `ended_by_kind`
+/// and failure classifiers only inspect stderr produced by that attempt.
+pub fn record_attempt_stderr_offset(run: &Path, attempt: i64) {
+    if attempt <= 0 {
+        return;
+    }
+    let offset = std::fs::metadata(run.join("stderr.log"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let path = run.join(STDERR_OFFSETS_FILE);
+    let mut doc = json(&path);
+    if !doc.is_object() {
+        doc = serde_json::json!({});
+    }
+    doc[attempt.to_string()] = serde_json::json!(offset);
+    let _ = write_json(path, &doc);
+}
+
+/// Read the slice of `stderr.log` written during `attempt`.
+/// Falls back to the full `stderr.log` only when no per-attempt offset table exists (e.g. legacy
+/// runs or unit tests that write `stderr.log` directly without `run_agent`).
+pub fn attempt_stderr(run: &Path, attempt: i64) -> String {
+    let stderr_path = run.join("stderr.log");
+    let Ok(bytes) = std::fs::read(&stderr_path) else {
+        return String::new();
+    };
+    let offsets = json(run.join(STDERR_OFFSETS_FILE));
+    let Some(map) = offsets.as_object().filter(|m| !m.is_empty()) else {
+        return String::from_utf8_lossy(&bytes).into_owned();
+    };
+    let mut parsed: Vec<(i64, usize)> = map
+        .iter()
+        .filter_map(|(k, v)| Some((k.parse::<i64>().ok()?, v.as_u64()? as usize)))
+        .collect();
+    if parsed.is_empty() {
+        return String::from_utf8_lossy(&bytes).into_owned();
+    }
+    parsed.sort_by_key(|(att, _)| *att);
+    let Some((_, start)) = parsed.iter().copied().find(|(att, _)| *att == attempt) else {
+        // If earlier attempts already recorded offsets, do not leak their stderr into a newer attempt.
+        if parsed.iter().any(|(att, _)| *att < attempt) {
+            return String::new();
+        }
+        return String::from_utf8_lossy(&bytes).into_owned();
+    };
+    let end = parsed
+        .iter()
+        .filter(|(att, off)| *att > attempt && *off >= start)
+        .map(|(_, off)| *off)
+        .min()
+        .unwrap_or(bytes.len());
+    let len = bytes.len();
+    let s = start.min(len);
+    let e = end.min(len).max(s);
+    String::from_utf8_lossy(&bytes[s..e]).into_owned()
+}
+
+/// HTTP 426 is only retryable when it clearly reflects a transient transport-layer negotiation
+/// hiccup (e.g. WebSocket/HTTP2/ALPN upgrade through a proxy), never a permanent client or API
+/// protocol incompatibility.
+fn is_transport_negotiation_426(text: &str) -> bool {
+    if !(status(text, "426") || text.contains("upgrade required")) {
+        return false;
+    }
+    if has(
+        text,
+        &[
+            "client version",
+            "update your",
+            "please upgrade",
+            "please update",
+            "unsupported api",
+            "deprecated",
+            "minimum version",
+            "protocol version not supported",
+            "incompatible version",
+            "outdated client",
+        ],
+    ) {
+        return false;
+    }
+    has(
+        text,
+        &[
+            "websocket",
+            "sec-websocket",
+            "ws://",
+            "wss://",
+            "http/2",
+            "http/1.1",
+            "h2c",
+            "alpn",
+            "tls/",
+            "transport",
+            "handshake",
+            "switching protocols",
+            "connection: upgrade",
+            "upgrade: websocket",
+        ],
+    )
+}
+
+/// Classify `text` into retryable transient outage, explicit permanent failure, or unknown text.
+/// Case-insensitive: Pi, rpi, agy, codex and gateways word the same failure differently.
+pub fn classify(text: &str) -> Class {
     let text = text.trim().to_lowercase();
+    if text.is_empty() {
+        return Class::Unknown;
+    }
     // A gateway status is the outage itself, even when the sentence next to it says "forbidden"
     // ("HTTP 502: Upstream access forbidden"): the request never reached the model.
     if has(
@@ -88,20 +204,20 @@ pub fn kind(text: &str) -> Option<Kind> {
         ],
     ) || ["502", "503", "504"].iter().any(|code| status(&text, code))
     {
-        return Some(Kind::Gateway);
+        return Class::Transient(Kind::Gateway);
     }
     // `agy` OAuth2 access token expiration: allow one backoff + re-probe so `agy` refreshes
     // its credential automatically; ordinary API key 401s still fall through as permanent.
     if text.contains("expected oauth 2 access token")
         || (text.contains("unauthenticated") && status(&text, "401"))
     {
-        return Some(Kind::AuthRefresh);
+        return Class::Transient(Kind::AuthRefresh);
     }
     // Anything the caller has to fix: waiting and continuing the same session cannot help.
     if crate::agy_accounts::is_quota_exhausted_error(&text)
         || crate::agy_accounts::is_unrecognized_model_error(&text)
     {
-        return None;
+        return Class::Permanent;
     }
     if ["400", "401", "403", "404", "422"]
         .iter()
@@ -144,7 +260,14 @@ pub fn kind(text: &str) -> Option<Kind> {
             ],
         )
     {
-        return None;
+        return Class::Permanent;
+    }
+    if status(&text, "426") || text.contains("upgrade required") {
+        return if is_transport_negotiation_426(&text) {
+            Class::Transient(Kind::Connection)
+        } else {
+            Class::Permanent
+        };
     }
     if has(
         &text,
@@ -163,7 +286,7 @@ pub fn kind(text: &str) -> Option<Kind> {
             "stream closed before",
         ],
     ) {
-        return Some(Kind::Stream);
+        return Class::Transient(Kind::Stream);
     }
     if has(
         &text,
@@ -194,6 +317,13 @@ pub fn kind(text: &str) -> Option<Kind> {
             "transport channel closed",
             "reset without closing handshake",
             "websocket protocol error",
+            "websocket closed",
+            "websocket connection closed",
+            "websocket is closed",
+            "websocket disconnected",
+            "websocket handshake failed",
+            "connection closed unexpectedly",
+            "connection closed before",
             "reconnecting...",
             "tls: failed to verify certificate",
             "x509: certificate",
@@ -204,53 +334,96 @@ pub fn kind(text: &str) -> Option<Kind> {
         ],
     ) || has_eof(&text)
     {
-        return Some(Kind::Connection);
+        return Class::Transient(Kind::Connection);
     }
     if status(&text, "429") || has(&text, &["too many requests", "rate limit", "rate_limit"]) {
-        return Some(Kind::RateLimit);
+        return Class::Transient(Kind::RateLimit);
     }
-    None
+    Class::Unknown
+}
+
+/// The kind of upstream failure `text` reports, or `None` when the task itself has to change.
+/// Case-insensitive: Pi, rpi and the gateways in front of them word the same failure differently.
+pub fn kind(text: &str) -> Option<Kind> {
+    match classify(text) {
+        Class::Transient(found) => Some(found),
+        Class::Permanent | Class::Unknown => None,
+    }
 }
 
 /// The transient failure kind and error text that ended `attempt`, ready to show the caller.
 /// `None` means the attempt failed for a reason a resume cannot fix. A 429 Pi already retried
 /// with its own backoff is not counted again: Pi's retry ran and did not help.
+///
+/// Scan order for `attempt`:
+/// 1. Explicit terminal `turn_error` events (newest first)
+/// 2. This attempt's isolated slice of `stderr.log` (newest non-empty line first)
+/// 3. Earlier `tool_error` events in this attempt (newest first)
+///
+/// Any explicit `Class::Permanent` error immediately halts scanning and returns `None`, so an
+/// earlier transient `tool_error` or stale stderr line can never pull a permanent failure back
+/// into retry or escalation.
 pub fn ended_by_kind(run: &Path, attempt: i64) -> Option<(Kind, String)> {
     let events = runs::events(run);
-    let mine = || {
-        events
-            .iter()
-            .filter(|event| n(event, "attempt") == attempt)
-            .collect::<Vec<_>>()
-    };
-    let mut texts = mine()
+    let mine: Vec<&serde_json::Value> = events
         .iter()
-        .filter(|event| ["turn_error", "tool_error"].contains(&s(event, "e")))
-        .map(|event| s(event, "detail").trim().to_string())
-        .filter(|detail| !detail.is_empty())
-        .collect::<Vec<_>>();
-    // The process may report the failure only on stderr; its last lines are the most specific.
-    texts.extend(
-        read(run.join("stderr.log"))
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| line.trim().to_string())
-            .collect::<Vec<_>>(),
-    );
-    for text in texts.iter().rev() {
-        if crate::agy_accounts::is_quota_exhausted_error(text) {
-            return None;
-        }
-        let Some(found) = kind(text) else { continue };
-        if found == Kind::RateLimit
-            && mine().iter().any(|event| {
+        .filter(|event| n(event, "attempt") == attempt)
+        .collect();
+    let pi_retried = |found: Kind| {
+        found == Kind::RateLimit
+            && mine.iter().any(|event| {
                 s(event, "e") == "retry" && kind(s(event, "errorMessage")) == Some(found)
             })
-        {
-            continue;
+    };
+
+    let scan = |texts: &[String]| -> Option<Option<(Kind, String)>> {
+        for text in texts.iter().rev() {
+            match classify(text) {
+                Class::Permanent => return Some(None),
+                Class::Transient(found) => {
+                    if pi_retried(found) {
+                        continue;
+                    }
+                    return Some(Some((found, clip(text, 300))));
+                }
+                Class::Unknown => continue,
+            }
         }
-        return Some((found, clip(text, 300)));
+        None
+    };
+
+    // 1. Explicit terminal turn_error events take top precedence.
+    let turn_errors: Vec<String> = mine
+        .iter()
+        .filter(|event| s(event, "e") == "turn_error")
+        .map(|event| s(event, "detail").trim().to_string())
+        .filter(|detail| !detail.is_empty())
+        .collect();
+    if let Some(decision) = scan(&turn_errors) {
+        return decision;
     }
+
+    // 2. Per-attempt stderr slice (falls back to whole stderr.log only if no offset table exists).
+    let stderr_lines: Vec<String> = attempt_stderr(run, attempt)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_string())
+        .collect();
+    if let Some(decision) = scan(&stderr_lines) {
+        return decision;
+    }
+
+    // 3. Fallback to tool_error events only when neither turn_error nor stderr resolved the cause.
+    let tool_errors: Vec<String> = mine
+        .iter()
+        .filter(|event| s(event, "e") == "tool_error")
+        .map(|event| s(event, "detail").trim().to_string())
+        .filter(|detail| !detail.is_empty())
+        .collect();
+    if let Some(decision) = scan(&tool_errors) {
+        return decision;
+    }
+
     None
 }
 
@@ -414,6 +587,126 @@ mod tests {
             matches!(found_eof, Some((Kind::Connection, ref msg)) if msg.contains("loadCodeAssist\": EOF")),
             "expected Kind::Connection for EOF stderr, got {found_eof:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn classify_distinguishes_permanent_transient_unknown_ws_and_426() {
+        assert_eq!(classify("model_not_found: bad-model"), Class::Permanent);
+        assert_eq!(classify("usage_limit_exceeded"), Class::Permanent);
+        assert_eq!(classify("spend_limit_exceeded"), Class::Permanent);
+        assert_eq!(classify("session_budget_exceeded"), Class::Permanent);
+        assert_eq!(classify("context_window_exceeded"), Class::Permanent);
+        assert_eq!(classify("Not logged in. Run codex login."), Class::Permanent);
+        assert_eq!(classify("the tests still fail"), Class::Unknown);
+
+        // Bare WebSocket closed variants are retryable Connection errors.
+        assert_eq!(classify("websocket closed"), Class::Transient(Kind::Connection));
+        assert_eq!(
+            classify("WebSocket closed by server"),
+            Class::Transient(Kind::Connection)
+        );
+        assert_eq!(
+            classify("websocket connection closed unexpectedly"),
+            Class::Transient(Kind::Connection)
+        );
+        // Auth failure mentioning websocket still stays permanent.
+        assert_eq!(
+            classify("401 Unauthorized: websocket closed"),
+            Class::Permanent
+        );
+
+        // 426 with explicit transport negotiation context is retryable; bare/protocol-version 426 is permanent.
+        assert_eq!(
+            classify("HTTP 426 Upgrade Required: websocket upgrade failed"),
+            Class::Transient(Kind::Connection)
+        );
+        assert_eq!(
+            classify("websocket handshake failed: 426 Upgrade Required"),
+            Class::Transient(Kind::Connection)
+        );
+        assert_eq!(
+            classify("426 Upgrade Required (Connection: Upgrade, Upgrade: websocket)"),
+            Class::Transient(Kind::Connection)
+        );
+        assert_eq!(
+            classify("HTTP 426 Upgrade Required: transport fallback to HTTP/1.1"),
+            Class::Transient(Kind::Connection)
+        );
+        assert_eq!(classify("HTTP 426 Upgrade Required"), Class::Permanent);
+        assert_eq!(
+            classify("426 Upgrade Required: client version too old, please update codex"),
+            Class::Permanent
+        );
+        assert_eq!(
+            classify("426 Upgrade Required: unsupported API protocol version"),
+            Class::Permanent
+        );
+        assert_eq!(
+            classify("426 Upgrade Required: websocket client version deprecated, please update"),
+            Class::Permanent
+        );
+    }
+
+    #[test]
+    fn ended_by_kind_isolates_attempt_stderr_and_stops_on_permanent_turn_error() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-transient-iso-{}-{}",
+            std::process::id(),
+            crate::common::now_ns()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Attempt 1 writes 503 to stderr.log.
+        record_attempt_stderr_offset(&base, 1);
+        append(base.join("stderr.log"), "HTTP 503 Service Unavailable\n").unwrap();
+        assert!(matches!(
+            ended_by_kind(&base, 1),
+            Some((Kind::Gateway, ref msg)) if msg.contains("503")
+        ));
+
+        // Attempt 2 starts after the 503, has a transient tool_error earlier in the turn,
+        // and ends with a permanent turn_error (`model_not_found`) plus benign stderr.
+        record_attempt_stderr_offset(&base, 2);
+        append(base.join("stderr.log"), "process exited with status 1\n").unwrap();
+        append(
+            base.join("events.jsonl"),
+            &format!(
+                "{}\n{}\n",
+                serde_json::json!({"e":"tool_error","attempt":2,"tool":"bash","detail":"503 Service Unavailable"}),
+                serde_json::json!({"e":"turn_error","attempt":2,"detail":"model_not_found: nonexistent-model"})
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            ended_by_kind(&base, 2),
+            None,
+            "permanent turn_error must halt scanning before tool_error or prior attempt stderr"
+        );
+
+        // Attempt 3 starts after attempt 2 with no new stderr and no transient events:
+        // stale attempt-1 503 in stderr.log must NOT leak into attempt 3.
+        record_attempt_stderr_offset(&base, 3);
+        append(
+            base.join("events.jsonl"),
+            &format!(
+                "{}\n",
+                serde_json::json!({"e":"turn_error","attempt":3,"detail":"unexpected application failure"})
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            ended_by_kind(&base, 3),
+            None,
+            "attempt 1 stderr 503 must not leak into attempt 3"
+        );
+
+        // Attempt 1 still resolves cleanly to its own slice.
+        assert!(matches!(
+            ended_by_kind(&base, 1),
+            Some((Kind::Gateway, ref msg)) if msg.contains("503")
+        ));
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -6,7 +6,7 @@
 use crate::common::*;
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const BIN: &str = "codex";
 const PREFIX: &str = "codex/";
@@ -254,7 +254,8 @@ fn append_segment(buf: &mut String, text: &str) {
 #[derive(Default)]
 pub struct Filter {
     started: HashSet<String>,
-    commands: HashSet<String>,
+    /// Active `command_execution` items keyed by `item.id` -> `(clipped_cmd, cmd_hash)`.
+    commands: HashMap<String, (String, String)>,
     file_changes_emitted: HashSet<String>,
     /// `agent_message` text with `phase == "final_answer"` since the last tool item.
     final_text: String,
@@ -386,19 +387,29 @@ impl Filter {
                     self.clear_text_buffers();
                     let raw_cmd = s(item, "command");
                     let inner = unwrap_shell_command(raw_cmd);
+                    let clipped = clip(&inner, 180);
                     let hash = crate::agents::command_hash(&inner);
-                    let mut ev = json!({"e": "bash", "cmd": clip(&inner, 180)});
+                    let mut ev = json!({"e": "bash", "cmd": clipped});
                     if !hash.is_empty() {
                         ev["cmdHash"] = json!(hash);
                     }
+                    if !id.is_empty() {
+                        ev["cmdId"] = json!(id);
+                    }
                     out.push(ev);
                     if !id.is_empty() {
-                        self.commands.insert(id.to_string());
+                        self.commands.insert(id.to_string(), (clipped, hash));
                     }
                 }
                 if done {
-                    let had_cmd = id.is_empty() || self.commands.remove(id);
-                    if had_cmd {
+                    let recorded = if id.is_empty() {
+                        let raw_cmd = s(item, "command");
+                        let inner = unwrap_shell_command(raw_cmd);
+                        Some((clip(&inner, 180), crate::agents::command_hash(&inner)))
+                    } else {
+                        self.commands.remove(id)
+                    };
+                    if let Some((cmd, cmd_hash)) = recorded {
                         let status = s(item, "status");
                         let exit_code = item["exit_code"].as_i64();
                         let ok = status == "completed" && exit_code == Some(0);
@@ -409,6 +420,15 @@ impl Filter {
                             String::new()
                         };
                         let mut done_ev = json!({"e": "bash_done", "ok": ok});
+                        if !id.is_empty() {
+                            done_ev["cmdId"] = json!(id);
+                        }
+                        if !cmd.is_empty() {
+                            done_ev["cmd"] = json!(cmd);
+                        }
+                        if !cmd_hash.is_empty() {
+                            done_ev["cmdHash"] = json!(cmd_hash);
+                        }
                         if !out_hash.is_empty() {
                             done_ev["outHash"] = json!(out_hash);
                         }
@@ -881,6 +901,70 @@ mod tests {
         assert_eq!(
             (s(&failed_cmd[2], "e"), s(&failed_cmd[2], "tool"), s(&failed_cmd[2], "detail")),
             ("tool_error", "bash", "boom error")
+        );
+    }
+
+    #[test]
+    fn parallel_commands_completing_out_of_order_carry_their_own_cmd_and_hash() {
+        let mut f = Filter::default();
+        f.events(&json!({"type":"turn.started"}));
+
+        let start_a = f.events(&json!({
+            "type": "item.started",
+            "item": {
+                "id": "cmd_a",
+                "type": "command_execution",
+                "command": "/bin/bash -lc 'git status --short'"
+            }
+        }));
+        let start_b = f.events(&json!({
+            "type": "item.started",
+            "item": {
+                "id": "cmd_b",
+                "type": "command_execution",
+                "command": "/bin/bash -lc 'cargo test -q'"
+            }
+        }));
+        assert_eq!(s(&start_a[0], "cmdId"), "cmd_a");
+        assert_eq!(s(&start_b[0], "cmdId"), "cmd_b");
+
+        // A finishes BEFORE B, even though B started later.
+        let done_a = f.events(&json!({
+            "type": "item.completed",
+            "item": {
+                "id": "cmd_a",
+                "type": "command_execution",
+                "status": "completed",
+                "exit_code": 0,
+                "aggregated_output": "M src/lib.rs\n"
+            }
+        }));
+        assert_eq!(done_a.len(), 1);
+        assert_eq!(s(&done_a[0], "e"), "bash_done");
+        assert_eq!(s(&done_a[0], "cmdId"), "cmd_a");
+        assert_eq!(s(&done_a[0], "cmd"), "git status --short");
+        assert_eq!(
+            s(&done_a[0], "cmdHash"),
+            crate::agents::command_hash("git status --short")
+        );
+
+        let done_b = f.events(&json!({
+            "type": "item.completed",
+            "item": {
+                "id": "cmd_b",
+                "type": "command_execution",
+                "status": "completed",
+                "exit_code": 0,
+                "aggregated_output": "ok\n"
+            }
+        }));
+        assert_eq!(done_b.len(), 1);
+        assert_eq!(s(&done_b[0], "e"), "bash_done");
+        assert_eq!(s(&done_b[0], "cmdId"), "cmd_b");
+        assert_eq!(s(&done_b[0], "cmd"), "cargo test -q");
+        assert_eq!(
+            s(&done_b[0], "cmdHash"),
+            crate::agents::command_hash("cargo test -q")
         );
     }
 }

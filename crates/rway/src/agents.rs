@@ -13,10 +13,21 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+struct ActiveCommand {
+    id: String,
+    cmd: String,
+    cmd_hash: String,
+    started: Instant,
+    queued: f64,
+    output_at: Instant,
+    output_queued: f64,
+}
+
 struct WatchState {
     finished: bool,
     last: Instant,
     commands: i32,
+    active_commands: Vec<ActiveCommand>,
     command_started: Option<Instant>,
     // Lane queue seconds already counted when the command started; queueing
     // for the heavy lane is not the command being stuck.
@@ -33,6 +44,115 @@ struct WatchState {
     // Rate-limit stall reminders so we warn once per stall interval without spinning or killing.
     idle_warned_at: Option<Instant>,
     command_warned_at: Option<Instant>,
+}
+
+impl WatchState {
+    fn sync_command_fields(&mut self) {
+        self.commands = self.active_commands.len() as i32;
+        if let Some(oldest) = self
+            .active_commands
+            .iter()
+            .min_by_key(|c| (c.output_at, c.started))
+        {
+            self.command = oldest.cmd.clone();
+            self.command_hash = oldest.cmd_hash.clone();
+            self.command_started = Some(oldest.started);
+            self.command_queued = oldest.queued;
+            self.command_output_at = Some(oldest.output_at);
+            self.command_output_queued = oldest.output_queued;
+        } else {
+            self.command.clear();
+            self.command_hash.clear();
+            self.command_started = None;
+            self.command_queued = 0.0;
+            self.command_output_at = None;
+            self.command_output_queued = 0.0;
+        }
+    }
+
+    fn push_command(
+        &mut self,
+        id: String,
+        cmd: String,
+        cmd_hash: String,
+        now: Instant,
+        queued: f64,
+    ) {
+        self.active_commands.push(ActiveCommand {
+            id,
+            cmd,
+            cmd_hash,
+            started: now,
+            queued,
+            output_at: now,
+            output_queued: queued,
+        });
+        self.sync_command_fields();
+    }
+
+    fn mark_command_output(&mut self, now: Instant, queued: f64) {
+        for c in &mut self.active_commands {
+            c.output_at = now;
+            c.output_queued = queued;
+        }
+        self.sync_command_fields();
+    }
+
+    /// Complete one in-flight command, matching by `cmdId`, then `cmdHash`/`cmd`, then LIFO.
+    /// Returns the resolved `(cmd, cmd_hash)` for this completion without letting an unrelated
+    /// concurrent command overwrite it.
+    fn complete_command(
+        &mut self,
+        ev_id: &str,
+        ev_cmd: &str,
+        ev_hash: &str,
+    ) -> (String, String) {
+        let idx = if !ev_id.is_empty() {
+            self.active_commands.iter().rposition(|c| c.id == ev_id)
+        } else {
+            None
+        }
+        .or_else(|| {
+            if !ev_hash.is_empty() {
+                self.active_commands
+                    .iter()
+                    .rposition(|c| c.cmd_hash == ev_hash)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if !ev_cmd.is_empty() {
+                self.active_commands.iter().rposition(|c| c.cmd == ev_cmd)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if self.active_commands.is_empty() {
+                None
+            } else {
+                Some(self.active_commands.len() - 1)
+            }
+        });
+        let removed = idx.map(|i| self.active_commands.remove(i));
+        let resolved_cmd = if !ev_cmd.is_empty() {
+            ev_cmd.to_string()
+        } else if let Some(ref c) = removed {
+            c.cmd.clone()
+        } else {
+            self.command.clone()
+        };
+        let resolved_hash = if !ev_hash.is_empty() {
+            ev_hash.to_string()
+        } else if let Some(ref c) = removed {
+            c.cmd_hash.clone()
+        } else {
+            self.command_hash.clone()
+        };
+        self.sync_command_fields();
+        (resolved_cmd, resolved_hash)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1171,8 +1291,19 @@ fn write_probe_cache(section: &str, key: &str, sig: &str, val: Value) {
     let _ = write_json(&path, &doc);
 }
 
+fn pi_models_timeout() -> Duration {
+    let secs = setting("PI_MODELS_TIMEOUT", "5")
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| *v > 0.0 && v.is_finite())
+        .unwrap_or(5.0);
+    Duration::from_secs_f64(secs)
+}
+
 /// Pi capability metadata (not the selectable universe), from the offline model table;
-/// empty when Pi is missing or prints nothing usable. Cached by binary mtime.
+/// empty when Pi is missing, hangs past the probe timeout, or prints nothing usable.
+/// Cached by binary mtime.
 pub fn pi_models() -> Vec<crate::models::PiModel> {
     let Some(bin) = agent_bin(AGENT) else {
         return vec![];
@@ -1180,6 +1311,12 @@ pub fn pi_models() -> Vec<crate::models::PiModel> {
     pi_models_for(&bin)
 }
 pub fn pi_models_for(bin: &Path) -> Vec<crate::models::PiModel> {
+    pi_models_for_with_timeout(bin, pi_models_timeout())
+}
+fn pi_models_for_with_timeout(bin: &Path, timeout: Duration) -> Vec<crate::models::PiModel> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+
     let key = bin.to_string_lossy().into_owned();
     let sig = binary_cache_sig(bin, true);
     if let Some(ref expected) = sig {
@@ -1193,14 +1330,47 @@ pub fn pi_models_for(bin: &Path) -> Vec<crate::models::PiModel> {
     let mut cmd = std::process::Command::new(bin);
     cmd.args(["--offline", "--list-models"])
         .stdin(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
     // Run metadata probe outside the caller's git repository so `rpi` never creates `<repo>/.rpi/.resource-lease`.
     if std::env::temp_dir().is_dir() {
         cmd.current_dir(std::env::temp_dir());
     }
-    let out = cmd.output();
-    let Ok(out) = out else { return vec![] };
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let Ok(mut child) = cmd.spawn() else {
+        return vec![];
+    };
+    let pid = child.id() as i32;
+    let stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let exited = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break false,
+        }
+    };
+    if !exited {
+        kill_group(pid, 0.2);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader.join();
+        return vec![];
+    }
+    let bytes = reader.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&bytes).into_owned();
     let parsed = crate::models::parse_pi_models(&stdout);
     if !parsed.is_empty() {
         if let Some(ref expected) = sig {
@@ -2173,6 +2343,7 @@ pub fn run_agent_cancellable(
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
         return Ok(("cancelled".into(), String::new()));
     }
+    crate::transient::record_attempt_stderr_offset(run, attempt);
     if BackendKind::from_agent(s(meta, "agent")).is_none() {
         return Err(format!(
             "{} runs are no longer supported; delegate runs Pi, agy or codex",
@@ -2615,6 +2786,7 @@ pub fn run_agent_cancellable(
             finished: false,
             last: Instant::now(),
             commands: 0,
+            active_commands: Vec::new(),
             command_started: None,
             command_queued: 0.0,
             command_output_at: None,
@@ -2692,8 +2864,7 @@ pub fn run_agent_cancellable(
                     .unwrap_or(false);
                 cmd_cpu_active = true;
                 if remote_grew || stderr_grew || cpu_active {
-                    state.command_output_at = Some(Instant::now());
-                    state.command_output_queued = queued;
+                    state.mark_command_output(Instant::now(), queued);
                     if state.command_warned_at.take().is_some() {
                         clear_stall_warning_for_kind(&runpath, "command");
                     }
@@ -3109,8 +3280,7 @@ pub fn run_agent_cancellable(
                     let mut state = mutex.lock().unwrap();
                     let mut notify = false;
                     if is_cmd_out && state.commands > 0 {
-                        state.command_output_at = Some(Instant::now());
-                        state.command_output_queued = lane::queued_seconds(run);
+                        state.mark_command_output(Instant::now(), lane::queued_seconds(run));
                         if state.command_warned_at.take().is_some() {
                             clear_stall_warning_for_kind(run, "command");
                         }
@@ -3144,40 +3314,38 @@ pub fn run_agent_cancellable(
                     if kind == "bash" {
                         let now = Instant::now();
                         let queued = lane::queued_seconds(run);
-                        state.commands += 1;
-                        state.command_started = Some(now);
-                        state.command_queued = queued;
-                        state.command_output_at = Some(now);
-                        state.command_output_queued = queued;
+                        state.push_command(
+                            s(&item, "cmdId").to_string(),
+                            s(&item, "cmd").to_string(),
+                            s(&item, "cmdHash").to_string(),
+                            now,
+                            queued,
+                        );
                         state.command_remote_log =
                             file_fingerprint(&run.join("remote-output.log"));
                         state.command_stderr_log = file_fingerprint(&run.join("stderr.log"));
-                        state.command = s(&item, "cmd").to_string();
-                        state.command_hash = s(&item, "cmdHash").to_string();
                         if state.command_warned_at.take().is_some() {
                             clear_stall_warning_for_kind(run, "command");
                         }
                     } else if kind == "bash_done" {
-                        state.commands = (state.commands - 1).max(0);
-                        if state.commands == 0 {
-                            state.command_started = None;
-                            state.command_output_at = None;
-                            if state.command_warned_at.take().is_some() {
-                                clear_stall_warning_for_kind(run, "command");
-                            }
+                        let ev_id = s(&item, "cmdId").to_string();
+                        let ev_cmd = s(&item, "cmd").to_string();
+                        let ev_hash = s(&item, "cmdHash").to_string();
+                        let (resolved_cmd, resolved_hash) =
+                            state.complete_command(&ev_id, &ev_cmd, &ev_hash);
+                        if state.commands == 0 && state.command_warned_at.take().is_some() {
+                            clear_stall_warning_for_kind(run, "command");
                         }
-                        if !state.command.is_empty() {
-                            item["cmd"] = json!(state.command.clone());
+                        if !resolved_cmd.is_empty() {
+                            item["cmd"] = json!(resolved_cmd.clone());
                         }
-                        let cmd_hash = if !s(&item, "cmdHash").is_empty() {
-                            s(&item, "cmdHash").to_string()
-                        } else {
-                            state.command_hash.clone()
-                        };
+                        if !resolved_hash.is_empty() && s(&item, "cmdHash").is_empty() {
+                            item["cmdHash"] = json!(resolved_hash.clone());
+                        }
                         let out_hash = s(&item, "outHash").to_string();
                         bash_done_in_batch = Some((
-                            s(&item, "cmd").to_string(),
-                            cmd_hash,
+                            resolved_cmd,
+                            resolved_hash,
                             b(&item, "ok"),
                             out_hash,
                         ));
@@ -3528,7 +3696,7 @@ pub fn run_agent_cancellable(
         if let Some(ref acct) = agy_account {
             let mut exhausted = crate::agy_accounts::is_quota_exhausted_error(&last_turn_error);
             if !exhausted {
-                let stderr_txt = read(run.join("stderr.log"));
+                let stderr_txt = crate::transient::attempt_stderr(run, attempt);
                 let tail: String = stderr_txt
                     .lines()
                     .rev()
@@ -4283,5 +4451,74 @@ mod tests {
             hint.contains("pi-kit/main/install.sh"),
             "pi_install_hint should fall back to generic remote install command: {hint}"
         );
+    }
+
+    #[test]
+    fn watch_state_tracks_out_of_order_parallel_commands_without_cross_contamination() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(5);
+        let mut ws = WatchState {
+            finished: false,
+            last: t0,
+            commands: 0,
+            active_commands: Vec::new(),
+            command_started: None,
+            command_queued: 0.0,
+            command_output_at: None,
+            command_output_queued: 0.0,
+            command_remote_log: None,
+            command_stderr_log: None,
+            command: String::new(),
+            command_hash: String::new(),
+            idle_warned_at: None,
+            command_warned_at: None,
+        };
+        let hash_a = command_hash("git status");
+        let hash_b = command_hash("cargo test");
+        ws.push_command("cmd_a".into(), "git status".into(), hash_a.clone(), t0, 0.0);
+        ws.push_command("cmd_b".into(), "cargo test".into(), hash_b.clone(), t1, 0.0);
+        assert_eq!(ws.commands, 2);
+        // Watchdog points at oldest silent command (A).
+        assert_eq!(ws.command, "git status");
+        assert_eq!(ws.command_started, Some(t0));
+
+        // A completes first (out of order with B); must resolve to A, leaving B active.
+        let (done_cmd, done_hash) = ws.complete_command("cmd_a", "git status", &hash_a);
+        assert_eq!(done_cmd, "git status");
+        assert_eq!(done_hash, hash_a);
+        assert_eq!(ws.commands, 1);
+        assert_eq!(ws.command, "cargo test");
+        assert_eq!(ws.command_started, Some(t1));
+
+        // B completes next; no commands remain.
+        let (done_b_cmd, done_b_hash) = ws.complete_command("cmd_b", "cargo test", &hash_b);
+        assert_eq!(done_b_cmd, "cargo test");
+        assert_eq!(done_b_hash, hash_b);
+        assert_eq!(ws.commands, 0);
+        assert!(ws.command_started.is_none());
+        assert!(ws.command.is_empty());
+    }
+
+    #[test]
+    fn pi_models_probe_times_out_when_binary_hangs() {
+        let dir = env::temp_dir().join(format!(
+            "delegate-pi-models-timeout-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let hang_bin = dir.join("fake-hanging-pi");
+        write(&hang_bin, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&hang_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        let models = pi_models_for_with_timeout(&hang_bin, Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        assert!(models.is_empty(), "hanging pi probe must return empty list");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "pi_models probe must terminate near timeout, took {elapsed:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

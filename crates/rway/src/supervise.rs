@@ -137,25 +137,59 @@ fn attempts_raw(
 
 /// For Pi runs (which lack live RPC steer), drain any appended follow-up messages at each
 /// turn boundary inside the same run and same forked session before accept/review/compression.
-pub(crate) fn drain_pi_appends(
+pub(crate) struct DrainResult {
+    pub(crate) verdict: String,
+    pub(crate) answer: String,
+    pub(crate) attempts: i64,
+    pub(crate) resumes: i64,
+    pub(crate) error: String,
+    pub(crate) auth_failed: bool,
+    pub(crate) ran_append: bool,
+}
+
+/// For Pi/Codex runs (which lack live RPC steer), drain any appended follow-up messages at each
+/// turn boundary inside the same run and same forked session before accept/review/compression.
+pub(crate) fn drain_pi_appends_with_state(
     meta: &Value,
     run: &Path,
     first: (String, String, i64),
     holder: Arc<AtomicI32>,
     grace: Arc<std::sync::Mutex<Option<f64>>>,
-) -> (String, String, i64) {
+) -> DrainResult {
+    drain_pi_appends_with_waits(meta, run, first, holder, grace, &transient::waits())
+}
+
+fn drain_pi_appends_with_waits(
+    meta: &Value,
+    run: &Path,
+    first: (String, String, i64),
+    holder: Arc<AtomicI32>,
+    grace: Arc<std::sync::Mutex<Option<f64>>>,
+    waits: &[f64],
+) -> DrainResult {
     let (mut verdict, mut answer, mut attempts) = first;
+    let (mut resumes, mut error, mut auth_failed, mut ran_append) =
+        (0i64, String::new(), false, false);
     if agents::BackendKind::from_meta(meta).supports_live_stdin_append()
         || b(meta, "isReviewer")
         || b(meta, "isRework")
         || b(meta, "noAppend")
     {
-        return (verdict, answer, attempts);
+        return DrainResult {
+            verdict,
+            answer,
+            attempts,
+            resumes,
+            error,
+            auth_failed,
+            ran_append,
+        };
     }
     while verdict == "ok" && !lane::stopped() {
         let current_round = runs::max_round_result_num(run) + 1;
         match crate::pending_reply::take_or_close_in_run(run, current_round + 1) {
             Ok(crate::pending_reply::TakeInRun::Messages(batch)) => {
+                ran_append = true;
                 if !answer.trim().is_empty() {
                     let formatted = format!("{}\n", answer.trim_end_matches('\n'));
                     let _ = write(
@@ -190,8 +224,17 @@ pub(crate) fn drain_pi_appends(
                 crate::board::refresh_for_run(run);
                 let (v, a, att) =
                     attempts_raw(&next_meta, run, attempts + 1, holder.clone(), grace.clone());
-                let resumed =
-                    resume_transient(&next_meta, run, (v, a, att), holder.clone(), grace.clone());
+                let resumed = resume_transient_with_waits(
+                    &next_meta,
+                    run,
+                    (v, a, att),
+                    holder.clone(),
+                    grace.clone(),
+                    waits,
+                );
+                resumes += resumed.resumes;
+                error = resumed.error;
+                auth_failed = resumed.auth_failed;
                 let (v, a, att) = resume_stalled(
                     &next_meta,
                     run,
@@ -215,7 +258,26 @@ pub(crate) fn drain_pi_appends(
             }
         }
     }
-    (verdict, answer, attempts)
+    DrainResult {
+        verdict,
+        answer,
+        attempts,
+        resumes,
+        error,
+        auth_failed,
+        ran_append,
+    }
+}
+
+pub(crate) fn drain_pi_appends(
+    meta: &Value,
+    run: &Path,
+    first: (String, String, i64),
+    holder: Arc<AtomicI32>,
+    grace: Arc<std::sync::Mutex<Option<f64>>>,
+) -> (String, String, i64) {
+    let drained = drain_pi_appends_with_state(meta, run, first, holder, grace);
+    (drained.verdict, drained.answer, drained.attempts)
 }
 
 pub(crate) fn attempts_from(
@@ -1118,6 +1180,13 @@ pub(crate) struct Resumed {
 ///
 /// For `agy` OAuth2 401 (`Kind::AuthRefresh`), wait once and re-probe once so `agy` can refresh
 /// its access token; if the re-probe or resumed attempt still fails, judge permanent failure.
+fn missing_tool_error(meta: &Value) -> String {
+    format!(
+        "missing required tools: {}",
+        agents::BackendKind::from_meta(meta).bin()
+    )
+}
+
 pub(crate) fn resume_transient(
     meta: &Value,
     run: &Path,
@@ -1125,8 +1194,18 @@ pub(crate) fn resume_transient(
     holder: Arc<AtomicI32>,
     grace: Arc<Mutex<Option<f64>>>,
 ) -> Resumed {
+    resume_transient_with_waits(meta, run, first, holder, grace, &transient::waits())
+}
+
+fn resume_transient_with_waits(
+    meta: &Value,
+    run: &Path,
+    first: (String, String, i64),
+    holder: Arc<AtomicI32>,
+    grace: Arc<Mutex<Option<f64>>>,
+    waits: &[f64],
+) -> Resumed {
     let (mut verdict, mut answer, mut attempts) = first;
-    let waits = transient::waits();
     let is_agy =
         crate::agy::is_agy(s(meta, "model")) || s(meta, "agent") == crate::agy::BIN;
     let (mut tried, mut resumes, mut error) = (0usize, 0i64, String::new());
@@ -1134,10 +1213,14 @@ pub(crate) fn resume_transient(
     let mut auth_failed = false;
     while verdict == "failed" && !lane::stopped() {
         let Some((found_kind, found)) = transient::ended_by_kind(run, attempts) else {
+            // The latest failed attempt is permanent or unknown: clear any stale transient basis
+            // from an earlier attempt so escalation cannot trigger on a permanent failure.
+            error.clear();
             break;
         };
         if found_kind == transient::Kind::AuthRefresh {
             if !is_agy {
+                error.clear();
                 break;
             }
             if auth_probed || waits.is_empty() {
@@ -1229,6 +1312,7 @@ pub(crate) fn resume_transient(
             continue;
         }
         if tried >= waits.len() {
+            error = found;
             break;
         }
         error = found;
@@ -1245,11 +1329,12 @@ pub(crate) fn resume_transient(
         if !transient::wait(wait) {
             break;
         }
-        // Ask the same executable the attempt ran on: Pi and rpi keep different sessions.
+        // Ask the same executable the attempt ran on: Pi, agy and codex keep different sessions.
+        let colleague = agents::BackendKind::from_meta(meta).bin();
         let bin = Some(s(meta, "agentBin"))
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
-            .or_else(|| agents::agent_bin(agents::colleague(s(meta, "model"))));
+            .or_else(|| agents::agent_bin(colleague));
         let down = match bin {
             Some(bin) => probe::recovered(
                 &bin,
@@ -1258,7 +1343,7 @@ pub(crate) fn resume_transient(
                 &meta["agy"],
                 transient::probe_timeout(),
             ),
-            None => Err("missing required tools: pi".to_string()),
+            None => Err(missing_tool_error(meta)),
         };
         if let Err(down) = down {
             // Still down: sending the task would fail again, so spend no attempt on it.
@@ -1315,22 +1400,107 @@ pub(crate) fn resume_transient(
         auth_failed,
     }
 }
-fn escalate(
+#[derive(Debug, PartialEq, Eq)]
+enum EscalateOutcome {
+    Skipped,
+    Ready,
+    Queued(String),
+}
+
+fn build_escalate_prompt_with_delivered_appends(
+    run: &Path,
+    meta: &Value,
+    delivered: &[crate::pending_reply::AppendItem],
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    let orig_prompt = if !s(meta, "fork").is_empty() {
+        build_model_missing_fresh_prompt(run, meta)
+    } else {
+        read(run.join("prompt.md"))
+    };
+    if !orig_prompt.trim().is_empty() {
+        sections.push(orig_prompt.trim().to_string());
+    }
+    let mut lines = Vec::new();
+    for item in delivered {
+        lines.push(format!(
+            "### 追加 #{}（{}）\n\n{}",
+            item.seq,
+            item.queued_at,
+            item.message.trim()
+        ));
+    }
+    if let Some(note) = crate::pending_reply::merge_git_ignored_notes(delivered) {
+        lines.push(note);
+    }
+    sections.push(format!(
+        "## 运行期间已投递的追加指令（升档切换新会话后必须一并落实）\n\n{}",
+        lines.join("\n\n")
+    ));
+    let max_round = runs::max_round_result_num(run);
+    if max_round > 0 {
+        let mut refs = Vec::new();
+        for idx in 1..=max_round {
+            let p = run.join(format!("round-{idx}-result.md"));
+            if p.is_file() {
+                refs.push(format!("- 第 {idx} 轮结果：`{}`", p.display()));
+            }
+        }
+        if !refs.is_empty() {
+            sections.push(format!("## 前序轮次答复文件索引\n\n{}", refs.join("\n")));
+        }
+    }
+    format!("{}\n", sections.join("\n\n"))
+}
+
+fn resolve_escalation_model_cap(meta: &Value, next_model: &str, next_candidate: &Value) -> Value {
+    let mut cap = if meta["tierConfig"].is_object() {
+        crate::models::model_cap(&meta["tierConfig"], next_model).unwrap_or(Value::Null)
+    } else {
+        let top = if !s(&meta["worktree"], "source").is_empty() {
+            Some(PathBuf::from(s(&meta["worktree"], "source")))
+        } else if !s(meta, "top").is_empty() {
+            Some(PathBuf::from(s(meta, "top")))
+        } else {
+            None
+        };
+        crate::config::load(top.as_deref())
+            .ok()
+            .and_then(|cfg| crate::models::model_cap(&cfg.value, next_model).ok())
+            .unwrap_or(Value::Null)
+    };
+    if let Some(cand_limit) = next_candidate["maxActive"].as_u64() {
+        if cap["limit"].as_u64().is_none_or(|n| cand_limit < n) {
+            let name = {
+                let n = s(next_candidate, "name");
+                if !n.is_empty() {
+                    n
+                } else {
+                    next_model
+                }
+            };
+            cap = json!({"name": name, "limit": cand_limit});
+        }
+    }
+    cap
+}
+
+fn escalate_checked(
     meta: &mut Value,
     run: &Path,
     state: &str,
     recorded: bool,
     changed: &[String],
     protected: bool,
-) -> Res<bool> {
+) -> Res<EscalateOutcome> {
     if runs::agent_pinned(meta)
         || protected
         || !["malformed", "failed", "timeout", "rejected"].contains(&state)
     {
-        return Ok(false);
+        return Ok(EscalateOutcome::Skipped);
     }
     if !changed.is_empty() || (s(meta, "mode") != "read-only" && !recorded) {
-        return Ok(false);
+        return Ok(EscalateOutcome::Skipped);
     }
     let candidates = meta["tierCandidates"]
         .as_array()
@@ -1341,30 +1511,131 @@ fn escalate(
         &candidates,
         meta["tierCandidateIndex"].as_u64().unwrap_or(0) as usize,
     ) else {
-        return Ok(false);
+        return Ok(EscalateOutcome::Skipped);
     };
-    if meta["images"].as_array().is_some_and(|a| !a.is_empty()) {
+    let next_model = s(&next, "model").to_string();
+
+    // Preserve any in-run follow-up appends (text + images) when escalating into a fresh session.
+    let delivered = crate::pending_reply::delivered_in_run_items(run);
+    let mut merged_images = meta["images"].as_array().cloned().unwrap_or_default();
+    if !delivered.is_empty() {
+        for img in crate::pending_reply::merged_images(&delivered) {
+            if !merged_images.contains(&img) {
+                merged_images.push(img);
+            }
+        }
+    }
+    if !merged_images.is_empty()
+        && agents::BackendKind::from_model(&next_model) == agents::BackendKind::Pi
+    {
         let listed = agents::pi_models();
-        crate::models::guard_images(s(&next, "model"), &listed)?;
+        crate::models::guard_images(&next_model, &listed)?;
     }
-    meta["escalatedFrom"] = json!(model_label(meta));
-    meta["model"] = next["model"].clone();
-    meta["modelName"] = next["name"].clone();
-    meta["tierCandidateIndex"] = next["index"].clone();
-    meta["thinking"] = next["thinking"].clone();
-    meta["fork"] = Value::Null;
-    meta["freshAgySession"] = json!(true);
-    // The next model may run on another colleague (Pi, agy, or codex); a fresh session there.
-    let colleague = agents::colleague(s(meta, "model"));
-    if s(meta, "agent") != colleague {
-        let (bin, version) = agents::agent_identity(colleague)?;
-        meta["agent"] = json!(colleague);
-        meta["agentBin"] = json!(bin);
-        meta["agentVersion"] = json!(version);
+
+    // Resolve target colleague identity & config cap outside `.state.lock` (no subprocess in lock).
+    let colleague = agents::colleague(&next_model);
+    let new_identity = if s(meta, "agent") != colleague {
+        Some(agents::agent_identity(colleague)?)
+    } else {
+        None
+    };
+    let target_model_cap = resolve_escalation_model_cap(meta, &next_model, &next);
+
+    let escalate_prompt_file = if !delivered.is_empty() {
+        let prompt_path = run.join("escalate-prompt.md");
+        let body = build_escalate_prompt_with_delivered_appends(run, meta, &delivered);
+        write(&prompt_path, body)?;
+        Some(prompt_path)
+    } else {
+        None
+    };
+
+    let mut candidate_meta = meta.clone();
+    candidate_meta["escalatedFrom"] = json!(model_label(meta));
+    candidate_meta["model"] = next["model"].clone();
+    candidate_meta["modelName"] = next["name"].clone();
+    candidate_meta["tierCandidateIndex"] = next["index"].clone();
+    candidate_meta["thinking"] = next["thinking"].clone();
+    candidate_meta["modelCap"] = target_model_cap;
+    candidate_meta["fork"] = Value::Null;
+    candidate_meta["freshAgySession"] = json!(true);
+    if !delivered.is_empty() {
+        candidate_meta["images"] = json!(merged_images);
     }
-    sync_agy_account_fields(run, meta);
+    if let Some(ref prompt_path) = escalate_prompt_file {
+        candidate_meta["agentPromptFile"] = json!(prompt_path);
+    }
+    if let Some((bin, version)) = new_identity {
+        candidate_meta["agent"] = json!(colleague);
+        candidate_meta["agentBin"] = json!(bin);
+        candidate_meta["agentVersion"] = json!(version);
+    }
+    sync_agy_account_fields(run, &mut candidate_meta);
+
+    // Atomically validate target model concurrency cap and transfer slot reservation under `.state.lock`.
+    let slots = state_dir();
+    let _state_guard = crate::locks::acquire_state(&slots).map_err(|e| e.to_string())?;
+    let self_name = run.file_name();
+    let others: Vec<PathBuf> = launch::active_machine(&slots)
+        .into_iter()
+        .filter(|other| other != run && other.file_name() != self_name)
+        .collect();
+    candidate_meta["queuedNs"] = json!(now_ns() as u64);
+    let reason = crate::queue::reason(&candidate_meta, &others)?;
+
+    *meta = candidate_meta;
+    if let Some(reason) = reason {
+        touch(run.join(".waiting"));
+        meta["queuedAt"] = json!(iso());
+        write_meta_preserving_caller_clearing(run, meta, &["agyAccount", "agyAccountSwitch"])?;
+        crate::queue::update(run, &reason, crate::queue::ahead(meta))?;
+        return Ok(EscalateOutcome::Queued(reason));
+    }
+
     write_meta_preserving_caller_clearing(run, meta, &["agyAccount", "agyAccountSwitch"])?;
-    Ok(true)
+    Ok(EscalateOutcome::Ready)
+}
+
+fn wait_for_escalation_slot(run: &Path, meta: &mut Value) -> Res<bool> {
+    let slots = state_dir();
+    loop {
+        let state_guard = crate::locks::acquire_state(&slots).map_err(|e| e.to_string())?;
+        if lane::stopped() {
+            let _ = fs::remove_file(run.join(".waiting"));
+            return Ok(false);
+        }
+        let others = launch::active_machine(&slots);
+        if let Some(reason) = crate::queue::reason(meta, &others)? {
+            crate::queue::update(run, &reason, crate::queue::ahead(meta))?;
+        } else {
+            let waiting_file = run.join(".waiting");
+            if waiting_file.exists() {
+                fs::remove_file(&waiting_file)
+                    .map_err(|e| format!("failed to remove {}: {e}", waiting_file.display()))?;
+            }
+            drop(state_guard);
+            crate::index::upsert_run(run);
+            crate::board::refresh_for_run(run);
+            return Ok(true);
+        }
+        drop(state_guard);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+fn escalate(
+    meta: &mut Value,
+    run: &Path,
+    state: &str,
+    recorded: bool,
+    changed: &[String],
+    protected: bool,
+) -> Res<bool> {
+    Ok(matches!(
+        escalate_checked(meta, run, state, recorded, changed, protected)?,
+        EscalateOutcome::Ready
+    ))
 }
 
 fn collect_modified_files_index(workdir: &Path) -> Vec<String> {
@@ -3673,7 +3944,7 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
         crate::deny::prepare(&meta, run)?;
     }
     let (mut verdict, mut answer, mut attempts) = if setup_error.is_none() {
-        attempts_from(&meta, run, 1, holder.clone(), grace.clone())
+        attempts_raw(&meta, run, 1, holder.clone(), grace.clone())
     } else {
         ("failed".into(), String::new(), 0)
     };
@@ -3725,13 +3996,21 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
             holder.clone(),
             grace.clone(),
         );
-        (verdict, answer, attempts) = drain_pi_appends(
+        let drained = drain_pi_appends_with_state(
             &meta,
             run,
             (verdict, answer, attempts),
             holder.clone(),
             grace.clone(),
         );
+        (verdict, answer, attempts) = (drained.verdict, drained.answer, drained.attempts);
+        resumes += drained.resumes;
+        if drained.ran_append {
+            if !drained.error.is_empty() || verdict == "failed" {
+                transient_error = drained.error;
+            }
+            auth_failed = drained.auth_failed;
+        }
         sync_agy_account_fields(run, &mut meta);
         let recovered = recover_policy_refusal(
             &meta,
@@ -3759,35 +4038,72 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
         holder.clone(),
         &answer,
     );
-    if !auth_failed && transient_error.is_empty() && verdict == "failed" {
-        if let Some((kind, msg)) = transient::ended_by_kind(run, attempts) {
-            if kind != transient::Kind::AuthRefresh {
-                transient_error = msg;
+    if verdict == "failed" {
+        if auth_failed {
+            transient_error.clear();
+        } else {
+            match transient::ended_by_kind(run, attempts) {
+                Some((kind, msg)) if kind != transient::Kind::AuthRefresh => {
+                    if transient_error.is_empty() {
+                        transient_error = msg;
+                    }
+                }
+                _ => {
+                    // Latest failed attempt is permanent, unknown, or auth-refresh: clear any
+                    // stale transient error from an earlier attempt so we never mis-escalate.
+                    transient_error.clear();
+                }
             }
         }
     }
     let original_model = model_label(&meta);
     let protected = !pre.sum["protectViolation"].is_null();
-    if !lane::stopped()
-        && pre.sum["question"].is_null()
-        && !transient_error.is_empty()
-        && escalate(&mut meta, run, &pre.state, pre.rec.is_some(), &pre.changed, protected)?
-    {
-        log_event(
-            run,
-            json!({"e":"escalate","from":original_model,"to":model_label(&meta),"after":pre.state}),
-        );
-        (verdict, answer, attempts) =
-            attempts_from(&meta, run, attempts + 1, holder.clone(), grace.clone());
-        pre = settle_pre_accept(
-            &mut meta,
-            run,
-            &verdict,
-            &setup_error,
-            holder.clone(),
-            &answer,
-        );
-        pre.sum["escalatedFrom"] = json!(original_model);
+    if !lane::stopped() && pre.sum["question"].is_null() && !transient_error.is_empty() {
+        let outcome =
+            escalate_checked(&mut meta, run, &pre.state, pre.rec.is_some(), &pre.changed, protected)?;
+        let proceed = match outcome {
+            EscalateOutcome::Skipped => false,
+            EscalateOutcome::Ready => true,
+            EscalateOutcome::Queued(reason) => {
+                log_event(
+                    run,
+                    json!({
+                        "e": "queue",
+                        "role": "escalate",
+                        "from": original_model,
+                        "to": model_label(&meta),
+                        "reason": reason,
+                    }),
+                );
+                crate::index::upsert_run(run);
+                crate::board::refresh_for_run(run);
+                if wait_for_escalation_slot(run, &mut meta)? {
+                    true
+                } else {
+                    pre.state = "stopped".into();
+                    pre.sum["state"] = json!("stopped");
+                    pre.can_accept = false;
+                    false
+                }
+            }
+        };
+        if proceed {
+            log_event(
+                run,
+                json!({"e":"escalate","from":original_model,"to":model_label(&meta),"after":pre.state}),
+            );
+            (verdict, answer, attempts) =
+                attempts_from(&meta, run, attempts + 1, holder.clone(), grace.clone());
+            pre = settle_pre_accept(
+                &mut meta,
+                run,
+                &verdict,
+                &setup_error,
+                holder.clone(),
+                &answer,
+            );
+            pre.sum["escalatedFrom"] = json!(original_model);
+        }
     }
     let _ = crate::pending_reply::close_in_run(run);
     let PreAccept {
@@ -4203,24 +4519,12 @@ fn compute_tokens_from_events(
     evs: &[Value],
     session_id: &str,
 ) -> (Value, Option<Value>) {
-    let turns: Vec<&Value> = evs.iter().filter(|x| s(x, "e") == "turn").collect();
-    let is_cumulative_meta = agents::BackendKind::from_meta(meta).reports_cumulative_usage()
-        || turns
-            .last()
-            .is_some_and(|x| matches!(s(x, "provider"), crate::agy::BIN | crate::codex::BIN));
-
-    if !is_cumulative_meta {
-        let mut tokens = json!({});
-        for key in ["input", "output", "cacheRead"] {
-            tokens[key] = json!(turns.iter().map(|x| n(&x["usage"], key)).sum::<i64>());
-        }
-        return (tokens, None);
-    }
-
-    // Group cumulative-usage turns (`agy` / `codex`) by active session ID in chronological order
-    // so each session takes its own last cumulative turn, while Pi turns are summed directly.
+    // Always classify each `turn` event by its provider (`agy`/`codex` cumulative per session
+    // vs Pi incremental) so mixed-backend runs ending on Pi never sum prior cumulative turns
+    // and trailing empty failed turns (`usage: {}`) never zero out cumulative totals.
+    let meta_backend = agents::BackendKind::from_meta(meta);
     let mut current_sess = String::new();
-    let mut cumulative_segments: Vec<(String, crate::usage::TokenCounts)> = Vec::new();
+    let mut cumulative_segments: Vec<(String, String, crate::usage::TokenCounts)> = Vec::new();
     let mut pi_extra = crate::usage::TokenCounts::default();
     for ev in evs {
         match s(ev, "e") {
@@ -4232,18 +4536,31 @@ fn compute_tokens_from_events(
             }
             "turn" => {
                 let prov = s(ev, "provider");
-                let turn_is_cumulative =
-                    matches!(prov, crate::agy::BIN | crate::codex::BIN | "");
+                let turn_is_cumulative = match prov {
+                    crate::agy::BIN | crate::codex::BIN => true,
+                    "" => meta_backend.reports_cumulative_usage(),
+                    _ => false,
+                };
                 let tc = crate::usage::TokenCounts::from_json(&ev["usage"]);
                 if turn_is_cumulative {
-                    if let Some((_, last_tc)) = cumulative_segments
+                    // Failed turns (e.g. Codex `turn.failed` with `usage: {}`) carry zero usage
+                    // and must never overwrite or zero out the session's cumulative high-water mark.
+                    if tc.is_zero() {
+                        continue;
+                    }
+                    let prov_key = if prov.is_empty() {
+                        meta_backend.bin()
+                    } else {
+                        prov
+                    };
+                    if let Some((_, _, last_tc)) = cumulative_segments
                         .iter_mut()
                         .rev()
-                        .find(|(sid, _)| sid == &current_sess)
+                        .find(|(p, sid, _)| p == prov_key && sid == &current_sess)
                     {
                         *last_tc = tc;
                     } else {
-                        cumulative_segments.push((current_sess.clone(), tc));
+                        cumulative_segments.push((prov_key.to_string(), current_sess.clone(), tc));
                     }
                 } else {
                     pi_extra.add(tc);
@@ -4254,15 +4571,19 @@ fn compute_tokens_from_events(
     }
 
     let mut total = pi_extra;
-    for (_, seg) in &cumulative_segments {
+    for (_, _, seg) in &cumulative_segments {
         total.add(*seg);
     }
 
-    // Subtract ancestor session baseline only for segments matching an ancestor run's session.
+    // Subtract ancestor session baseline only for cumulative segments matching an ancestor session.
     let mut matched_ancestor = false;
     let mut delta_total = pi_extra;
-    for (sid, seg) in &cumulative_segments {
-        let lookup_sid = if !sid.is_empty() { sid.as_str() } else { session_id };
+    for (_, sid, seg) in &cumulative_segments {
+        let lookup_sid = if !sid.is_empty() {
+            sid.as_str()
+        } else {
+            session_id
+        };
         if let Some(pu) = crate::usage::ancestor_session_usage(run, meta, lookup_sid) {
             matched_ancestor = true;
             delta_total.add(seg.sub_clamped(pu));
@@ -4653,7 +4974,14 @@ mod token_tests {
             std::process::id(),
             now_ns()
         ));
-        fs::create_dir_all(&base).unwrap();
+        let state_root = base.join("state");
+        let config_root = base.join("config");
+        let run = base.join("run");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&config_root).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        let _state_guard = crate::common::override_test_state_dir(state_root);
+        let _config_guard = crate::common::override_test_config_dir(config_root);
         let mut meta = json!({
             "model": "agy/gemini-4-neon",
             "agent": "agy",
@@ -4667,14 +4995,14 @@ mod token_tests {
             ],
             "tierCandidateIndex": 0
         });
-        write_json(base.join("meta.json"), &meta).unwrap();
+        write_json(run.join("meta.json"), &meta).unwrap();
 
-        let escalated = escalate(&mut meta, &base, "failed", false, &[], false).unwrap();
+        let escalated = escalate(&mut meta, &run, "failed", false, &[], false).unwrap();
         assert!(escalated);
         assert_eq!(meta["freshAgySession"], json!(true));
         assert!(meta.get("agyAccount").is_none());
         assert!(meta.get("agyAccountSwitch").is_none());
-        let disk = json(base.join("meta.json"));
+        let disk = json(run.join("meta.json"));
         assert_eq!(disk["freshAgySession"], json!(true));
         assert!(disk.get("agyAccount").is_none());
         assert!(disk.get("agyAccountSwitch").is_none());
@@ -5722,6 +6050,397 @@ mod token_tests {
         let disk = json(run.join("meta.json"));
         assert_eq!(disk["thinking"], json!("high"));
         assert_eq!(disk["modelName"], json!("demo-high"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_empty_turn_does_not_zero_cumulative_and_mixed_codex_to_pi_does_not_double_count() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-tokens-codex-pi-mix-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let parent = base.join("codex-parent");
+        let child = base.join("codex-to-pi-child");
+        fs::create_dir_all(&parent).unwrap();
+        fs::create_dir_all(&child).unwrap();
+
+        let sid = "01a26b84-8ddd-7eb0-bce8-331ebf2f4f2c";
+        // Parent finished round 1 (21,227 total: 1211 in, 48 out, 19968 cacheRead) and then had a failed empty turn.
+        write_json(
+            parent.join("summary.json"),
+            &json!({"session": sid, "tokens": {"input": 1211, "output": 48, "cacheRead": 19968}}),
+        )
+        .unwrap();
+        write(
+            parent.join("events.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"e":"session","id":sid}),
+                json!({"e":"turn","provider":"codex","usage":{"input":1211,"output":48,"cacheRead":19968}}),
+                json!({"e":"turn","provider":"codex","stopReason":"error","usage":{}})
+            ),
+        )
+        .unwrap();
+
+        // Child continues the Codex session for two turns (21,227 -> 31,902), suffers a failed empty turn,
+        // and then escalates to Pi (incremental usage: 500 in, 100 out, 200 cacheRead).
+        // Final meta.model is Pi, which previously took the fast sum path and double-counted Codex.
+        let child_meta = json!({
+            "model": "anthropic/claude-sonnet-4",
+            "agent": "pi",
+            "parent": "codex-parent",
+        });
+        let evs = vec![
+            json!({"e":"session","id":sid}),
+            json!({"e":"turn","provider":"codex","usage":{"input":1211,"output":48,"cacheRead":19968}}),
+            json!({"e":"turn","provider":"codex","usage":{"input":1253,"output":57,"cacheRead":30592}}),
+            json!({"e":"turn","provider":"codex","stopReason":"error","usage":{}}),
+            json!({"e":"session","id":"pi-sess-9"}),
+            json!({"e":"turn","provider":"anthropic","usage":{"input":500,"output":100,"cacheRead":200}}),
+        ];
+
+        let (total, delta) = compute_tokens_from_events(&child, &child_meta, &evs, "pi-sess-9");
+        // Total = Codex last non-zero {1253, 57, 30592} + Pi {500, 100, 200} = {1753, 157, 30792}.
+        assert_eq!(
+            total,
+            json!({"input": 1753, "output": 157, "cacheRead": 30792})
+        );
+        // Delta = (Codex {1253, 57, 30592} - Parent {1211, 48, 19968}) + Pi {500, 100, 200}
+        //       = {42, 9, 10624} + {500, 100, 200} = {542, 109, 10824}.
+        assert_eq!(
+            delta,
+            Some(json!({"input": 542, "output": 109, "cacheRead": 10824}))
+        );
+
+        // Single-backend Codex with trailing empty failed turn preserves non-zero cumulative total.
+        let codex_only_meta = json!({"model": "codex/gpt-6.3-astra", "agent": "codex"});
+        let codex_evs = vec![
+            json!({"e":"session","id":"thread-solo"}),
+            json!({"e":"turn","provider":"codex","usage":{"input":1253,"output":57,"cacheRead":30592}}),
+            json!({"e":"turn","provider":"codex","stopReason":"error","usage":{}}),
+        ];
+        let (solo_total, solo_delta) =
+            compute_tokens_from_events(&child, &codex_only_meta, &codex_evs, "thread-solo");
+        assert_eq!(
+            solo_total,
+            json!({"input": 1253, "output": 57, "cacheRead": 30592})
+        );
+        assert!(solo_delta.is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn escalate_enforces_target_model_cap_queues_when_full_and_preserves_delivered_appends() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-escalate-cap-append-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state_root = base.join("state");
+        let config_root = base.join("config");
+        let run_holder = base.join("20261214-010000-holder");
+        let run_escalating = base.join("20261214-010001-escalating");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&config_root).unwrap();
+        fs::create_dir_all(&run_holder).unwrap();
+        fs::create_dir_all(&run_escalating).unwrap();
+        let _state_guard = crate::common::override_test_state_dir(state_root.clone());
+        let _config_guard = crate::common::override_test_config_dir(config_root.clone());
+
+        // User config declares `opus` with `maxActive = 1` (rule list ends with fallback string).
+        write_json(
+            config_root.join("config.json"),
+            &json!({
+                "models": {
+                    "astra": "codex/gpt-6.3-astra",
+                    "opus": "agy/claude-opus-4-6-thinking"
+                },
+                "tiers": {
+                    "review": [
+                        {"model": "astra", "maxActive": 4},
+                        {"model": "opus", "maxActive": 1},
+                        "astra"
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        assert!(crate::config::load(None).is_ok());
+
+        // Another active run already holds the single `agy/claude-opus-4-6-thinking` slot.
+        // Spawn a dedicated process-group leader so `runs::agent_alive` sees it as genuinely active.
+        use std::os::unix::process::CommandExt;
+        let mut holder_proc = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn holder sleep");
+        let holder_pid = holder_proc.id() as i32;
+        let holder_meta = json!({
+            "run": "20261214-010000-holder",
+            "dir": run_holder,
+            "mode": "read-only",
+            "agent": "agy",
+            "model": "agy/claude-opus-4-6-thinking",
+            "modelCap": {"name": "opus", "limit": 1}
+        });
+        write_json(run_holder.join("meta.json"), &holder_meta).unwrap();
+        write(run_holder.join("agent.pid"), format!("{holder_pid}\n")).unwrap();
+        write(
+            state_root.join("20261214-010000-holder.slot"),
+            format!("{}\n", run_holder.display()),
+        )
+        .unwrap();
+
+        // Escalating run has original prompt + a delivered in-run append message.
+        write(run_escalating.join("prompt.md"), "ORIGINAL_TASK_BODY\n").unwrap();
+        write_json(
+            run_escalating.join("appends.json"),
+            &json!({
+                "nextSeq": 2,
+                "closed": false,
+                "items": [{
+                    "seq": 1,
+                    "delivery": "in_run",
+                    "message": "FOLLOWUP_EXTRA_REQUIREMENT",
+                    "images": [],
+                    "queuedAt": "2026-12-14T10:00:00Z",
+                    "deliveredAt": "2026-12-14T10:00:05Z",
+                    "deliveredRound": 2
+                }]
+            }),
+        )
+        .unwrap();
+        write(run_escalating.join("pid"), format!("{}\n", std::process::id())).unwrap();
+        write(
+            state_root.join("20261214-010001-escalating.slot"),
+            format!("{}\n", run_escalating.display()),
+        )
+        .unwrap();
+
+        let mut meta = json!({
+            "run": "20261214-010001-escalating",
+            "dir": run_escalating,
+            "mode": "read-only",
+            "agent": "agy",
+            "model": "agy/gemini-4-neon",
+            "tier": "review",
+            "tierCandidates": [
+                {"model": "agy/gemini-4-neon", "name": "neon", "thinking": "high"},
+                {"model": "agy/claude-opus-4-6-thinking", "name": "opus", "thinking": "high"}
+            ],
+            "tierCandidateIndex": 0
+        });
+        write_json(run_escalating.join("meta.json"), &meta).unwrap();
+
+        let outcome =
+            escalate_checked(&mut meta, &run_escalating, "failed", false, &[], false).unwrap();
+        assert!(
+            matches!(outcome, EscalateOutcome::Queued(ref r) if r.contains("maxActive=1")),
+            "escalation into full target model must queue, got {outcome:?}"
+        );
+        assert!(run_escalating.join(".waiting").exists());
+        assert_eq!(meta["model"], json!("agy/claude-opus-4-6-thinking"));
+        assert_eq!(meta["modelCap"], json!({"name": "opus", "limit": 1}));
+
+        // Escalate prompt must preserve both original prompt and delivered follow-up append.
+        let esc_prompt_path = PathBuf::from(s(&meta, "agentPromptFile"));
+        assert_eq!(esc_prompt_path, run_escalating.join("escalate-prompt.md"));
+        let esc_prompt = read(&esc_prompt_path);
+        assert!(esc_prompt.contains("ORIGINAL_TASK_BODY"), "{esc_prompt}");
+        assert!(esc_prompt.contains("FOLLOWUP_EXTRA_REQUIREMENT"), "{esc_prompt}");
+
+        // Once the holder finishes and releases its slot, wait_for_escalation_slot admits the run.
+        let _ = holder_proc.kill();
+        let _ = holder_proc.wait();
+        let _ = fs::remove_file(state_root.join("20261214-010000-holder.slot"));
+        assert!(wait_for_escalation_slot(&run_escalating, &mut meta).unwrap());
+        assert!(!run_escalating.join(".waiting").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resume_transient_clears_error_on_subsequent_permanent_failure_and_uses_backend_name() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-resume-perm-clear-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let run = base.join("run");
+        fs::create_dir_all(&run).unwrap();
+        write(run.join("prompt.md"), "test task\n").unwrap();
+
+        // Attempt 1 failed with transient 503, attempt 2 fails with permanent model_not_found.
+        // We simulate attempt 1 -> probe ok -> attempt 2 returning permanent error.
+        let mock_codex = base.join("mock-codex.sh");
+        write_exec_script(
+            &mock_codex,
+            "#!/bin/sh\n\
+             if echo \"$*\" | grep -q -- '--ephemeral'; then\n\
+               printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"probe-1\"}'\n\
+               printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"ok\"}}'\n\
+               printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"cached_input_tokens\":0,\"output_tokens\":1}}'\n\
+               exit 0\n\
+             fi\n\
+             printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"thread-perm-1\"}'\n\
+             printf '%s\\n' '{\"type\":\"turn.started\"}'\n\
+             printf '%s\\n' '{\"type\":\"turn.failed\",\"error\":{\"message\":\"model_not_found: invalid-codex-model\"}}'\n\
+             exit 1\n",
+        );
+
+        crate::transient::record_attempt_stderr_offset(&run, 1);
+        append(run.join("stderr.log"), "HTTP 503 Service Unavailable\n").unwrap();
+        append(
+            run.join("events.jsonl"),
+            &format!(
+                "{}\n{}\n",
+                json!({"e":"session","id":"thread-perm-1","attempt":1}),
+                json!({"e":"turn_error","attempt":1,"detail":"503 Service Unavailable"})
+            ),
+        )
+        .unwrap();
+
+        let meta = json!({
+            "run": "run-perm",
+            "dir": run,
+            "repo": base,
+            "workdir": base,
+            "mode": "read-only",
+            "agent": "codex",
+            "model": "codex/gpt-6.3-astra",
+            "agentBin": mock_codex,
+            "timeoutSeconds": 30,
+        });
+        let holder = Arc::new(AtomicI32::new(0));
+        let grace = Arc::new(Mutex::new(None));
+        let resumed = resume_transient_with_waits(
+            &meta,
+            &run,
+            ("failed".into(), String::new(), 1),
+            holder,
+            grace,
+            &[0.01, 0.01],
+        );
+
+        assert_eq!(resumed.verdict, "failed");
+        assert_eq!(resumed.attempts, 2);
+        assert_eq!(resumed.resumes, 1);
+        assert!(
+            resumed.error.is_empty(),
+            "permanent error on attempt 2 must clear stale attempt-1 transient error, got {:?}",
+            resumed.error
+        );
+
+        // Missing-tool diagnostic uses actual backend name (`codex`/`agy`/`pi`), never hardcoded `pi`.
+        assert_eq!(
+            missing_tool_error(&json!({"agent": "codex", "model": "codex/gpt-6.3-astra"})),
+            "missing required tools: codex"
+        );
+        assert_eq!(
+            missing_tool_error(&json!({"agent": "agy", "model": "agy/gemini-4-neon"})),
+            "missing required tools: agy"
+        );
+        assert_eq!(
+            missing_tool_error(&json!({"agent": "pi", "model": "anthropic/claude"})),
+            "missing required tools: pi"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn drain_pi_appends_consumes_single_retry_budget_and_reports_transient_error() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-drain-append-budget-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let run = base.join("run");
+        fs::create_dir_all(&run).unwrap();
+        write(run.join("prompt.md"), "INITIAL_TASK\n").unwrap();
+        // Record an active Codex thread from round 1.
+        append(
+            run.join("events.jsonl"),
+            &format!("{}\n", json!({"e":"session","id":"thread-append-1","attempt":1})),
+        )
+        .unwrap();
+        // Queue one pending in-run append message.
+        write_json(
+            run.join("appends.json"),
+            &json!({
+                "nextSeq": 2,
+                "closed": false,
+                "items": [{
+                    "seq": 1,
+                    "delivery": "in_run",
+                    "message": "APPEND_STEP_TWO",
+                    "images": [],
+                    "queuedAt": "2026-12-14T10:00:00Z",
+                    "deliveredAt": null
+                }]
+            }),
+        )
+        .unwrap();
+
+        let count_file = base.join("codex-calls.txt");
+        let mock_codex = base.join("mock-codex-503.sh");
+        write_exec_script(
+            &mock_codex,
+            &format!(
+                "#!/bin/sh\n\
+                 if echo \"$*\" | grep -q -- '--ephemeral'; then\n\
+                   printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"probe-1\"}}'\n\
+                   printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"ok\"}}}}'\n\
+                   printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"cached_input_tokens\":0,\"output_tokens\":1}}}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 n=0\n\
+                 [ -f '{cnt}' ] && n=$(cat '{cnt}')\n\
+                 n=$((n + 1))\n\
+                 printf '%s' \"$n\" > '{cnt}'\n\
+                 printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"thread-append-1\"}}'\n\
+                 printf '%s\\n' '{{\"type\":\"turn.started\"}}'\n\
+                 printf '%s\\n' '{{\"type\":\"turn.failed\",\"error\":{{\"message\":\"HTTP 503 Service Unavailable\"}}}}'\n\
+                 exit 1\n",
+                cnt = count_file.display()
+            ),
+        );
+
+        let meta = json!({
+            "run": "run-append-budget",
+            "dir": run,
+            "repo": base,
+            "workdir": base,
+            "mode": "read-only",
+            "agent": "codex",
+            "model": "codex/gpt-6.3-astra",
+            "agentBin": mock_codex,
+            "timeoutSeconds": 30,
+        });
+        let drained = drain_pi_appends_with_waits(
+            &meta,
+            &run,
+            ("ok".into(), "round 1 done".into(), 1),
+            Arc::new(AtomicI32::new(0)),
+            Arc::new(Mutex::new(None)),
+            &[0.01, 0.01],
+        );
+
+        assert!(drained.ran_append);
+        assert_eq!(drained.verdict, "failed");
+        // Initial append attempt (attempt 2) + 2 transient retries (attempts 3, 4) = 3 calls total.
+        assert_eq!(drained.resumes, 2);
+        assert_eq!(drained.attempts, 4);
+        assert_eq!(read(&count_file).trim(), "3");
+        assert!(
+            drained.error.contains("503"),
+            "expected transient error propagated for escalation, got {:?}",
+            drained.error
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
