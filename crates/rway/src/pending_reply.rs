@@ -255,20 +255,39 @@ pub fn format_scouting_appends(items: &[AppendItem]) -> String {
     text
 }
 
-/// Collect unique image attachments across a batch of appended messages, preserving order.
-pub fn merged_images(items: &[AppendItem]) -> Vec<Value> {
+/// Canonicalize existing image paths (preserving non-existent strings for unit tests)
+/// and deduplicate while preserving original order.
+fn normalize_and_dedup_images<I>(paths: I) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for item in items {
-        for img in &item.images {
-            if let Some(p) = img.as_str() {
-                if !p.is_empty() && seen.insert(p.to_string()) {
-                    out.push(json!(p));
-                }
-            }
+    for raw in paths {
+        if raw.is_empty() {
+            continue;
+        }
+        let norm = fs::canonicalize(&raw)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or(raw);
+        if seen.insert(norm.clone()) {
+            out.push(norm);
         }
     }
     out
+}
+
+/// Collect unique image attachments across a batch of appended messages, preserving order.
+pub fn merged_images(items: &[AppendItem]) -> Vec<Value> {
+    let raw = items.iter().flat_map(|item| {
+        item.images
+            .iter()
+            .filter_map(|img| img.as_str().map(str::to_string))
+    });
+    normalize_and_dedup_images(raw)
+        .into_iter()
+        .map(|p| json!(p))
+        .collect()
 }
 
 fn run_display_name(run: &Path) -> String {
@@ -796,9 +815,70 @@ pub fn take_next_round_with_requeued(
     Ok(TakeInRun::Closed)
 }
 
+fn uses_live_stdin_delivery(run: &Path) -> bool {
+    if run.join(PI_RPC_STEER_MARKER).is_file() {
+        return true;
+    }
+    let meta = json(run.join("meta.json"));
+    crate::agents::BackendKind::from_meta(&meta).supports_live_stdin_append()
+}
+
+/// Check whether a non-live-stdin resumed round (`Codex` / `Pi`) actually received and began
+/// executing the appended batch (either wrote `round-<r>-result.md` or emitted backend turn/tool
+/// events in `events.jsonl` after the round's `append_delivered` marker).
+fn round_received_by_backend(run: &Path, round: usize) -> bool {
+    if round < 2 {
+        return false;
+    }
+    if run.join(format!("round-{round}-result.md")).is_file() {
+        return true;
+    }
+    let evs = runs::events(run);
+    let Some(marker_idx) = evs.iter().rposition(|ev| {
+        s(ev, "e") == "append_delivered" && ev["round"].as_u64() == Some(round as u64)
+    }) else {
+        return false;
+    };
+    evs[marker_idx + 1..].iter().any(|ev| {
+        matches!(
+            s(ev, "e"),
+            "turn"
+                | "result"
+                | "settled"
+                | "bash"
+                | "bash_done"
+                | "tool"
+                | "read"
+                | "write"
+                | "edit"
+                | "grep"
+                | "find"
+                | "ls"
+                | "tool_error"
+                | "compaction_start"
+                | "compaction_end"
+        )
+    })
+}
+
+fn is_unconfirmed_not_received(run: &Path, item: &Value) -> bool {
+    if s(item, "delivery") != "in_run"
+        || !item["cancelledAt"].is_null()
+        || item["deliveryConfirmed"] != json!(false)
+    {
+        return false;
+    }
+    let round = item["deliveredRound"].as_u64().unwrap_or(0) as usize;
+    round == 0 || !round_received_by_backend(run, round)
+}
+
 /// Called by the supervisor at a turn boundary.
 ///
 /// Atomically under `reply.lock`:
+/// - For non-live-stdin backends (`Codex` / `Pi`), confirms any earlier round's in-flight batch
+///   (reaching the next turn boundary proves the earlier round finished) and marks newly taken
+///   items with `deliveryConfirmed = false` until the backend confirms receipt or the next turn
+///   boundary is reached.
 /// - If there are undelivered `in_run` items (and the run was not stopped), marks them
 ///   delivered for `next_round` and returns `TakeInRun::Messages(items)`.
 /// - Otherwise marks `closed = true` and returns `TakeInRun::Closed` so the caller can
@@ -812,10 +892,18 @@ pub fn take_or_close_in_run(run: &Path, next_round: usize) -> Res<TakeInRun> {
     .map_err(|e| e.to_string())?;
     let mut mailbox = load_mailbox(run);
     let now = iso();
+    let needs_confirm = !uses_live_stdin_delivery(run);
     if run.join(".stopped").exists() {
         if let Some(arr) = mailbox["items"].as_array_mut() {
             for item in arr.iter_mut() {
-                if item["deliveredAt"].is_null() && item["cancelledAt"].is_null() {
+                if (item["deliveredAt"].is_null() || is_unconfirmed_not_received(run, item))
+                    && item["cancelledAt"].is_null()
+                {
+                    item["deliveredAt"] = Value::Null;
+                    item["deliveredRound"] = Value::Null;
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.remove("deliveryConfirmed");
+                    }
                     item["cancelledAt"] = json!(&now);
                 }
             }
@@ -831,11 +919,25 @@ pub fn take_or_close_in_run(run: &Path, next_round: usize) -> Res<TakeInRun> {
     if let Some(arr) = mailbox["items"].as_array_mut() {
         for item in arr.iter_mut() {
             if s(item, "delivery") == "in_run"
+                && item["deliveryConfirmed"] == json!(false)
+                && item["cancelledAt"].is_null()
+                && item["deliveredRound"]
+                    .as_u64()
+                    .is_some_and(|r| (r as usize) < next_round)
+            {
+                item["deliveryConfirmed"] = json!(true);
+            }
+        }
+        for item in arr.iter_mut() {
+            if s(item, "delivery") == "in_run"
                 && item["deliveredAt"].is_null()
                 && item["cancelledAt"].is_null()
             {
                 item["deliveredAt"] = json!(&now);
                 item["deliveredRound"] = json!(next_round);
+                if needs_confirm {
+                    item["deliveryConfirmed"] = json!(false);
+                }
                 taken.push(item_from_value(item));
             }
         }
@@ -906,9 +1008,10 @@ fn close_in_run_inner(run: &Path, remove_scouting: bool) -> Res<()> {
     let mut changed = !b(&mailbox, "closed");
     if let Some(arr) = mailbox["items"].as_array_mut() {
         for item in arr.iter_mut() {
-            if matches!(s(item, "delivery"), "in_run" | "scouting")
-                && item["deliveredAt"].is_null()
-                && item["cancelledAt"].is_null()
+            if !item["cancelledAt"].is_null() {
+                continue;
+            }
+            if matches!(s(item, "delivery"), "in_run" | "scouting") && item["deliveredAt"].is_null()
             {
                 changed = true;
                 if stopped {
@@ -916,6 +1019,24 @@ fn close_in_run_inner(run: &Path, remove_scouting: bool) -> Res<()> {
                 } else {
                     item["delivery"] = json!("fallback");
                     promoted = true;
+                }
+            } else if s(item, "delivery") == "in_run" && item["deliveryConfirmed"] == json!(false) {
+                let round = item["deliveredRound"].as_u64().unwrap_or(0) as usize;
+                changed = true;
+                if round > 0 && round_received_by_backend(run, round) {
+                    item["deliveryConfirmed"] = json!(true);
+                } else {
+                    item["deliveredAt"] = Value::Null;
+                    item["deliveredRound"] = Value::Null;
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.remove("deliveryConfirmed");
+                    }
+                    if stopped {
+                        item["cancelledAt"] = json!(&now);
+                    } else {
+                        item["delivery"] = json!("fallback");
+                        promoted = true;
+                    }
                 }
             }
         }
@@ -954,15 +1075,22 @@ pub fn revert_to_fallback(run: &Path, items: &[AppendItem]) -> Res<()> {
     let stopped = run.join(".stopped").exists();
     if let Some(arr) = mailbox["items"].as_array_mut() {
         for item in arr.iter_mut() {
+            if !item["cancelledAt"].is_null() {
+                continue;
+            }
             let seq = item["seq"].as_u64().unwrap_or(0);
-            if seqs.contains(&seq) {
+            let is_target = seqs.contains(&seq);
+            let is_pending_or_unconfirmed = matches!(s(item, "delivery"), "in_run" | "scouting")
+                && (item["deliveredAt"].is_null() || item["deliveryConfirmed"] == json!(false));
+            if is_target || is_pending_or_unconfirmed {
+                item["deliveredAt"] = Value::Null;
+                item["deliveredRound"] = Value::Null;
+                if let Some(obj) = item.as_object_mut() {
+                    obj.remove("deliveryConfirmed");
+                }
                 if stopped {
-                    item["deliveredAt"] = Value::Null;
-                    item["deliveredRound"] = Value::Null;
                     item["cancelledAt"] = json!(&now);
                 } else {
-                    item["deliveredAt"] = Value::Null;
-                    item["deliveredRound"] = Value::Null;
                     item["delivery"] = json!("fallback");
                 }
             }
@@ -1079,10 +1207,15 @@ pub fn take_undelivered_for_now(run: &Path) -> Res<TakeForNow> {
             let now = iso();
             if let Some(arr) = mailbox["items"].as_array_mut() {
                 for item in arr.iter_mut() {
-                    if item["deliveredAt"].is_null() && item["cancelledAt"].is_null() {
+                    if (item["deliveredAt"].is_null() || is_unconfirmed_not_received(run, item))
+                        && item["cancelledAt"].is_null()
+                    {
                         taken.push(item_from_value(item));
                         item["delivery"] = json!("now");
                         item["deliveredAt"] = json!(&now);
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.remove("deliveryConfirmed");
+                        }
                     }
                 }
             }
@@ -1135,7 +1268,14 @@ pub fn cancel(run: &Path) -> Res<CancelOutcome> {
             let now = iso();
             if let Some(arr) = mailbox["items"].as_array_mut() {
                 for item in arr.iter_mut() {
-                    if item["deliveredAt"].is_null() && item["cancelledAt"].is_null() {
+                    if (item["deliveredAt"].is_null() || is_unconfirmed_not_received(run, item))
+                        && item["cancelledAt"].is_null()
+                    {
+                        item["deliveredAt"] = Value::Null;
+                        item["deliveredRound"] = Value::Null;
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.remove("deliveryConfirmed");
+                        }
                         item["cancelledAt"] = json!(&now);
                         cancelled += 1;
                     }
@@ -1316,11 +1456,6 @@ fn merge_fallback_options(saved: &Value) -> Res<launch::Options> {
                 merged.work.push(wid);
             }
         }
-        for img in next.images {
-            if !merged.images.contains(&img) {
-                merged.images.push(img);
-            }
-        }
         for path in next.allow {
             if !merged.allow.contains(&path) {
                 merged.allow.push(path);
@@ -1332,10 +1467,23 @@ fn merge_fallback_options(saved: &Value) -> Res<launch::Options> {
             }
         }
     }
-    for img in strings(&saved["images"]) {
-        if !img.is_empty() && !merged.images.contains(&img) {
-            merged.images.push(img);
-        }
+    // Use the canonicalized absolute image paths recorded at enqueue time as the sole source of
+    // attachments, overwriting any raw/relative `--image` tokens re-parsed from `args`/`allArgs`
+    // so single relative paths never duplicate and cross-cwd batches never mis-resolve same-named
+    // files against the final message's cwd.
+    if saved.get("images").is_some_and(Value::is_array) {
+        merged.images = normalize_and_dedup_images(strings(&saved["images"]));
+    } else {
+        let base_cwd = s(saved, "cwd");
+        let resolved = merged.images.into_iter().map(|img| {
+            let p = Path::new(&img);
+            if p.is_relative() && !base_cwd.is_empty() {
+                Path::new(base_cwd).join(p).to_string_lossy().into_owned()
+            } else {
+                img
+            }
+        });
+        merged.images = normalize_and_dedup_images(resolved);
     }
     Ok(merged)
 }
@@ -1967,5 +2115,198 @@ mod tests {
 
         let _ = fs::remove_dir_all(&run);
         let _ = fs::remove_dir_all(&qrun);
+    }
+
+    #[test]
+    fn merge_fallback_options_overwrites_relative_args_images_and_deduplicates_across_cwds() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-fallback-img-cwd-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let dir_a = base.join("dir_a");
+        let dir_b = base.join("dir_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let img_a = dir_a.join("shot.png");
+        let img_a_link = dir_a.join("alias.png");
+        let img_b = dir_b.join("shot.png");
+        fs::write(&img_a, b"png-a").unwrap();
+        std::os::unix::fs::symlink(&img_a, &img_a_link).unwrap();
+        fs::write(&img_b, b"png-b").unwrap();
+
+        let canon_a = fs::canonicalize(&img_a).unwrap().to_string_lossy().into_owned();
+        let canon_b = fs::canonicalize(&img_b).unwrap().to_string_lossy().into_owned();
+
+        // Two items from different cwds both passed relative `--image shot.png` (plus a symlink
+        // alias to dir_a/shot.png). `saved["images"]` holds the enqueue-time absolute paths and
+        // must completely overwrite re-parsed `args`/`allArgs` images and dedup by canonical path.
+        let saved = json!({
+            "args": ["--image", "shot.png", "r1", "second"],
+            "allArgs": [
+                ["--image", "shot.png", "--image", "alias.png", "r1", "first"],
+                ["--image", "shot.png", "r1", "second"]
+            ],
+            "images": [
+                img_a.to_string_lossy(),
+                img_a_link.to_string_lossy(),
+                img_b.to_string_lossy()
+            ],
+            "cwd": dir_b.to_string_lossy(),
+        });
+        let merged = merge_fallback_options(&saved).unwrap();
+        assert_eq!(merged.images, vec![canon_a.clone(), canon_b.clone()]);
+        assert!(!merged.images.iter().any(|p| p == "shot.png" || p == "alias.png"));
+
+        // Single-item relative `--image shot.png` must also NOT duplicate with the saved path.
+        let single_saved = json!({
+            "args": ["--image", "shot.png", "r1", "only"],
+            "allArgs": [["--image", "shot.png", "r1", "only"]],
+            "images": [canon_a.clone()],
+            "cwd": dir_a.to_string_lossy(),
+        });
+        let single_merged = merge_fallback_options(&single_saved).unwrap();
+        assert_eq!(single_merged.images, vec![canon_a]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn non_live_stdin_take_reverts_to_fallback_on_resume_failure_and_confirms_on_backend_receipt() {
+        // 1. Explicit `revert_to_fallback` after `take_or_close_in_run` restores both taken batch
+        //    AND any newly arrived in_run items into fallback without being eaten by `deliveredAt`.
+        let run_explicit = temp_run("codex-revert-explicit");
+        write_json(
+            run_explicit.join("meta.json"),
+            &json!({"name": "demo", "agent": "codex", "model": "codex/gpt-5.4"}),
+        )
+        .unwrap();
+        write_json(run_explicit.join(PENDING_FILE), &json!({})).unwrap();
+        write_json(
+            run_explicit.join(APPENDS_FILE),
+            &json!({
+                "closed": false,
+                "closedAt": Value::Null,
+                "nextSeq": 3,
+                "items": [
+                    {"seq": 1, "message": "first", "images": [], "args": ["r1", "first"], "cwd": "/tmp", "queuedAt": "t1", "deliveredAt": Value::Null, "deliveredRound": Value::Null, "delivery": "in_run", "cancelledAt": Value::Null},
+                    {"seq": 2, "message": "second", "images": [], "args": ["r1", "second"], "cwd": "/tmp", "queuedAt": "t2", "deliveredAt": Value::Null, "deliveredRound": Value::Null, "delivery": "in_run", "cancelledAt": Value::Null}
+                ]
+            }),
+        )
+        .unwrap();
+        let taken = match take_or_close_in_run(&run_explicit, 2).unwrap() {
+            TakeInRun::Messages(items) => items,
+            TakeInRun::Closed => panic!("expected batch"),
+        };
+        assert_eq!(taken.len(), 2);
+        // Simulate a 3rd in_run append arriving before revert_to_fallback closes the channel.
+        let mut mb = load_mailbox(&run_explicit);
+        mb["items"].as_array_mut().unwrap().push(json!({
+            "seq": 3, "message": "third", "images": [], "args": ["r1", "third"], "cwd": "/tmp",
+            "queuedAt": "t3", "deliveredAt": Value::Null, "deliveredRound": Value::Null,
+            "delivery": "in_run", "cancelledAt": Value::Null
+        }));
+        mb["nextSeq"] = json!(4);
+        write_json(run_explicit.join(APPENDS_FILE), &mb).unwrap();
+
+        revert_to_fallback(&run_explicit, &taken).unwrap();
+        let sum = summary_json(&run_explicit).unwrap();
+        assert!(b(&sum, "closed"));
+        assert_eq!(n(&sum, "delivered"), 0);
+        assert_eq!(n(&sum, "pending"), 3);
+        assert_eq!(n(&sum, "fallbackPending"), 3);
+        let pending = status(&run_explicit).unwrap();
+        assert_eq!(n(&pending, "count"), 3);
+        assert!(s(&pending, "message").contains("1. first"));
+        assert!(s(&pending, "message").contains("2. second"));
+        assert!(s(&pending, "message").contains("3. third"));
+
+        // 2. Implicit resume start failure (no backend events after `append_delivered`):
+        //    `close_in_run` automatically reverts unconfirmed non-live-stdin items to fallback.
+        let run_unstarted = temp_run("codex-resume-unstarted");
+        write_json(
+            run_unstarted.join("meta.json"),
+            &json!({"name": "demo", "agent": "codex", "model": "codex/gpt-5.4"}),
+        )
+        .unwrap();
+        write_json(run_unstarted.join(PENDING_FILE), &json!({})).unwrap();
+        write_json(
+            run_unstarted.join(APPENDS_FILE),
+            &json!({
+                "closed": false,
+                "closedAt": Value::Null,
+                "nextSeq": 3,
+                "items": [
+                    {"seq": 1, "message": "补测试 A", "images": [], "args": ["r1", "补测试 A"], "cwd": "/tmp", "queuedAt": "t1", "deliveredAt": Value::Null, "deliveredRound": Value::Null, "delivery": "in_run", "cancelledAt": Value::Null},
+                    {"seq": 2, "message": "补测试 B", "images": [], "args": ["r1", "补测试 B"], "cwd": "/tmp", "queuedAt": "t2", "deliveredAt": Value::Null, "deliveredRound": Value::Null, "delivery": "in_run", "cancelledAt": Value::Null}
+                ]
+            }),
+        )
+        .unwrap();
+        let taken2 = match take_or_close_in_run(&run_unstarted, 2).unwrap() {
+            TakeInRun::Messages(items) => items,
+            TakeInRun::Closed => panic!("expected batch"),
+        };
+        assert_eq!(taken2.len(), 2);
+        // Supervisor logged `append_delivered` before spawn failed; NO backend turn/tool event followed.
+        write(
+            run_unstarted.join("events.jsonl"),
+            format!("{}\n", json!({"e": "append_delivered", "round": 2, "seqs": [1, 2]})),
+        )
+        .unwrap();
+        close_in_run(&run_unstarted).unwrap();
+        let sum2 = summary_json(&run_unstarted).unwrap();
+        assert!(b(&sum2, "closed"));
+        assert_eq!(n(&sum2, "delivered"), 0);
+        assert_eq!(n(&sum2, "fallbackPending"), 2);
+        let pending2 = status(&run_unstarted).unwrap();
+        assert_eq!(n(&pending2, "count"), 2);
+        assert!(s(&pending2, "message").contains("1. 补测试 A"));
+        assert!(s(&pending2, "message").contains("2. 补测试 B"));
+
+        // 3. When backend DID receive round 2 (turn/tool event logged after `append_delivered`),
+        //    `close_in_run` confirms delivery and does NOT duplicate into fallback.
+        let run_received = temp_run("codex-resume-received");
+        write_json(
+            run_received.join("meta.json"),
+            &json!({"name": "demo", "agent": "codex", "model": "codex/gpt-5.4"}),
+        )
+        .unwrap();
+        write_json(
+            run_received.join(APPENDS_FILE),
+            &json!({
+                "closed": false,
+                "closedAt": Value::Null,
+                "nextSeq": 2,
+                "items": [
+                    {"seq": 1, "message": "已收到", "images": [], "args": ["r1", "已收到"], "cwd": "/tmp", "queuedAt": "t1", "deliveredAt": Value::Null, "deliveredRound": Value::Null, "delivery": "in_run", "cancelledAt": Value::Null}
+                ]
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            take_or_close_in_run(&run_received, 2).unwrap(),
+            TakeInRun::Messages(_)
+        ));
+        write(
+            run_received.join("events.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"e": "append_delivered", "round": 2, "seqs": [1]}),
+                json!({"e": "turn", "stopReason": "stop"})
+            ),
+        )
+        .unwrap();
+        close_in_run(&run_received).unwrap();
+        let sum3 = summary_json(&run_received).unwrap();
+        assert!(b(&sum3, "closed"));
+        assert_eq!(n(&sum3, "delivered"), 1);
+        assert_eq!(n(&sum3, "fallbackPending"), 0);
+        assert!(status(&run_received).is_none());
+
+        let _ = fs::remove_dir_all(&run_explicit);
+        let _ = fs::remove_dir_all(&run_unstarted);
+        let _ = fs::remove_dir_all(&run_received);
     }
 }

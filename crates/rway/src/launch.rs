@@ -752,15 +752,21 @@ pub fn read_prompt(o: &mut Options) -> Res<String> {
     if prompt.trim().is_empty() {
         return Err("empty prompt; pass --prompt-file, --prompt, or trailing text".into());
     }
-    for x in &mut o.images {
+    let mut seen_images = std::collections::HashSet::new();
+    let mut deduped_images = Vec::with_capacity(o.images.len());
+    for x in &o.images {
         if !Path::new(x).is_file() {
             return Err(format!("image does not exist: {x}"));
         }
-        *x = fs::canonicalize(&*x)
+        let canon: String = fs::canonicalize(x)
             .map_err(|e| e.to_string())?
             .to_string_lossy()
             .into();
+        if seen_images.insert(canon.clone()) {
+            deduped_images.push(canon);
+        }
     }
+    o.images = deduped_images;
     Ok(prompt)
 }
 const READ_ONLY_ZH: &str = "只读任务：不要创建、修改或删除任何文件；结束后会核对工作目录，改动不会被采纳，并会报告给委派方。用 delegate 委派子任务产生的记录在 git 忽略的目录里，不算改动，无需改动其存放位置。";
@@ -2632,6 +2638,13 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
             workdir.display()
         ));
     }
+    check_read_only_isolation(
+        o.model.as_deref().unwrap_or(""),
+        o.read_only,
+        extra["worktree"].is_object(),
+        o.in_place,
+        repo.is_some(),
+    )?;
     let mode = if o.read_only { "read-only" } else { "write" };
     if let Some(top) = &repo {
         if let Some(cand) = match_area_for_start(
@@ -2998,6 +3011,15 @@ pub(crate) fn has_continuable_session_readonly(run: &Path, meta: &Value, sum: &V
 /// BEFORE `reply --now` interrupts or stops an active run (and for finished/archived runs).
 /// Never mutates run state or files on disk.
 pub(crate) fn check_reply_continuable(parent: &Path, o: &Options, is_active: bool) -> Res<()> {
+    check_reply_continuable_inner(parent, o, is_active, true)
+}
+
+fn check_reply_continuable_inner(
+    parent: &Path,
+    o: &Options,
+    is_active: bool,
+    check_nesting: bool,
+) -> Res<()> {
     let meta = json(parent.join("meta.json"));
     let summary = json(parent.join("summary.json"));
     let parent_id = crate::notes::run_id(parent, &meta);
@@ -3039,8 +3061,10 @@ pub(crate) fn check_reply_continuable(parent: &Path, o: &Options, is_active: boo
             ));
         }
     }
-    if let Some(e) = nesting_error() {
-        return Err(e);
+    if check_nesting {
+        if let Some(e) = nesting_error() {
+            return Err(e);
+        }
     }
 
     if !after_apply && !scout_question && meta["worktree"].is_object() {
@@ -3060,7 +3084,32 @@ pub(crate) fn check_reply_continuable(parent: &Path, o: &Options, is_active: boo
 
     let legacy = agents::BackendKind::from_agent(s(&meta, "agent")).is_none()
         || (s(&meta, "agent") == crate::codex::BIN && !crate::codex::is_codex(s(&meta, "model")));
-    if !o.fresh && !legacy && !after_apply && !scout_question {
+    let parent_backend = agents::BackendKind::from_meta(&meta);
+    let explicit_cross_backend = if !o.fresh && !legacy && !after_apply && !scout_question && (o.model.is_some() || o.tier.is_some()) {
+        let top = Some(s(&meta["worktree"], "source"))
+            .filter(|x| !x.is_empty())
+            .unwrap_or(s(&meta, "top"));
+        if let Ok(cfg) = crate::config::load((!top.is_empty()).then_some(Path::new(top))) {
+            if let Some(req_model) = o.model.as_deref() {
+                let resolved = models::resolve_model(req_model, &cfg.value, &agents::pi_models())
+                    .unwrap_or_else(|_| req_model.to_string());
+                agents::BackendKind::from_model(&resolved) != parent_backend
+            } else {
+                let mut probe = o.clone();
+                probe.read_only = read_only;
+                let _ = choose_tier(&mut probe);
+                apply_tier_model(&mut probe, &cfg.value)
+                    .ok()
+                    .and(probe.model)
+                    .is_some_and(|m| agents::BackendKind::from_model(&m) != parent_backend)
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !o.fresh && !legacy && !after_apply && !scout_question && !explicit_cross_backend {
         if is_active {
             if !has_continuable_session_readonly(parent, &meta, &summary) {
                 let st = state(parent);
@@ -3171,14 +3220,6 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
             s(&meta["worktree"], "path"), cli = crate::common::cli_name()
         ));
     }
-    if !o.fresh
-        && (session.is_none()
-            || agents::continuation_target(&meta, session.as_deref().unwrap_or("")).is_none())
-    {
-        return Err(format!(
-            "{parent_name} has no saved session to continue (runs before delegate 4.1 kept none)；可使用 `--fresh` 在同工作区开新会话，或用 `{cli} start ... --brief` 重派", cli = crate::common::cli_name()
-        ));
-    }
     if let Some(e) = nesting_error() {
         return Err(e);
     }
@@ -3284,18 +3325,6 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
         protected_paths_in_prompt(&raw_prompt, allow_top, &o.protect, &o.allow)
     };
     note_prompt_protected_paths(&prompt_protected);
-    let mut prompt = if compose_after_apply {
-        format!(
-            "原任务说明：\n{}\n\n上次答复：\n{}\n\n这次的追加说明：\n{}",
-            read(parent.join("prompt.md")).trim(),
-            read(parent.join("result.md")).trim(),
-            raw_prompt
-        )
-    } else if o.fresh && !scout_question {
-        compose_fresh_reply_prompt(&parent, &meta, &raw_prompt)
-    } else {
-        raw_prompt.clone()
-    };
     let top = Some(s(&meta["worktree"], "source"))
         .filter(|x| !x.is_empty())
         .unwrap_or(s(&meta, "top"));
@@ -3337,6 +3366,49 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
     };
     o.agent = agents::colleague(o.model.as_deref().unwrap_or("")).into();
     missing_tools(&o.agent)?;
+    // A conversation continues only on the backend that holds it (Pi, agy, or codex).
+    // Resolve cross-backend switching BEFORE requiring a parent session or composing the prompt
+    // so explicit cross-backend replies never fail early on a missing parent session and always
+    // preserve the original task context via `compose_fresh_reply_prompt`.
+    let parent_backend = agents::BackendKind::from_meta(&meta);
+    let target_backend = agents::BackendKind::from_model(o.model.as_deref().unwrap_or(""));
+    if !legacy && target_backend != parent_backend {
+        if !o.fresh {
+            eprintln!(
+                "{cli}: 换到另一个同事（Pi / agy / codex），会话无法续接，已开新会话",
+                cli = crate::common::cli_name()
+            );
+            o.fresh = true;
+        }
+        session = None;
+    }
+    if !o.fresh
+        && (session.is_none()
+            || agents::continuation_target(&meta, session.as_deref().unwrap_or("")).is_none())
+    {
+        return Err(format!(
+            "{parent_name} has no saved session to continue (runs before delegate 4.1 kept none)；可使用 `--fresh` 在同工作区开新会话，或用 `{cli} start ... --brief` 重派", cli = crate::common::cli_name()
+        ));
+    }
+    check_read_only_isolation(
+        o.model.as_deref().unwrap_or(""),
+        o.read_only,
+        meta["worktree"].is_object(),
+        false,
+        !top.is_empty() && git_top_fast(Path::new(top)).is_some(),
+    )?;
+    let mut prompt = if compose_after_apply {
+        format!(
+            "原任务说明：\n{}\n\n上次答复：\n{}\n\n这次的追加说明：\n{}",
+            read(parent.join("prompt.md")).trim(),
+            read(parent.join("result.md")).trim(),
+            raw_prompt
+        )
+    } else if o.fresh && !scout_question {
+        compose_fresh_reply_prompt(&parent, &meta, &raw_prompt)
+    } else {
+        raw_prompt.clone()
+    };
     if !switching {
         // Ordinary reply keeps the captured level; only env/CLI/--class may override it.
         let env = setting("THINKING", "");
@@ -3513,8 +3585,13 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
             }
         }
     }
+    let effective_agent_deny = if o.fresh {
+        &config.value["agentDeny"]
+    } else {
+        &meta["agentDeny"]
+    };
     let deny_accept_conflicts =
-        crate::deny::conflicts(o.accept.as_deref(), &prompt, &meta["agentDeny"]);
+        crate::deny::conflicts(o.accept.as_deref(), &prompt, effective_agent_deny);
     for command in &deny_accept_conflicts {
         eprintln!("验收命令 {command}：同事环境已隔离该命令，交付时由 supervisor 验收通道自动执行");
     }
@@ -3563,22 +3640,6 @@ pub fn reply(mut o: Options) -> Res<PathBuf> {
         }
         prompt = updated_prompt;
     }
-    // A conversation continues only on the colleague that holds it (Pi, agy, or codex).
-    let parent_colleague = {
-        let a = s(&meta, "agent");
-        if !a.is_empty() {
-            a
-        } else {
-            agents::colleague(s(&meta, "model"))
-        }
-    };
-    let session = match session {
-        Some(_) if agents::colleague(o.model.as_deref().unwrap_or("")) != parent_colleague => {
-            eprintln!("{cli}: 换到另一个同事（Pi / agy / codex），会话无法续接，已开新会话", cli = crate::common::cli_name());
-            None
-        }
-        other => other,
-    };
     let mut extra =
         json!({"parent":meta,"session":session,"env":meta["env"],"worktree":meta["worktree"]});
     if let Some(dmode) = deferred_sync_mode {
@@ -4280,6 +4341,182 @@ pub fn allocate_tree(
     }
     None
 }
+fn check_read_only_isolation(
+    model: &str,
+    read_only: bool,
+    has_worktree: bool,
+    in_place: bool,
+    has_git_repo: bool,
+) -> Res<()> {
+    if !read_only || has_worktree {
+        return Ok(());
+    }
+    let backend = agents::BackendKind::from_model(model);
+    if !backend.needs_ro_workspace() {
+        return Ok(());
+    }
+    let bin = backend.bin();
+    if in_place {
+        return Err(format!(
+            "refusing read-only {bin} with --in-place: {bin} runs with full permissions and requires an isolated read-only worktree snapshot / 拒绝在 --in-place 下运行只读 {bin}（全权限执行缺少独立只读快照隔离）；请去掉 --in-place，或换用自带只读工具限制的后端（如 Pi 模型 --model）"
+        ));
+    }
+    if !has_git_repo {
+        return Err(format!(
+            "refusing read-only {bin} outside a git repository: {bin} runs with full permissions and requires an isolated read-only worktree snapshot / 拒绝在非 Git 目录运行只读 {bin}（全权限执行缺少独立只读快照隔离）；请在 Git 仓内运行，或换用自带只读工具限制的后端（如 Pi 模型 --model）"
+        ));
+    }
+    Err(format!(
+        "refusing read-only {bin} without an isolated read-only worktree snapshot: {bin} runs with full permissions / 拒绝在无独立只读快照时运行只读 {bin}；请去掉 --in-place、在 Git 仓内运行，或换用自带只读工具限制的后端（如 Pi 模型 --model）"
+    ))
+}
+
+fn load_config_for_extra(extra: &Value) -> Res<crate::config::Config> {
+    let top = [
+        s(&extra["worktree"], "source"),
+        s(&extra["parent"]["worktree"], "source"),
+        s(&extra["parent"], "top"),
+    ]
+    .into_iter()
+    .find(|p| !p.is_empty());
+    crate::config::load(top.map(Path::new))
+}
+
+/// Reconcile backend-dependent state after capacity selection (`pick_tier_under_cap`) has
+/// determined the final model. Guarantees that cross-backend overflow clears `session`/`fork`,
+/// preserves the original task context via `compose_fresh_reply_prompt`, refreshes fresh
+/// standing/agentDeny/agy state, validates the target backend binary & preflight, and enforces
+/// read-only isolation for full-permission backends.
+fn reconcile_post_cap_backend(
+    o: &mut Options,
+    extra: &mut Value,
+    prompt: &mut String,
+    workdir: &Path,
+    mode: &str,
+    parent_path: Option<&Path>,
+    pre_colleague: &str,
+) -> Res<()> {
+    reconcile_post_cap_backend_with(
+        o,
+        extra,
+        prompt,
+        workdir,
+        mode,
+        parent_path,
+        pre_colleague,
+        missing_tools,
+        |model, thinking| crate::agy_accounts::preflight_agy_model_for_dispatch(model, thinking, None),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_post_cap_backend_with<F, G>(
+    o: &mut Options,
+    extra: &mut Value,
+    prompt: &mut String,
+    workdir: &Path,
+    mode: &str,
+    parent_path: Option<&Path>,
+    pre_colleague: &str,
+    mut check_tools: F,
+    mut preflight_agy: G,
+) -> Res<()>
+where
+    F: FnMut(&str) -> Res<()>,
+    G: FnMut(&str, &str) -> Res<()>,
+{
+    let final_model = o.model.as_deref().unwrap_or("").to_string();
+    let final_backend = agents::BackendKind::from_model(&final_model);
+    let final_colleague = final_backend.bin();
+    o.agent = final_colleague.into();
+
+    let mut cached_config: Option<crate::config::Config> = None;
+
+    if extra["parent"].is_object() {
+        let parent_backend = agents::BackendKind::from_meta(&extra["parent"]);
+        if final_backend != parent_backend {
+            extra["session"] = Value::Null;
+            if let Some(obj) = extra.as_object_mut() {
+                obj.remove("agyAccount");
+            }
+            if !o.fresh {
+                eprintln!(
+                    "{cli}: 换到另一个同事（Pi / agy / codex），会话无法续接，已开新会话",
+                    cli = crate::common::cli_name()
+                );
+                o.fresh = true;
+                if let Some(p_dir) = parent_path {
+                    *prompt = compose_fresh_reply_prompt(p_dir, &extra["parent"], prompt);
+                }
+                let cfg = load_config_for_extra(extra)?;
+                let fresh_deny = cfg.value["agentDeny"].clone();
+                let (text, sources) = standing_text(&cfg, mode == "read-only", &fresh_deny);
+                let fresh_agy =
+                    crate::agy::inherit_for_reply(true, &extra["parent"]["agy"], &cfg.value["agy"]);
+                let conflicts = crate::deny::conflicts(o.accept.as_deref(), prompt, &fresh_deny);
+                extra["agentDeny"] = fresh_deny;
+                extra["standing"] = json!(text);
+                extra["standingSources"] = sources;
+                extra["agy"] = fresh_agy;
+                extra["denyAcceptConflicts"] = json!(conflicts);
+                if let Some(obj) = extra.as_object_mut() {
+                    obj.remove("standingInherited");
+                }
+                cached_config = Some(cfg);
+            }
+        }
+    }
+
+    if final_colleague != pre_colleague {
+        check_tools(final_colleague)?;
+        if final_backend == agents::BackendKind::Agy {
+            preflight_agy(&final_model, o.thinking.as_deref().unwrap_or(""))?;
+            if mode != "read-only" && extra["reworkEscalation"].is_null() {
+                let cfg_res = match cached_config.as_ref() {
+                    Some(c) => Ok(c),
+                    None => {
+                        if let Ok(c) = load_config_for_extra(extra) {
+                            cached_config = Some(c);
+                            Ok(cached_config.as_ref().unwrap())
+                        } else {
+                            Err(())
+                        }
+                    }
+                };
+                if let Ok(cfg) = cfg_res {
+                    if let Some(esc) = crate::supervise::resolve_rework_escalation_target(
+                        &cfg.value,
+                        &final_model,
+                        o.thinking.as_deref().unwrap_or(""),
+                        &[],
+                    ) {
+                        extra["reworkEscalation"] = esc;
+                    }
+                }
+            }
+        } else if let Some(obj) = extra.as_object_mut() {
+            for k in [
+                "agyAccount",
+                "parentAgyAccount",
+                "preferredAgyAccount",
+                "stickyModelMissing",
+                "reworkEscalation",
+            ] {
+                obj.remove(k);
+            }
+        }
+    }
+
+    check_read_only_isolation(
+        &final_model,
+        mode == "read-only",
+        extra["worktree"].is_object(),
+        o.in_place,
+        git_top_fast(workdir).is_some(),
+    )?;
+    Ok(())
+}
+
 pub fn launch(
     mut o: Options,
     prompt: &str,
@@ -4392,6 +4629,7 @@ pub fn launch(
         }
         if o.tier_picked && !o.agent_pinned {
             pick_tier_under_cap(&mut o, &mut extra, &active_runs, &listed_pi_models)?;
+            o.agent = agents::colleague(o.model.as_deref().unwrap_or("")).into();
         }
         if !o.images.is_empty() {
             let model = o.model.as_deref().unwrap_or("");
@@ -4586,6 +4824,17 @@ pub fn launch(
         claimed_slot: None,
         armed: true,
     };
+    let mut prompt_owned = prompt.to_string();
+    reconcile_post_cap_backend(
+        &mut o,
+        &mut extra,
+        &mut prompt_owned,
+        workdir,
+        mode,
+        parent_path,
+        &pre_colleague,
+    )?;
+    let prompt = prompt_owned.as_str();
     let extra = &extra;
     let name = fallback_name;
     let warnings = tree_source_warnings(extra);
@@ -4681,7 +4930,7 @@ pub fn launch(
             } else {
                 o.accept.as_deref()
             },
-            mode == "read-only" && extra["worktree"].is_object(),
+            mode == "read-only",
             false,
             &remaining,
             &o.protect_reasons,
@@ -5028,27 +5277,31 @@ pub fn launch(
         meta["workdirFallback"] = json!(rel);
     }
     // A forked session continues on the executable that wrote it: Pi and rpi
-    // keep different session formats.
+    // keep different session formats. Never reuse parent's binary across backends.
     let parent_bin = s(parent, "agentBin");
-    let (agent_bin, agent_version) = if !meta["fork"].is_null() && !parent_bin.is_empty() {
-        if !Path::new(parent_bin).is_file() {
-            return Err(format!(
-                "this conversation ran on {parent_bin}, which is gone; continue with --fresh"
-            ));
-        }
-        (
-            PathBuf::from(parent_bin),
-            parent["agentVersion"].as_str().map(str::to_string),
-        )
-    } else if s(&meta, "agent") == pre_colleague {
-        if let Some(id) = pre_identity {
-            id
+    let same_backend_as_parent = parent.is_object()
+        && agents::BackendKind::from_meta(parent)
+            == agents::BackendKind::from_model(o.model.as_deref().unwrap_or(""));
+    let (agent_bin, agent_version) =
+        if !meta["fork"].is_null() && same_backend_as_parent && !parent_bin.is_empty() {
+            if !Path::new(parent_bin).is_file() {
+                return Err(format!(
+                    "this conversation ran on {parent_bin}, which is gone; continue with --fresh"
+                ));
+            }
+            (
+                PathBuf::from(parent_bin),
+                parent["agentVersion"].as_str().map(str::to_string),
+            )
+        } else if s(&meta, "agent") == pre_colleague {
+            if let Some(id) = pre_identity {
+                id
+            } else {
+                agent_identity(s(&meta, "agent"))?
+            }
         } else {
             agent_identity(s(&meta, "agent"))?
-        }
-    } else {
-        agent_identity(s(&meta, "agent"))?
-    };
+        };
     meta["modelCap"] = model_cap;
     meta["queuedNs"] = queued_ns;
     if !queued_at.is_empty() {
@@ -6217,5 +6470,239 @@ mod purpose_tests {
             parse_launch(&sv(&["--card", "title", "--work", "W797,W815", "conflict"]), false, false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn read_only_isolation_blocks_full_permission_backends_without_snapshot_and_allows_pi() {
+        // Codex / Agy without isolated worktree snapshot must be rejected for read-only tasks.
+        let codex_ip = check_read_only_isolation("codex/gpt-5.4", true, false, true, true).unwrap_err();
+        assert!(codex_ip.contains("--in-place"), "{codex_ip}");
+        assert!(codex_ip.contains("codex"), "{codex_ip}");
+
+        let agy_nongit =
+            check_read_only_isolation("agy/gemini-4-neon", true, false, false, false).unwrap_err();
+        assert!(agy_nongit.contains("git repository") || agy_nongit.contains("Git"), "{agy_nongit}");
+        assert!(agy_nongit.contains("agy"), "{agy_nongit}");
+
+        let codex_no_wt = check_read_only_isolation("codex/gpt-5.4", true, false, false, true).unwrap_err();
+        assert!(codex_no_wt.contains("codex"), "{codex_no_wt}");
+
+        // With isolated read-only worktree snapshot, both Codex and Agy are allowed.
+        assert!(check_read_only_isolation("codex/gpt-5.4", true, true, false, true).is_ok());
+        assert!(check_read_only_isolation("agy/gemini-4-neon", true, true, false, true).is_ok());
+
+        // Write tasks are not affected by read-only isolation.
+        assert!(check_read_only_isolation("codex/gpt-5.4", false, false, true, false).is_ok());
+        assert!(check_read_only_isolation("agy/gemini-4-neon", false, false, false, false).is_ok());
+
+        // Pi has built-in read-only tool limits, so --in-place and non-git stay allowed.
+        assert!(check_read_only_isolation("openai/gpt-5.4", true, false, true, true).is_ok());
+        assert!(check_read_only_isolation("openai/gpt-5.4", true, false, false, false).is_ok());
+    }
+
+    #[test]
+    fn reconcile_post_cap_backend_overflow_cross_backend_clears_session_and_preserves_context() {
+        let dir = env::temp_dir().join(format!(
+            "delegate-overflow-cross-backend-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let repo = dir.join("repo");
+        let parent_run = dir.join("20261214-010000-codex-parent");
+        let active_codex = dir.join("20261214-010100-codex-busy");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&parent_run).unwrap();
+        fs::create_dir_all(&active_codex).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+
+        write(parent_run.join("raw-brief.md"), "原任务详细规格 CODEX-ROOT-BRIEF").unwrap();
+        write(parent_run.join("scout-map.md"), "探路定位：src/launch.rs:4393").unwrap();
+        let parent_meta = json!({
+            "run": "20261214-010000-codex-parent",
+            "dir": parent_run,
+            "agent": "codex",
+            "agentBin": "/fake/bin/codex",
+            "model": "codex/gpt-5.4",
+            "mode": "write",
+            "top": repo,
+            "workdir": repo,
+            "worktree": {"source": repo, "path": repo},
+        });
+        write_json(parent_run.join("meta.json"), &parent_meta).unwrap();
+        write_json(
+            active_codex.join("meta.json"),
+            &json!({"model": "codex/gpt-5.4", "agent": "codex"}),
+        )
+        .unwrap();
+
+        let listed = vec![models::PiModel {
+            name: "openai/gpt-5.4".into(),
+            context: "200k".into(),
+            thinking: true,
+            images: true,
+        }];
+        let mut o = Options::new();
+        o.tier = Some("write".into());
+        o.tier_picked = true;
+        o.model = Some("codex/gpt-5.4".into());
+        o.model_name = Some("astra".into());
+        o.agent = "codex".into();
+
+        let mut extra = json!({
+            "parent": parent_meta,
+            "session": "codex-thread-xyz",
+            "standingInherited": true,
+            "standing": "stale",
+            "agentDeny": [],
+            "worktree": {"source": repo, "path": repo},
+            "tierConfig": {
+                "models": {
+                    "astra": {"model": "codex/gpt-5.4", "thinking": "medium"},
+                    "pi-write": {"model": "openai/gpt-5.4", "thinking": "medium"}
+                },
+                "tiers": {
+                    "write": [
+                        {"model": "astra", "maxActive": 1, "overflow": "next"},
+                        {"model": "pi-write"}
+                    ],
+                    "scout": [{"model": "pi-write"}],
+                    "review": [{"model": "pi-write"}],
+                    "high": [{"model": "pi-write"}]
+                },
+                "thinking": {}
+            }
+        });
+
+        // Capacity overflow switches candidate #0 (codex) -> candidate #1 (pi).
+        pick_tier_under_cap(&mut o, &mut extra, &[active_codex], &listed).unwrap();
+        assert_eq!(o.model.as_deref(), Some("openai/gpt-5.4"));
+
+        let mut prompt = "继续修第二点".to_string();
+        let mut checked_tool = String::new();
+        reconcile_post_cap_backend_with(
+            &mut o,
+            &mut extra,
+            &mut prompt,
+            &repo,
+            "write",
+            Some(&parent_run),
+            "codex",
+            |col| {
+                checked_tool = col.to_string();
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(o.agent, "pi");
+        assert_eq!(checked_tool, "pi");
+        assert!(o.fresh, "cross-backend overflow must force fresh");
+        assert!(extra["session"].is_null(), "cross-backend overflow must clear session");
+        assert!(extra.get("standingInherited").is_none());
+        assert!(prompt.contains(FRESH_REPLY_HEADER), "{prompt}");
+        assert!(prompt.contains("CODEX-ROOT-BRIEF"), "{prompt}");
+        assert!(prompt.contains("src/launch.rs:4393"), "{prompt}");
+        assert!(prompt.ends_with("继续修第二点"), "{prompt}");
+
+        // Read-only overflow from Pi -> Codex without worktree must be rejected.
+        let mut ro_o = Options::new();
+        ro_o.read_only = true;
+        ro_o.in_place = true;
+        ro_o.model = Some("codex/gpt-5.4".into());
+        let mut ro_extra = json!({});
+        let mut ro_prompt = "inspect".to_string();
+        let err = reconcile_post_cap_backend_with(
+            &mut ro_o,
+            &mut ro_extra,
+            &mut ro_prompt,
+            &repo,
+            "read-only",
+            None,
+            "pi",
+            |_| Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("--in-place"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_reply_continuable_allows_explicit_cross_backend_without_parent_session() {
+        let dir = env::temp_dir().join(format!(
+            "delegate-cross-backend-cont-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let repo = dir.join("repo");
+        let parent = dir.join("20261214-010500-codex-nosess");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&parent).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        write_json(
+            repo.join(".delegate.json"),
+            &json!({
+                "models": {
+                    "astra": {"model": "codex/gpt-5.4"},
+                    "pi-direct": {"model": "codex/unused"}
+                }
+            }),
+        )
+        .unwrap();
+        write_json(
+            parent.join("meta.json"),
+            &json!({
+                "run": "20261214-010500-codex-nosess",
+                "agent": "codex",
+                "model": "codex/gpt-5.4",
+                "mode": "write",
+                "top": repo,
+                "workdir": repo,
+            }),
+        )
+        .unwrap();
+        // No saved session in summary.json.
+        write_json(parent.join("summary.json"), &json!({"state": "failed"})).unwrap();
+
+        // Same-backend reply without --fresh still rejects missing session.
+        let same_o = Options::new();
+        let err = check_reply_continuable_inner(&parent, &same_o, false, false).unwrap_err();
+        assert!(err.contains("no saved session"), "{err}");
+
+        // Explicit cross-backend reply (--model agy/...) succeeds without parent session.
+        let mut cross_o = Options::new();
+        cross_o.model = Some("agy/gemini-4-neon".into());
+        assert!(check_reply_continuable_inner(&parent, &cross_o, false, false).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_prompt_deduplicates_canonical_image_paths() {
+        let dir = env::temp_dir().join(format!(
+            "delegate-read-prompt-img-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("shot.png");
+        let link = dir.join("alias.png");
+        fs::write(&img, b"png").unwrap();
+        std::os::unix::fs::symlink(&img, &link).unwrap();
+
+        let mut o = Options::new();
+        o.prompt = Some("check".into());
+        o.images = vec![
+            img.to_string_lossy().into_owned(),
+            link.to_string_lossy().into_owned(),
+            dir.join(".").join("shot.png").to_string_lossy().into_owned(),
+        ];
+        let prompt = read_prompt(&mut o).unwrap();
+        assert_eq!(prompt, "check");
+        assert_eq!(o.images, vec![fs::canonicalize(&img).unwrap().to_string_lossy().into_owned()]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

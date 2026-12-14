@@ -714,6 +714,129 @@ sys.stdout.flush()
         self.assertNotEqual(calls[2]["cwd"], calls[0]["cwd"])
         self.assertNotIn("resume", calls[2]["argv"])
 
+    def test_cross_backend_reply_explicit_and_overflow_next_and_read_only_isolation(self):
+        repo = self.repo({"a.txt": "v0\n"})
+        exec_fixture = (CODEX_FIXTURES / "exec_tool.jsonl").read_text(encoding="utf-8")
+        codex_calls = self.work / "codex-cross-calls.jsonl"
+        gate = self.work / "codex-busy.gate"
+        ready = self.work / "codex-busy.ready"
+
+        self._install_fake_codex(
+            f"""
+import json, os, sys, time
+prompt = sys.stdin.read()
+with open({str(codex_calls)!r}, 'a', encoding='utf-8') as f:
+    f.write(json.dumps({{"argv": sys.argv[1:], "prompt": prompt}}) + '\\n')
+if "HOLD_CODEX_SLOT" in prompt:
+    open({str(ready)!r}, 'w').close()
+    while not os.path.exists({str(gate)!r}):
+        time.sleep(0.05)
+sys.stdout.write({exec_fixture!r})
+sys.stdout.flush()
+"""
+        )
+        self.user_config(
+            {
+                "models": {
+                    **fixtures.REGISTERED_MODELS,
+                    "astra": "codex/gpt-6.3-astra",
+                },
+                "tiers": {
+                    "scout": "astra",
+                    "review": "astra",
+                    "write": [
+                        {"model": "astra", "maxActive": 1, "overflow": "next"},
+                        "main",
+                    ],
+                },
+            }
+        )
+        for k in ("DELEGATE_SCOUT_MODEL", "DELEGATE_REVIEW_MODEL", "DELEGATE_WRITE_MODEL"):
+            self.env.pop(k, None)
+
+        # 1. P0 #2: Codex read-only with --in-place or non-git directory must be refused,
+        #    while Pi --read-only --in-place stays allowed and still attaches Read-only prompt note.
+        refused_ip = self.cli(
+            "start", "--read-only", "--in-place", "--model", "astra", "check", cwd=repo
+        )
+        self.assertEqual(refused_ip.returncode, 2)
+        self.assertIn("--in-place", refused_ip.stderr)
+
+        non_git = self.work / "plain-dir"
+        non_git.mkdir(exist_ok=True)
+        refused_ng = self.cli("start", "--read-only", "--model", "astra", "check", cwd=non_git)
+        self.assertEqual(refused_ng.returncode, 2)
+        self.assertIn("Git", refused_ng.stderr)
+
+        self.fake_pi([fixtures.answer("pi ro ok"), fixtures.SETTLED])
+        pi_ip = self.outcome(
+            self.cli("run", "--read-only", "--in-place", "--model", "main", "inspect live", cwd=repo)
+        )
+        self.assertEqual(pi_ip["state"], "answered")
+        pi_ip_prompt = (Path(pi_ip["dir"]) / "prompt.md").read_text(encoding="utf-8")
+        self.assertIn("Read-only task:", pi_ip_prompt)
+
+        # 2. P1 #4: Explicit cross-backend reply (`codex` -> `pi`) preserves original task context,
+        #    clears fork, uses Pi binary, and succeeds even when parent has no saved session.
+        parent = self.outcome(
+            self.cli(
+                "start", "--read-only", "--model", "astra", "原任务详细规格 CROSS-BACKEND-BRIEF", cwd=repo
+            )
+        )
+        self.assertEqual(self.outcome(self.cli("wait", parent["run"]))["state"], "answered")
+        # Remove parent's saved session to prove explicit cross-backend reply doesn't fail early.
+        p_sum_path = Path(parent["dir"]) / "summary.json"
+        p_sum = json.loads(p_sum_path.read_text(encoding="utf-8"))
+        p_sum.pop("session", None)
+        p_sum_path.write_text(json.dumps(p_sum), encoding="utf-8")
+
+        self.fake_pi([fixtures.answer("pi explicit cross ok"), fixtures.SETTLED])
+        r_explicit = self.outcome(
+            self.cli("reply", parent["run"], "--model", "main", "继续核对第二点", cwd=repo)
+        )
+        self.assertEqual(self.outcome(self.cli("wait", r_explicit["run"]))["state"], "answered")
+        m_exp = json.loads((Path(r_explicit["dir"]) / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(m_exp["agent"], "pi")
+        self.assertIsNone(m_exp["fork"])
+        self.assertNotIn("codex", m_exp["agentBin"])
+        exp_prompt = (Path(r_explicit["dir"]) / "prompt.md").read_text(encoding="utf-8")
+        self.assertIn("原任务详细规格 CROSS-BACKEND-BRIEF", exp_prompt)
+        self.assertIn("继续核对第二点", exp_prompt)
+        self.assertIn("只读任务：", exp_prompt)
+
+        # 3. P0 #1: Capacity overflow (`overflow: next`) during `reply --tier write` switching
+        #    from Codex to Pi must clear fork, use Pi binary (NOT Codex binary), and preserve context.
+        codex_root = self.outcome(
+            self.cli("start", "--worktree", "--no-scout", "--model", "astra", "原写任务 OVERFLOW-BRIEF", cwd=repo)
+        )
+        self.assertEqual(self.outcome(self.cli("wait", codex_root["run"]))["state"], "answered")
+        # Occupy Codex's `maxActive: 1` slot with an active run.
+        blocker = self.outcome(
+            self.cli("start", "--read-only", "--model", "astra", "HOLD_CODEX_SLOT", cwd=repo)
+        )
+        self.addCleanup(lambda: (gate.touch(), self.cli("stop", blocker["run"])))
+        self.until(ready.exists, "codex blocker holding maxActive slot")
+
+        calls_before = len(codex_calls.read_text(encoding="utf-8").splitlines())
+        self.fake_pi([fixtures.answer("pi overflow ok"), fixtures.SETTLED])
+        r_overflow = self.outcome(
+            self.cli("reply", codex_root["run"], "--tier", "write", "满载改选后继续收尾", cwd=repo)
+        )
+        self.assertEqual(self.outcome(self.cli("wait", r_overflow["run"]))["state"], "answered")
+        gate.touch()
+        self.cli("wait", blocker["run"])
+
+        m_ov = json.loads((Path(r_overflow["dir"]) / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(m_ov["agent"], "pi")
+        self.assertIsNone(m_ov["fork"])
+        self.assertNotIn("codex", m_ov["agentBin"])
+        ov_prompt = (Path(r_overflow["dir"]) / "prompt.md").read_text(encoding="utf-8")
+        self.assertIn("原写任务 OVERFLOW-BRIEF", ov_prompt)
+        self.assertIn("满载改选后继续收尾", ov_prompt)
+        # Codex binary must NOT have been invoked for the overflowed Pi reply.
+        calls_after = len(codex_calls.read_text(encoding="utf-8").splitlines())
+        self.assertEqual(calls_after, calls_before)
+
 
 if __name__ == "__main__":
     unittest.main()
