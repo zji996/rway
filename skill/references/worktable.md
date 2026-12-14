@@ -63,6 +63,7 @@
 - `run_applied:<run>` / `work_applied:<Wxx>`（`--after-applied <run|Wxx>`）：给 run 时检查 `.applied`/`.applied-cleaned`、`history.jsonl` 与 `events.jsonl`（兼容直接 `apply` 与 `merge`）；给 `Wxx` 时合入即解锁（不等 `done`，含环检测，`drop` 不自动解锁）。`rway queue add` 同样支持 `--after-applied`。
 - `run_delivered:<run>`、`work_closed:<Wxx>`（含环检测）、`after_time:<ISO>`（外部等待只用 `--after-time` 到点转 `ready` 或 `work defer --until`，不提供自由文本 `--wait-manual` 或 `cmd:` 探针）。
 - `owner:<Qxx>`：优先指向工作表中的所有者事项（`Q`/`D` 关闭后自动解锁下游，否决不自动解锁）；未迁入时回退只读扫描 `docs/owner/README.md`。
+- **TUI 总览与工作卡**　四页在 116 列起采用双栏。`1` 总览用 `Tab` 切换区域，窄屏用 `PgDn` 看最近交付，`Enter` 读结论，`i` 查完整代码量统计。`2` 工作页在进度旁单列预计合入时间，停表时查阻塞原因，`—` 表示暂无估计。单个普通运行默认收起，失败、返工或多运行默认展开。选中工作项按 `i` 看路径与运行 ID，`y` 复制完整命令。
 - **TUI 工作视图**：`rway tui` 按 `2` 切到工作表（L0 计数并在有老化项时显示 `老化 N`、所有者事项置顶、依赖链缩进、老化项行尾标 `停 Nh`、缺 brief 的 `ready` 项行尾标 `缺说明`、缺字段的 Q 项行尾标 `缺建议`、Enter 看工作卡含 Q 项「在等它的工作」与 Markdown 卡片正文、`t`/`→` 跳关联 run、`o`/`x` 过滤、`/` 过滤输入支持 `Ctrl-U` 清空与 `Ctrl-W` 删除前一个词、`<70` 列手机双行紧凑布局）。
 
 ## 5. 适时提示、Stop Hook 分级与迁移

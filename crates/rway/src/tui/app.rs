@@ -2,6 +2,7 @@ use crate::tui::colab::{format_idle_reason_detail, ColabState};
 use crate::tui::data::extract_result_excerpt;
 use crate::tui::gpu::GpuState;
 use crate::tui::model::*;
+use crate::tui::ui::dual_pane;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -292,6 +293,9 @@ pub enum Overlay {
         step: Option<u64>,
         idle_reason: Option<String>,
     },
+    LineStats {
+        scroll: usize,
+    },
     GpuDetail {
         selected: usize,
         scroll: usize,
@@ -355,7 +359,6 @@ pub struct App {
     pub overview_work_scroll: usize,
     pub overview_deliveries_sel: usize,
     pub overview_deliveries_scroll: usize,
-    pub overview_scroll: usize,
     pub quota_models_expanded: bool,
     pub quota_acked_shifts_expanded: bool,
     pub quota_refreshing: bool,
@@ -442,7 +445,6 @@ impl App {
             overview_work_scroll: 0,
             overview_deliveries_sel: 0,
             overview_deliveries_scroll: 0,
-            overview_scroll: 0,
             quota_models_expanded: false,
             quota_acked_shifts_expanded: false,
             quota_refreshing: false,
@@ -892,12 +894,21 @@ impl App {
         if let Some(&explicit) = self.work_item_expanded.get(&item.id) {
             return explicit;
         }
-        runs.iter().any(|&(ri, rj)| {
-            matches!(
-                self.snapshot.repos[ri].runs[rj].group,
-                GroupKind::Running | GroupKind::Queued
-            )
-        })
+        runs.len() > 1
+            || runs.iter().any(|&(ri, rj)| {
+                let run = &self.snapshot.repos[ri].runs[rj];
+                run.is_urgent_pending()
+                    || matches!(
+                        run.state.as_str(),
+                        "failed" | "rejected" | "timeout" | "launch_failed" | "crashed"
+                    )
+                    || matches!(run.accept, AcceptStatus::Failed { .. })
+                    || run.stage_tag() == Some(RunStage::Rework)
+                    || run
+                        .review
+                        .as_ref()
+                        .is_some_and(|r| r.verdict.as_deref() == Some("REWORK"))
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1193,7 +1204,6 @@ impl App {
         self.overview_work_scroll = 0;
         self.overview_deliveries_sel = 0;
         self.overview_deliveries_scroll = 0;
-        self.overview_scroll = 0;
         self.rebuild_rows(None);
         self.dirty = true;
     }
@@ -1395,7 +1405,7 @@ impl App {
 
     /// Rebuild the unified Work + Runs row list with status grouping, owner pinning,
     /// dependency chain indentation (`work_closed` / `run_applied`), expandable chronological
-    /// run sub-rows (running items default-expanded, finished default-collapsed), and bottom
+    /// run sub-rows (expand failures, rework and multiple runs), and bottom
     /// folded sections (deferred / candidates / done / dropped / unregistered / dag queue / merges).
     pub fn rebuild_work_rows(&mut self, preserve_id: Option<String>) {
         let prev_id = preserve_id.or_else(|| self.current_work_selection_id());
@@ -3120,6 +3130,22 @@ impl App {
 
         match &mut self.overlay {
             Overlay::None => self.handle_main_key(key),
+            Overlay::LineStats { scroll } => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'i') => {
+                        self.overlay = Overlay::None
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                    KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                    KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                    KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                    KeyCode::Home => *scroll = 0,
+                    KeyCode::End => *scroll = usize::MAX,
+                    _ => return AppAction::None,
+                }
+                self.dirty = true;
+                AppAction::Redraw
+            }
             Overlay::GpuDetail { selected, scroll } => {
                 use crate::tui::gpu::GpuDetailKeyOutcome;
                 match crate::tui::gpu::step_gpu_detail_key(self.gpu.as_ref(), selected, scroll, key.code) {
@@ -3949,6 +3975,10 @@ impl App {
         if self.tab == ViewTab::Work {
             return match key.code {
                 KeyCode::Char('q') => AppAction::Quit,
+                KeyCode::Tab | KeyCode::BackTab if !dual_pane(self.last_terminal_width) => {
+                    self.focus = FocusPane::List;
+                    AppAction::None
+                }
                 KeyCode::Tab | KeyCode::BackTab => {
                     self.focus = match self.focus {
                         FocusPane::List => FocusPane::Detail,
@@ -4079,7 +4109,7 @@ impl App {
                 },
                 KeyCode::Enter => {
                     if let Some((tbl, row)) = self.selected_external_table_row() {
-                        if self.last_terminal_width < 110 {
+                        if !dual_pane(self.last_terminal_width) {
                             let mut body = format!(
                                 "表：[{}] {}\n行：{}  [{}]\n标题：{}\n",
                                 tbl.id,
@@ -4120,7 +4150,7 @@ impl App {
                             AppAction::Redraw
                         }
                     } else if let Some(tbl) = self.selected_external_table_header().cloned() {
-                        if self.last_terminal_width < 110 {
+                        if !dual_pane(self.last_terminal_width) {
                             let mut body = format!("外挂表：[{}] {}\n", tbl.id, tbl.title);
                             if !tbl.summary.is_empty() {
                                 body.push_str(&format!("摘要：{}\n", tbl.summary));
@@ -4165,7 +4195,7 @@ impl App {
                     } else if self.selected_run().is_some() {
                         AppAction::OpenFullResult
                     } else if self.selected_work_item().is_some_and(|w| w.owner.is_some()) {
-                        if self.last_terminal_width < 110 {
+                        if !dual_pane(self.last_terminal_width) {
                             if let Some(w) = self.selected_work_item().cloned() {
                                 self.overlay = Overlay::WorkCard {
                                     work_id: w.id,
@@ -4186,7 +4216,7 @@ impl App {
                         }
                     } else if self.set_selected_work_item_runs_expanded(None) {
                         AppAction::Redraw
-                    } else if self.last_terminal_width < 110 {
+                    } else if !dual_pane(self.last_terminal_width) {
                         if let Some(w) = self.selected_work_item().cloned() {
                             self.overlay = Overlay::WorkCard {
                                 work_id: w.id,
@@ -4244,7 +4274,7 @@ impl App {
                                 AppAction::Redraw
                             }
                             Some(WorkRow::RunSub { .. }) => {
-                                if self.last_terminal_width < 110 {
+                                if !dual_pane(self.last_terminal_width) {
                                     AppAction::OpenFullResult
                                 } else {
                                     self.focus = FocusPane::Detail;
@@ -4265,7 +4295,7 @@ impl App {
                                 }
                             }
                             Some(WorkRow::ExternalTableRow { .. }) => {
-                                if self.last_terminal_width >= 110 {
+                                if dual_pane(self.last_terminal_width) {
                                     self.focus = FocusPane::Detail;
                                     self.dirty = true;
                                     AppAction::Redraw
@@ -4780,6 +4810,27 @@ impl App {
         AppAction::None
     }
 
+    pub(super) fn has_overview_attention(&self) -> bool {
+        let pulse = self.scoped_pulse();
+        pulse.owner_open > 0
+            || pulse.controller_pending > 0
+            || self.snapshot.tables.iter().any(|tbl| {
+                self.matches_repo_scope(&tbl.repo_label) && !tbl.active_alerts().is_empty()
+            })
+    }
+
+    fn step_overview_focus(&mut self, forward: bool) {
+        let step = if forward {
+            OverviewFocus::next
+        } else {
+            OverviewFocus::prev
+        };
+        self.overview_focus = step(self.overview_focus);
+        if self.overview_focus == OverviewFocus::Attention && !self.has_overview_attention() {
+            self.overview_focus = step(self.overview_focus);
+        }
+    }
+
     fn handle_overview_key(&mut self, key: KeyEvent) -> AppAction {
         let move_sel = |sel: &mut usize, len: usize, delta: isize| -> bool {
             if len == 0 {
@@ -4799,170 +4850,91 @@ impl App {
                 false
             }
         };
-        let is_narrow = self.last_terminal_width < 110;
+        let is_narrow = !dual_pane(self.last_terminal_width);
         match key.code {
             KeyCode::Char('q') => AppAction::Quit,
-            KeyCode::Tab => {
-                self.overview_focus = self.overview_focus.next();
+            KeyCode::Char('i') => {
+                self.overlay = Overlay::LineStats { scroll: 0 };
                 self.dirty = true;
                 AppAction::Redraw
             }
-            KeyCode::BackTab => {
-                self.overview_focus = self.overview_focus.prev();
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.step_overview_focus(key.code == KeyCode::Tab);
                 self.dirty = true;
                 AppAction::Redraw
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if is_narrow {
-                    self.overview_scroll = self.overview_scroll.saturating_add(1);
-                    self.dirty = true;
-                    return AppAction::Redraw;
-                }
+            KeyCode::PageDown if is_narrow && self.overview_focus != OverviewFocus::Deliveries => {
+                self.overview_focus = OverviewFocus::Deliveries;
+                self.dirty = true;
+                AppAction::Redraw
+            }
+            KeyCode::PageUp
+                if is_narrow
+                    && self.overview_focus == OverviewFocus::Deliveries
+                    && self.overview_deliveries_sel == 0 =>
+            {
+                self.overview_focus = OverviewFocus::WorkChains;
+                self.dirty = true;
+                AppAction::Redraw
+            }
+            KeyCode::Down
+            | KeyCode::Char('j')
+            | KeyCode::Up
+            | KeyCode::Char('k')
+            | KeyCode::PageDown
+            | KeyCode::PageUp
+            | KeyCode::Home
+            | KeyCode::Char('g')
+            | KeyCode::End
+            | KeyCode::Char('G') => {
+                let delta = match key.code {
+                    KeyCode::Down | KeyCode::Char('j') => 1,
+                    KeyCode::Up | KeyCode::Char('k') => -1,
+                    KeyCode::PageDown => 6,
+                    KeyCode::PageUp => -6,
+                    KeyCode::Home | KeyCode::Char('g') => {
+                        if is_narrow {
+                            self.overview_focus = if self.has_overview_attention() {
+                                OverviewFocus::Attention
+                            } else {
+                                OverviewFocus::WorkChains
+                            };
+                        }
+                        -isize::MAX
+                    }
+                    _ => {
+                        if is_narrow {
+                            self.overview_focus = OverviewFocus::Deliveries;
+                        }
+                        isize::MAX
+                    }
+                };
                 let changed = match self.overview_focus {
                     OverviewFocus::Attention => {
                         let len = self.overview_attention_entries().len();
-                        move_sel(&mut self.overview_attention_sel, len, 1)
+                        move_sel(&mut self.overview_attention_sel, len, delta)
                     }
                     OverviewFocus::Running => {
                         let len = self.overview_running_entries().len();
-                        move_sel(&mut self.overview_running_sel, len, 1)
+                        move_sel(&mut self.overview_running_sel, len, delta)
                     }
                     OverviewFocus::WorkChains => {
                         let len = self.overview_work_chain_rows().len();
-                        move_sel(&mut self.overview_work_sel, len, 1)
+                        move_sel(&mut self.overview_work_sel, len, delta)
                     }
                     OverviewFocus::Deliveries => {
                         let len = self.overview_delivery_entries().len();
-                        move_sel(&mut self.overview_deliveries_sel, len, 1)
+                        move_sel(&mut self.overview_deliveries_sel, len, delta)
                     }
                 };
-                if changed {
-                    self.dirty = true;
-                    AppAction::Redraw
-                } else {
-                    AppAction::None
-                }
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                if is_narrow {
-                    self.overview_scroll = self.overview_scroll.saturating_sub(1);
-                    self.dirty = true;
-                    return AppAction::Redraw;
-                }
-                let changed = match self.overview_focus {
-                    OverviewFocus::Attention => {
-                        let len = self.overview_attention_entries().len();
-                        move_sel(&mut self.overview_attention_sel, len, -1)
-                    }
-                    OverviewFocus::Running => {
-                        let len = self.overview_running_entries().len();
-                        move_sel(&mut self.overview_running_sel, len, -1)
-                    }
-                    OverviewFocus::WorkChains => {
-                        let len = self.overview_work_chain_rows().len();
-                        move_sel(&mut self.overview_work_sel, len, -1)
-                    }
-                    OverviewFocus::Deliveries => {
-                        let len = self.overview_delivery_entries().len();
-                        move_sel(&mut self.overview_deliveries_sel, len, -1)
-                    }
-                };
-                if changed {
-                    self.dirty = true;
-                    AppAction::Redraw
-                } else {
-                    AppAction::None
-                }
-            }
-            KeyCode::PageDown => {
-                if is_narrow {
-                    self.overview_scroll = self.overview_scroll.saturating_add(8);
-                    self.dirty = true;
-                    return AppAction::Redraw;
-                }
-                match self.overview_focus {
-                    OverviewFocus::Attention => {
-                        let len = self.overview_attention_entries().len();
-                        move_sel(&mut self.overview_attention_sel, len, 6);
-                    }
-                    OverviewFocus::Running => {
-                        let len = self.overview_running_entries().len();
-                        move_sel(&mut self.overview_running_sel, len, 6);
-                    }
-                    OverviewFocus::WorkChains => {
-                        let len = self.overview_work_chain_rows().len();
-                        move_sel(&mut self.overview_work_sel, len, 6);
-                    }
-                    OverviewFocus::Deliveries => {
-                        let len = self.overview_delivery_entries().len();
-                        move_sel(&mut self.overview_deliveries_sel, len, 6);
-                    }
-                }
-                self.dirty = true;
-                AppAction::Redraw
-            }
-            KeyCode::PageUp => {
-                if is_narrow {
-                    self.overview_scroll = self.overview_scroll.saturating_sub(8);
-                    self.dirty = true;
-                    return AppAction::Redraw;
-                }
-                match self.overview_focus {
-                    OverviewFocus::Attention => {
-                        let len = self.overview_attention_entries().len();
-                        move_sel(&mut self.overview_attention_sel, len, -6);
-                    }
-                    OverviewFocus::Running => {
-                        let len = self.overview_running_entries().len();
-                        move_sel(&mut self.overview_running_sel, len, -6);
-                    }
-                    OverviewFocus::WorkChains => {
-                        let len = self.overview_work_chain_rows().len();
-                        move_sel(&mut self.overview_work_sel, len, -6);
-                    }
-                    OverviewFocus::Deliveries => {
-                        let len = self.overview_delivery_entries().len();
-                        move_sel(&mut self.overview_deliveries_sel, len, -6);
-                    }
-                }
-                self.dirty = true;
-                AppAction::Redraw
-            }
-            KeyCode::Home | KeyCode::Char('g') => {
-                if is_narrow {
-                    self.overview_scroll = 0;
-                } else {
-                    match self.overview_focus {
-                        OverviewFocus::Attention => self.overview_attention_sel = 0,
-                        OverviewFocus::Running => self.overview_running_sel = 0,
-                        OverviewFocus::WorkChains => self.overview_work_sel = 0,
-                        OverviewFocus::Deliveries => self.overview_deliveries_sel = 0,
-                    }
-                }
-                self.dirty = true;
-                AppAction::Redraw
-            }
-            KeyCode::End | KeyCode::Char('G') => {
-                if is_narrow {
-                    self.overview_scroll = usize::MAX / 2;
-                } else {
-                    match self.overview_focus {
-                        OverviewFocus::Attention => {
-                            self.overview_attention_sel =
-                                self.overview_attention_entries().len().saturating_sub(1);
-                        }
-                        OverviewFocus::Running => {
-                            self.overview_running_sel =
-                                self.overview_running_entries().len().saturating_sub(1);
-                        }
-                        OverviewFocus::WorkChains => {
-                            self.overview_work_sel =
-                                self.overview_work_chain_rows().len().saturating_sub(1);
-                        }
-                        OverviewFocus::Deliveries => {
-                            self.overview_deliveries_sel =
-                                self.overview_delivery_entries().len().saturating_sub(1);
-                        }
+                if !changed && is_narrow && delta.abs() == 1 {
+                    let at_start = self.overview_focus == OverviewFocus::Attention
+                        || (self.overview_focus == OverviewFocus::WorkChains
+                            && !self.has_overview_attention());
+                    if (delta > 0 && self.overview_focus != OverviewFocus::Deliveries)
+                        || (delta < 0 && !at_start)
+                    {
+                        self.step_overview_focus(delta > 0);
                     }
                 }
                 self.dirty = true;

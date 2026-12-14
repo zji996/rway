@@ -22,7 +22,40 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::Frame;
 use std::collections::HashSet;
 
-pub(crate) const NARROW_BREAKPOINT: u16 = 110;
+const NARROW_BREAKPOINT: u16 = 116;
+
+/// The keyboard and the renderer must agree even during a terminal resize.
+pub(crate) fn dual_pane(width: u16) -> bool {
+    width >= NARROW_BREAKPOINT
+}
+
+pub(crate) fn tab_columns(tab: ViewTab, area: Rect) -> Option<[Rect; 2]> {
+    let w = area.width;
+    if !dual_pane(w) {
+        return None;
+    }
+    let percent = match tab {
+        ViewTab::Overview => 62,
+        ViewTab::Work | ViewTab::Events => 60,
+        ViewTab::Quota => 45,
+    };
+    let mut left = ((u32::from(w) * percent + 50) / 100) as u16;
+    if tab == ViewTab::Work {
+        left = left.clamp(70, w.saturating_sub(46));
+    }
+    Some([
+        Rect {
+            width: left,
+            ..area
+        },
+        Rect {
+            x: area.x + left,
+            width: w - left,
+            ..area
+        },
+    ])
+}
+
 pub(crate) const COMPACT_BREAKPOINT: u16 = 70;
 
 // Strict semantic palette: 4 status colors + adaptive grayscale (Color::Reset / Color::DarkGray).
@@ -162,6 +195,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             command,
             note,
         ),
+        Overlay::LineStats { .. } => {
+            crate::tui::ui_overview::render_line_stats_card(frame, app, body_area)
+        }
         Overlay::GpuDetail { selected, scroll } => {
             if let Some(ref gpu) = app.gpu {
                 render_gpu_detail_modal(frame, gpu, *selected, *scroll, area);
@@ -185,7 +221,7 @@ fn compute_alert_strip_height(alerts: &[ActiveAlertItem], tab: ViewTab, width: u
     if alerts.is_empty() {
         return 0;
     }
-    if width < NARROW_BREAKPOINT {
+    if !dual_pane(width) {
         return 1;
     }
     if alerts.len() <= 1 {
@@ -252,7 +288,7 @@ fn render_alert_strip(frame: &mut Frame, alerts: &[ActiveAlertItem], tab: ViewTa
                 truncate(&txt, w.saturating_sub(used)),
                 Style::default().fg(c).add_modifier(Modifier::BOLD),
             ));
-        } else if area.width < NARROW_BREAKPOINT {
+        } else if !dual_pane(area.width) {
             let extra = format!(" +另有{}条", alerts.len() - 1);
             let extra_w = display_width(&extra);
             let (txt, c) = format_item(&alerts[0]);
@@ -363,7 +399,7 @@ pub(crate) fn rounded_block<'a>(title: Line<'a>, focused: bool) -> Block<'a> {
 /// Build the unified 4-tab strip (`1 总览 / 2 工作 / 3 额度 / 4 事件`) used across all
 /// 4 pages so the top bar never jumps or changes structure when switching views.
 fn build_top_bar_tabs(app: &App, pulse: &SnapshotPulse, width: u16) -> Vec<Span<'static>> {
-    let wide = width >= NARROW_BREAKPOINT;
+    let wide = dual_pane(width);
     let active_style = Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
     let work_active = pulse.work_active_pool;
 
@@ -816,7 +852,7 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     let colab_capsule = top_bar_colab_capsule(app);
 
     let filter_badge = if !app.filter.is_empty() {
-        let max_f = if area.width < NARROW_BREAKPOINT { 8 } else { 16 };
+        let max_f = if !dual_pane(area.width) { 8 } else { 16 };
         Some(Span::styled(
             format!(" 滤:{} ", truncate(&app.filter, max_f)),
             Style::default()
@@ -979,7 +1015,7 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
                         {
                             counts.insert(before_merged_idx, (fitted, style));
                         } else {
-                            // If `本波` crowded out Colab at 110–120 cols, try placing Colab ahead
+                            // If `本波` crowded out Colab, try placing Colab ahead
                             // of `本波` (right after `★账号`) so both account & Colab survive.
                             let mut placed = false;
                             if let Some(w_idx) = wave_idx {
@@ -1199,23 +1235,25 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
         // Bottom bar lists only keys that actually act on the current page.
         let keys: String = match app.tab {
             ViewTab::Work => {
-                if area.width >= NARROW_BREAKPOINT {
+                if dual_pane(area.width) {
                     if app.selected_run().is_some() {
                         " 1-4 切页  jk 选  ← 回工作  Enter 全文  d diff  a/c/s/p 命令  y 复制  L/. 切仓  u 在跑  / 过滤  ? 帮助  q 退出".to_string()
                     } else {
-                        " 1-4 切页  jk 选  →/Enter 展开/详情  ← 收起  L/. 切仓  u 在跑  o 等你  x 已否  / 过滤  y 复制  ? 帮助  q 退出".to_string()
+                        " 1-4 切页  jk 选  →/Enter 展开/详情  ← 收起  i 详情  L/. 切仓  u 在跑  o 等你  x 已否  / 过滤  y 复制  ? 帮助  q 退出".to_string()
                     }
                 } else if area.width >= COMPACT_BREAKPOINT {
-                    " 1-4切页 jk选 →/Enter展 ←收 d diff L/.仓 u在跑 o等你 x已否 /滤 ?助 q退".to_string()
+                    " 1-4切页 jk选 →/Enter展 ←收 i卡 d diff L/.仓 u在跑 o等你 x已否 /滤 ?助 q退"
+                        .to_string()
                 } else {
                     " ↑↓选 Enter展 i卡 L/.仓 u跑 o等 x否 1-4页 q退".to_string()
                 }
             }
             ViewTab::Overview => {
-                if area.width >= NARROW_BREAKPOINT {
-                    " 1-4/[] 切页  jk 选择  Tab 切区  Enter 跳详情/看结论  L/. 切仓  Space 折叠  Q 刷额度  r 刷新  ? 帮助  q 退出".to_string()
+                if dual_pane(area.width) {
+                    " 1-4/[] 切页  jk 选择  Tab 切区  Enter 跳详情/看结论  L/. 切仓  i 代码量  Q 刷额度  r 刷新  ? 帮助  q 退出".to_string()
                 } else {
-                    " 1-4切页 jk滚 Tab切区 Enter下钻 L/.仓 Q刷额度 r刷 ?助 q退".to_string()
+                    " 1-4切页 jk滚 Tab切区 PgDn交付 i代码量 Enter下钻 L/.仓 Q刷额度 ?助 q退"
+                        .to_string()
                 }
             }
             ViewTab::Quota => {
@@ -1234,7 +1272,7 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                     }
                     s.push_str("  1-4 切页  L/. 切仓  y 复制  Tab 切栏  ? 帮助  q 退出");
                     s
-                } else if area.width >= NARROW_BREAKPOINT {
+                } else if dual_pane(area.width) {
                     let mut s = " Enter启用/切换 jk选 a 委派auto u 委派固定 m 切主控 i 全称 Space模型 Q刷额度".to_string();
                     if unacked_cnt > 0 {
                         s.push_str(" c 确认费率");
@@ -1257,7 +1295,7 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                 }
             }
             ViewTab::Events => {
-                if area.width >= NARROW_BREAKPOINT {
+                if dual_pane(area.width) {
                     " 1-4 切页  jk 选  f 跟随  l 显隐槽位  L/. 切仓  t/Enter 跳运行  Tab 切栏  / 过滤  r 刷新  ? 帮助  q 退出".to_string()
                 } else {
                     " 1-4切页 jk选 f跟随 l槽位 L/.仓 t/Enter运行 Tab栏 /滤 ?助 q退".to_string()
@@ -1270,7 +1308,7 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
             .as_ref()
             .is_some_and(|c| c.active_assignments > 0)
         {
-            if area.width >= NARROW_BREAKPOINT {
+            if dual_pane(area.width) {
                 keys.push_str("  X 停Colab");
             } else {
                 keys.push_str(" X停Colab");

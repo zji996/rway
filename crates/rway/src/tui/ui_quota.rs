@@ -10,7 +10,7 @@ use crate::tui::app::{App, FocusPane, Overlay};
 use crate::tui::model::*;
 use crate::tui::ui::{
     bold_primary, format_tokens_short, muted, primary, push_indented_wrapped, push_wrapped,
-    rounded_block, section_header, NARROW_BREAKPOINT, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
+    rounded_block, section_header, tab_columns, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
     STATUS_RUNNING,
 };
 use crate::tui::ui_compute::{
@@ -35,12 +35,7 @@ fn quota_procs_per_row(inner_w: usize) -> usize {
 }
 
 pub(crate) fn render_quota_tab(frame: &mut Frame, app: &mut App, area: Rect) {
-    if area.width >= NARROW_BREAKPOINT {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
-            .split(area);
-
+    if let Some(cols) = tab_columns(app.tab, area) {
         let left_h = cols[0].height as usize;
         let left_iw = cols[0].width.saturating_sub(2) as usize;
         let procs_per_row = quota_procs_per_row(left_iw);
@@ -93,7 +88,7 @@ pub(crate) fn render_quota_tab(frame: &mut Frame, app: &mut App, area: Rect) {
         render_quota_account_detail_pane(frame, app, right_chunks[0]);
         render_quota_7d_efficiency_pane(frame, app, right_chunks[1]);
     } else {
-        // Narrow (< 110 cols): top account table (5..=8 rows), bottom scrollable combined detail.
+        // Narrow: top account table (5..=8 rows), bottom scrollable combined detail.
         let top_h = (app.filtered_accounts.len() as u16)
             .saturating_add(3)
             .clamp(5, 8);
@@ -1633,7 +1628,7 @@ fn build_7d_efficiency_lines(
     lines
 }
 
-/// Narrow-screen (`< 110` cols) combined detail pane for `4 额度`:
+/// Narrow-screen combined detail pane for `3 额度`:
 /// selected account pools + 1-line 24h sparkline (when height < 30) + 7d distribution + 7d efficiency.
 fn render_quota_narrow_detail(
     frame: &mut Frame,

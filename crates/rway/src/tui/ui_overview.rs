@@ -1,33 +1,21 @@
 #![forbid(unsafe_code)]
-//! `1 总览` — Global 5-card dashboard answering the owner's 5 questions on one screen:
-//! ① 需要关注 (owner decisions + fresh controller pending + stale fold)
-//! ② 正在运行与波次预估 (running/queued runs + wave p50/p75 ETA + dag queue)
-//! ③ 工作表推进链 (active work chain tree + timed/deferred footnote)
-//! ④ 额度与消耗 (active/backup quota bars + depletion warnings + 24h mini spark + 7d summary)
-//! ⑤ 最近交付 (all 7d merged deliveries from history, including cleaned runs, scrollable)
-//!
-//! Wide (`>= 110`): 53% left (①②③) + 47% right (④⑤) with dynamic height donation.
-//! Narrow (`< 110`): single-column scrollable stream in priority order.
+//! Overview shares the work table and panel navigation across terminal sizes.
 
 use crate::tui::app::{App, OverviewAttentionEntry, OverviewFocus, Overlay, WorkRow};
 use crate::tui::model::*;
 use crate::tui::ui::{
     bold_primary, format_tokens_short, muted, primary, rounded_block, run_glyph_color,
-    short_repo_display, NARROW_BREAKPOINT, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
-    STATUS_RUNNING,
+    short_repo_display, tab_columns, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED, STATUS_RUNNING,
 };
-use crate::tui::ui_compute::{
-    build_colab_detail_lines, build_gpu_detail_lines, compute_resource_panel_needed_height,
-    render_compute_resource_panel,
-};
+use crate::tui::ui_compute::{build_colab_detail_lines, build_gpu_detail_lines};
 use crate::tui::ui_quota::{
-    build_horiz_bar, evaluate_window_outcome, format_eta_compact, format_quota_updated,
-    format_reset_countdown_zh, inline_spark_text, quota_bar_color, render_quota_bar_spans,
-    short_pool_name, WindowEstimateOutcome,
+    evaluate_window_outcome, format_eta_compact, format_quota_updated, format_reset_countdown_zh,
+    inline_spark_text, quota_bar_color, render_quota_bar_spans, short_pool_name,
+    WindowEstimateOutcome,
 };
-use crate::tui::ui_work::{format_tree_prefix_wide, merge_work_live_and_eta, work_item_glyph_color};
+use crate::tui::ui_work::{render_work_item_wide, WorkColWidths};
 use crate::tui::width::{display_width, pad_left, pad_right, truncate};
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -97,54 +85,35 @@ pub(crate) fn format_overview_disk_line(dh: &DiskHealthSnapshot) -> Option<(Stri
     Some((format!("磁盘: {}", parts.join(" · ")), color))
 }
 
+fn proportional(height: u16, numerator: u32, denominator: u32) -> u16 {
+    ((u32::from(height) * numerator + denominator / 2) / denominator) as u16
+}
+
+fn split_rows(area: Rect, height: u16) -> [Rect; 2] {
+    let height = height.min(area.height);
+    [
+        Rect { height, ..area },
+        Rect {
+            y: area.y + height,
+            height: area.height - height,
+            ..area
+        },
+    ]
+}
+
 pub(crate) fn render_overview_pane(frame: &mut Frame, app: &mut App, area: Rect) {
-    if area.width < NARROW_BREAKPOINT {
-        render_overview_narrow(frame, app, area);
-        return;
+    let pulse = app.scoped_pulse();
+    let attention = app.overview_attention_entries();
+    let table_alert = attention
+        .iter()
+        .any(|e| matches!(e, OverviewAttentionEntry::TableAlert { .. }));
+    let pending = pulse.owner_open > 0 || pulse.controller_pending > 0;
+    if app.overview_focus == OverviewFocus::Attention && !pending && !table_alert {
+        app.overview_focus = OverviewFocus::WorkChains;
     }
-
-    let disk_strip = app
-        .snapshot
-        .disk_health
-        .as_ref()
-        .and_then(format_overview_disk_line);
-    let body_area = if let Some((ref txt, color)) = disk_strip {
-        if area.height >= 10 {
-            let v = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(8), Constraint::Length(1)])
-                .split(area);
-            let style = if color == Color::DarkGray {
-                muted()
-            } else {
-                Style::default().fg(color).add_modifier(Modifier::BOLD)
-            };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    truncate(&format!(" {txt}"), v[1].width as usize),
-                    style,
-                ))),
-                v[1],
-            );
-            v[0]
-        } else {
-            area
-        }
-    } else {
-        area
-    };
-
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(53), Constraint::Percentage(47)])
-        .split(body_area);
-
-    let h = body_area.height as usize;
-
-    // Gather card contents ahead of layout so heights donate cleanly without blank space.
-    let attention_entries = app.overview_attention_entries();
-    let running_entries = app.overview_running_entries();
-    let dag_pending_count = app
+    let entries = app.overview_running_entries();
+    let rows = app.overview_work_chain_rows();
+    let dag = app
         .snapshot
         .dag_queue
         .iter()
@@ -152,185 +121,43 @@ pub(crate) fn render_overview_pane(frame: &mut Frame, app: &mut App, area: Rect)
             matches!(q.status.as_str(), "pending" | "paused") && app.matches_repo_scope(&q.repo)
         })
         .count();
-    let work_rows = app.overview_work_chain_rows();
     let deliveries = app.overview_delivery_entries();
-    let pulse = app.scoped_pulse();
-
-    // Left column 4-quadrant adaptive layout:
-    //   1. 需要关注 (1-line compact green strip when empty; bordered card when blocking items exist)
-    //   2. 工作表推进链 (primary top-left card, exact height to rows — zero empty void)
-    //   3. 正在运行与波次预估 (exact height to rows)
-    //   4. 最近交付 (moved to bottom-left, absorbs remaining height for 6-8+ lines)
-    let attn_visual_rows: usize = attention_entries
-        .iter()
-        .map(|ent| attention_entry_visual_lines(app, ent))
-        .sum();
-    let need_attn: usize = if attention_entries.is_empty() {
-        1
-    } else {
-        attn_visual_rows + 2
-    };
-    let has_work_footnote = pulse.work_timed > 0 || pulse.work_deferred > 0;
-    let need_work: usize = if work_rows.is_empty() {
-        3 + usize::from(has_work_footnote)
-    } else {
-        work_rows.len() + 2 + usize::from(has_work_footnote)
-    };
-    let need_run: usize = if running_entries.is_empty() && dag_pending_count == 0 {
-        3
-    } else {
-        1 + running_entries.len() + 1 + 2 // col header + rows + queue note + borders
-    };
-    let min_deliv: usize = if h >= 22 { 8 } else if h >= 16 { 6 } else { 4 };
-
-    let (h_attn, h_work, h_run, h_deliv) =
-        allocate_left_4_heights(h, need_attn, need_work, need_run, min_deliv);
-
-    let left_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(h_attn as u16),
-            Constraint::Length(h_work as u16),
-            Constraint::Length(h_run as u16),
-            Constraint::Min(h_deliv as u16),
-        ])
-        .split(cols[0]);
-
-    render_attention_card(frame, app, &attention_entries, left_chunks[0]);
-    render_work_chains_card(frame, app, &work_rows, left_chunks[1]);
-    render_running_card(frame, app, &running_entries, dag_pending_count, left_chunks[2]);
-    render_recent_deliveries_card(frame, app, &deliveries, left_chunks[3]);
-
-    // Right column layout: (optional GPU + Colab compute panel) + 额度紧凑卡 + 代码量紧凑卡
-    let compute_h = compute_resource_panel_needed_height(app, cols[1].width);
-    let right_area = if compute_h > 0 && cols[1].height >= 12 {
-        let h_compute = compute_h.min((cols[1].height as usize).saturating_sub(9).max(4));
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(h_compute as u16), Constraint::Min(9)])
-            .split(cols[1]);
-        render_compute_resource_panel(frame, app, split[0]);
-        split[1]
-    } else {
-        cols[1]
-    };
-
-    let right_h = right_area.height as usize;
-    let acct_count = app.snapshot.agy_accounts.accounts.len();
-    // Active primary account expanded (1 header + 3 pool bars) + 1 folded backup line + divider + 2 7d summary + 2 borders
-    let need_quota: usize = if acct_count == 0 {
-        7
-    } else {
-        4 + usize::from(acct_count > 1) + 3 + 2
-    };
-    let need_lines: usize = if let Some(ref ls) = app.snapshot.line_stats {
-        let repo_rows = match ls.total_lines.as_ref() {
-            Some(tl) if !tl.by_repo.is_empty() => {
-                let visible =
-                    select_visible_line_stats_repos(&tl.by_repo, app.repo_scope.as_deref());
-                let over_cnt = visible
-                    .iter()
-                    .filter(|r| r.size_budget.is_some_and(|b| r.gate_code() > b.limit()))
-                    .count();
-                let has_monoliths = tl.by_repo.iter().any(|r| r.over_2500_count > 0);
-                visible.len()
-                    + over_cnt
-                    + usize::from(tl.by_repo.len() > visible.len())
-                    + usize::from(has_monoliths)
-            }
-            Some(tl) if tl.counts.total > 0 => 1,
-            _ => 1,
-        };
-        repo_rows + 1 + 2 // compact per-repo + exceeded alerts + secondary change line + 2 borders
-    } else {
-        4 // compact loading/empty card + 2 borders
-    };
-    let (h_quota, h_lines) = allocate_right_2_heights(right_h, need_quota, need_lines);
-
-    let right_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(h_quota as u16),
-            Constraint::Min(h_lines as u16),
-        ])
-        .split(right_area);
-
-    render_quota_summary_card(frame, app, right_chunks[0]);
-    render_line_stats_card(frame, app, right_chunks[1]);
-}
-
-fn allocate_right_2_heights(total_h: usize, need_quota: usize, need_lines: usize) -> (usize, usize) {
-    if need_quota + need_lines <= total_h {
-        return (need_quota, total_h.saturating_sub(need_quota));
+    let wide = crate::tui::ui::dual_pane(area.width);
+    if !wide && app.overview_focus == OverviewFocus::Deliveries {
+        render_recent_deliveries_card(frame, app, &deliveries, area);
+        return;
     }
-    let min_lines = need_lines.min(5).min(total_h / 2);
-    let h_quota = need_quota
-        .min(total_h.saturating_sub(min_lines).max(4))
-        .min(total_h);
-    let h_lines = total_h.saturating_sub(h_quota);
-    (h_quota, h_lines)
-}
-
-/// Dynamic 4-slot height allocation for the left column of `1 总览`:
-/// Attention (1-line green strip when empty) -> WorkChains -> Running -> Recent Deliveries.
-/// Eliminates empty-box voids by sizing top cards strictly to actual rows and donating surplus to Deliveries.
-pub(crate) fn allocate_left_4_heights(
-    total_h: usize,
-    need_attn: usize,
-    need_work: usize,
-    need_run: usize,
-    min_deliv: usize,
-) -> (usize, usize, usize, usize) {
-    if need_attn + need_work + need_run + min_deliv <= total_h {
-        let h_deliv = total_h.saturating_sub(need_attn + need_work + need_run);
-        return (need_attn, need_work, need_run, h_deliv);
+    let [alerts, body] = split_rows(area, if pending { 2 } else { 0 });
+    if pending {
+        render_attention_card(frame, app, &attention, alerts);
     }
-    let budget_top = total_h.saturating_sub(min_deliv);
-    let mut h_attn = if need_attn <= 1 {
-        need_attn.min(budget_top)
+    let resources = if let Some([left, right]) = tab_columns(app.tab, body) {
+        let [work, recent] = split_rows(left, proportional(left.height, 4, 7));
+        let [running, resources] = split_rows(right, proportional(right.height, 16, 35));
+        render_work_chains_card(frame, app, &rows, work);
+        render_recent_deliveries_card(frame, app, &deliveries, recent);
+        render_running_card(frame, app, &entries, dag, running);
+        resources
     } else {
-        need_attn.min((budget_top * 25 / 100).max(4))
+        // 80×24: 10 + 7 + 4. Give up resource rows before shrinking the two lists.
+        let h = body.height;
+        let res_h = h.saturating_sub(17).clamp(1, 10);
+        let lists = h.saturating_sub(res_h);
+        let [work, rest] = split_rows(body, proportional(lists, 10, 17));
+        let [running, resources] = split_rows(rest, lists - work.height);
+        render_work_chains_card(frame, app, &rows, work);
+        render_running_card(frame, app, &entries, dag, running);
+        resources
     };
-    let mut h_work = if need_work <= 4 {
-        need_work.min(budget_top.saturating_sub(h_attn))
+    let resources = if !pending && table_alert {
+        // Table-only alerts remain actionable without reserving a healthy attention strip.
+        let [table, rest] = split_rows(resources, if wide { 2 } else { 1 });
+        render_attention_card(frame, app, &attention, table);
+        rest
     } else {
-        need_work.min((budget_top * 40 / 100).max(5))
+        resources
     };
-    let mut h_run = if need_run <= 3 {
-        need_run.min(budget_top.saturating_sub(h_attn + h_work))
-    } else {
-        need_run.min((budget_top * 35 / 100).max(5))
-    };
-    // Trim excess if top 3 exceed budget_top
-    while h_attn + h_work + h_run > budget_top {
-        if h_work > 4 && h_work >= h_run && h_work >= h_attn {
-            h_work -= 1;
-        } else if h_run > 4 && h_run >= h_attn {
-            h_run -= 1;
-        } else if h_attn > 3 {
-            h_attn -= 1;
-        } else {
-            break;
-        }
-    }
-    let h_deliv = total_h.saturating_sub(h_attn + h_work + h_run);
-    (h_attn, h_work, h_run, h_deliv)
-}
-
-fn attention_entry_visual_lines(app: &App, ent: &OverviewAttentionEntry) -> usize {
-    match ent {
-        OverviewAttentionEntry::TableAlert {
-            table_idx,
-            alert_idx,
-        } if !app.snapshot.tables[*table_idx].alerts[*alert_idx]
-            .next
-            .trim()
-            .is_empty() =>
-        {
-            2
-        }
-        _ => 1,
-    }
+    render_resources(frame, app, resources, wide);
 }
 
 fn render_attention_card(
@@ -342,163 +169,33 @@ fn render_attention_card(
     let focused =
         app.overview_focus == OverviewFocus::Attention && matches!(app.overlay, Overlay::None);
     let pulse = app.scoped_pulse();
-
-    // Compact 1-line green strip when there are zero blocking attention items.
-    if entries.is_empty() && area.height <= 2 {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        let w = area.width as usize;
-        let ok_msg = "✓ 需要关注：等你 0 · 待主控 0（当前无阻塞）";
-        let line = if focused {
-            Line::from(vec![
-                Span::styled(
-                    "▎",
-                    Style::default()
-                        .fg(STATUS_RUNNING)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-                Span::styled(
-                    truncate(ok_msg, w.saturating_sub(2)),
-                    Style::default()
-                        .fg(STATUS_RUNNING)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ])
-        } else {
-            Line::from(Span::styled(
-                truncate(&format!(" {ok_msg}"), w),
-                Style::default().fg(STATUS_RUNNING),
-            ))
-        };
-        frame.render_widget(Paragraph::new(line), area);
-        return;
-    }
-
-    let table_alert_count = entries
-        .iter()
-        .filter(|e| matches!(e, OverviewAttentionEntry::TableAlert { .. }))
-        .count();
-    let title_str = if table_alert_count > 0 {
-        format!(
-            " 需要关注 (等你 {} · 待主控 {} · 外挂表 {}) ",
-            pulse.owner_open, pulse.controller_pending, table_alert_count
-        )
-    } else {
-        format!(
-            " 需要关注 (等你 {} · 待主控 {}) ",
+    let sel = app
+        .overview_attention_sel
+        .min(entries.len().saturating_sub(1));
+    app.overview_attention_sel = sel;
+    app.overview_attention_scroll = sel;
+    let width = area.width as usize;
+    let count = (entries.len() > 1).then(|| format!("{}/{}", sel + 1, entries.len()));
+    let pending = pulse.owner_open > 0 || pulse.controller_pending > 0;
+    let mut lines = Vec::new();
+    if pending {
+        let mut title = format!(
+            " 需要关注 · 等你 {} · 待主控 {}",
             pulse.owner_open, pulse.controller_pending
-        )
-    };
-    let inner_w = area.width.saturating_sub(2) as usize;
-    let inner_h = area.height.saturating_sub(2) as usize;
-
-    let mut block = rounded_block(
-        Line::from(Span::styled(
-            truncate(&title_str, inner_w.max(8)),
-            if focused { bold_primary() } else { muted() },
-        )),
-        focused,
-    );
-
-    if entries.is_empty() {
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        if inner.width > 0 && inner.height > 0 {
-            let ok_msg = " ✓ 所有者待拍板 0 · 待主控 0（当前无阻塞）";
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    truncate(ok_msg, inner_w),
-                    Style::default().fg(STATUS_RUNNING),
-                ))),
-                inner,
-            );
+        );
+        if let Some(count) = &count {
+            title.push_str(&format!(" · {count}"));
         }
-        return;
+        lines.push(Line::styled(
+            truncate(&title, width),
+            bold_primary().fg(STATUS_PENDING),
+        ));
     }
-
-    if app.overview_attention_sel >= entries.len() {
-        app.overview_attention_sel = entries.len().saturating_sub(1);
-    }
-    let sel = app.overview_attention_sel;
-    let heights: Vec<usize> = entries
-        .iter()
-        .map(|ent| attention_entry_visual_lines(app, ent))
-        .collect();
-    let total_visual_lines: usize = heights.iter().sum();
-
-    if sel < app.overview_attention_scroll {
-        app.overview_attention_scroll = sel;
-    } else if inner_h > 0 {
-        while app.overview_attention_scroll < sel {
-            let span: usize = heights[app.overview_attention_scroll..=sel].iter().sum();
-            if span <= inner_h {
-                break;
-            }
-            app.overview_attention_scroll += 1;
-        }
-    }
-
-    let max_scroll = if inner_h == 0 || entries.is_empty() {
-        0
-    } else {
-        let mut used = 0usize;
-        let mut start = entries.len();
-        while start > 0 {
-            let h = heights[start - 1];
-            if used > 0 && used + h > inner_h {
-                break;
-            }
-            used += h;
-            start -= 1;
-            if used >= inner_h {
-                break;
-            }
-        }
-        start
-    };
-    if app.overview_attention_scroll > max_scroll {
-        app.overview_attention_scroll = max_scroll;
-    }
-
-    let inner = block.inner(area);
-    if inner.width == 0 || inner.height == 0 {
-        frame.render_widget(block, area);
-        return;
-    }
-
-    let mut lines = Vec::with_capacity(inner_h);
-    let mut rendered_entries = 0usize;
-    for (idx, ent) in entries
-        .iter()
-        .enumerate()
-        .skip(app.overview_attention_scroll)
-    {
-        let ent_h = heights[idx];
-        if lines.len() >= inner_h || (!lines.is_empty() && lines.len() + ent_h > inner_h) {
-            break;
-        }
-        rendered_entries += 1;
-        let is_sel = focused && idx == sel;
-        match ent {
+    if let Some(ent) = entries.get(sel) {
+        let (text, color) = match ent {
             OverviewAttentionEntry::OwnerWork { work_idx } => {
                 let w = &app.snapshot.work[*work_idx];
-                let (glyph, col) = work_item_glyph_color(w);
-                let live = app.snapshot.work_live_status(w);
-                let txt = format!(
-                    "{glyph} {} [{}] {} · {}",
-                    pad_right(w.state_badge(), 6),
-                    w.id,
-                    w.display_title(),
-                    live
-                );
-                lines.push(style_overview_row(
-                    &txt,
-                    col.unwrap_or(STATUS_PENDING),
-                    is_sel,
-                    inner_w,
-                ));
+                (format!("{} · {}", w.id, w.display_title()), STATUS_PENDING)
             }
             OverviewAttentionEntry::TableAlert {
                 table_idx,
@@ -506,95 +203,59 @@ fn render_attention_card(
             } => {
                 let tbl = &app.snapshot.tables[*table_idx];
                 let al = &tbl.alerts[*alert_idx];
-                let (glyph, col) = if al.severity == "high" {
-                    ("▲", STATUS_FAILED)
-                } else {
-                    ("!", STATUS_PENDING)
-                };
-                let txt = format!("{glyph} [外挂表] {} · {}", tbl.title, al.message);
-                lines.push(style_overview_row(&txt, col, is_sel, inner_w));
-                let next_trimmed = al.next.trim();
-                if !next_trimmed.is_empty() && lines.len() < inner_h {
-                    let next_txt = format!("  ↳ 下一步：{next_trimmed}");
-                    lines.push(Line::from(Span::styled(
-                        truncate(&next_txt, inner_w),
-                        Style::default().fg(STATUS_QUEUED),
-                    )));
+                let mut text = format!("[外挂表] {} · {}", tbl.title, al.message);
+                if let Some(count) = count.filter(|_| !pending) {
+                    text = format!("{count} {text}");
                 }
+                if !al.next.trim().is_empty() {
+                    if !pending && area.height > 1 {
+                        text = truncate(&text, width.saturating_sub(2));
+                        text.push_str(&format!("\n下一步：{}", al.next));
+                    } else {
+                        text.push_str(&format!(" · 下一步：{}", al.next));
+                    }
+                }
+                (
+                    text,
+                    if al.severity == "high" {
+                        STATUS_FAILED
+                    } else {
+                        STATUS_PENDING
+                    },
+                )
             }
             OverviewAttentionEntry::PendingRun { repo_idx, run_idx } => {
                 let r = &app.snapshot.repos[*repo_idx].runs[*run_idx];
-                let (glyph, col) = run_glyph_color(r);
-                let short_repo = r.display_repo_name();
-                let wid_tag = app
-                    .snapshot
-                    .work_id_for_run(r)
-                    .map(|id| format!(" [{id}]"))
-                    .unwrap_or_default();
-                let mut meta = Vec::new();
-                if let Some(rev) = &r.review {
-                    let sn = rev.row_snippet();
-                    if !sn.is_empty() {
-                        meta.push(sn);
-                    }
-                }
-                if let Some(pm) = &r.premerge {
-                    let sn = pm.row_snippet();
-                    if !sn.is_empty() {
-                        meta.push(sn);
-                    }
-                }
-                let (f, add, del) = r.display_changes();
-                if f > 0 {
-                    if add > 0 || del > 0 {
-                        meta.push(format!("{f}f +{add}/-{del}"));
-                    } else {
-                        meta.push(format!("{f}f"));
-                    }
-                }
-                if let Some(ref cl) = r.claim_label {
-                    meta.push(cl.clone());
-                } else if let Some(ref dl) = r.defer_label {
-                    meta.push(dl.clone());
-                } else {
-                    let age = r.last_activity_seconds();
-                    if age != u64::MAX {
-                        meta.push(format!("卡主控 {}", format_duration(Some(age))));
-                    }
-                }
-                let meta_str = meta.join(" · ");
-                let txt = format!(
-                    "{glyph} {} {} {}{wid_tag}  {meta_str}",
-                    pad_right(&r.state_badge(), 6),
-                    pad_right(&truncate(&short_repo, 10), 10),
-                    r.display_name_with_round()
-                );
-                lines.push(style_overview_row(
-                    &txt,
-                    col.unwrap_or(STATUS_PENDING),
-                    is_sel,
-                    inner_w,
-                ));
+                (
+                    format!(
+                        "{} · {} · {} · {}",
+                        r.state_badge(),
+                        r.display_repo_name(),
+                        r.display_name_with_round(),
+                        live_run_one_liner(r)
+                    ),
+                    run_glyph_color(r).1.unwrap_or(STATUS_PENDING),
+                )
             }
             OverviewAttentionEntry::StaleFold { count } => {
-                let arrow = if app.overview_stale_expanded { "▾" } else { "▸" };
-                let txt = format!(
-                    "{arrow} 更早陈旧待处理 {count} 条（静默 >24h，Space 展开或按 2 查看）"
-                );
-                lines.push(style_overview_row(&txt, Color::DarkGray, is_sel, inner_w));
+                let arrow = if app.overview_stale_expanded {
+                    "▾"
+                } else {
+                    "▸"
+                };
+                (
+                    format!(
+                        "{arrow} 更早陈旧待处理 {count} 条（静默 >24h，Space 展开或按 2 查看）"
+                    ),
+                    Color::DarkGray,
+                )
             }
+        };
+        for part in crate::tui::width::wrap_text(&text, width.saturating_sub(2)) {
+            lines.push(style_overview_row(&part, color, focused, width));
         }
     }
-    if total_visual_lines > inner_h && inner_h > 0 && rendered_entries > 0 {
-        let first = app.overview_attention_scroll + 1;
-        let last = (app.overview_attention_scroll + rendered_entries).min(entries.len());
-        block = block.title_bottom(Line::from(Span::styled(
-            format!(" {first}-{last}/{} ", entries.len()),
-            muted(),
-        )));
-    }
-    frame.render_widget(block, area);
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_running_card(
@@ -608,27 +269,36 @@ fn render_running_card(
         app.overview_focus == OverviewFocus::Running && matches!(app.overlay, Overlay::None);
     let pulse = app.scoped_pulse();
     let wave = &app.snapshot.eta.wave;
-    let mut title_parts = vec![
-        format!("在跑 {}", pulse.running_runs),
-        format!("排队 {}", pulse.queued_runs),
-    ];
-    if app.repo_scope.is_none() {
-        if let Some(ref early) = wave.earliest_p50_clock {
-            title_parts.push(format!("最快 {early}"));
-        }
-        if let Some(ref p50) = wave.wave_p50_clock {
-            let p75 = wave
-                .wave_p75_clock
-                .as_deref()
-                .map(|c| format!(" / p75 {c}"))
-                .unwrap_or_default();
-            title_parts.push(format!("本波 {p50}{p75}"));
-        }
-    }
-    let title_str = format!(" 正在运行与波次预估 ({}) ", title_parts.join(" · "));
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
-
+    let title_str = format!(
+        " 运行与波次 · 在跑 {} · 排队 {} ",
+        pulse.running_runs, pulse.queued_runs
+    );
+    let mut summary = Vec::new();
+    if app.repo_scope.is_none() {
+        let mut estimates = Vec::new();
+        if let Some(clock) = &wave.earliest_p50_clock {
+            estimates.push(format!("最快 {clock}"));
+        }
+        if let Some(clock) = &wave.wave_p50_clock {
+            estimates.push(format!("本波 P50 {clock}"));
+        }
+        if let Some(clock) = &wave.wave_p75_clock {
+            estimates.push(format!("P75 {clock}"));
+        }
+        for part in estimates {
+            let join = summary
+                .last()
+                .is_some_and(|s: &String| display_width(s) + 3 + display_width(&part) <= inner_w);
+            if let Some(line) = summary.last_mut().filter(|_| join) {
+                line.push_str(" · ");
+                line.push_str(&part);
+            } else {
+                summary.push(part);
+            }
+        }
+    }
     let mut block = rounded_block(
         Line::from(Span::styled(
             truncate(&title_str, inner_w.max(8)),
@@ -652,9 +322,10 @@ fn render_running_card(
         return;
     }
 
-    let show_header = inner_h >= 3;
-    let show_footer = inner_h >= 2;
-    let list_h = inner_h.saturating_sub(usize::from(show_header) + usize::from(show_footer));
+    let show_header = inner_h >= 7;
+    let show_footer = dag_pending > 0;
+    let list_h =
+        inner_h.saturating_sub(summary.len() + usize::from(show_header) + usize::from(show_footer));
 
     if app.overview_running_sel >= entries.len() {
         app.overview_running_sel = entries.len().saturating_sub(1);
@@ -685,40 +356,48 @@ fn render_running_card(
     }
 
     let state_w = 7usize;
-    let repo_w = 10usize;
-    let elapsed_w = 6usize;
-    let eta_w = 6usize;
-    let act_w = if inner_w >= 82 { 18 } else { 0 };
-    let fixed = 4
-        + state_w
-        + 1
-        + repo_w
-        + 1
-        + 1
-        + (if act_w > 0 { act_w + 1 } else { 0 })
-        + elapsed_w
-        + 1
-        + eta_w;
-    let name_w = inner_w.saturating_sub(fixed).max(10);
-
+    let mut repos = entries
+        .iter()
+        .map(|&(ri, rj)| app.snapshot.repos[ri].runs[rj].display_repo_name());
+    let mixed = repos
+        .next()
+        .is_some_and(|first| repos.any(|name| name != first));
+    let repo_w = if inner_w >= 54 || inner_w >= 42 && mixed {
+        9
+    } else {
+        0
+    };
+    let elapsed_w = 6;
+    let eta_w = if entries.iter().any(|&(ri, rj)| {
+        app.snapshot.repos[ri].runs[rj]
+            .eta
+            .as_ref()
+            .and_then(|e| e.p50_clock.as_deref())
+            .is_some_and(|c| display_width(c) > 6)
+    }) {
+        11
+    } else {
+        6
+    };
+    let name_w = inner_w.saturating_sub(2 + state_w + 1 + repo_w + 1 + elapsed_w + 1 + eta_w);
     let mut lines = Vec::with_capacity(inner_h);
+    for text in summary {
+        lines.push(Line::styled(text, Style::default().fg(STATUS_QUEUED)));
+    }
     if show_header {
-        let mut hdr = format!(
-            "    {} {} {}",
+        let repo = if repo_w > 0 {
+            pad_right("仓库", repo_w)
+        } else {
+            String::new()
+        };
+        let hdr = format!(
+            "  {} {repo}{} {} {}",
             pad_right("状态", state_w),
-            pad_right("仓库", repo_w),
             pad_right("任务", name_w),
-        );
-        if act_w > 0 {
-            hdr.push(' ');
-            hdr.push_str(&pad_right("当前动作", act_w));
-        }
-        hdr.push_str(&format!(
-            " {} {}",
             pad_left("已跑", elapsed_w),
-            pad_left("预计", eta_w),
-        ));
-        lines.push(Line::from(Span::styled(truncate(&hdr, inner_w), muted())));
+            pad_left("预计", eta_w)
+        );
+        lines.push(Line::styled(hdr, muted()));
     }
 
     for (idx, &(ri, rj)) in entries
@@ -729,113 +408,76 @@ fn render_running_card(
     {
         let r = &app.snapshot.repos[ri].runs[rj];
         let is_sel = focused && idx == sel;
-        let (glyph, col) = run_glyph_color(r);
-        let short_repo = r.display_repo_name();
+        let (glyph, color) = run_glyph_color(r);
         let elapsed = format_duration(r.elapsed_seconds.or(r.age_seconds));
         let eta = r
-            .eta_badge()
-            .map(|(b, _)| b.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let local_act_text = r.activity.as_ref().map(|a| {
-            if let Some(cmd) = &a.cmd {
-                let sc = shorten_running_cmd(cmd);
-                if !sc.is_empty() {
-                    return format!("跑 {sc}");
+            .eta
+            .as_ref()
+            .and_then(|e| {
+                if e.stopped_clock {
+                    Some("停表")
+                } else {
+                    e.p50_clock.as_deref()
                 }
+            })
+            .or_else(|| r.eta_badge().map(|(b, _)| b.trim_start_matches('~')))
+            .unwrap_or("—");
+        let mut task = r.display_name_with_round();
+        if let Some(re) = &r.remote_exec {
+            let tag = format!(" [@{}]", re.host);
+            let cmd = r
+                .activity
+                .as_ref()
+                .and_then(|a| a.cmd.as_deref())
+                .map(shorten_running_cmd);
+            let mut suffix = tag;
+            if let Some(cmd) = cmd.filter(|cmd| {
+                !re.active && display_width(cmd) + display_width(&suffix) + 5 <= name_w
+            }) {
+                suffix.push_str(&format!(" {cmd}"));
             }
-            a.label.clone()
-        });
-        let act_text = if let Some(re) = r.remote_exec.as_ref().filter(|re| re.active) {
-            let cmd_s = re
-                .cmd
-                .as_deref()
-                .map(shorten_running_cmd)
-                .filter(|s| !s.is_empty());
-            let dur_s = re.elapsed_seconds.map(|s| format_duration(Some(s)));
-            if re.running {
-                match (cmd_s, dur_s) {
-                    (Some(c), Some(d)) => format!("@{} {c} {d}", re.host),
-                    (Some(c), None) => format!("@{} {c}", re.host),
-                    (None, Some(d)) => format!("@{} {d}", re.host),
-                    (None, None) => format!("@{}", re.host),
-                }
+            task = format!(
+                "{}{suffix}",
+                truncate(&task, name_w.saturating_sub(display_width(&suffix)))
+            );
+        }
+        let accent = Style::default().fg(color.unwrap_or(STATUS_RUNNING));
+        let mut spans = vec![
+            Span::styled(if is_sel { "▎" } else { glyph }, accent),
+            Span::styled(
+                format!(" {} ", pad_right(&r.state_badge(), state_w)),
+                accent,
+            ),
+        ];
+        if repo_w > 0 {
+            spans.push(Span::styled(
+                format!("{} ", pad_right(&r.display_repo_name(), repo_w - 1)),
+                muted(),
+            ));
+        }
+        spans.push(Span::styled(pad_right(&task, name_w), primary()));
+        spans.push(Span::styled(
+            format!(" {} ", pad_left(&elapsed, elapsed_w)),
+            muted(),
+        ));
+        spans.push(Span::styled(
+            pad_left(eta, eta_w),
+            Style::default().fg(if eta == "停表" {
+                STATUS_PENDING
             } else {
-                match cmd_s {
-                    Some(c) => format!("@{} 排队 {c}", re.host),
-                    None => format!("@{} 排队", re.host),
-                }
-            }
-        } else if let Some(act) = local_act_text {
-            act
-        } else if let Some(re) = &r.remote_exec {
-            format!("@{}", re.host)
-        } else {
-            "-".to_string()
-        };
-
-        let mut task_label = r.display_name_with_round();
-        if act_w == 0 {
-            if let Some(re) = &r.remote_exec {
-                let full_tag = if re.active && re.running {
-                    let cmd_s = re
-                        .cmd
-                        .as_deref()
-                        .map(shorten_running_cmd)
-                        .filter(|s| !s.is_empty())
-                        .map(|c| format!(" {c}"))
-                        .unwrap_or_default();
-                    format!(" [@{}{cmd_s}]", re.host)
-                } else if re.active {
-                    format!(" [@{} 排队]", re.host)
-                } else {
-                    format!(" [@{}]", re.host)
-                };
-                let short_tag = format!(" [@{}]", re.host);
-                let chosen_tag = if display_width(&full_tag) + 4 <= name_w {
-                    &full_tag
-                } else if display_width(&short_tag) + 2 <= name_w {
-                    &short_tag
-                } else {
-                    ""
-                };
-                if !chosen_tag.is_empty() {
-                    let tw = display_width(chosen_tag);
-                    task_label = format!("{}{chosen_tag}", truncate(&task_label, name_w - tw));
-                }
+                STATUS_QUEUED
+            }),
+        ));
+        if is_sel {
+            for span in &mut spans[1..] {
+                span.style = Style::default().add_modifier(Modifier::REVERSED);
             }
         }
-
-        let mut row_txt = format!(
-            "{glyph} {} {} {}",
-            pad_right(&r.state_badge(), state_w),
-            pad_right(&truncate(&short_repo, repo_w), repo_w),
-            pad_right(&truncate(&task_label, name_w), name_w),
-        );
-        if act_w > 0 {
-            row_txt.push(' ');
-            row_txt.push_str(&pad_right(&truncate(&act_text, act_w), act_w));
-        }
-        row_txt.push_str(&format!(
-            " {} {}",
-            pad_left(&truncate(&elapsed, elapsed_w), elapsed_w),
-            pad_left(&truncate(&eta, eta_w), eta_w),
-        ));
-        lines.push(style_overview_row(
-            &row_txt,
-            col.unwrap_or(STATUS_RUNNING),
-            is_sel,
-            inner_w,
-        ));
+        lines.push(Line::from(spans));
     }
 
     if show_footer {
-        let footer = if dag_pending > 0 {
-            format!("待续派 {dag_pending} 项（按 2 查看续派队列）")
-        } else if pulse.queued_runs > 0 {
-            format!("容量排队 {} 项 · 无待触发续派", pulse.queued_runs)
-        } else {
-            "无容量排队 · 无待触发续派".to_string()
-        };
+        let footer = format!("待续派 {dag_pending} 项（按 2 查看续派队列）");
         lines.push(Line::from(Span::styled(
             truncate(&format!(" {footer}"), inner_w),
             muted(),
@@ -858,9 +500,9 @@ fn render_work_chains_card(
 
     let active_pool = wc.active_pool();
     let title_str = if active_pool == 0 {
-        " 工作表推进链 (推进 0 项 · 空闲) ".to_string()
+        " 工作推进 (推进 0 项 · 空闲) ".to_string()
     } else {
-        let mut tparts = vec![format!("推进 {active_pool} 项")];
+        let mut tparts = Vec::new();
         if app.repo_scope.is_none() {
             if we.write_chains > 0 {
                 tparts.push(format!("{} 条活跃链", we.write_chains));
@@ -872,7 +514,16 @@ fn render_work_chains_card(
                 tparts.push(format!("活跃链预计 {cl}"));
             }
         }
-        format!(" 工作表推进链 ({}) ", tparts.join(" · "))
+        let mut title = format!(" 工作推进 {active_pool} 项");
+        for part in tparts {
+            if display_width(&title) + display_width(&part) + 4
+                <= area.width.saturating_sub(2) as usize
+            {
+                title.push_str(&format!(" · {part}"));
+            }
+        }
+        title.push(' ');
+        title
     };
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
@@ -887,7 +538,7 @@ fn render_work_chains_card(
 
     let has_footnote = pulse.work_timed > 0 || pulse.work_deferred > 0;
     let foot_h = usize::from(has_footnote && inner_h >= 2);
-    let list_h = inner_h.saturating_sub(foot_h);
+    let list_h = inner_h.saturating_sub(foot_h + 1);
 
     if rows.is_empty() {
         let inner = block.inner(area);
@@ -939,69 +590,19 @@ fn render_work_chains_card(
         return;
     }
 
-    let mut lines = Vec::with_capacity(inner_h);
+    let (cols, _) = WorkColWidths::compute(app, rows, inner_w).for_group(app, rows);
+    let mut lines = vec![cols.header()];
     for (idx, row) in rows
         .iter()
         .enumerate()
         .skip(app.overview_work_scroll)
         .take(list_h)
     {
-        let WorkRow::Item {
-            work_idx,
-            depth,
-            branch_guides,
-            is_last_sibling,
-            ..
-        } = row
-        else {
-            continue;
-        };
-        let w = &app.snapshot.work[*work_idx];
-        let is_sel = focused && idx == sel;
-        let (glyph, col) = work_item_glyph_color(w);
-        let tree_prefix = format_tree_prefix_wide(*depth, branch_guides, *is_last_sibling);
-        let live_raw = app.snapshot.work_live_status(w);
-        let (live_merged, eta_opt) = merge_work_live_and_eta(w, &live_raw, false);
-        let status_full = match eta_opt {
-            Some((tag, _)) => format!("{live_merged}{tag}"),
-            None => live_merged,
-        };
-
-        let status_w = if inner_w >= 86 { 28 } else { 18 };
-        let state_w = 6usize;
-        let repo_w = if inner_w >= 76 { 9 } else { 0 };
-        let id_str = truncate(&w.id, 8);
-        let lead = format!("{tree_prefix}{glyph} {id_str}");
-        let lead_w = display_width(&lead);
-        let fixed = 2 + lead_w + 1 + (if repo_w > 0 { repo_w + 1 } else { 0 }) + 1 + state_w + 1 + status_w;
-        let title_w = inner_w.saturating_sub(fixed).max(8);
-
-        let mut txt = format!("{lead} ");
-        if repo_w > 0 {
-            txt.push_str(&pad_right(&truncate(&w.repo_label, repo_w), repo_w));
-            txt.push(' ');
-        }
-        let state_badge = app
-            .snapshot
-            .work_stage_tag(w)
-            .map(RunStage::bracketed)
-            .unwrap_or_else(|| w.state_badge());
-        txt.push_str(&format!(
-            "{} {} {}",
-            pad_right(&truncate(w.display_title(), title_w), title_w),
-            pad_right(state_badge, state_w),
-            truncate(&status_full, status_w),
-        ));
-        lines.push(style_overview_row(
-            &txt,
-            col.unwrap_or(Color::Reset),
-            is_sel,
-            inner_w,
-        ));
+        lines.push(render_work_item_wide(app, row, focused && idx == sel, cols));
     }
 
     if foot_h > 0 {
-        while lines.len() < list_h {
+        while lines.len() < list_h + 1 {
             lines.push(Line::raw(""));
         }
         lines.push(build_timed_deferred_footnote(app, inner_w));
@@ -1030,7 +631,249 @@ fn build_timed_deferred_footnote(app: &App, inner_w: usize) -> Line<'static> {
     Line::from(Span::styled(truncate(&txt, inner_w), muted()))
 }
 
-fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
+fn stats_summary(app: &App, width: usize) -> Line<'static> {
+    let mut label = "代码量".to_string();
+    let mut style = muted();
+    if let Some(tl) = app
+        .snapshot
+        .line_stats
+        .as_ref()
+        .and_then(|ls| ls.total_lines.as_ref())
+    {
+        let mut over = tl
+            .by_repo
+            .iter()
+            .filter_map(|r| {
+                let limit = r.size_budget?.limit();
+                let extra = r.gate_code().saturating_sub(limit);
+                (extra > 0)
+                    .then(|| format!("{} +{}", App::repo_lane_key(&r.repo), format_lines_k(extra)))
+            })
+            .peekable();
+        if over.peek().is_some() {
+            style = bold_primary().fg(STATUS_PENDING);
+            label = format!("超体检线 {}", over.collect::<Vec<_>>().join(" · "));
+        } else {
+            label.push_str(&format!(
+                " {} 行",
+                format_lines_k(tl.prod_code.unwrap_or(tl.counts.code))
+            ));
+        }
+    } else if app.lines_refreshing {
+        label.push_str(" 统计中");
+    } else if app.line_stats_error.is_some() {
+        label.push_str(" 读取失败");
+    } else {
+        label.push_str(" 未加载");
+    }
+    let hint = "  i 详情";
+    Line::from(vec![
+        Span::styled(
+            truncate(&label, width.saturating_sub(display_width(hint))),
+            style,
+        ),
+        Span::styled(hint, muted()),
+    ])
+}
+
+fn render_resources(frame: &mut Frame, app: &App, area: Rect, wide: bool) {
+    let risk = app.scoped_pulse().quota_alert;
+    let title = if risk {
+        " 资源健康 · 额度预警 "
+    } else {
+        " 资源健康 "
+    };
+    let style = if risk {
+        bold_primary().fg(STATUS_PENDING)
+    } else {
+        bold_primary()
+    };
+    let inner = if wide {
+        let block = rounded_block(Line::styled(title, style), false);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    } else {
+        area
+    };
+    let w = inner.width as usize;
+    let h = inner.height as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let mut lines = Vec::new();
+    if !wide && h >= 8 {
+        lines.push(Line::styled(title, style));
+    }
+    let disk = app
+        .snapshot
+        .disk_health
+        .as_ref()
+        .and_then(format_overview_disk_line);
+    let now = current_utc_epoch();
+    if !wide && h < 8 {
+        let agy = &app.snapshot.agy_accounts;
+        let mut header = title.to_string();
+        let del = if agy.auto_switch.enabled {
+            "auto 负载均衡".into()
+        } else if let Some(id) = &agy.active {
+            let name = if app.is_account_revealed(id) {
+                id.clone()
+            } else {
+                mask_account_name(id)
+            };
+            format!("固定 {name}")
+        } else {
+            "未设".into()
+        };
+        if !agy.accounts.is_empty() {
+            header.push_str(&format!(
+                "· 委派: {del} · 主控: {}",
+                agy.host_login_summary_for(&app.revealed_accounts)
+            ));
+        }
+        if let Some(acct) = agy
+            .accounts
+            .iter()
+            .find(|a| a.active)
+            .or_else(|| agy.accounts.first())
+        {
+            if let Some(q) = &acct.quota {
+                if q.is_auth_failed() {
+                    header.push_str(" 登录已失效");
+                } else if q.identity_mismatch {
+                    header.push_str(" 身份不符，未更新");
+                } else if q.ok {
+                    for entry in q.entries.iter().take(2) {
+                        let window = if entry.window == "fiveHour" {
+                            "5h"
+                        } else {
+                            "本周"
+                        };
+                        header.push_str(&format!(
+                            " {window} {}%",
+                            (entry.remaining_pct_x100 + 50) / 100
+                        ));
+                    }
+                }
+            }
+        } else {
+            header.push_str("· 未配置 agy 账号");
+        }
+        lines.push(Line::styled(truncate(&header, w), style));
+        let mut parts = Vec::new();
+        if let Some(gpu) = &app.gpu {
+            if let Some(txt) = crate::tui::gpu::format_gpu_capsule_candidates(gpu).first() {
+                parts.push(truncate(txt, 32));
+            }
+        }
+        if let Some(colab) = &app.colab {
+            parts.push(crate::tui::colab::format_colab_capsule(colab).1);
+        }
+        if !parts.is_empty() {
+            lines.push(Line::styled(
+                truncate(&format!(" {}", parts.join(" · ")), w),
+                primary(),
+            ));
+        }
+        let mut accounts = String::new();
+        for acct in &agy.accounts {
+            let name = acct.display_name(app.is_account_revealed(&acct.id));
+            let n = agy.running_count_for(&acct.id);
+            let chip = if agy.is_host_login(&acct.id) {
+                format!(" {name} [主控]")
+            } else if agy.is_pending_host_login(&acct.id) {
+                format!(" {name} [待切主控]")
+            } else if !agy.auto_switch.enabled {
+                continue;
+            } else if n > 0 {
+                format!(" ● {name} (池内·{n}进程)")
+            } else {
+                format!(" · {name} (池内)")
+            };
+            if display_width(&accounts) + display_width(&chip) > w {
+                lines.push(Line::styled(std::mem::take(&mut accounts), muted()));
+            }
+            accounts.push_str(&chip);
+        }
+        if !accounts.is_empty() {
+            lines.push(Line::styled(truncate(&accounts, w), muted()));
+        }
+    } else {
+        let mut compute = Vec::new();
+        if let Some(gpu) = &app.gpu {
+            let gpu_title = if gpu.is_managed_table() {
+                "GPU 节点表 (g) "
+            } else {
+                "GPU 算力 "
+            };
+            let mut gpu_lines = build_gpu_detail_lines(app, gpu, w, now);
+            if let Some(head) = gpu_lines.first_mut() {
+                *head = Line::from(vec![
+                    Span::styled(gpu_title, bold_primary()),
+                    Span::styled(
+                        truncate(
+                            &head.to_string(),
+                            w.saturating_sub(display_width(gpu_title)),
+                        ),
+                        muted(),
+                    ),
+                ]);
+            }
+            compute.extend(gpu_lines.into_iter().take(4));
+        }
+        if let Some(colab) = &app.colab {
+            let status = if colab.idle_alert.is_some() {
+                "空转告警"
+            } else if colab.active_assignments > 0 {
+                "运行中"
+            } else {
+                "空闲"
+            };
+            let prefix = format!("Colab 算力 · {status}  ");
+            let mut colab_lines = build_colab_detail_lines(app, colab, w, now);
+            if let Some(head) = colab_lines.first_mut() {
+                *head = if colab.is_multi_account() {
+                    let (_, summary) = crate::tui::colab::format_colab_capsule(colab);
+                    Line::styled(truncate(&summary, w), bold_primary())
+                } else {
+                    Line::from(vec![
+                        Span::styled(prefix.clone(), bold_primary()),
+                        Span::styled(
+                            truncate(&head.to_string(), w.saturating_sub(display_width(&prefix))),
+                            muted(),
+                        ),
+                    ])
+                };
+            }
+            compute.extend(
+                colab_lines
+                    .into_iter()
+                    .take(if colab.active_assignments > 0 { 4 } else { 1 }),
+            );
+        }
+        let avail = h.saturating_sub(lines.len() + 1 + usize::from(disk.is_some()));
+        let quota = quota_lines(app, w, avail.saturating_sub(compute.len()));
+        let quota_h = avail
+            .saturating_sub(compute.len())
+            .max(if wide { 6 } else { 1 })
+            .min(avail);
+        lines.extend(quota.into_iter().take(quota_h));
+        lines.extend(compute);
+    }
+    let tail = usize::from(disk.is_some()) + 1;
+    lines.truncate(h.saturating_sub(tail).max(1));
+    if let Some((txt, color)) = disk {
+        lines.push(Line::styled(truncate(&txt, w), Style::default().fg(color)));
+    }
+    if lines.len() < h {
+        lines.resize(h - 1, Line::default());
+        lines.push(stats_summary(app, w));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn quota_lines(app: &App, inner_w: usize, inner_h: usize) -> Vec<Line<'static>> {
     let agy = &app.snapshot.agy_accounts;
     let an = &app.snapshot.analytics;
     let total_24h: u64 = an.hourly_24h_total.iter().sum();
@@ -1042,8 +885,6 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         "未同步".to_string()
     };
-    let inner_w = area.width.saturating_sub(2) as usize;
-    let inner_h = area.height.saturating_sub(2) as usize;
     let is_auto_mode = agy.auto_switch.enabled;
     let host_lbl = agy.host_login_summary_for(&app.revealed_accounts);
     let del_lbl = if is_auto_mode {
@@ -1071,7 +912,7 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
             if display_width(&mid) <= inner_w {
                 mid
             } else {
-                format!(" 额度 · 委派:{del_lbl} · 主控:{host_lbl} ")
+                format!(" 额度 · 委派: {del_lbl} · 主控: {host_lbl} ")
             }
         }
     } else {
@@ -1081,17 +922,7 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
             format_tokens_short(total_7d)
         )
     };
-    let block = rounded_block(
-        Line::from(Span::styled(truncate(&title_str, inner_w.max(8)), muted())),
-        false,
-    );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut lines = vec![Line::styled(truncate(&title_str, inner_w), primary())];
     if agy.accounts.is_empty() {
         lines.push(Line::from(Span::styled(
             truncate(
@@ -1242,7 +1073,13 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
                         Style::default().fg(STATUS_PENDING),
                     )));
                 } else if q.ok && !q.entries.is_empty() {
-                    let bar_w = if inner_w >= 68 { 14 } else { 10 };
+                    let bar_w = if inner_w >= 68 {
+                        14
+                    } else if inner_w >= 50 {
+                        10
+                    } else {
+                        7
+                    };
                     for entry in q.entries.iter().take(3) {
                         let pname = short_pool_name(&entry.pool);
                         let wname = if entry.window == "fiveHour" { "5h" } else { "本周" };
@@ -1257,7 +1094,16 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
                             quota_bar_color(entry.remaining_pct_x100),
                         ));
                         let used_left = 15 + bar_w;
-                        let right = format!(" {pct:>3}% · {reset}{warn_txt}");
+                        let right = if !warn_txt.is_empty() {
+                            format!(" {pct:>3}%{warn_txt}")
+                        } else {
+                            let full = format!(" {pct:>3}% · {reset}");
+                            if display_width(&full) <= inner_w.saturating_sub(used_left) {
+                                full
+                            } else {
+                                format!(" {pct:>3}%")
+                            }
+                        };
                         let style = if warn_txt.contains('⚠') {
                             Style::default()
                                 .fg(STATUS_FAILED)
@@ -1336,8 +1182,7 @@ fn render_quota_summary_card(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(Span::styled(truncate(&t_line, inner_w), muted())));
     }
 
-    let visible: Vec<Line> = lines.into_iter().take(inner_h).collect();
-    frame.render_widget(Paragraph::new(visible), inner);
+    lines
 }
 
 fn build_backup_accounts_compact_line(
@@ -1452,27 +1297,6 @@ pub(crate) fn format_lines_k(n: u64) -> String {
             format!("{whole}.{frac}k")
         }
     }
-}
-
-fn select_visible_line_stats_repos<'a>(
-    by_repo: &'a [RepoTotalLines],
-    active_scope: Option<&str>,
-) -> Vec<&'a RepoTotalLines> {
-    const MAX_VISIBLE: usize = 6;
-    let mut shown: Vec<&RepoTotalLines> = by_repo.iter().take(MAX_VISIBLE).collect();
-    if let Some(scope) = active_scope {
-        let in_top = shown.iter().any(|r| App::repo_lane_key(&r.repo) == scope);
-        if !in_top {
-            if let Some(matched) = by_repo.iter().find(|r| App::repo_lane_key(&r.repo) == scope) {
-                if shown.len() >= MAX_VISIBLE {
-                    shown[MAX_VISIBLE - 1] = matched;
-                } else {
-                    shown.push(matched);
-                }
-            }
-        }
-    }
-    shown
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1647,7 +1471,7 @@ fn build_line_stats_lines(
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(12);
     match ls.total_lines.as_ref() {
         Some(tl) if !tl.by_repo.is_empty() => {
-            let shown = select_visible_line_stats_repos(&tl.by_repo, active_scope);
+            let shown = &tl.by_repo;
             let has_highlight = active_scope
                 .is_some_and(|sc| shown.iter().any(|r| App::repo_lane_key(&r.repo) == sc));
             let repo_w = shown
@@ -1655,7 +1479,7 @@ fn build_line_stats_lines(
                 .map(|r| display_width(&r.repo).min(14))
                 .max()
                 .unwrap_or(4);
-            for r in &shown {
+            for r in shown {
                 let is_active = active_scope.is_some_and(|sc| App::repo_lane_key(&r.repo) == sc);
                 let prefix_mark = if is_active {
                     "▸ "
@@ -1682,10 +1506,6 @@ fn build_line_stats_lines(
                 ) {
                     lines.push(alert_line);
                 }
-            }
-            if tl.by_repo.len() > shown.len() {
-                let more = format!("{indent}… 其余 {} 仓", tl.by_repo.len() - shown.len());
-                lines.push(Line::from(Span::styled(truncate(&more, inner_w), muted())));
             }
             if let Some(mono_line) = build_monolith_summary_line(tl, inner_w, indent) {
                 lines.push(mono_line);
@@ -1714,7 +1534,8 @@ fn build_line_stats_lines(
     lines
 }
 
-fn render_line_stats_card(frame: &mut Frame, app: &App, area: Rect) {
+pub(super) fn render_line_stats_card(frame: &mut Frame, app: &mut App, area: Rect) {
+    frame.render_widget(ratatui::widgets::Clear, area);
     let title_str = if app.lines_refreshing {
         " 代码量 (统计中…) ".to_string()
     } else if let Some(ref ls) = app.snapshot.line_stats {
@@ -1729,9 +1550,10 @@ fn render_line_stats_card(frame: &mut Frame, app: &App, area: Rect) {
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
     let block = rounded_block(
-        Line::from(Span::styled(truncate(&title_str, inner_w.max(8)), muted())),
-        false,
-    );
+        Line::styled(truncate(&title_str, inner_w), bold_primary()),
+        true,
+    )
+    .title_bottom(Line::styled(" jk 滚动 · i/Esc 返回 ", muted()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -1751,7 +1573,11 @@ fn render_line_stats_card(frame: &mut Frame, app: &App, area: Rect) {
         vec![Line::from(Span::styled(" 未加载（按 Q 刷新）", muted()))]
     };
 
-    let visible: Vec<Line> = lines.into_iter().take(inner_h).collect();
+    let Overlay::LineStats { scroll } = &mut app.overlay else {
+        return;
+    };
+    *scroll = (*scroll).min(lines.len().saturating_sub(inner_h));
+    let visible: Vec<Line> = lines.into_iter().skip(*scroll).take(inner_h).collect();
     frame.render_widget(Paragraph::new(visible), inner);
 }
 
@@ -1933,11 +1759,17 @@ fn render_recent_deliveries_card(
             let head_tag = if d.applied_head.is_empty() {
                 String::new()
             } else {
-                format!(" (合入 {})", &d.applied_head[..d.applied_head.len().min(7)])
+                format!(
+                    " (合入 {})",
+                    d.applied_head.chars().take(7).collect::<String>()
+                )
             };
             let conc_clean = clean_delivery_one_liner(&d.conclusion);
             let line2 = if conc_clean.is_empty() {
-                format!("      └ 已合入{head_tag}")
+                format!(
+                    "      └ 已合入 · {}f · +{}/-{}",
+                    d.changes_files, d.added, d.deleted
+                )
             } else {
                 format!("      └ {conc_clean}{head_tag}")
             };
@@ -1948,21 +1780,80 @@ fn render_recent_deliveries_card(
 }
 
 fn clean_delivery_one_liner(raw: &str) -> String {
-    for ln in raw.lines() {
-        let stripped = ln.trim().trim_start_matches('#').trim();
-        let cleaned = stripped
+    let mut fenced = false;
+    for line in crate::history::extract_conclusion(raw).lines() {
+        let line = line.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || line.starts_with('#') || line.starts_with('|') || line.starts_with('>') {
+            continue;
+        }
+        let plain = line
+            .trim_start_matches(['-', '*', '•', ' '])
             .replace("**", "")
             .replace('`', "");
-        let t = cleaned.trim();
-        if t.is_empty()
+        let text = plain.trim().trim_end_matches([':', '：']);
+        // Drop ordered-list markers before looking for a sentence boundary in "1. …".
+        let text = text
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .strip_prefix(". ")
+            .unwrap_or(text)
+            .trim_start();
+        let lower = text.to_ascii_lowercase();
+        if !text.chars().any(char::is_alphabetic)
             || matches!(
-                t,
-                "结论" | "核心结论" | "总结" | "Summary" | "Conclusion" | "摘要"
+                lower.as_str(),
+                "结论"
+                    | "核心结论"
+                    | "总结"
+                    | "summary"
+                    | "conclusion"
+                    | "摘要"
+                    | "改动摘要"
+                    | "改动摘要与证据"
+                    | "验证"
+                    | "证据"
+                    | "---"
             )
+            || [
+                "running ",
+                "checking ",
+                "compiling ",
+                "finished ",
+                "test result:",
+                "test ",
+                "cargo ",
+                "git ",
+                "npm ",
+                "pnpm ",
+                "python3 ",
+                "bash ",
+                "./",
+                "$ ",
+                "正在",
+                "我会",
+                "我将",
+                "接下来",
+                "改动摘要与证据",
+            ]
+            .iter()
+            .any(|p| lower.starts_with(p))
         {
             continue;
         }
-        return t.to_string();
+        let end = text
+            .char_indices()
+            .find_map(|(i, c)| {
+                (matches!(c, '。' | '！' | '？') || c == '.' && text[i..].starts_with(". "))
+                    .then_some(i + c.len_utf8())
+            })
+            .unwrap_or(text.len());
+        let sentence = text[..end].split("，正在").next().unwrap_or_default();
+        if sentence.chars().any(char::is_alphabetic) {
+            return sentence.to_string();
+        }
     }
     String::new()
 }
@@ -1992,488 +1883,6 @@ fn style_overview_row(text: &str, accent_color: Color, selected: bool, width: us
         };
         Line::from(Span::styled(clipped, st))
     }
-}
-
-/// Narrow-screen (`< 110` cols) single-column scrollable flow for `1 总览`:
-/// ① 需要关注 → ② 正在运行与波次 → ④ 额度紧凑行 → ③ 工作表推进链 → ⑤ 最近交付
-fn render_overview_narrow(frame: &mut Frame, app: &mut App, area: Rect) {
-    let pulse = app.scoped_pulse();
-    let inner_w = area.width.saturating_sub(2) as usize;
-    let inner_h = area.height.saturating_sub(2) as usize;
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-
-    // ① 需要关注
-    let att = app.overview_attention_entries();
-    let table_alert_count = att
-        .iter()
-        .filter(|e| matches!(e, OverviewAttentionEntry::TableAlert { .. }))
-        .count();
-    let has_high_table_alert = att.iter().any(|e| match e {
-        OverviewAttentionEntry::TableAlert {
-            table_idx,
-            alert_idx,
-        } => app.snapshot.tables[*table_idx].alerts[*alert_idx].severity == "high",
-        _ => false,
-    });
-    let attn_hdr = if table_alert_count > 0 {
-        format!(
-            "▸ 需要关注 (等你 {} · 待主控 {} · 外挂表 {})",
-            pulse.owner_open, pulse.controller_pending, table_alert_count
-        )
-    } else {
-        format!(
-            "▸ 需要关注 (等你 {} · 待主控 {})",
-            pulse.owner_open, pulse.controller_pending
-        )
-    };
-    lines.push(Line::from(Span::styled(
-        truncate(&attn_hdr, inner_w),
-        Style::default()
-            .fg(if has_high_table_alert {
-                STATUS_FAILED
-            } else if table_alert_count > 0 || pulse.owner_open > 0 || pulse.controller_pending > 0
-            {
-                STATUS_PENDING
-            } else {
-                STATUS_RUNNING
-            })
-            .add_modifier(Modifier::BOLD),
-    )));
-    if att.is_empty() {
-        lines.push(Line::from(Span::styled(
-            truncate("  ✓ 所有者待拍板 0 · 待主控 0（无阻塞）", inner_w),
-            Style::default().fg(STATUS_RUNNING),
-        )));
-    } else {
-        for ent in &att {
-            match ent {
-                OverviewAttentionEntry::OwnerWork { work_idx } => {
-                    let w = &app.snapshot.work[*work_idx];
-                    let txt = format!("  ! [{}] {} · {}", w.id, w.display_title(), w.state_badge());
-                    lines.push(Line::from(Span::styled(truncate(&txt, inner_w), primary())));
-                }
-                OverviewAttentionEntry::TableAlert {
-                    table_idx,
-                    alert_idx,
-                } => {
-                    let tbl = &app.snapshot.tables[*table_idx];
-                    let al = &tbl.alerts[*alert_idx];
-                    let (glyph, col) = if al.severity == "high" {
-                        ("▲", STATUS_FAILED)
-                    } else {
-                        ("!", STATUS_PENDING)
-                    };
-                    let txt = format!("  {glyph} [外挂表] {} · {}", tbl.title, al.message);
-                    lines.push(Line::from(Span::styled(
-                        truncate(&txt, inner_w),
-                        Style::default().fg(col).add_modifier(Modifier::BOLD),
-                    )));
-                    if !al.next.trim().is_empty() {
-                        let nxt = format!("    ↳ 下一步：{}", al.next.trim());
-                        lines.push(Line::from(Span::styled(
-                            truncate(&nxt, inner_w),
-                            Style::default().fg(STATUS_QUEUED),
-                        )));
-                    }
-                }
-                OverviewAttentionEntry::PendingRun { repo_idx, run_idx } => {
-                    let r = &app.snapshot.repos[*repo_idx].runs[*run_idx];
-                    let txt = format!(
-                        "  ◆ {} {} {}",
-                        r.state_badge(),
-                        r.display_repo_name(),
-                        r.display_name_with_round()
-                    );
-                    lines.push(Line::from(Span::styled(truncate(&txt, inner_w), primary())));
-                }
-                OverviewAttentionEntry::StaleFold { count } => {
-                    let txt = format!("  ▸ 更早陈旧待处理 {count} 条（按 2 展开）");
-                    lines.push(Line::from(Span::styled(truncate(&txt, inner_w), primary())));
-                }
-            }
-        }
-    }
-    lines.push(Line::raw(""));
-
-    // ② 正在运行与波次
-    let wave = &app.snapshot.eta.wave;
-    let wave_clock = if app.repo_scope.is_none() {
-        wave.wave_p50_clock
-            .as_deref()
-            .map(|c| format!(" · 本波 {c}"))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    lines.push(Line::from(Span::styled(
-        truncate(
-            &format!(
-                "▸ 正在运行 (在跑 {} · 排队 {}{wave_clock})",
-                pulse.running_runs, pulse.queued_runs
-            ),
-            inner_w,
-        ),
-        Style::default()
-            .fg(STATUS_RUNNING)
-            .add_modifier(Modifier::BOLD),
-    )));
-    let running = app.overview_running_entries();
-    if running.is_empty() {
-        lines.push(Line::from(Span::styled("  空闲 · 无在跑或排队运行", muted())));
-    } else {
-        for &(ri, rj) in &running {
-            let r = &app.snapshot.repos[ri].runs[rj];
-            let eta = r.eta_badge().map(|(b, _)| b).unwrap_or("-");
-            let elapsed = format_duration(r.elapsed_seconds.or(r.age_seconds));
-            let remote_tag = r
-                .remote_exec
-                .as_ref()
-                .map(|re| {
-                    if re.active && re.running {
-                        let c = re
-                            .cmd
-                            .as_deref()
-                            .map(shorten_running_cmd)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| format!(" {s}"))
-                            .unwrap_or_default();
-                        format!(" [@{}{c}]", re.host)
-                    } else if re.active {
-                        format!(" [@{} 排队]", re.host)
-                    } else {
-                        format!(" [@{}]", re.host)
-                    }
-                })
-                .unwrap_or_default();
-            let txt = format!(
-                "  ● {} {} {}{remote_tag} ({elapsed} {eta})",
-                r.state_badge(),
-                r.display_repo_name(),
-                r.display_name_with_round()
-            );
-            lines.push(Line::from(Span::styled(truncate(&txt, inner_w), primary())));
-        }
-    }
-    lines.push(Line::raw(""));
-
-    // ④ 额度紧凑单行
-    if let Some((txt, color)) = app
-        .snapshot
-        .disk_health
-        .as_ref()
-        .and_then(format_overview_disk_line)
-    {
-        let style = if color == Color::DarkGray {
-            muted()
-        } else {
-            Style::default().fg(color).add_modifier(Modifier::BOLD)
-        };
-        lines.push(Line::from(Span::styled(truncate(&format!("▸ {txt}"), inner_w), style)));
-        lines.push(Line::raw(""));
-    }
-    let an = &app.snapshot.analytics;
-    let agy = &app.snapshot.agy_accounts;
-    let is_auto_mode = agy.auto_switch.enabled;
-    let host_lbl = agy.host_login_summary_for(&app.revealed_accounts);
-    let del_lbl = if is_auto_mode {
-        "auto 负载均衡".to_string()
-    } else if let Some(active) = agy.active.as_deref().filter(|s| !s.is_empty()) {
-        let disp = if app.is_account_revealed(active) {
-            active.to_string()
-        } else {
-            mask_account_name(active)
-        };
-        format!("固定 {disp}")
-    } else {
-        "未设".to_string()
-    };
-    let quota_hdr = if !agy.accounts.is_empty() {
-        format!(
-            "▸ 额度 · 委派: {del_lbl} · 主控: {host_lbl} (24h {} · 7d {})",
-            format_tokens_short(an.hourly_24h_total.iter().sum()),
-            format_tokens_short(an.by_purpose.total())
-        )
-    } else {
-        format!(
-            "▸ 额度与消耗 (近24h {} · 近7d {})",
-            format_tokens_short(an.hourly_24h_total.iter().sum()),
-            format_tokens_short(an.by_purpose.total())
-        )
-    };
-    lines.push(Line::from(Span::styled(
-        truncate(&quota_hdr, inner_w),
-        bold_primary(),
-    )));
-    if agy.accounts.is_empty() {
-        lines.push(Line::from(Span::styled(
-            truncate("  未配置 agy 账号 · rway agy account add", inner_w),
-            muted(),
-        )));
-    } else {
-        for acct in &agy.accounts {
-            let acct_procs = agy.running_count_for(&acct.id);
-            let (mark, role_sfx, row_style) = if acct.is_auth_failed() {
-                ("⚠", String::new(), Style::default().fg(STATUS_FAILED))
-            } else if is_auto_mode {
-                if acct_procs > 0 {
-                    (
-                        "●",
-                        format!(" (池内·{acct_procs}进程)"),
-                        Style::default().fg(STATUS_RUNNING),
-                    )
-                } else {
-                    ("·", " (池内)".to_string(), primary())
-                }
-            } else if acct.active {
-                ("★", " (固定)".to_string(), primary())
-            } else {
-                ("·", " (闲置)".to_string(), primary())
-            };
-            let name = acct.display_name(app.is_account_revealed(&acct.id));
-            let host_sfx = if agy.is_host_login(&acct.id) {
-                " [主控]"
-            } else if agy.is_pending_host_login(&acct.id) {
-                " [待切主控]"
-            } else {
-                ""
-            };
-            let mut summary = format!("  {mark} {name}{host_sfx}{role_sfx}");
-            if let Some(q) = &acct.quota {
-                if q.is_auth_failed() {
-                    summary.push_str("  ⚠ 登录已失效");
-                } else if q.ok && !q.identity_mismatch {
-                    if let Some(e) = q.entries.first() {
-                        let ratio = (e.remaining_pct_x100 as f64 / 10000.0).clamp(0.0, 1.0);
-                        let (fill, empty) = build_horiz_bar(ratio, 8);
-                        let pct = (e.remaining_pct_x100 + 50) / 100;
-                        let warn = find_entry_depletion_note(acct, e);
-                        summary.push_str(&format!("  {fill}{empty} {pct}%{warn}"));
-                    }
-                } else if q.identity_mismatch {
-                    summary.push_str("  ⚠ 身份不符，未更新");
-                }
-            }
-            lines.push(Line::from(Span::styled(truncate(&summary, inner_w), row_style)));
-        }
-    }
-    lines.push(Line::raw(""));
-
-    // 远端/本地 GPU 算力（有状态时展示，无配置/不可达时静默隐藏）
-    if let Some(ref gpu) = app.gpu {
-        let hdr_style = if gpu.has_attention() {
-            Style::default()
-                .fg(STATUS_FAILED)
-                .add_modifier(Modifier::BOLD)
-        } else if gpu.is_busy() {
-            Style::default()
-                .fg(STATUS_RUNNING)
-                .add_modifier(Modifier::BOLD)
-        } else if gpu.stale {
-            Style::default().fg(STATUS_PENDING)
-        } else {
-            Style::default().fg(STATUS_QUEUED).add_modifier(Modifier::BOLD)
-        };
-        let hdr_txt = if gpu.is_managed_table() {
-            if gpu.has_attention() {
-                "▸ GPU 节点表 · ⚠ 异常 (按 g 详情)"
-            } else if gpu.is_busy() {
-                "▸ GPU 节点表 · 活跃 (按 g 详情)"
-            } else if gpu.stale {
-                "▸ GPU 节点表 · 缓存旧 (按 g 详情)"
-            } else {
-                "▸ GPU 节点表 · 空闲 (按 g 详情)"
-            }
-        } else if gpu.is_busy() {
-            "▸ GPU 算力 · 计算中"
-        } else if gpu.stale {
-            "▸ GPU 算力 · 缓存旧"
-        } else {
-            "▸ GPU 算力 · 空闲"
-        };
-        lines.push(Line::from(Span::styled(
-            truncate(hdr_txt, inner_w),
-            hdr_style,
-        )));
-        lines.extend(build_gpu_detail_lines(
-            app,
-            gpu,
-            inner_w,
-            current_utc_epoch(),
-        ));
-        lines.push(Line::raw(""));
-    }
-
-    // Colab 算力（有状态时展示，无安装/未授权时静默隐藏）
-    if let Some(ref colab) = app.colab {
-        let hdr_style = if colab.idle_alert.is_some() {
-            Style::default()
-                .fg(STATUS_FAILED)
-                .add_modifier(Modifier::BOLD)
-        } else if colab.active_assignments > 0 {
-            Style::default()
-                .fg(STATUS_RUNNING)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            bold_primary()
-        };
-        let cap_tag = if colab.is_multi_account() {
-            let cap = colab
-                .effective_capacity()
-                .unwrap_or_else(|| colab.accounts.len().max(1) * 2);
-            format!(" {}/{cap}", colab.active_assignments)
-        } else {
-            String::new()
-        };
-        let hdr_txt = if colab.idle_alert.is_some() {
-            format!("▸ Colab 算力{cap_tag} · ⚠ 空转告警 (按 X 停机)")
-        } else if colab.active_assignments > 0 {
-            format!("▸ Colab 算力{cap_tag} · 运行中 (按 X 停机)")
-        } else {
-            format!("▸ Colab 算力{cap_tag} · 空闲")
-        };
-        lines.push(Line::from(Span::styled(
-            truncate(&hdr_txt, inner_w),
-            hdr_style,
-        )));
-        lines.extend(build_colab_detail_lines(
-            app,
-            colab,
-            inner_w,
-            current_utc_epoch(),
-        ));
-        lines.push(Line::raw(""));
-    }
-
-    // ⑤ 代码量
-    lines.push(Line::from(Span::styled(
-        truncate(
-            if app.lines_refreshing {
-                "▸ 代码量 (统计中…)"
-            } else {
-                "▸ 代码量"
-            },
-            inner_w,
-        ),
-        bold_primary(),
-    )));
-    if let Some(ref ls) = app.snapshot.line_stats {
-        lines.extend(build_line_stats_lines(ls, inner_w, "  ", app.repo_scope.as_deref()));
-    } else if let Some(ref err) = app.line_stats_error {
-        lines.push(Line::from(Span::styled(
-            truncate(&format!("  统计失败：{err}"), inner_w),
-            Style::default().fg(STATUS_FAILED),
-        )));
-    } else {
-        lines.push(Line::from(Span::styled(
-            if app.lines_refreshing {
-                "  统计各仓库默认分支代码量中…"
-            } else {
-                "  未加载（按 Q 刷新）"
-            },
-            muted(),
-        )));
-    }
-    lines.push(Line::raw(""));
-
-    // ③ 工作表推进链
-    let wc = app.filtered_work_counts();
-    lines.push(Line::from(Span::styled(
-        truncate(
-            &format!(
-                "▸ 工作表推进链 (推进 {} · 定时/暂缓 {})",
-                wc.active_pool(),
-                pulse.work_timed + pulse.work_deferred
-            ),
-            inner_w,
-        ),
-        Style::default()
-            .fg(STATUS_QUEUED)
-            .add_modifier(Modifier::BOLD),
-    )));
-    let wrows = app.overview_work_chain_rows();
-    if wrows.is_empty() {
-        lines.push(Line::from(Span::styled(
-            truncate("  当前无推进中工作链（按 2 查看工作表）", inner_w),
-            muted(),
-        )));
-    } else {
-        for r in &wrows {
-            if let WorkRow::Item { work_idx, depth, .. } = r {
-                let w = &app.snapshot.work[*work_idx];
-                let indent = "  ".repeat((*depth).min(3) + 1);
-                let txt = format!(
-                    "{indent}{} [{}] {} · {}",
-                    w.state_badge(),
-                    w.id,
-                    w.display_title(),
-                    app.snapshot.work_live_status(w)
-                );
-                lines.push(Line::from(Span::styled(truncate(&txt, inner_w), primary())));
-            }
-        }
-    }
-    lines.push(Line::raw(""));
-
-    // ⑤ 最近交付
-    let deliveries = app.overview_delivery_entries();
-    lines.push(Line::from(Span::styled(
-        truncate(
-            &format!(
-                "▸ 最近交付 (今日合入 {} · 近7d {})",
-                pulse.merged_today,
-                deliveries.len()
-            ),
-            inner_w,
-        ),
-        bold_primary(),
-    )));
-    if deliveries.is_empty() {
-        lines.push(Line::from(Span::styled("  近 7 天暂无已合入交付", muted())));
-    } else {
-        for d in &deliveries {
-            let when = format_iso_local_short(&d.applied_at, &app.snapshot.today_ymd)
-                .unwrap_or_else(|| "-".to_string());
-            let txt = format!(
-                "  {when} [{}] {} ({}f · {}轮)",
-                d.repo,
-                d.name,
-                d.changes_files,
-                d.rounds.max(1)
-            );
-            lines.push(Line::from(Span::styled(truncate(&txt, inner_w), primary())));
-        }
-    }
-
-    let max_scroll = lines.len().saturating_sub(inner_h);
-    if app.overview_scroll > max_scroll {
-        app.overview_scroll = max_scroll;
-    }
-    let footer = if lines.len() > inner_h && inner_h > 0 {
-        format!(
-            " {}-{}/{} ",
-            app.overview_scroll + 1,
-            (app.overview_scroll + inner_h).min(lines.len()),
-            lines.len()
-        )
-    } else {
-        String::new()
-    };
-    let mut block = rounded_block(
-        Line::from(Span::styled(" 总览 ", bold_primary())),
-        matches!(app.overlay, Overlay::None),
-    );
-    if !footer.is_empty() {
-        block = block.title_bottom(Line::from(Span::styled(footer, muted())));
-    }
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let visible: Vec<Line> = lines
-        .into_iter()
-        .skip(app.overview_scroll)
-        .take(inner_h)
-        .collect();
-    frame.render_widget(Paragraph::new(visible), inner);
 }
 
 #[cfg(test)]
@@ -2646,7 +2055,7 @@ mod tests {
     }
 
     #[test]
-    fn line_stats_highlights_active_scope_and_promotes_repo_past_top_six() {
+    fn line_stats_highlights_active_scope_and_includes_all_repos() {
         let mut by_repo = Vec::new();
         for idx in 1..=8 {
             by_repo.push(RepoTotalLines {
@@ -2669,7 +2078,7 @@ mod tests {
             ..LineStatsSnapshot::default()
         };
 
-        // Unscoped: top 6 repos only, no highlight marker, `… 其余 2 仓`
+        // Expanded statistics include every repository.
         let unscoped = build_line_stats_lines(&ls, 64, "", None);
         let unscoped_txt: String = unscoped
             .iter()
@@ -2677,9 +2086,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(unscoped_txt.contains("repo-1") && unscoped_txt.contains("repo-6"), "{unscoped_txt}");
-        assert!(!unscoped_txt.contains("repo-7"), "{unscoped_txt}");
+        assert!(unscoped_txt.contains("repo-7"), "{unscoped_txt}");
         assert!(!unscoped_txt.contains("▸ "), "{unscoped_txt}");
-        assert!(unscoped_txt.contains("… 其余 2 仓"), "{unscoped_txt}");
+        assert!(unscoped_txt.contains("repo-8"), "{unscoped_txt}");
 
         // Scoped to repo-7 (originally outside top 6): pulled into visible 6 with `▸ ` highlight
         let scoped = build_line_stats_lines(&ls, 64, "", Some("repo-7"));
@@ -2690,6 +2099,6 @@ mod tests {
             .join("\n");
         assert!(scoped_txt.contains("▸ repo-7"), "repo-7 must be visible and highlighted:\n{scoped_txt}");
         assert!(scoped_txt.contains("repo-1"), "host-wide comparison must remain:\n{scoped_txt}");
-        assert!(scoped_txt.contains("… 其余 2 仓"), "{scoped_txt}");
+        assert!(scoped_txt.contains("repo-8"), "{scoped_txt}");
     }
 }

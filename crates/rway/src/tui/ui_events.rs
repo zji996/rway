@@ -5,7 +5,7 @@ use crate::tui::app::{App, FocusPane, Overlay};
 use crate::tui::model::*;
 use crate::tui::ui::{
     bold_primary, muted, primary, push_indented_wrapped, push_wrapped, rounded_block,
-    section_header, NARROW_BREAKPOINT, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
+    section_header, tab_columns, STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED,
     STATUS_RUNNING,
 };
 use crate::tui::width::{display_width, pad_right, truncate};
@@ -42,11 +42,7 @@ fn short_event_time(at: &str, today_ymd: &str) -> String {
 }
 
 pub(crate) fn render_events_tab(frame: &mut Frame, app: &mut App, area: Rect) {
-    if area.width >= NARROW_BREAKPOINT {
-        let body = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(area);
+    if let Some(body) = tab_columns(app.tab, area) {
         render_events_list_pane(frame, app, body[0]);
         render_event_detail_pane(frame, app, body[1]);
     } else {

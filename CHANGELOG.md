@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `rway`：新增 `redact.rs` 共用正向公开工作 ID 集合与类型化脱敏投影（W968）——`snapshot --json --redact` 增量输出 `work[].eta`、`activeRuns[]` 进度字段（`stageDetail`/`reviewRound`/`queueAhead`/`elapsedSeconds`/`stalled`/`blockerKind`/`eta`，匿名/私密运行保持 `workId: null` 且不填进度、不编造 `maxRounds`）与仅聚合公开运行的顶层 `wave`；`events --json --redact` 升级为「事件种类 + 公开工作/状态 + 字段值」三层正向白名单并补齐运行事件生产端及内部 `run -> work` 映射解析（零泄露 run ID 与自由字符串）。
+- `rway`：TUI 四页统一在 116 列切换双栏，工作表与总览独立显示进度和预计合入时间，工作卡按行动顺序展示前置条件与下一步。总览聚合运行、最近交付和资源健康，按 `i` 展开代码量统计。
 
 ## rway 7.4.2 - 2026-12-14
 

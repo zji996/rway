@@ -7,11 +7,11 @@ use crate::tui::markdown::render_markdown;
 use crate::tui::model::*;
 use crate::tui::ui::{
     bold_primary, format_tokens_short, muted, primary, push_indented_wrapped, push_wrapped,
-    rounded_block, run_glyph_color, section_header, COMPACT_BREAKPOINT, NARROW_BREAKPOINT,
-    STATUS_FAILED, STATUS_PENDING, STATUS_QUEUED, STATUS_RUNNING,
+    rounded_block, run_glyph_color, section_header, tab_columns, COMPACT_BREAKPOINT, STATUS_FAILED,
+    STATUS_PENDING, STATUS_QUEUED, STATUS_RUNNING,
 };
 use crate::tui::width::{display_width, pad_left, pad_right, truncate, wrap_text};
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
@@ -1315,7 +1315,7 @@ fn render_candidate_detail_item(
 
 
 // ---------------------------------------------------------------------------
-// `2 工作` View: 54:46 Dual-Pane (Left Dependency Tree + Right Live Work Card)
+// `2 工作` View: Left Dependency Tree + Right Live Work Card
 // ---------------------------------------------------------------------------
 
 pub(crate) fn run_stage_color(stage: RunStage) -> Color {
@@ -1384,14 +1384,11 @@ pub(crate) fn table_row_state_glyph_color(state: &str) -> (&'static str, Option<
 }
 
 pub(crate) fn render_work_tab(frame: &mut Frame, app: &mut App, area: Rect) {
-    if area.width >= NARROW_BREAKPOINT {
-        let body = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
-            .split(area);
+    if let Some(body) = tab_columns(app.tab, area) {
         render_work_tree_pane(frame, app, body[0], true);
         render_work_detail_pane(frame, app, body[1]);
     } else {
+        app.focus = FocusPane::List;
         render_work_tree_pane(frame, app, area, false);
     }
 }
@@ -1468,7 +1465,7 @@ fn render_work_detail_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         format!(" [{}]", item.repo_label)
     };
-    let title_str = format!(" 工作卡 · {}{repo_part} ", item.id);
+    let title_str = format!(" 工作卡{repo_part} · i 详情 ");
     let mut block = rounded_block(
         Line::from(Span::styled(
             truncate(&title_str, inner_w.saturating_sub(2)),
@@ -2122,10 +2119,16 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
                 if compact {
                     format!(" 工作表 (推进 {active_pool}{stale_suffix}) ")
                 } else {
-                    format!(
+                    let mut title = format!(
                         " 工作表 (推进 {active_pool}{stale_suffix} · 今日完成 {} / 共 {}{work_eta_suffix}) ",
                         c.done_today, c.done_total
-                    )
+                    );
+                    if display_width(&title) > area.width.saturating_sub(2) as usize {
+                        title = title
+                            .replace("活跃链预计 ", "预计 ")
+                            .replace("今日完成 ", "今日 ");
+                    }
+                    title
                 }
             } else {
                 format!(" 工作表 · 滤:{} ", truncate(&app.filter, 16))
@@ -2267,18 +2270,20 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
     }
 
     let mut lines: Vec<Line> = Vec::with_capacity(inner_h);
-    let max_id_w = app
-        .work_rows
-        .iter()
-        .filter_map(|r| match r {
-            WorkRow::Item { work_idx, .. } => Some(display_width(&app.snapshot.work[*work_idx].id)),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(4);
-    let cols = WorkColWidths::compute(inner_w, max_id_w, app.repo_scope.is_some());
+    let base = WorkColWidths::compute(app, &app.work_rows, inner_w);
+    let mut cols = base;
+    let mut repo = None;
     if show_col_header {
-        lines.push(render_work_col_header(cols, inner_w));
+        // A separate repo header only fits when every work group reserves that column.
+        // Otherwise the shared title heading spans both the repo hint and the title.
+        let header = app
+            .work_rows
+            .split(|r| matches!(r, WorkRow::GroupHeader { .. } | WorkRow::FoldToggle { .. }))
+            .filter(|group| group.iter().any(|row| matches!(row, WorkRow::Item { .. })))
+            .map(|group| base.for_group(app, group).0)
+            .min_by_key(|cols| cols.repo_w)
+            .unwrap_or(base);
+        lines.push(header.header());
     }
     if empty_open_banner {
         let banner = format!(
@@ -2292,6 +2297,17 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
     let win_end = win_start + view_h;
 
     for (row_idx, row) in app.work_rows.iter().enumerate() {
+        if matches!(
+            row,
+            WorkRow::GroupHeader { .. } | WorkRow::FoldToggle { .. }
+        ) {
+            let group = &app.work_rows[row_idx + 1..];
+            let end = group
+                .iter()
+                .position(|r| matches!(r, WorkRow::GroupHeader { .. } | WorkRow::FoldToggle { .. }))
+                .unwrap_or(group.len());
+            (cols, repo) = base.for_group(app, &group[..end]);
+        }
         let (r_start, r_h) = row_spans_meta[row_idx];
         if r_start + r_h <= win_start || r_start >= win_end {
             continue;
@@ -2306,6 +2322,7 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
                 *bucket,
                 *own_count,
                 *attached_downstream,
+                repo,
                 inner_w,
             )],
             WorkRow::FoldToggle {
@@ -2328,6 +2345,7 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
                         .count(),
                 ),
                 c.done_today,
+                repo,
                 inner_w,
             )],
             WorkRow::Candidate { cand_idx } => vec![render_work_candidate_row(
@@ -2371,18 +2389,17 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
             WorkRow::Item {
                 work_idx,
                 depth,
-                branch_guides,
-                is_last_sibling,
                 extra_deps,
                 run_count,
                 runs_expanded,
+                ..
             } => {
                 let item = &app.snapshot.work[*work_idx];
-                let live = app.snapshot.work_live_status(item);
-                let stale_info = app.snapshot.work_item_stale_info(item);
-                let tokens_total = app.snapshot.work_tokens_total(item);
-                let stage_tag = app.snapshot.work_stage_tag(item);
                 if compact {
+                    let live = app.snapshot.work_live_status(item);
+                    let stale_info = app.snapshot.work_item_stale_info(item);
+                    let tokens_total = app.snapshot.work_tokens_total(item);
+                    let stage_tag = app.snapshot.work_stage_tag(item);
                     render_work_item_compact(
                         item,
                         &live,
@@ -2394,30 +2411,15 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
                         *run_count,
                         *runs_expanded,
                         selected,
-                        app.repo_scope.is_none(),
+                        cols.mixed,
                         inner_w,
                     )
                 } else {
-                    vec![render_work_item_wide(
-                        item,
-                        &live,
-                        stage_tag,
-                        stale_info,
-                        tokens_total,
-                        *depth,
-                        branch_guides,
-                        *is_last_sibling,
-                        *extra_deps,
-                        *run_count,
-                        *runs_expanded,
-                        selected,
-                        cols,
-                        show_inline_repo,
-                        inner_w,
-                    )]
+                    vec![render_work_item_wide(app, row, selected, cols)]
                 }
             }
             WorkRow::RunSub {
+                work_idx,
                 repo_idx,
                 run_idx,
                 round_idx,
@@ -2436,7 +2438,7 @@ fn render_work_tree_pane(frame: &mut Frame, app: &mut App, area: Rect, dual_pane
                     selected,
                     &app.snapshot.today_ymd,
                     cols.tokens_w,
-                    show_inline_repo,
+                    work_idx.is_none() && show_inline_repo,
                     inner_w,
                 )]
             }
@@ -2498,92 +2500,110 @@ fn render_work_candidate_row(
     }
 }
 
+const PROGRESS_W: usize = 12;
+const ETA_W: usize = 11;
+
 #[derive(Clone, Copy)]
-struct WorkColWidths {
+pub(super) struct WorkColWidths {
     id_w: usize,
     repo_w: usize,
     title_w: usize,
-    state_w: usize,
-    status_w: usize,
     tokens_w: usize,
+    mixed: bool,
 }
 
 impl WorkColWidths {
-    fn compute(width: usize, max_id_w: usize, hide_repo_col: bool) -> Self {
-        let id_w = if width >= 86 {
-            max_id_w.clamp(4, 12)
+    // Measure all filtered rows, including those above and below the viewport.
+    pub(super) fn compute(app: &App, rows: &[WorkRow], width: usize) -> Self {
+        let id_w = rows
+            .iter()
+            .filter_map(|row| match row {
+                WorkRow::Item { work_idx, .. } => {
+                    Some(display_width(&app.snapshot.work[*work_idx].id))
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(4)
+            .clamp(4, 8);
+        let mut title_w = width.saturating_sub(6 + id_w + PROGRESS_W + ETA_W + 4);
+        let tokens_w = if width >= 86
+            && title_w >= 28 + 7
+            && rows.iter().any(|row| {
+                match row {
+                    WorkRow::Item { work_idx, .. } => app
+                        .snapshot
+                        .work_tokens_total(&app.snapshot.work[*work_idx]),
+                    WorkRow::RunSub {
+                        repo_idx, run_idx, ..
+                    } => app.snapshot.repos[*repo_idx].runs[*run_idx].effective_tokens_total(),
+                    _ => None,
+                }
+                .unwrap_or_default()
+                    > 0
+            }) {
+            title_w -= 7;
+            6
         } else {
-            max_id_w.clamp(4, 8)
-        };
-        let repo_w = if hide_repo_col {
             0
-        } else if width >= 96 {
-            10
-        } else if width >= 82 {
-            8
-        } else {
-            0
         };
-        let state_w = 6;
-        let tokens_w = if width >= 62 { 6 } else { 0 };
-        let status_w = if width >= 116 {
-            30
-        } else if width >= 94 {
-            24
-        } else if width >= 78 {
-            18
-        } else if width >= 58 {
-            16
-        } else {
-            14
-        };
-        let repo_extra = if repo_w > 0 { repo_w + 1 } else { 0 };
-        let tok_extra = if tokens_w > 0 { tokens_w + 1 } else { 0 };
-        let fixed = 6 + id_w + 1 + repo_extra + 1 + state_w + 1 + status_w + tok_extra;
-        let title_w = width.saturating_sub(fixed).max(8);
         Self {
             id_w,
-            repo_w,
+            repo_w: 0,
             title_w,
-            state_w,
-            status_w,
             tokens_w,
+            mixed: false,
         }
     }
-}
 
-fn render_work_col_header(cols: WorkColWidths, width: usize) -> Line<'static> {
-    let mut s = format!("      {} ", pad_right("ID", cols.id_w));
-    if cols.repo_w > 0 {
-        s.push_str(&pad_right("仓库", cols.repo_w));
-        s.push(' ');
+    /// Only work items determine a group's repository. Runs may be cross-repository.
+    pub(super) fn for_group<'a>(
+        mut self,
+        app: &'a App,
+        rows: &[WorkRow],
+    ) -> (Self, Option<&'a str>) {
+        let mut repos = rows.iter().filter_map(|row| match row {
+            WorkRow::Item { work_idx, .. } => {
+                Some(app.snapshot.work[*work_idx].repo_label.as_str())
+            }
+            _ => None,
+        });
+        let first = repos.next();
+        self.mixed = app.repo_scope.is_none() && repos.any(|repo| Some(repo) != first);
+        if self.mixed && self.title_w >= 28 + 9 {
+            self.repo_w = 8;
+            self.title_w -= 9;
+        }
+        (self, first.filter(|s| !self.mixed && !s.is_empty()))
     }
-    let status_header = if cols.status_w >= 19 {
-        "此刻在干什么 / 预估"
-    } else if cols.status_w >= 12 {
-        "此刻在干什么"
-    } else {
-        "当前动态"
-    };
-    s.push_str(&format!(
-        "{} {} {}",
-        pad_right("标题", cols.title_w),
-        pad_right("状态", cols.state_w),
-        pad_right(status_header, cols.status_w),
-    ));
-    if cols.tokens_w > 0 {
-        s.push(' ');
-        s.push_str(&pad_left("用量", cols.tokens_w));
+
+    pub(super) fn header(self) -> Line<'static> {
+        let mut s = format!("      {} ", pad_right("ID", self.id_w));
+        if self.repo_w > 0 {
+            s.push_str(&pad_right("仓库", self.repo_w));
+            s.push(' ');
+        }
+        s.push_str(&pad_right("标题", self.title_w));
+        s.push_str(&format!(
+            " {}  {}",
+            pad_right("进度", PROGRESS_W),
+            pad_left("预计合入", ETA_W)
+        ));
+        if self.tokens_w > 0 {
+            s.push_str(&format!(" {}", pad_left("用量", self.tokens_w)));
+        }
+        Line::from(Span::styled(s, muted()))
     }
-    Line::from(Span::styled(truncate(&s, width), muted()))
 }
 
 fn render_work_group_header(
     bucket: WorkBucket,
     own_count: usize,
     attached_downstream: usize,
+    repo: Option<&str>,
     width: usize,
 ) -> Line<'static> {
+    let tag = repo.map(|name| format!(" [{name}]")).unwrap_or_default();
     if bucket == WorkBucket::Owner {
         let badge = format!(" ◆ 待你拍板 {own_count} 条 ");
         let badge_w = display_width(&badge);
@@ -2596,8 +2616,8 @@ fn render_work_group_header(
         }
         let mut spans = vec![Span::raw(" "), Span::styled(badge, badge_style)];
         let mut used = 1 + badge_w;
-        let hint = " Enter 查详情 ";
-        let hint_w = display_width(hint);
+        let hint = format!("{tag} Enter 查详情 ");
+        let hint_w = display_width(&hint);
         if used + hint_w + 3 <= width {
             spans.push(Span::styled(hint, muted()));
             used += hint_w;
@@ -2623,10 +2643,11 @@ fn render_work_group_header(
     if bucket == WorkBucket::TimedWait {
         details.push("不计入当前推进 ETA".to_string());
     }
-    let label = format!(" ▾ {} ({})", bucket.label(), details.join(" · "));
+    let label = format!(" ▾ {} ({}){tag}", bucket.label(), details.join(" · "));
     Line::from(Span::styled(truncate(&label, width), style))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_work_fold_row(
     kind: WorkFoldKind,
     count: usize,
@@ -2634,6 +2655,7 @@ fn render_work_fold_row(
     selected: bool,
     deferred_meta: (Option<&str>, usize),
     done_today: usize,
+    repo: Option<&str>,
     width: usize,
 ) -> Line<'static> {
     let (earliest_deferred, stale_deferred) = deferred_meta;
@@ -2691,6 +2713,11 @@ fn render_work_fold_row(
                 format!("{arrow} 外挂表 {count} 张（Space 展开）")
             }
         }
+    };
+    let label = if let Some(repo) = repo {
+        format!("{label} [{repo}]")
+    } else {
+        label
     };
     if selected {
         let rev = Style::default().add_modifier(Modifier::REVERSED);
@@ -2898,28 +2925,6 @@ fn render_external_table_folded_row(
     }
 }
 
-pub(crate) fn format_tree_prefix_wide(depth: usize, branch_guides: &[bool], is_last_sibling: bool) -> String {
-    if depth == 0 {
-        return String::new();
-    }
-    let capped = depth.min(4);
-    let mut s = String::new();
-    for level in 0..capped.saturating_sub(1) {
-        let has_more = branch_guides.get(level).copied().unwrap_or(false);
-        if has_more {
-            s.push_str("│  ");
-        } else {
-            s.push_str("   ");
-        }
-    }
-    if is_last_sibling {
-        s.push_str("└─ ");
-    } else {
-        s.push_str("├─ ");
-    }
-    s
-}
-
 fn format_tree_prefix_compact(depth: usize) -> String {
     if depth == 0 {
         return String::new();
@@ -2928,26 +2933,16 @@ fn format_tree_prefix_compact(depth: usize) -> String {
     format!("{}↳ ", " ".repeat(capped.saturating_sub(1)))
 }
 
-fn work_item_eta_tag(item: &WorkItem, compact: bool) -> Option<(String, Color)> {
+fn work_item_eta_tag(item: &WorkItem) -> Option<(String, Color)> {
     if item.state == "done" {
         return None;
     }
     let eta = item.eta.as_ref()?;
-    let raw = if compact {
-        eta.compact_badge.trim()
-    } else if !eta.focus_badge.trim().is_empty() {
-        eta.focus_badge.trim()
-    } else {
-        eta.compact_badge.trim()
-    };
+    let raw = eta.compact_badge.trim();
     if raw.is_empty() || raw == "-" || raw == "完成" {
         return None;
     }
-    let badge = if compact {
-        truncate(raw, 6)
-    } else {
-        raw.to_string()
-    };
+    let badge = truncate(raw, 6);
     let color = if eta.stopped_clock {
         let severe = eta.blocker_kind.as_deref().is_some_and(|k| {
             matches!(
@@ -2969,12 +2964,11 @@ fn work_item_eta_tag(item: &WorkItem, compact: bool) -> Option<(String, Color)> 
 /// Combine `live_status` and `eta_tag` cleanly without repeating upstream targets
 /// (e.g. `等 W119 关闭` + `等W119(~04:40)` -> `等 W119 关闭` + ` (~04:40)`;
 /// `等 阶段 2 · T3.1 合入` + `等 阶段 2 · T3.1（交付 ~03:47，合入 ~03:55）` -> single sentence).
-pub(crate) fn merge_work_live_and_eta(
+fn merge_work_live_and_eta(
     item: &WorkItem,
     live_status: &str,
-    compact: bool,
 ) -> (String, Option<(String, Color)>) {
-    let Some((raw_tag, color)) = work_item_eta_tag(item, compact) else {
+    let Some((raw_tag, color)) = work_item_eta_tag(item) else {
         return (live_status.to_string(), None);
     };
     let badge = raw_tag.trim();
@@ -3118,219 +3112,307 @@ fn compact_inline_repo_tag(raw_repo: &str, avail_w: usize) -> Option<String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_work_item_wide(
-    item: &WorkItem,
-    live_status: &str,
-    stage_tag: Option<RunStage>,
-    stale_info: Option<(u64, bool)>,
-    tokens_total: Option<u64>,
-    depth: usize,
-    branch_guides: &[bool],
-    is_last_sibling: bool,
-    extra_deps: usize,
-    run_count: usize,
-    runs_expanded: bool,
+fn repo_prefix(repo: &str, budget: usize) -> String {
+    let key = App::repo_lane_key(repo);
+    let mut prefix = String::new();
+    for c in key.chars() {
+        prefix.push(c);
+        if display_width(&prefix) > budget {
+            prefix.pop();
+            break;
+        }
+    }
+    prefix
+}
+
+fn wait_target(raw: &str) -> Option<&str> {
+    let (kind, id) = raw.split_once(':')?;
+    matches!(kind, "work_applied" | "work_closed" | "owner").then_some(id.trim())
+}
+
+fn work_eta(item: &WorkItem) -> (&str, Color) {
+    match item.eta.as_ref().filter(|_| item.state != "done") {
+        Some(eta) if eta.stopped_clock => ("停表", STATUS_PENDING),
+        Some(eta) => {
+            let raw = eta.p50_clock.as_deref().unwrap_or(&eta.compact_badge);
+            let clock = raw.trim().trim_matches(['(', ')', '~']);
+            if matches!(clock.len(), 5 | 11) && clock.as_bytes()[clock.len() - 3] == b':' {
+                (clock, STATUS_QUEUED)
+            } else {
+                ("—", Color::DarkGray)
+            }
+        }
+        _ => ("—", Color::DarkGray),
+    }
+}
+
+fn work_progress(app: &App, item: &WorkItem) -> (String, Color) {
+    let snap = &app.snapshot;
+    let color = work_item_glyph_color(item).1.unwrap_or(Color::DarkGray);
+    if item.state == "done" {
+        if item.closed_kind == "dropped" && !item.close_reason.is_empty() {
+            return (item.close_reason.clone(), color);
+        }
+        return (snap.work_live_status(item), color);
+    }
+    if let Some(eta) = item.eta.as_ref().filter(|eta| eta.stopped_clock) {
+        let (label, color) = match eta.blocker_kind.as_deref() {
+            Some("premerge_failed") => ("预合并失败", STATUS_FAILED),
+            Some("premerge_conflict") => ("预合并冲突", STATUS_FAILED),
+            Some("stall_warning") => ("运行卡住", STATUS_FAILED),
+            Some("controller_question") => ("等主控答复", STATUS_PENDING),
+            Some("controller_sign") => ("等主控签字", STATUS_PENDING),
+            Some("controller_review") => ("等主控审查", STATUS_PENDING),
+            Some("controller_merge") => ("等主控合入", STATUS_PENDING),
+            Some("owner") => (eta.focus_badge.as_str(), STATUS_PENDING),
+            Some("external_time") => ("等定时", STATUS_PENDING),
+            _ if item.is_pure_timed_wait() => ("等定时", STATUS_PENDING),
+            _ => (eta.compact_badge.as_str(), STATUS_PENDING),
+        };
+        let label = if label.is_empty() || label == "-" {
+            eta.blocker_label.as_deref().unwrap_or("阻塞")
+        } else {
+            label
+        };
+        return (label.to_string(), color);
+    }
+    if item.state == "blocked" {
+        let mut pending = item
+            .wait_on_status
+            .iter()
+            .filter(|ws| !ws.satisfied)
+            .map(|ws| ws.condition.as_str())
+            .chain(
+                item.wait_on
+                    .iter()
+                    .filter(|_| item.wait_on_status.is_empty())
+                    .map(String::as_str),
+            );
+        if let Some(target) = pending.next().and_then(wait_target) {
+            let extra = pending.count();
+            let suffix = if extra > 0 {
+                format!(" +{extra}")
+            } else {
+                String::new()
+            };
+            return (format!("等 {target}{suffix}"), STATUS_PENDING);
+        }
+        return (snap.work_live_status(item), STATUS_PENDING);
+    }
+    if item.is_missing_owner_advice() {
+        return ("缺建议".into(), STATUS_PENDING);
+    }
+    if !item.claimed && item.owner.is_none() {
+        if let Some((_, _, run)) = snap.find_run_for_work(item) {
+            if run.group == GroupKind::Queued {
+                let ahead = run
+                    .queue_ahead
+                    .or(run.measure_waiting_ahead)
+                    .map(|n| format!(" 前{n}"))
+                    .unwrap_or_default();
+                return (format!("排队{ahead}"), STATUS_QUEUED);
+            }
+            if let Some(pm) = run.premerge.as_ref().filter(|_| !run.applied) {
+                if matches!(pm.status.as_str(), "failed" | "conflict") {
+                    return (pm.full_label(), STATUS_FAILED);
+                }
+                if matches!(
+                    pm.status.as_str(),
+                    "ready" | "running" | "pending" | "stale"
+                ) {
+                    return (pm.full_label(), STATUS_PENDING);
+                }
+            }
+            if !run.applied
+                && (matches!(
+                    run.state.as_str(),
+                    "failed" | "rejected" | "crashed" | "timeout" | "launch_failed"
+                ) || matches!(run.accept, AcceptStatus::Failed { .. }))
+            {
+                return (run.state_badge().into_owned(), STATUS_FAILED);
+            }
+            if let Some(stage) = snap.work_stage_tag(item) {
+                let suffix = if matches!(stage, RunStage::Review | RunStage::Rework) {
+                    let round = run
+                        .review
+                        .as_ref()
+                        .map(|rev| {
+                            if stage == RunStage::Rework {
+                                rev.round.max(rev.rework_rounds)
+                            } else {
+                                rev.round
+                            }
+                        })
+                        .filter(|&n| n > 0)
+                        .or_else(|| {
+                            run.chain_rounds
+                                .iter()
+                                .find(|r| r.current && r.kind == "rework")
+                                .map(|r| r.round as u64)
+                        });
+                    round.map(|n| format!(" R{n}")).unwrap_or_default()
+                } else if run.group == GroupKind::Running {
+                    run.elapsed_seconds
+                        .or(run.age_seconds)
+                        .map(|s| format!(" {}", format_duration(Some(s))))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                return (format!("{}{suffix}", stage.label()), run_stage_color(stage));
+            }
+        }
+    }
+    let live = snap.work_live_status(item);
+    if let Some((hours, severe)) = snap.work_item_stale_info(item) {
+        let prefix = if item.is_missing_brief() {
+            "缺说明"
+        } else {
+            ""
+        };
+        let tag = format!("停 {hours}h");
+        let text = format!("{prefix}{tag}");
+        return (
+            if display_width(&text) <= PROGRESS_W {
+                text.trim().into()
+            } else {
+                tag
+            },
+            if severe {
+                STATUS_FAILED
+            } else {
+                STATUS_PENDING
+            },
+        );
+    }
+    if item.is_missing_brief() {
+        return (
+            if live.starts_with("缺说明") {
+                live
+            } else {
+                "缺说明".into()
+            },
+            STATUS_PENDING,
+        );
+    }
+    if item.state == "verify" {
+        return (compact_verify_live_status(&live, PROGRESS_W), color);
+    }
+    if item.state == "deferred" {
+        let label = if let Some(sd) = &item.stale_defer {
+            format!("⚡ {sd}")
+        } else {
+            live.strip_prefix("暂缓至 ").unwrap_or(&live).to_string()
+        };
+        return (label, STATUS_PENDING);
+    }
+    (live, color)
+}
+
+pub(super) fn render_work_item_wide(
+    app: &App,
+    row: &WorkRow,
     selected: bool,
     cols: WorkColWidths,
-    show_inline_repo: bool,
-    width: usize,
 ) -> Line<'static> {
-    let (glyph, status_color) = work_item_glyph_color(item);
-    let tree_prefix = format_tree_prefix_wide(depth, branch_guides, is_last_sibling);
-    let tree_w = display_width(&tree_prefix);
-    let expand_str = if run_count == 0 {
-        "  "
-    } else if runs_expanded {
-        "▾ "
+    let WorkRow::Item {
+        work_idx,
+        depth,
+        is_last_sibling,
+        run_count,
+        runs_expanded,
+        ..
+    } = row
+    else {
+        return Line::default();
+    };
+    let item = &app.snapshot.work[*work_idx];
+    let (glyph, _) = work_item_glyph_color(item);
+    let (progress, color) = work_progress(app, item);
+    let (eta, eta_color) = work_eta(item);
+    let overview = app.tab == crate::tui::app::ViewTab::Overview;
+    let expand = if *run_count == 0 || overview {
+        " "
+    } else if *runs_expanded {
+        "▾"
     } else {
-        "▸ "
+        "▸"
     };
-
-    let id_col = pad_right(&item.id, cols.id_w);
-    let repo_col = pad_right(&item.repo_label, cols.repo_w);
-
-    // Indent sits before ID and borrows width from the title column so state & live status stay aligned
-    let title_w = cols.title_w.saturating_sub(tree_w).max(6);
-    let inline_repo_tag = if show_inline_repo && cols.repo_w == 0 {
-        compact_inline_repo_tag(&item.repo_label, title_w)
+    // Six cells even at arbitrary depth. Keep the final branch and expansion affordance.
+    let branch = if *depth == 0 {
+        " "
+    } else if *is_last_sibling {
+        "└"
     } else {
-        None
+        "├"
     };
-    let title_inner_w = match &inline_repo_tag {
-        Some(tag) => title_w.saturating_sub(display_width(tag)),
-        None => title_w,
-    };
-    let title_col = pad_right(item.display_title(), title_inner_w);
-    let state_label = stage_tag
-        .map(RunStage::bracketed)
-        .unwrap_or_else(|| item.state_badge());
-    let state_col = pad_right(state_label, cols.state_w);
-
-    let extra_tag = if extra_deps > 0 {
-        format!(" +{extra_deps}")
+    let expand = if *depth > 0 && expand == " " {
+        "─"
     } else {
-        String::new()
+        expand
     };
-    let (merged_live, eta_tag) = merge_work_live_and_eta(item, live_status, false);
-    let tail_tags = work_item_tail_tags(item, eta_tag, stale_info, &merged_live);
-    let live_status = dedup_stale_live_status(&merged_live, stale_info.is_some());
-    let tail_w: usize = tail_tags.iter().map(|(t, _)| display_width(t)).sum();
-    let extra_w = display_width(&extra_tag);
-    let status_avail = cols.status_w.saturating_sub(extra_w + tail_w);
-    // State column already displays `暂缓` / `待闭环`; shorten redundant prefixes so narrow
-    // dual-pane status columns keep readable labels without truncating to `已…`.
-    let display_live = if item.state == "deferred" {
-        if let Some(ref sd) = item.stale_defer {
-            format!("⚡ {sd}")
-        } else if let Some(after) = live_status.strip_prefix("暂缓至 ") {
-            let with_zhi = format!("至 {after}");
-            if display_width(&with_zhi) <= status_avail {
-                with_zhi
-            } else {
-                after.to_string()
-            }
-        } else {
-            live_status.to_string()
-        }
-    } else if item.state == "verify" && display_width(live_status) > status_avail {
-        compact_verify_live_status(live_status, status_avail)
+    let accent = Style::default().fg(color).add_modifier(Modifier::BOLD);
+    // On the overview there is no inline expansion. Fit a mixed-repo hint in its place.
+    let short_repo = cols.mixed && cols.repo_w == 0 && overview;
+    let prefix = if short_repo {
+        let label = repo_prefix(&item.repo_label, 2);
+        format!("{branch}{}", pad_right(&label, 2))
     } else {
-        live_status.to_string()
+        format!("{branch}{expand} ")
     };
-    let status_core = truncate(&display_live, status_avail);
-    let tail_plain: String = tail_tags.iter().map(|(t, _)| t.as_str()).collect();
-    let status_full = format!("{status_core}{extra_tag}{tail_plain}");
-    let status_pad = cols.status_w.saturating_sub(display_width(&status_full));
-    let tok_text = tokens_total
-        .filter(|&t| t > 0)
-        .map(format_tokens_short)
-        .unwrap_or_else(|| "-".to_string());
-    let tok_col = pad_left(&truncate(&tok_text, cols.tokens_w), cols.tokens_w);
-
-    if selected {
-        let rev = Style::default().add_modifier(Modifier::REVERSED);
-        let rev_bold = rev.add_modifier(Modifier::BOLD);
-        let accent = match status_color {
-            Some(c) => Style::default().fg(c).add_modifier(Modifier::BOLD),
-            None => bold_primary(),
-        };
-        let mut spans = vec![
-            Span::styled("▎", accent),
-            Span::styled(" ", rev),
-        ];
-        if !tree_prefix.is_empty() {
-            spans.push(Span::styled(tree_prefix, rev));
-        }
-        spans.push(Span::styled(expand_str, rev));
-        spans.push(Span::styled(format!("{glyph} "), rev_bold));
-        spans.push(Span::styled(id_col, rev_bold));
-        spans.push(Span::styled(" ", rev));
-        if cols.repo_w > 0 {
-            spans.push(Span::styled(repo_col, rev));
-            spans.push(Span::styled(" ", rev));
-        }
-        if let Some(tag) = inline_repo_tag {
-            spans.push(Span::styled(tag, rev));
-        }
-        spans.push(Span::styled(title_col, rev_bold));
-        spans.push(Span::styled(" ", rev));
-        spans.push(Span::styled(state_col, rev_bold));
-        spans.push(Span::styled(" ", rev));
-        spans.push(Span::styled(status_full, rev));
-        if cols.tokens_w > 0 {
-            if status_pad > 0 {
-                spans.push(Span::styled(" ".repeat(status_pad), rev));
-            }
-            spans.push(Span::styled(" ", rev));
-            spans.push(Span::styled(tok_col, rev));
-        }
-
-        let used: usize = spans.iter().map(|s| display_width(&s.content)).sum();
-        if used < width {
-            spans.push(Span::styled(" ".repeat(width - used), rev));
-        }
-        return Line::from(spans);
-    }
-
-    let state_style = if let Some(stage) = stage_tag {
-        Style::default()
-            .fg(run_stage_color(stage))
-            .add_modifier(Modifier::BOLD)
-    } else {
-        match status_color {
-            Some(c) => Style::default().fg(c),
-            None => muted(),
-        }
-    };
-    let title_style = if item.state == "done" {
-        muted()
-    } else if item.owner.is_some() {
-        bold_primary()
-    } else {
-        primary()
-    };
-    let status_style = if (item.owner.is_some() && item.state != "done")
-        || (item.is_missing_brief() && status_core.contains("缺说明"))
-        || item.stale_defer.is_some()
-    {
-        Style::default().fg(STATUS_PENDING)
-    } else if matches!(item.state.as_str(), "active" | "attention" | "verify") {
-        state_style
-    } else {
-        muted()
-    };
-
-    let mut spans = vec![Span::raw("  ")];
-    if !tree_prefix.is_empty() {
-        spans.push(Span::styled(tree_prefix, muted()));
-    }
-    spans.push(Span::styled(
-        expand_str,
-        if run_count > 0 { primary() } else { muted() },
-    ));
-    spans.push(Span::styled(
-        format!("{glyph} "),
-        state_style.add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::styled(id_col, bold_primary()));
-    spans.push(Span::raw(" "));
+    let mut spans = vec![
+        Span::styled(if selected { "▎" } else { " " }, accent),
+        Span::styled(prefix, muted()),
+        Span::styled(format!("{glyph} "), accent),
+        Span::styled(pad_right(&item.id, cols.id_w), bold_primary()),
+        Span::raw(" "),
+    ];
+    let mut title_w = cols.title_w;
     if cols.repo_w > 0 {
-        spans.push(Span::styled(repo_col, muted()));
-        spans.push(Span::raw(" "));
-    }
-    if let Some(tag) = inline_repo_tag {
+        spans.push(Span::styled(
+            format!("{} ", pad_right(&item.repo_label, cols.repo_w)),
+            muted(),
+        ));
+    } else if cols.mixed && !short_repo && title_w >= 10 {
+        let tag = format!("[{}] ", repo_prefix(&item.repo_label, 3));
+        title_w -= display_width(&tag);
         spans.push(Span::styled(tag, muted()));
     }
-    spans.push(Span::styled(title_col, title_style));
+    spans.push(Span::styled(
+        pad_right(item.display_title(), title_w),
+        if item.state == "done" {
+            muted()
+        } else {
+            primary()
+        },
+    ));
     spans.push(Span::raw(" "));
-    spans.push(Span::styled(state_col, state_style));
-    spans.push(Span::raw(" "));
-    spans.push(Span::styled(status_core, status_style));
-    if !extra_tag.is_empty() {
-        spans.push(Span::styled(
-            extra_tag,
-            Style::default()
-                .fg(STATUS_QUEUED)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    for (tag, col) in tail_tags {
-        spans.push(Span::styled(tag, Style::default().fg(col)));
-    }
+    spans.push(Span::styled(
+        pad_right(&progress, PROGRESS_W),
+        Style::default().fg(color),
+    ));
+    spans.push(Span::raw("  "));
+    spans.push(Span::styled(
+        pad_left(eta, ETA_W),
+        Style::default().fg(eta_color),
+    ));
     if cols.tokens_w > 0 {
-        if status_pad > 0 {
-            spans.push(Span::raw(" ".repeat(status_pad)));
-        }
-        spans.push(Span::raw(" "));
+        let tokens = app
+            .snapshot
+            .work_tokens_total(item)
+            .filter(|&n| n > 0)
+            .map(format_tokens_short)
+            .unwrap_or_default();
         spans.push(Span::styled(
-            tok_col,
-            if tokens_total.is_some_and(|t| t > 0) {
-                primary()
-            } else {
-                muted()
-            },
+            format!(" {}", pad_left(&tokens, cols.tokens_w)),
+            muted(),
         ));
+    }
+    if selected {
+        for span in &mut spans[1..] {
+            span.style =
+                Style::default().add_modifier(Modifier::REVERSED | span.style.add_modifier);
+        }
     }
     Line::from(spans)
 }
@@ -3589,13 +3671,8 @@ fn render_work_run_sub_row(
 
     // Tree indent for run sub-row
     let mut tree_prefix = String::from("  ");
-    let capped = parent_depth.min(3);
-    for level in 0..capped {
-        if branch_guides.get(level).copied().unwrap_or(false) {
-            tree_prefix.push_str("│ ");
-        } else {
-            tree_prefix.push_str("  ");
-        }
+    if parent_depth > 0 && branch_guides.last().copied().unwrap_or(false) {
+        tree_prefix = "│ ".to_string();
     }
     tree_prefix.push_str(if is_last { "└─ " } else { "├─ " });
 
@@ -3668,7 +3745,7 @@ fn render_work_run_sub_row(
     let tok_raw = tok_opt
         .filter(|&t| t > 0)
         .map(format_tokens_short)
-        .unwrap_or_else(|| "-".to_string());
+        .unwrap_or_default();
     let tok_col = pad_left(&truncate(&tok_raw, tok_w), tok_w);
 
     if selected {
@@ -3849,7 +3926,7 @@ fn render_work_item_compact(
     let gap1 = width.saturating_sub(2 + display_width(&left_clipped) + state_w);
 
     // Line 2: title · live_status [tail_tags]
-    let (merged_live, eta_tag) = merge_work_live_and_eta(item, live_status, true);
+    let (merged_live, eta_tag) = merge_work_live_and_eta(item, live_status);
     let tail_tags = work_item_tail_tags(item, eta_tag, stale_info, &merged_live);
     let live_status = dedup_stale_live_status(&merged_live, stale_info.is_some());
     let tail_w: usize = tail_tags.iter().map(|(t, _)| display_width(t)).sum();
@@ -4002,56 +4079,141 @@ pub(crate) fn render_work_card_overlay(frame: &mut Frame, app: &mut App, area: R
     frame.render_widget(Paragraph::new(visible), inner);
 }
 
+fn next_action(item: &WorkItem) -> &'static str {
+    let next = item
+        .next
+        .strip_prefix("rway ")
+        .or_else(|| item.next.strip_prefix("delegate "))
+        .unwrap_or(&item.next);
+    match next.split_whitespace().next() {
+        Some("wait") => "等待运行完成",
+        Some("apply")
+            if item.eta.as_ref().and_then(|e| e.blocker_kind.as_deref())
+                == Some("controller_review") =>
+        {
+            "先完成主控审查"
+        }
+        Some("apply") => "核对后合入",
+        Some("start") => "派发工作",
+        Some("reply") => "回复运行",
+        Some("result") => "查看结论",
+        Some("status") => "查看运行状态",
+        _ if next.starts_with("work close ") => "确认完成后关闭",
+        _ if item.state == "done" => "查看关闭记录",
+        _ if item.owner.is_some() => "查看决策事项",
+        _ if item.state == "blocked" => "核对前置条件",
+        _ => "查看工作项",
+    }
+}
+
 fn build_work_card_lines(app: &App, item: &WorkItem, width: usize) -> Vec<Line<'static>> {
-    let mut out: Vec<Line<'static>> = Vec::new();
-    let (_, status_color) = work_item_glyph_color(item);
-    let badge_style = match status_color {
-        Some(c) => Style::default()
-            .fg(c)
-            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
-        None => Style::default().add_modifier(Modifier::REVERSED),
-    };
-
-    // Work item ID is already in the card overlay title (`工作卡 · <ID>`).
-    let mut card_head = vec![Span::styled(format!(" {} ", item.state_badge()), badge_style)];
+    let mut out = Vec::new();
+    let expanded = matches!(app.overlay, Overlay::WorkCard { .. });
+    let (progress, color) = work_progress(app, item);
+    let mut status = item.state_badge().to_string();
     if let Some(stage) = app.snapshot.work_stage_tag(item) {
-        let st_col = run_stage_color(stage);
-        card_head.push(Span::raw(" "));
-        card_head.push(Span::styled(
-            format!(" 阶段:{} ", stage.label()),
-            Style::default()
-                .fg(st_col)
-                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
-        ));
-    }
-    card_head.push(Span::raw(" "));
-    card_head.push(Span::styled(format!("[{}]", item.repo_label), muted()));
-    out.push(Line::from(card_head));
-    push_wrapped(&mut out, item.display_title(), width, bold_primary());
-
-    let mut meta_parts = vec![format!("状态: {}", item.state)];
-    if !item.state_since.is_empty() {
-        let since_local = format_iso_local_short(&item.state_since, &app.snapshot.today_ymd)
-            .unwrap_or_else(|| item.state_since[..item.state_since.len().min(19)].to_string());
-        meta_parts.push(format!("自 {since_local}"));
-    }
-    if !item.repo.is_empty() {
-        meta_parts.push(format!("仓库: {}", item.repo));
-    }
-    push_wrapped(&mut out, &meta_parts.join(" · "), width, muted());
-    if item.state != "done" {
-        if let Some(eta) = &item.eta {
-            if !eta.short_text.is_empty() && eta.short_text != "-" {
-                let eta_style = if eta.stopped_clock {
-                    Style::default()
-                        .fg(STATUS_PENDING)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(STATUS_QUEUED)
-                };
-                push_wrapped(&mut out, &format!("预估: {}", eta.short_text), width, eta_style);
+        status = stage.label().into();
+        if let Some((_, _, run)) = app.snapshot.find_run_for_work(item) {
+            if run.group == GroupKind::Queued
+                || matches!(stage, RunStage::Review | RunStage::Rework)
+            {
+                status = progress.clone();
+            }
+            if run.group == GroupKind::Running {
+                if let Some(s) = run.elapsed_seconds.or(run.age_seconds) {
+                    status.push_str(&format!(" · 已跑 {}", format_duration(Some(s))));
+                }
             }
         }
+    }
+    if item.eta.as_ref().is_some_and(|eta| eta.stopped_clock) {
+        status = progress.clone();
+    }
+    push_wrapped(
+        &mut out,
+        &format!("{} · {status}", item.id),
+        width,
+        bold_primary().fg(color),
+    );
+    push_wrapped(&mut out, &item.title, width, bold_primary());
+    if item.state != "done" && item.owner.is_none() {
+        let (clock, eta_color) = work_eta(item);
+        let mut eta_line = format!("预计合入 {clock}");
+        if let Some(eta) = &item.eta {
+            if eta.stopped_clock {
+                eta_line.push_str(&format!(
+                    " · {}",
+                    eta.blocker_label.as_deref().unwrap_or(&progress)
+                ));
+            } else if let Some(p75) = &eta.p75_clock {
+                eta_line.push_str(&format!("    P75 {p75}"));
+            }
+        }
+        push_wrapped(&mut out, &eta_line, width, Style::default().fg(eta_color));
+    }
+
+    if item.state == "done" {
+        out.push(Line::raw(""));
+        if item.closed_kind == "dropped" {
+            out.push(section_header("已否/放弃理由"));
+            push_indented_wrapped(
+                &mut out,
+                "  ",
+                &item.close_reason,
+                width,
+                Style::default().fg(STATUS_FAILED),
+            );
+        } else {
+            out.push(section_header("关闭证据"));
+            push_indented_wrapped(
+                &mut out,
+                "  ",
+                &item.close_evidence,
+                width,
+                Style::default().fg(STATUS_RUNNING),
+            );
+        }
+    }
+
+    let mut satisfied = Vec::new();
+    let mut waiting = Vec::new();
+    if item.wait_on_status.is_empty() {
+        waiting.extend(item.wait_on.iter().map(String::as_str));
+    } else {
+        for ws in &item.wait_on_status {
+            if ws.satisfied {
+                satisfied.push(wait_target(&ws.condition).unwrap_or(&ws.condition));
+            } else if ws.detail.is_empty() {
+                waiting.push(&ws.condition);
+            } else {
+                waiting.push(&ws.detail);
+            }
+        }
+    }
+    if !waiting.is_empty() {
+        out.push(Line::raw(""));
+        out.push(section_header("前置条件"));
+        for text in &waiting {
+            push_indented_wrapped(
+                &mut out,
+                "  ",
+                text,
+                width,
+                Style::default().fg(STATUS_PENDING),
+            );
+        }
+    }
+    if !satisfied.is_empty() {
+        let label = format!(
+            "前置已满足 {}/{}  {}",
+            satisfied.len(),
+            satisfied.len() + waiting.len(),
+            satisfied.join(" ")
+        );
+        out.push(Line::styled(
+            truncate(&label, width),
+            Style::default().fg(STATUS_RUNNING),
+        ));
     }
 
     // Owner decision card fields
@@ -4108,10 +4270,16 @@ fn build_work_card_lines(app: &App, item: &WorkItem, width: usize) -> Vec<Line<'
                 if !w.done_when.trim().is_empty() {
                     parts.push(format!("完成条件：{}", w.done_when.trim()));
                 }
-                if !w.brief.trim().is_empty() {
-                    parts.push(format!("说明：{}", w.brief.trim()));
-                }
                 push_indented_wrapped(&mut out, "  - ", &parts.join(" · "), width, primary());
+                if !w.brief.trim().is_empty() {
+                    push_indented_wrapped(
+                        &mut out,
+                        "    ",
+                        &format!("说明：{}", w.brief.trim()),
+                        width,
+                        muted(),
+                    );
+                }
             }
         }
     }
@@ -4123,8 +4291,92 @@ fn build_work_card_lines(app: &App, item: &WorkItem, width: usize) -> Vec<Line<'
         push_indented_wrapped(&mut out, "  ", &item.done_when, width, primary());
     }
 
+    let runs = app.snapshot.runs_for_work(item);
+    let missing: Vec<_> = item
+        .runs
+        .iter()
+        .filter(|id| app.snapshot.find_run_by_id(id).is_none())
+        .collect();
+    let count = runs.len() + missing.len();
+    if count > 0 {
+        out.push(Line::raw(""));
+        out.push(section_header(&format!("关联运行（{count}）")));
+        for &(ri, rj) in runs.iter().rev() {
+            let run = &app.snapshot.repos[ri].runs[rj];
+            let (_, color) = run_glyph_color(run);
+            let elapsed = run
+                .elapsed_seconds
+                .or(run.age_seconds)
+                .map(|s| format!(" · {}", format_duration(Some(s))))
+                .unwrap_or_default();
+            let summary = format!("{} · {}{elapsed}", run.role_label(), run.state_badge());
+            push_indented_wrapped(
+                &mut out,
+                "  ",
+                &summary,
+                width,
+                Style::default().fg(color.unwrap_or(Color::Reset)),
+            );
+        }
+        if !missing.is_empty() {
+            out.push(Line::styled(
+                format!("  已清理 {} 条", missing.len()),
+                muted(),
+            ));
+        }
+    }
+
+    out.push(Line::raw(""));
+    let action = format!("下一步  {}", next_action(item));
+    let hint = "y 复制完整命令";
+    let gap = width.saturating_sub(display_width(&action) + display_width(hint));
+    push_wrapped(
+        &mut out,
+        &format!("{action}{}{hint}", " ".repeat(gap.max(1))),
+        width,
+        Style::default().fg(STATUS_QUEUED),
+    );
+
+    if expanded {
+        out.push(Line::raw(""));
+        out.push(section_header("详细信息"));
+        if !item.repo.is_empty() {
+            push_wrapped(&mut out, &format!("仓库: {}", item.repo), width, muted());
+        }
+        if let Some(since) = format_iso_local_short(&item.state_since, &app.snapshot.today_ymd) {
+            push_wrapped(
+                &mut out,
+                &format!("状态: {} · 自 {since}", item.state),
+                width,
+                muted(),
+            );
+        }
+        for ws in &item.wait_on_status {
+            push_wrapped(
+                &mut out,
+                &format!("{} · {}", ws.condition, ws.detail),
+                width,
+                muted(),
+            );
+        }
+        for &(ri, rj) in &runs {
+            let r = &app.snapshot.repos[ri].runs[rj];
+            push_wrapped(
+                &mut out,
+                &format!("{} · {}", r.run, live_run_one_liner(r)),
+                width,
+                muted(),
+            );
+        }
+        for id in missing {
+            push_wrapped(&mut out, &format!("{id}（已清理）"), width, muted());
+        }
+        let cmd = crate::tui::app::build_work_next_command(&app.delegate_bin, &app.cwd, item);
+        push_wrapped(&mut out, &cmd, width, Style::default().fg(STATUS_QUEUED));
+    }
+
     // Brief / Owner markdown card
-    if !item.brief.is_empty() {
+    if !item.brief.is_empty() && (expanded || item.owner.is_some()) {
         out.push(Line::raw(""));
         let hdr = if item.owner.is_some() {
             "卡片正文"
@@ -4157,45 +4409,8 @@ fn build_work_card_lines(app: &App, item: &WorkItem, width: usize) -> Vec<Line<'
         }
     }
 
-    // Prerequisites with evaluated status
-    if !item.wait_on.is_empty() || !item.wait_on_status.is_empty() {
-        out.push(Line::raw(""));
-        out.push(section_header("前置条件"));
-        if !item.wait_on_status.is_empty() {
-            for ws in &item.wait_on_status {
-                let (mark, style) = if ws.satisfied {
-                    ("✓", Style::default().fg(STATUS_RUNNING))
-                } else {
-                    ("⏳", Style::default().fg(STATUS_PENDING))
-                };
-                let ptr = if ws.pointer.is_empty() {
-                    String::new()
-                } else {
-                    format!("（{}）", ws.pointer)
-                };
-                push_indented_wrapped(
-                    &mut out,
-                    "  ",
-                    &format!("{mark} {} — {}{ptr}", ws.condition, ws.detail),
-                    width,
-                    style,
-                );
-            }
-        } else {
-            for raw in &item.wait_on {
-                push_indented_wrapped(
-                    &mut out,
-                    "  ",
-                    &format!("⏳ {raw}"),
-                    width,
-                    Style::default().fg(STATUS_PENDING),
-                );
-            }
-        }
-    }
-
     // Auto-dispatch
-    if !item.auto_dispatch_prompt.is_empty() {
+    if expanded && !item.auto_dispatch_prompt.is_empty() {
         out.push(Line::raw(""));
         out.push(section_header("自动派发"));
         let st = if item.auto_dispatch_run.is_empty() {
@@ -4210,40 +4425,6 @@ fn build_work_card_lines(app: &App, item: &WorkItem, width: usize) -> Vec<Line<'
             width,
             muted(),
         );
-    }
-
-    // Linked runs (jump key `t` is shown in the overlay bottom border when a live run exists)
-    if !item.runs.is_empty() {
-        let hdr = format!("关联运行（{}）", item.runs.len());
-        out.push(Line::raw(""));
-        out.push(section_header(&hdr));
-        for rid in &item.runs {
-            if let Some((_, _, r)) = app.snapshot.find_run_by_id(rid) {
-                let summary = live_run_one_liner(r);
-                let style = if matches!(r.group, GroupKind::Running | GroupKind::Queued) {
-                    Style::default().fg(STATUS_RUNNING)
-                } else if r.group == GroupKind::Pending {
-                    Style::default().fg(STATUS_PENDING)
-                } else {
-                    muted()
-                };
-                push_indented_wrapped(
-                    &mut out,
-                    "  - ",
-                    &format!("{rid} · {summary}"),
-                    width,
-                    style,
-                );
-            } else {
-                push_indented_wrapped(
-                    &mut out,
-                    "  - ",
-                    &format!("{rid}（已清理 · rway show {rid}）"),
-                    width,
-                    muted(),
-                );
-            }
-        }
     }
 
     // Artifacts
@@ -4355,48 +4536,6 @@ fn build_work_card_lines(app: &App, item: &WorkItem, width: usize) -> Vec<Line<'
             );
         }
     }
-    if item.state == "done" {
-        out.push(Line::raw(""));
-        if item.closed_kind == "dropped" {
-            out.push(section_header("已否/放弃理由"));
-            push_indented_wrapped(
-                &mut out,
-                "  ",
-                &item.close_reason,
-                width,
-                Style::default().fg(STATUS_FAILED),
-            );
-        } else {
-            out.push(section_header("关闭证据"));
-            push_indented_wrapped(
-                &mut out,
-                "  ",
-                &item.close_evidence,
-                width,
-                Style::default().fg(STATUS_RUNNING),
-            );
-        }
-    }
-
-    // Next step command
-    let next_cmd = if item.next.is_empty() {
-        format!("rway work show {}", item.id)
-    } else if item.next.starts_with("rway ") || item.next.starts_with("delegate ") {
-        item.next.clone()
-    } else {
-        format!("rway {}", item.next)
-    };
-    out.push(Line::raw(""));
-    // Copy key `y` is already shown in the overlay bottom border.
-    out.push(section_header("下一步"));
-    push_indented_wrapped(
-        &mut out,
-        "  ",
-        &next_cmd,
-        width,
-        Style::default().fg(STATUS_QUEUED),
-    );
 
     out
 }
-
