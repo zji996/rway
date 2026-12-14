@@ -18,14 +18,13 @@ use ratatui::Frame;
 fn event_kind_color(kind: &str) -> Option<Color> {
     match kind {
         "delivered" | "applied" | "queue_dispatched" | "merge_done" | "radar_done"
-        | "premerge_ready" => Some(STATUS_RUNNING),
+        | "premerge_ready" | "work_ready" | "work_dispatched" => Some(STATUS_RUNNING),
         "question" | "stall_warning" | "loop_review" | "review_verdict" | "rework_sent"
-        | "merge_item" => Some(STATUS_PENDING),
+        | "merge_item" | "work_defer_expired" | "work_stale" => Some(STATUS_PENDING),
         "rejected" | "failed" | "queue_paused" | "needs_attention" | "premerge_conflict"
         | "premerge_failed" => Some(STATUS_FAILED),
-        "started" | "queued" | "lane_acquired" | "review_started" | "merge_started" => {
-            Some(STATUS_QUEUED)
-        }
+        "started" | "queued" | "lane_acquired" | "review_started" | "merge_started"
+        | "work_woken" => Some(STATUS_QUEUED),
         _ => None,
     }
 }
@@ -70,14 +69,20 @@ fn render_events_list_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         String::new()
     };
+    let fold_tag = if app.hidden_folded_events > 0 {
+        format!(" · 已折{}重复", app.hidden_folded_events)
+    } else {
+        String::new()
+    };
     let filter_tag = if app.filter.is_empty() { "" } else { " · 过滤" };
     let title = Line::from(Span::styled(
         truncate(
             &format!(
-                " 事件时间线 (显示 {} 条{}{}{}{}) ",
+                " 事件时间线 (显示 {} 条{}{}{}{}{}) ",
                 app.filtered_events.len(),
                 scope_tag,
                 lane_tag,
+                fold_tag,
                 follow_tag,
                 filter_tag
             ),
@@ -136,6 +141,12 @@ fn render_events_list_pane(frame: &mut Frame, app: &mut App, area: Rect) {
         app.events_scroll = max_scroll;
     }
 
+    // Fixed columns: 选中(2) + 时间(11) + 空格(1) + 类型(4) + 空格(1) + 工作ID(6) + 空格(1) = 26 cols.
+    const TIME_W: usize = 11;
+    const KIND_W: usize = 4;
+    const WORK_W: usize = 6;
+    const FIXED_PREFIX_W: usize = 2 + TIME_W + 1 + KIND_W + 1 + WORK_W + 1;
+
     let mut lines: Vec<Line> = Vec::with_capacity(inner.height as usize);
     for (pos, &ev_idx) in app
         .filtered_events
@@ -145,22 +156,52 @@ fn render_events_list_pane(frame: &mut Frame, app: &mut App, area: Rect) {
         .take(view_h)
     {
         let ev = &app.snapshot.events[ev_idx];
+        let folded_group = app
+            .filtered_event_folded
+            .get(pos)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let folded_extra = folded_group.len().saturating_sub(1);
         let selected = app.selected_event == Some(pos);
         let color = event_kind_color(&ev.kind);
         let ev_time = short_event_time(&ev.at, &app.snapshot.today_ymd);
-        let prefix = format!(
-            "#{:<4} {} {} ",
-            ev.seq,
-            ev_time,
-            pad_right(ev.kind_badge(), 4)
-        );
-        let repo_part = if app.repo_scope.is_some() || ev.repo.is_empty() {
-            String::new()
+        let time_cell = pad_right(&truncate(&ev_time, TIME_W), TIME_W);
+        let badge_cell = pad_right(&truncate(ev.kind_badge(), KIND_W), KIND_W);
+        let work_id_str = if !ev.work_id.is_empty() {
+            ev.work_id.as_str()
         } else {
-            format!("[{}] ", ev.repo)
+            folded_group
+                .iter()
+                .filter_map(|&idx| app.snapshot.events.get(idx))
+                .find(|e| !e.work_id.is_empty())
+                .map(|e| e.work_id.as_str())
+                .unwrap_or("")
         };
-        let rest_avail = inner_w.saturating_sub(2 + display_width(&prefix));
-        let rest = truncate(&format!("{repo_part}{}", ev.summary), rest_avail);
+        let work_cell = if work_id_str.is_empty() {
+            pad_right("—", WORK_W)
+        } else {
+            pad_right(&truncate(work_id_str, WORK_W), WORK_W)
+        };
+
+        let base_summary = if !ev.summary.is_empty() {
+            ev.summary.clone()
+        } else if !ev.kind.is_empty() {
+            ev.kind.clone()
+        } else {
+            "未知事件".to_string()
+        };
+        let mut full_summary = if app.repo_scope.is_some() || ev.repo.is_empty() {
+            base_summary
+        } else if ev.is_known_kind() {
+            format!("[{}] {base_summary}", ev.repo)
+        } else {
+            format!("{base_summary} [{}]", ev.repo)
+        };
+        if folded_extra > 0 {
+            full_summary.push_str(&format!(" (+{folded_extra})"));
+        }
+        let rest_avail = inner_w.saturating_sub(FIXED_PREFIX_W);
+        let rest = truncate(&full_summary, rest_avail);
 
         if selected {
             let rev = Style::default().add_modifier(Modifier::REVERSED);
@@ -168,6 +209,7 @@ fn render_events_list_pane(frame: &mut Frame, app: &mut App, area: Rect) {
                 Some(c) => Style::default().fg(c).add_modifier(Modifier::BOLD),
                 None => bold_primary(),
             };
+            let prefix = format!("{time_cell} {badge_cell} {work_cell} ");
             let used = 2 + display_width(&prefix) + display_width(&rest);
             let pad = inner_w.saturating_sub(used);
             lines.push(Line::from(vec![
@@ -182,11 +224,16 @@ fn render_events_list_pane(frame: &mut Frame, app: &mut App, area: Rect) {
                 Some(c) => Style::default().fg(c).add_modifier(Modifier::BOLD),
                 None => muted(),
             };
+            let work_style = if work_id_str.is_empty() {
+                muted()
+            } else {
+                Style::default().fg(STATUS_QUEUED)
+            };
             lines.push(Line::from(vec![
                 Span::raw("  "),
-                Span::styled(format!("#{:<4} ", ev.seq), muted()),
-                Span::styled(format!("{ev_time} "), muted()),
-                Span::styled(format!("{} ", pad_right(ev.kind_badge(), 4)), badge_style),
+                Span::styled(format!("{time_cell} "), muted()),
+                Span::styled(format!("{badge_cell} "), badge_style),
+                Span::styled(format!("{work_cell} "), work_style),
                 Span::styled(rest, primary()),
             ]));
         }
@@ -235,6 +282,25 @@ fn render_event_detail_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     if !ev.repo.is_empty() {
         push_wrapped(&mut out, &format!("仓库: {}", ev.repo), inner_w, muted());
     }
+    let folded_indices: Vec<usize> = app.selected_event_folded_indices().to_vec();
+    let effective_work_id = if !ev.work_id.is_empty() {
+        ev.work_id.clone()
+    } else {
+        folded_indices
+            .iter()
+            .filter_map(|&idx| app.snapshot.events.get(idx))
+            .find(|e| !e.work_id.is_empty())
+            .map(|e| e.work_id.clone())
+            .unwrap_or_default()
+    };
+    if !effective_work_id.is_empty() {
+        push_wrapped(
+            &mut out,
+            &format!("工作项: {effective_work_id}（按 Enter 跳到「2 工作」）"),
+            inner_w,
+            primary(),
+        );
+    }
     if !ev.run.is_empty() {
         let run_hint = if app.snapshot.find_run_by_id(&ev.run).is_some() {
             format!("运行: {}（按 t/Enter 跳到「2 工作」）", ev.run)
@@ -247,6 +313,28 @@ fn render_event_detail_pane(frame: &mut Frame, app: &mut App, area: Rect) {
         out.push(Line::raw(""));
         out.push(section_header("事件摘要"));
         push_indented_wrapped(&mut out, "  ", &ev.summary, inner_w, primary());
+    }
+    if folded_indices.len() > 1 {
+        out.push(Line::raw(""));
+        out.push(section_header(&format!(
+            "已折叠原始事件 ({} 条)",
+            folded_indices.len()
+        )));
+        for &idx in &folded_indices {
+            if let Some(fe) = app.snapshot.events.get(idx) {
+                let t = short_event_time(&fe.at, &app.snapshot.today_ymd);
+                let mark = if fe.seq == ev.seq { "▸" } else { "•" };
+                let line_txt = format!(
+                    "{mark} {t} #{} {} ({}) {}",
+                    fe.seq,
+                    fe.kind_badge(),
+                    fe.kind,
+                    fe.summary
+                );
+                let st = if fe.seq == ev.seq { bold_primary() } else { muted() };
+                push_indented_wrapped(&mut out, "  ", &line_txt, inner_w, st);
+            }
+        }
     }
     if !ev.run.is_empty() {
         let chain_events: Vec<&EventItem> = app

@@ -488,7 +488,7 @@ fn gpu_managed_summary_header(gpu: &GpuState, upd_str: &str, inner_w: usize) -> 
         if c.disabled > 0 {
             parts.push(format!("停用 {}", c.disabled));
         }
-        format!("{} · {upd_str} · g 详情", parts.join(" · "))
+        format!("{} · {upd_str} · V 详情", parts.join(" · "))
     }
 }
 
@@ -515,7 +515,7 @@ pub(crate) fn build_gpu_detail_lines(
         }
         if gpu.devices.len() > 5 {
             lines.push(Line::from(Span::styled(
-                format!("… 另有 {} 张 GPU（按 g 全览）", gpu.devices.len() - 5),
+                format!("… 另有 {} 张 GPU（按 V 全览）", gpu.devices.len() - 5),
                 muted(),
             )));
         }
@@ -593,7 +593,7 @@ pub(crate) fn render_gpu_detail_card(frame: &mut Frame, app: &App, area: Rect) {
         let denom = c.enabled.max(c.total);
         if gpu.has_attention() {
             (
-                format!(" GPU 节点表 · ⚠ 异常 {} (g 详情) ", c.attention),
+                format!(" GPU 节点表 · ⚠ 异常 {} (V 详情) ", c.attention),
                 Style::default()
                     .fg(STATUS_FAILED)
                     .add_modifier(Modifier::BOLD),
@@ -603,13 +603,13 @@ pub(crate) fn render_gpu_detail_card(frame: &mut Frame, app: &App, area: Rect) {
             (" GPU 节点表 · 刷新中… ".to_string(), muted(), false)
         } else if gpu.stale {
             (
-                " GPU 节点表 · 缓存旧 (g 详情) ".to_string(),
+                " GPU 节点表 · 缓存旧 (V 详情) ".to_string(),
                 Style::default().fg(STATUS_PENDING),
                 false,
             )
         } else if c.active > 0 || c.external > 0 {
             (
-                format!(" GPU 节点表 · {}/{denom} 活跃 (g 详情) ", c.active + c.external),
+                format!(" GPU 节点表 · {}/{denom} 活跃 (V 详情) ", c.active + c.external),
                 Style::default()
                     .fg(STATUS_RUNNING)
                     .add_modifier(Modifier::BOLD),
@@ -617,7 +617,7 @@ pub(crate) fn render_gpu_detail_card(frame: &mut Frame, app: &App, area: Rect) {
             )
         } else {
             (
-                format!(" GPU 节点表 · 空闲 {}/{denom} (g 详情) ", c.ready),
+                format!(" GPU 节点表 · 空闲 {}/{denom} (V 详情) ", c.ready),
                 Style::default().fg(STATUS_QUEUED),
                 false,
             )
@@ -811,7 +811,7 @@ fn render_combined_compute_card(
         )
     } else if gpu.has_attention() {
         (
-            " 算力资源 · ⚠ GPU 异常 (g 详情) │ Colab ",
+            " 算力资源 · ⚠ GPU 异常 (V 详情) │ Colab ",
             Style::default()
                 .fg(STATUS_FAILED)
                 .add_modifier(Modifier::BOLD),
@@ -893,7 +893,7 @@ fn render_combined_compute_card(
         }
         if gpu.devices.len() > 4 {
             gpu_cols.push((
-                truncate(&format!("… +{} 卡 (按 g)", gpu.devices.len() - 4), left_w),
+                truncate(&format!("… +{} 卡 (按 V)", gpu.devices.len() - 4), left_w),
                 muted(),
             ));
         }

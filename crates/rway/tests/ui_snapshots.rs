@@ -271,7 +271,7 @@ fn snapshot_events_tab_liveness_activity_and_dag_queue() {
     app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
     let events_screen = render_to_string(&mut app, 140, 32);
     assert!(events_screen.contains("事件时间线 (显示 3 条 · 跟随最新)"), "{events_screen}");
-    assert!(events_screen.contains("#1"), "{events_screen}");
+    assert!(events_screen.contains("启动"), "{events_screen}");
     assert!(events_screen.contains("卡警"), "{events_screen}");
     assert!(events_screen.contains("step-2"), "{events_screen}");
     assert!(events_screen.contains("事件 #3"), "{events_screen}");
@@ -283,7 +283,7 @@ fn snapshot_events_tab_liveness_activity_and_dag_queue() {
 
 #[test]
 fn snapshot_review_states_and_review_events() {
-    use rway::tui::data::parse_events_jsonl;
+    use rway::tui::data::{parse_agy_accounts_json, parse_events_jsonl};
     let raw_runs = r#"
 {"run":"20261123-100000-r-ing","name":"审中任务","state":"running","mode":"write","modelName":"neon","elapsedSeconds":60,"ageSeconds":60,"review":{"status":"reviewing","round":1,"reworkRounds":0}}
 {"run":"20261123-100100-r-rw","name":"返工任务","state":"running","mode":"write","modelName":"neon","elapsedSeconds":120,"ageSeconds":120,"review":{"status":"reworking","verdict":"REWORK","round":2,"reworkRounds":2,"needsAttention":false}}
@@ -753,17 +753,17 @@ fn snapshot_accounts_tab_active_marker_and_inplace_confirm_modal() {
     assert!(!screen.contains("pid=4242"), "old pid= format should be replaced:\n{screen}");
     assert!(screen.contains("i 显隐全称") || screen.contains("i 全称"), "bottom bar should advertise `i`:\n{screen}");
 
-    // Move selection down to 'bob': Enter opens switch confirmation modal directly (W534);
-    // cancel with Esc, then verify 'u' opens the same confirmation modal.
+    // Move selection down to 'bob': Enter only enters detail focus (NEVER switches accounts);
+    // 'u' opens the switch confirmation modal.
     app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
     assert_eq!(app.selected_account_item().map(|a| a.id.as_str()), Some("bob"));
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(
-        matches!(app.overlay, Overlay::ConfirmAccountSwitch { ref id, .. } if id == "bob"),
-        "Enter on 3 额度 list must open ConfirmAccountSwitch for bob"
+    assert_eq!(
+        app.overlay,
+        Overlay::None,
+        "Enter on 3 额度 must only focus detail and never open switch modal"
     );
-    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert_eq!(app.overlay, Overlay::None);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // toggle focus back to list
 
     // Press 'u' to open in-place confirmation modal
     app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
@@ -4067,7 +4067,7 @@ fn w320_merged_work_default_expand_unregistered_filter_and_run_actions() {
     app.selected_work_row = Some(w101_idx);
     let w101_collapsed = render_to_string(&mut app, 150, 32);
     assert!(w101_collapsed.contains("▸ ✓ W101"), "finished work item W101 must default-collapse:\n{w101_collapsed}");
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // expand W101 runs
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)); // Space expands W101 runs
     let w101_expanded = render_to_string(&mut app, 150, 32);
     assert!(w101_expanded.contains("▾ ✓ W101"), "{w101_expanded}");
     assert!(w101_expanded.contains("#2") && !w101_expanded.contains("补强回退用例 #1"), "multi-round left list shows current round #2 only:\n{w101_expanded}");
@@ -5775,7 +5775,7 @@ fn gpu_managed_node_table_and_g_key_l2_modal_across_widths() {
     assert!(ov160.contains("排空"), "{ov160}");
     assert!(ov160.contains("70°"), "{ov160}");
 
-    let act = app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    let act = app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE));
     assert_eq!(act, AppAction::Redraw);
     assert!(matches!(app.overlay, Overlay::GpuDetail { selected: 0, .. }));
     let modal0 = render_to_string(&mut app, 120, 38);
@@ -8314,12 +8314,17 @@ fn snapshot_first_run_untracked_host_and_inactive_slots_render_cleanly_at_80_120
             "{w}x{h} leaked unmasked email:\n{screen}"
         );
     }
+    // Enter must NEVER import UntrackedHost; it only shifts focus to detail. `u` imports.
     assert_eq!(
         app1.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::Redraw
+    );
+    assert_eq!(
+        app1.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE)),
         AppAction::ImportHostAgyAccount
     );
 
-    // Case 2: Two slots with active=null -> auto-focuses 3 额度, double Enter switches account.
+    // Case 2: Two slots with active=null -> auto-focuses 3 额度, Enter views detail, `u` + Enter switches account.
     let raw_inactive = serde_json::json!({
         "root": "/tmp/agy-accounts",
         "mode": "fixed",
@@ -8342,6 +8347,8 @@ fn snapshot_first_run_untracked_host_and_inactive_slots_render_cleanly_at_80_120
         assert!(screen.contains("Enter"), "{w}x{h} missing Enter hint:\n{screen}");
     }
     app2.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app2.overlay, Overlay::None, "Enter must not open switch modal");
+    app2.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
     assert!(matches!(
         app2.overlay,
         Overlay::ConfirmAccountSwitch { ref id, .. } if id == "alpha"
@@ -8554,4 +8561,408 @@ fn overview_delivery_summary_skips_templates_and_keeps_original_conclusion() {
     assert!(
         matches!(app.overlay, Overlay::FullResult { ref content, .. } if content.contains("后续检查"))
     );
+}
+
+#[test]
+fn w969_events_timeline_formats_work_events_unknown_kinds_and_folds_duplicate_startups() {
+    use rway::tui::app::ViewTab;
+    use rway::tui::data::parse_snapshot_json;
+
+    let raw = serde_json::json!({
+        "schemaVersion": 1,
+        "todayYmd": "2026-12-14",
+        "repos": [{
+            "path": "/home/dev/norvane",
+            "runs": [{
+                "run": "20261214-223000-w947",
+                "name": "桥 Wave 1-E",
+                "state": "running",
+                "mode": "write",
+                "workId": "W947"
+            }]
+        }],
+        "work": [
+            {"id": "W947", "title": "桥 Wave 1-E：持久分项回执", "repo": "/home/dev/norvane", "state": "active", "runs": ["20261214-223000-w947"]},
+            {"id": "W948", "title": "桥 Wave 1-F：多附件与消息", "repo": "/home/dev/norvane", "state": "ready", "runs": []}
+        ],
+        "events": [
+            {
+                "seq": 38425,
+                "at": "2026-12-14T14:29:00Z",
+                "run": "",
+                "repo": "/home/dev/norvane",
+                "kind": "work_ready",
+                "payload": {"workId": "W948", "name": "桥 Wave 1-F：多附件与消息", "waitOn": ["work:W947"]}
+            },
+            {
+                "seq": 38426,
+                "at": "2026-12-14T14:29:10Z",
+                "run": "",
+                "repo": "/home/dev/norvane",
+                "kind": "work_updated",
+                "payload": {"workId": "W948", "state": "ready"}
+            },
+            {
+                "seq": 38427,
+                "at": "2026-12-14T14:29:11Z",
+                "run": "",
+                "repo": "/home/dev/norvane",
+                "kind": "work_updated",
+                "payload": {"workId": "W948", "state": "ready"}
+            },
+            {
+                "seq": 38428,
+                "at": "2026-12-14T14:29:30Z",
+                "run": "",
+                "repo": "/home/dev/norvane",
+                "kind": "custom_sync_hook",
+                "payload": {}
+            },
+            {
+                "seq": 38429,
+                "at": "2026-12-14T14:30:00Z",
+                "run": "20261214-223000-w947",
+                "repo": "/home/dev/norvane",
+                "kind": "work_updated",
+                "payload": {"workId": "W947", "state": "active"}
+            },
+            {
+                "seq": 38430,
+                "at": "2026-12-14T14:30:00Z",
+                "run": "20261214-223000-w947",
+                "repo": "/home/dev/norvane",
+                "kind": "started",
+                "payload": {"workId": "W947", "name": "桥 Wave 1-E", "mode": "write", "model": "neon"}
+            }
+        ],
+        "lane": {"local": [], "remote": []},
+        "dagQueue": [],
+        "merges": [],
+        "candidates": []
+    })
+    .to_string();
+
+    let snap = parse_snapshot_json(&raw, None, None).expect("parse snapshot");
+    let mut app = App::new(snap, PathBuf::from("rway"), PathBuf::from("."), 5);
+    app.tab = ViewTab::Events;
+
+    // 6 raw events collapse to 4 displayed rows:
+    // - #38425 work_ready (W948)
+    // - #38426+#38427 consecutive identical-state work_updated(ready) folded into 1 row
+    // - #38428 unknown kind `custom_sync_hook`
+    // - #38429+#38430 same-second work_updated(active) + started folded into 1 row
+    assert_eq!(app.filtered_events.len(), 4, "duplicate startup & identical updates must fold");
+    assert_eq!(app.hidden_folded_events, 2);
+
+    for (w, h) in [(80u16, 24u16), (120, 38), (160, 45)] {
+        let out = render_to_string(&mut app, w, h);
+        assert_lines_fit_width(&out, w as usize);
+        assert!(out.contains("就绪"), "{w}x{h} missing work_ready badge:\n{out}");
+        assert!(out.contains("更新"), "{w}x{h} missing work_updated badge:\n{out}");
+        assert!(out.contains("W947"), "{w}x{h} missing W947 workId col:\n{out}");
+        assert!(out.contains("W948"), "{w}x{h} missing W948 workId col:\n{out}");
+        assert!(
+            out.contains("custom_sync_hook"),
+            "{w}x{h} unknown kind must render concrete kind name:\n{out}"
+        );
+        assert!(
+            !out.contains("事件 [norvane]"),
+            "{w}x{h} must never fall back to generic '事件 [repo]':\n{out}"
+        );
+    }
+
+    // Selected last row (#38430 started) detail preserves both folded seqs (#38429 and #38430).
+    let wide = render_to_string(&mut app, 120, 38);
+    assert!(wide.contains("已折叠原始事件 (2 条)"), "{wide}");
+    assert!(wide.contains("#38429"), "{wide}");
+    assert!(wide.contains("#38430"), "{wide}");
+
+    // Filter mode reveals raw events individually (unfolded) for search inspection.
+    app.filter = "W947".to_string();
+    app.rebuild_rows(None);
+    assert_eq!(app.filtered_events.len(), 2, "search filter should expose both raw W947 events");
+}
+
+#[test]
+fn w969_quota_three_tier_alerts_stale_low_and_auth_across_widths() {
+    use ratatui::style::Color;
+    use rway::tui::app::ViewTab;
+    use rway::tui::data::parse_snapshot_json;
+
+    let render_buf = |app: &mut App, w: u16, h: u16| -> ratatui::buffer::Buffer {
+        let backend = ratatui::backend::TestBackend::new(w, h);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| rway::tui::ui::render(f, app)).unwrap();
+        terminal.backend().buffer().clone()
+    };
+    let find_fg_on_row0 = |buf: &ratatui::buffer::Buffer, needle: &str| -> Option<Color> {
+        let w = buf.area.width;
+        let mut row = String::new();
+        let mut col_of_byte: Vec<(usize, u16)> = Vec::new();
+        let mut x = 0u16;
+        while x < w {
+            let sym = buf[(x, 0)].symbol();
+            col_of_byte.push((row.len(), x));
+            row.push_str(sym);
+            let sw = rway::tui::width::display_width(sym).max(1) as u16;
+            x = x.saturating_add(sw);
+        }
+        let byte_idx = row.find(needle)?;
+        let &(_, col) = col_of_byte.iter().find(|&&(b, _)| b == byte_idx)?;
+        Some(buf[(col, 0)].fg)
+    };
+
+    // Tier 1: Stale cache (7h old, healthy pcts) -> muted gray `3 额度·旧`
+    let stale_json = serde_json::json!({
+        "schemaVersion": 1,
+        "todayYmd": "2026-12-14",
+        "repos": [],
+        "work": [],
+        "agyAccounts": {
+            "active": "alpha",
+            "mode": "fixed",
+            "quotaAgeSeconds": 25200,
+            "accounts": [{
+                "id": "alpha",
+                "email": "alpha@example.test",
+                "active": true,
+                "fileCount": 2,
+                "quota": {
+                    "ok": true,
+                    "fetchedAt": "2026-12-14T07:00:00Z",
+                    "ageSeconds": 25200,
+                    "entries": [
+                        {"pool": "Gemini", "window": "weekly", "remainingPct": 87.0, "resetInSeconds": 86400},
+                        {"pool": "Gemini", "window": "fiveHour", "remainingPct": 95.0, "resetInSeconds": 7200}
+                    ]
+                }
+            }],
+            "runningAgy": []
+        }
+    })
+    .to_string();
+    let mut app_stale = App::new(parse_snapshot_json(&stale_json, None, None).unwrap(), PathBuf::from("rway"), PathBuf::from("."), 5);
+    app_stale.tab = ViewTab::Overview;
+    let buf_stale = render_buf(&mut app_stale, 120, 38);
+    assert_eq!(find_fg_on_row0(&buf_stale, "3 额度·旧"), Some(Color::DarkGray));
+    let stale_ov = render_to_string(&mut app_stale, 120, 38);
+    assert!(stale_ov.contains("3 额度·旧"), "{stale_ov}");
+    assert!(!stale_ov.contains("3 额度(!)"), "{stale_ov}");
+    assert!(stale_ov.contains("7h 前更新"), "{stale_ov}");
+
+    // Tier 2: Low remaining (< 15%) -> amber/yellow `3 额度(!)` + specific pool reason
+    let low_json = serde_json::json!({
+        "schemaVersion": 1,
+        "todayYmd": "2026-12-14",
+        "repos": [],
+        "work": [],
+        "agyAccounts": {
+            "active": "alpha",
+            "mode": "fixed",
+            "quotaAgeSeconds": 60,
+            "accounts": [
+                {
+                    "id": "alpha",
+                    "email": "alpha@example.test",
+                    "active": true,
+                    "fileCount": 2,
+                    "quota": {
+                        "ok": true,
+                        "fetchedAt": "2026-12-14T14:00:00Z",
+                        "ageSeconds": 60,
+                        "entries": [
+                            {"pool": "Gemini", "window": "weekly", "remainingPct": 90.0, "resetInSeconds": 86400}
+                        ]
+                    }
+                },
+                {
+                    "id": "beta",
+                    "email": "beta@example.test",
+                    "active": false,
+                    "fileCount": 2,
+                    "quota": {
+                        "ok": true,
+                        "fetchedAt": "2026-12-14T14:00:00Z",
+                        "ageSeconds": 60,
+                        "entries": [
+                            {"pool": "Claude", "window": "fiveHour", "remainingPct": 11.0, "resetInSeconds": 3600}
+                        ]
+                    }
+                }
+            ],
+            "runningAgy": []
+        }
+    })
+    .to_string();
+    let mut app_low = App::new(parse_snapshot_json(&low_json, None, None).unwrap(), PathBuf::from("rway"), PathBuf::from("."), 5);
+    app_low.tab = ViewTab::Overview;
+    let buf_low = render_buf(&mut app_low, 120, 38);
+    assert_eq!(find_fg_on_row0(&buf_low, "3 额度(!)"), Some(Color::Yellow));
+    app_low.tab = ViewTab::Quota;
+    for (w, h) in [(80u16, 24u16), (120, 38), (160, 45)] {
+        let q = render_to_string(&mut app_low, w, h);
+        assert_lines_fit_width(&q, w as usize);
+        assert!(
+            q.contains("Claude 5h仅剩 11%"),
+            "{w}x{h} missing specific low pool reason:\n{q}"
+        );
+    }
+
+    // Tier 3: Auth failure -> red `3 额度(!)` + login remediation
+    let auth_json = serde_json::json!({
+        "schemaVersion": 1,
+        "todayYmd": "2026-12-14",
+        "repos": [],
+        "work": [],
+        "agyAccounts": {
+            "active": "alpha",
+            "mode": "fixed",
+            "accounts": [{
+                "id": "alpha",
+                "email": "alpha@example.test",
+                "active": true,
+                "fileCount": 2,
+                "quota": {
+                    "ok": false,
+                    "authFailedEpoch": 1764000000,
+                    "entries": []
+                }
+            }],
+            "runningAgy": []
+        }
+    })
+    .to_string();
+    let mut app_auth = App::new(parse_snapshot_json(&auth_json, None, None).unwrap(), PathBuf::from("rway"), PathBuf::from("."), 5);
+    app_auth.tab = ViewTab::Overview;
+    let buf_auth = render_buf(&mut app_auth, 120, 38);
+    assert_eq!(find_fg_on_row0(&buf_auth, "3 额度(!)"), Some(Color::Red));
+    let auth_ov = render_to_string(&mut app_auth, 120, 38);
+    assert!(auth_ov.contains("认证失效") || auth_ov.contains("登录已失效"), "{auth_ov}");
+}
+
+#[test]
+fn w969_unified_keybindings_g_G_V_L_Space_Enter_and_help_modal_parity() {
+    use rway::tui::app::{FocusPane, ViewTab, WorkRow};
+    use rway::tui::data::{parse_agy_accounts_json, parse_events_jsonl};
+    use rway::tui::gpu::parse_gpu_status_json;
+
+    let mut app = make_work_sample_app(None);
+    // Add a second repo so `L` repo scope cycling can be exercised.
+    app.snapshot.work.push(WorkItem {
+        id: "W999".to_string(),
+        title: "第二仓测试工作项".to_string(),
+        repo: "/home/dev/other-repo".to_string(),
+        repo_label: "other-repo".to_string(),
+        state: "ready".to_string(),
+        ..Default::default()
+    });
+    // Populate accounts & events so Quota and Events tabs have multiple selectable rows.
+    app.snapshot.agy_accounts = parse_agy_accounts_json(
+        &serde_json::json!({
+            "mode": "fixed",
+            "active": "alpha",
+            "accounts": [
+                {"id": "alpha", "email": "alpha@example.test", "active": true, "fileCount": 2},
+                {"id": "beta", "email": "beta@example.test", "active": false, "fileCount": 2}
+            ],
+            "runningAgy": []
+        })
+        .to_string(),
+    );
+    app.snapshot.events = parse_events_jsonl(
+        r#"{"seq":1,"at":"2026-12-14T14:00:00Z","run":"","repo":"/home/dev/demo-api","kind":"work_ready","payload":{"workId":"W100","name":"first"}}
+{"seq":2,"at":"2026-12-14T14:05:00Z","run":"","repo":"/home/dev/demo-api","kind":"work_updated","payload":{"workId":"W100","state":"active"}}
+{"seq":3,"at":"2026-12-14T14:10:00Z","run":"","repo":"/home/dev/other-repo","kind":"work_ready","payload":{"workId":"W999","name":"third"}}"#,
+    );
+    app.rebuild_rows(None);
+
+    let gpu_raw = serde_json::json!({
+        "schemaVersion": 2,
+        "gpus": [{
+            "id": "local-0",
+            "name": "RTX 4090",
+            "host": "localhost",
+            "local": true,
+            "state": "ready",
+            "stateLabel": "空闲",
+            "maxConcurrent": 1
+        }]
+    })
+    .to_string();
+    app.set_gpu_state(parse_gpu_status_json(&gpu_raw));
+    app.tab = ViewTab::Work;
+    let _ = render_to_string(&mut app, 120, 38);
+
+    // 1. Work tab: `G` jumps to bottom, `g` jumps back to top even when GPU is configured!
+    app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+    let at_bottom = app.selected_work_row;
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::None, "`g` must never be hijacked by GPU modal");
+    assert!(app.selected_work_row < at_bottom, "`g` must jump back to top");
+
+    // 2. `V` opens GPU L2 modal and `V` again closes it.
+    app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE));
+    assert!(matches!(app.overlay, Overlay::GpuDetail { .. }));
+    app.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::None);
+
+    // 3. `L` cycles global repo scope across available repos and back to None.
+    assert_eq!(app.repo_scope, None);
+    app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE));
+    assert!(app.repo_scope.is_some(), "`L` must activate repo scope filter");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.repo_scope, None);
+
+    // 4. `Space` expands/collapses a WorkItem's runs (or fold toggle), while `Enter` enters detail focus.
+    if let Some(item_pos) = app.work_rows.iter().position(|r| {
+        matches!(r, WorkRow::Item { run_count, .. } if *run_count > 0)
+    }) {
+        app.selected_work_row = Some(item_pos);
+        let was_expanded = matches!(
+            app.work_rows[item_pos],
+            WorkRow::Item { runs_expanded: true, .. }
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        let now_expanded = matches!(
+            app.selected_work_row.and_then(|i| app.work_rows.get(i)),
+            Some(WorkRow::Item { runs_expanded: true, .. })
+        );
+        assert_ne!(was_expanded, now_expanded, "`Space` must toggle work item run expansion");
+    }
+    assert_eq!(app.focus, FocusPane::List);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.focus, FocusPane::Detail, "`Enter` on Work tab must enter detail focus");
+
+    // 5. Quota tab: `G` -> bottom, `g` -> top (never opens GPU modal), `Enter` -> detail only.
+    app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    assert_eq!(app.tab, ViewTab::Quota);
+    app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+    let q_bottom = app.selected_account;
+    assert!(q_bottom.is_some_and(|i| i > 0));
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::None);
+    assert_eq!(app.selected_account, Some(0));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::None);
+    assert_eq!(app.focus, FocusPane::Detail);
+
+    // 6. Events tab: `g` -> top (pauses follow), `G` -> bottom (resumes follow), never opens GPU modal.
+    app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+    assert_eq!(app.tab, ViewTab::Events);
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::None);
+    assert_eq!(app.selected_event, Some(0));
+    assert!(!app.events_follow);
+    app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+    assert_eq!(app.selected_event, Some(app.filtered_events.len() - 1));
+    assert!(app.events_follow);
+
+    // 7. `?` help modal advertises the exact unified bindings.
+    app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+    let help = render_to_string(&mut app, 120, 38);
+    assert!(help.contains("g G"), "{help}");
+    assert!(help.contains("打开 / 关闭 GPU"), "{help}");
+    assert!(help.contains("Space / → / ←"), "{help}");
+    assert!(help.contains("进入选中项详情"), "{help}");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 }

@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
+pub use crate::pulse::{QuotaAlertTier, QUOTA_CACHE_STALE_SECS};
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
@@ -296,6 +298,8 @@ pub struct EventItem {
     pub at: String,
     pub run: String,
     pub repo: String,
+    pub work_id: String,
+    pub work_state: String,
     pub kind: String,
     pub summary: String,
     pub payload_pretty: String,
@@ -308,16 +312,18 @@ impl EventItem {
         }
         [
             self.kind.as_str(),
+            self.kind_badge(),
             self.run.as_str(),
             self.repo.as_str(),
+            self.work_id.as_str(),
             self.summary.as_str(),
         ]
         .iter()
         .any(|h| h.to_lowercase().contains(query_lower))
     }
 
-    pub fn kind_badge(&self) -> &'static str {
-        match self.kind.as_str() {
+    pub fn known_kind_badge(kind: &str) -> Option<&'static str> {
+        Some(match kind {
             "started" => "启动",
             "queued" => "排队",
             "lane_acquired" => "占槽",
@@ -352,9 +358,28 @@ impl EventItem {
             "agy_account_auto" => "选号",
             "agy_account_handoff" => "接力",
             "quota_rate_shift" => "费率",
+            "work_updated" => "更新",
+            "work_ready" => "就绪",
+            "work_dispatched" => "派发",
             "work_woken" => "唤醒",
             "work_defer_expired" => "到期",
-            _ => "事件",
+            "work_stale" => "停滞",
+            "work_migrated" => "迁移",
+            _ => return None,
+        })
+    }
+
+    pub fn is_known_kind(&self) -> bool {
+        Self::known_kind_badge(&self.kind).is_some()
+    }
+
+    pub fn kind_badge(&self) -> &str {
+        if let Some(badge) = Self::known_kind_badge(&self.kind) {
+            badge
+        } else if !self.kind.is_empty() {
+            self.kind.as_str()
+        } else {
+            "未知"
         }
     }
 }
@@ -914,7 +939,14 @@ pub struct SnapshotPulse {
     pub merged_today: usize,
     pub pending_has_urgent: bool,
     pub quota_alert: bool,
+    pub quota_alert_tier: QuotaAlertTier,
     pub p0_alert: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuotaAlertSummary {
+    pub tier: QuotaAlertTier,
+    pub reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -2077,6 +2109,14 @@ impl AccountRealQuota {
     pub fn is_auth_failed(&self) -> bool {
         self.auth_failed_epoch > 0 && !(self.ok && self.fetched_epoch > self.auth_failed_epoch)
     }
+
+    pub fn is_stale(&self) -> bool {
+        self.ok
+            && !self.identity_mismatch
+            && !self.is_auth_failed()
+            && (self.age_seconds >= QUOTA_CACHE_STALE_SECS
+                || self.entries.iter().any(|e| e.reset_in_seconds == Some(0)))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -2850,7 +2890,11 @@ impl AppSnapshot {
 
         let alerts = self.effective_alerts();
         let p0_alert = alerts.iter().any(|a| a.level == AlertLevel::P0);
-        let quota_alert = self.compute_fallback_quota_alert();
+        let quota_alert_tier = self.compute_fallback_quota_alert_tier(&alerts);
+        let quota_alert = matches!(
+            quota_alert_tier,
+            QuotaAlertTier::LowOrDepleting | QuotaAlertTier::AuthFailed
+        );
 
         SnapshotPulse {
             owner_open: wc.owner,
@@ -2864,55 +2908,282 @@ impl AppSnapshot {
             merged_today,
             pending_has_urgent,
             quota_alert,
+            quota_alert_tier,
             p0_alert,
         }
     }
 
-    fn compute_fallback_quota_alert(&self) -> bool {
+    fn compute_fallback_quota_alert_tier(&self, alerts: &[ActiveAlertItem]) -> QuotaAlertTier {
+        if alerts
+            .iter()
+            .any(|a| matches!(a.kind.as_str(), "auth_failed" | "colab_auth_failed" | "quota_drift"))
+        {
+            return QuotaAlertTier::AuthFailed;
+        }
         if self.agy_accounts.live_drifted {
-            return true;
+            return QuotaAlertTier::AuthFailed;
         }
         for acct in &self.agy_accounts.accounts {
             if let Some(q) = &acct.quota {
                 if q.is_auth_failed() || q.identity_mismatch {
-                    return true;
+                    return QuotaAlertTier::AuthFailed;
                 }
+            }
+        }
+        let is_auto = self.agy_accounts.auto_switch.enabled;
+        let mut is_stale = false;
+        for acct in &self.agy_accounts.accounts {
+            if let Some(q) = &acct.quota {
                 if q.ok {
                     if q.entries.iter().any(|e| e.remaining_pct_x100 < 1500) {
-                        return true;
+                        return QuotaAlertTier::LowOrDepleting;
                     }
-                    if let Some(est) = &acct.quota_estimate {
-                        let check = |win_key: &str, w: &QuotaWindowEstimate| -> bool {
-                            if w.status != QuotaEtaStatus::Depletes || !w.alert {
-                                return false;
-                            }
-                            let Some(mins) = w.mid_minutes else {
-                                return false;
+                    if is_auto || acct.active {
+                        if let Some(est) = &acct.quota_estimate {
+                            let check = |win_key: &str, w: &QuotaWindowEstimate| -> bool {
+                                if w.status != QuotaEtaStatus::Depletes || !w.alert {
+                                    return false;
+                                }
+                                let Some(mins) = w.mid_minutes else {
+                                    return false;
+                                };
+                                q.entries.iter().any(|e| {
+                                    e.window == win_key
+                                        && w.pool
+                                            .as_deref()
+                                            .is_none_or(|p| p.is_empty() || e.pool == p)
+                                        && e.reset_in_seconds
+                                            .is_some_and(|rs| rs > 0 && mins.saturating_mul(60) < rs)
+                                })
                             };
-                            q.entries.iter().any(|e| {
-                                e.window == win_key
-                                    && w.pool
-                                        .as_deref()
-                                        .is_none_or(|p| p.is_empty() || e.pool == p)
-                                    && e.reset_in_seconds
-                                        .is_some_and(|rs| rs > 0 && mins.saturating_mul(60) < rs)
-                            })
-                        };
-                        if acct.active
-                            && (est.weekly.as_ref().is_some_and(|w| check("weekly", w))
+                            if est.weekly.as_ref().is_some_and(|w| check("weekly", w))
                                 || est.five_hour.as_ref().is_some_and(|w| check("fiveHour", w))
                                 || est.pools.iter().any(|p| {
                                     p.weekly.as_ref().is_some_and(|w| check("weekly", w))
                                         || p.five_hour.as_ref().is_some_and(|w| check("fiveHour", w))
-                                }))
-                        {
-                            return true;
+                                })
+                            {
+                                return QuotaAlertTier::LowOrDepleting;
+                            }
                         }
+                    }
+                    if q.is_stale() {
+                        is_stale = true;
                     }
                 }
             }
         }
-        false
+        if !self.agy_accounts.accounts.is_empty()
+            && self
+                .agy_accounts
+                .quota_age_seconds
+                .is_some_and(|a| a >= QUOTA_CACHE_STALE_SECS)
+        {
+            is_stale = true;
+        }
+        if is_stale {
+            QuotaAlertTier::Stale
+        } else {
+            QuotaAlertTier::None
+        }
+    }
+
+    /// Structured 3-tier quota alert summary for top bar, overview card, and Tab 3 Quota detail.
+    /// Separates: AuthFailed (red) > LowOrDepleting (amber) > Stale (muted gray) > None.
+    pub fn quota_alert_summary(&self, revealed_accounts: &HashSet<String>) -> QuotaAlertSummary {
+        let mut auth_reasons: Vec<String> = Vec::new();
+        let mut low_reasons: Vec<String> = Vec::new();
+        let mut stale_reasons: Vec<String> = Vec::new();
+
+        let disp_acct = |acct: &AgyAccountItem| -> String {
+            if revealed_accounts.contains(&acct.id) {
+                acct.id.clone()
+            } else {
+                mask_account_name(&acct.id)
+            }
+        };
+        let short_pool = |pool: &str| -> &'static str {
+            let low = pool.to_ascii_lowercase();
+            if low.contains("gemini") {
+                "Gemini"
+            } else if low.contains("claude") || low.contains("gpt") {
+                "Claude"
+            } else {
+                "额度"
+            }
+        };
+        let short_win = |win: &str| -> &'static str {
+            if win == "fiveHour" { "5h" } else { "本周" }
+        };
+        let fmt_age = |secs: u64| -> String {
+            if secs >= 86400 {
+                format!("{}d", secs / 86400)
+            } else {
+                format!("{}h", (secs / 3600).max(1))
+            }
+        };
+
+        let is_auto = self.agy_accounts.auto_switch.enabled;
+        let effective_alerts = self.effective_alerts();
+        let mut has_local_agy_auth = false;
+        for alert in &effective_alerts {
+            if alert.kind == "colab_auth_failed" {
+                let msg = match alert.action_hint.as_deref() {
+                    Some(h) if !h.is_empty() => format!("{}（{h}）", alert.summary),
+                    _ => alert.summary.clone(),
+                };
+                auth_reasons.push(msg);
+            }
+        }
+        if self.agy_accounts.live_drifted {
+            has_local_agy_auth = true;
+            auth_reasons.push("本机登录态与记录不一致 · 请核对登录".to_string());
+        }
+        let mut seen_depletions: HashSet<(String, String, String)> = HashSet::new();
+        for acct in &self.agy_accounts.accounts {
+            let name = disp_acct(acct);
+            if let Some(q) = &acct.quota {
+                if q.is_auth_failed() {
+                    has_local_agy_auth = true;
+                    auth_reasons.push(format!("{name} 登录已失效 · 运行 rway agy login {}", acct.id));
+                    continue;
+                }
+                if q.identity_mismatch {
+                    has_local_agy_auth = true;
+                    auth_reasons.push(format!("{name} 身份不匹配 · 请核对槽位"));
+                    continue;
+                }
+                if q.ok {
+                    for e in &q.entries {
+                        if e.remaining_pct_x100 < 1500 {
+                            let pct = (e.remaining_pct_x100 + 50) / 100;
+                            low_reasons.push(format!(
+                                "{name} {} {}仅剩 {pct}%",
+                                short_pool(&e.pool),
+                                short_win(&e.window)
+                            ));
+                        }
+                    }
+                    if is_auto || acct.active {
+                        if let Some(est) = &acct.quota_estimate {
+                            let mut check_dep = |win_key: &str, w: &QuotaWindowEstimate| {
+                                if w.status != QuotaEtaStatus::Depletes || !w.alert {
+                                    return;
+                                }
+                                let Some(mins) = w.mid_minutes else {
+                                    return;
+                                };
+                                let matched = q.entries.iter().find(|e| {
+                                    e.window == win_key
+                                        && w.pool
+                                            .as_deref()
+                                            .is_none_or(|p| p.is_empty() || e.pool == p)
+                                        && e.reset_in_seconds
+                                            .is_some_and(|rs| rs > 0 && mins.saturating_mul(60) < rs)
+                                });
+                                if let Some(e) = matched {
+                                    let dedup_key = (
+                                        acct.id.clone(),
+                                        e.pool.clone(),
+                                        e.window.clone(),
+                                    );
+                                    if !seen_depletions.insert(dedup_key) {
+                                        return;
+                                    }
+                                    let eta = if mins >= 60 {
+                                        format!("{}h{}m", mins / 60, mins % 60)
+                                    } else {
+                                        format!("{mins}m")
+                                    };
+                                    low_reasons.push(format!(
+                                        "{name} {} {}预计 {eta} 耗尽",
+                                        short_pool(&e.pool),
+                                        short_win(&e.window)
+                                    ));
+                                }
+                            };
+                            for p in &est.pools {
+                                if let Some(w) = &p.weekly {
+                                    check_dep("weekly", w);
+                                }
+                                if let Some(w) = &p.five_hour {
+                                    check_dep("fiveHour", w);
+                                }
+                            }
+                            if let Some(w) = &est.weekly {
+                                check_dep("weekly", w);
+                            }
+                            if let Some(w) = &est.five_hour {
+                                check_dep("fiveHour", w);
+                            }
+                        }
+                    }
+                    if q.age_seconds >= QUOTA_CACHE_STALE_SECS {
+                        stale_reasons.push(format!("{} 前更新 · 按 Q 刷新", fmt_age(q.age_seconds)));
+                    } else if q.entries.iter().any(|e| e.reset_in_seconds == Some(0)) {
+                        stale_reasons.push(format!("{name} 已过重置时间 · 按 Q 刷新"));
+                    }
+                }
+            }
+        }
+        if !has_local_agy_auth {
+            for alert in &effective_alerts {
+                if matches!(alert.kind.as_str(), "auth_failed" | "quota_drift") {
+                    let msg = match alert.action_hint.as_deref() {
+                        Some(h) if !h.is_empty() => format!("{}（{h}）", alert.summary),
+                        _ => alert.summary.clone(),
+                    };
+                    auth_reasons.push(msg);
+                }
+            }
+        }
+        if stale_reasons.is_empty()
+            && !self.agy_accounts.accounts.is_empty()
+            && self
+                .agy_accounts
+                .quota_age_seconds
+                .is_some_and(|a| a >= QUOTA_CACHE_STALE_SECS)
+        {
+            if let Some(age) = self.agy_accounts.quota_age_seconds {
+                stale_reasons.push(format!("{} 前更新 · 按 Q 刷新", fmt_age(age)));
+            }
+        }
+
+        let pulse = self.effective_pulse();
+        if !auth_reasons.is_empty() {
+            return QuotaAlertSummary {
+                tier: QuotaAlertTier::AuthFailed,
+                reasons: auth_reasons,
+            };
+        }
+        if pulse.quota_alert_tier == QuotaAlertTier::AuthFailed {
+            return QuotaAlertSummary {
+                tier: QuotaAlertTier::AuthFailed,
+                reasons: vec!["认证或身份异常 · 请核对登录".to_string()],
+            };
+        }
+        if !low_reasons.is_empty() {
+            return QuotaAlertSummary {
+                tier: QuotaAlertTier::LowOrDepleting,
+                reasons: low_reasons,
+            };
+        }
+        if pulse.quota_alert || pulse.quota_alert_tier == QuotaAlertTier::LowOrDepleting {
+            return QuotaAlertSummary {
+                tier: QuotaAlertTier::LowOrDepleting,
+                reasons: vec!["额度偏低或预计提前耗尽".to_string()],
+            };
+        }
+        if !stale_reasons.is_empty() || pulse.quota_alert_tier == QuotaAlertTier::Stale {
+            if stale_reasons.is_empty() {
+                stale_reasons.push("额度缓存已陈旧 · 按 Q 刷新".to_string());
+            }
+            return QuotaAlertSummary {
+                tier: QuotaAlertTier::Stale,
+                reasons: stale_reasons,
+            };
+        }
+        QuotaAlertSummary::default()
     }
 
     /// Active P0/P1 alerts: reads `snapshot["alerts"]` from `crates/delegate/src/pulse.rs` when

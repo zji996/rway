@@ -15,6 +15,8 @@ use std::path::Path;
 pub const STALE_PENDING_SECS: i64 = 24 * 3600;
 /// Advisory-only remaining quota percentage reminder threshold (never auto-switches accounts).
 pub const QUOTA_LOW_REMINDER_PCT: f64 = 15.0;
+/// Quota cache age threshold (2 hours) above which cached quota is marked stale (`额度·旧`).
+pub const QUOTA_CACHE_STALE_SECS: u64 = 2 * 3600;
 /// Controller wait thresholds before raising a P1 alert banner.
 pub const QUESTION_STALL_SECS: i64 = 10 * 60;
 pub const CONTROLLER_STALL_SECS: i64 = 30 * 60;
@@ -78,6 +80,38 @@ impl ActiveAlert {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum QuotaAlertTier {
+    #[default]
+    None,
+    /// Quota cache is stale (age >= 2h or past reset time); advisory refresh hint only.
+    Stale,
+    /// Remaining quota < 15% or depletion predicted before reset.
+    LowOrDepleting,
+    /// Auth / identity failure (agy login failed, liveDrifted, identityMismatch, or Colab auth failure).
+    AuthFailed,
+}
+
+impl QuotaAlertTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QuotaAlertTier::None => "none",
+            QuotaAlertTier::Stale => "stale",
+            QuotaAlertTier::LowOrDepleting => "low",
+            QuotaAlertTier::AuthFailed => "auth",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "stale" => QuotaAlertTier::Stale,
+            "low" => QuotaAlertTier::LowOrDepleting,
+            "auth" => QuotaAlertTier::AuthFailed,
+            _ => QuotaAlertTier::None,
+        }
+    }
+}
+
 /// Global single-source-of-truth counters emitted in `snapshot["pulse"]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SnapshotPulse {
@@ -93,6 +127,7 @@ pub struct SnapshotPulse {
     pub merged_today: usize,
     pub pending_has_urgent: bool,
     pub quota_alert: bool,
+    pub quota_alert_tier: QuotaAlertTier,
     pub p0_alert: bool,
 }
 
@@ -111,6 +146,7 @@ impl SnapshotPulse {
             "mergedToday": self.merged_today,
             "pendingHasUrgent": self.pending_has_urgent,
             "quotaAlert": self.quota_alert,
+            "quotaAlertTier": self.quota_alert_tier.as_str(),
             "p0Alert": self.p0_alert,
         })
     }
@@ -286,42 +322,77 @@ pub fn collect_agy_auth_failed_accounts(agy_accounts_snap: &Value) -> Vec<(Strin
     found.into_iter().map(|(_, id, ep)| (id, ep)).collect()
 }
 
-/// True when ANY configured account (active OR backup) has `authFailedEpoch > 0`, a quota
-/// depletion-before-reset warning, remaining percentage `< 15%`, or `liveDrifted` / `identityMismatch`.
-/// Used for the `3 额度(!)` tab badge (advisory only).
-pub fn compute_quota_alert_flag(agy_accounts_snap: &Value) -> bool {
+/// Classify `agy` quota health into 4 ordered tiers:
+/// - `AuthFailed` (red): any account `authFailedEpoch > 0`, `liveDrifted`, or `identityMismatch`.
+/// - `LowOrDepleting` (amber): depletion-before-reset warning or any pool `< 15%`.
+/// - `Stale` (muted gray): cached quota age `>= 2h` or any entry past its reset time (`resetInSeconds == 0`).
+/// - `None`: healthy and fresh.
+pub fn compute_quota_alert_tier(agy_accounts_snap: &Value) -> QuotaAlertTier {
     if !agy_accounts_snap.is_object() {
-        return false;
+        return QuotaAlertTier::None;
     }
-    if !collect_agy_auth_failed_accounts(agy_accounts_snap).is_empty() {
-        return true;
+    if !collect_agy_auth_failed_accounts(agy_accounts_snap).is_empty()
+        || b(agy_accounts_snap, "liveDrifted")
+    {
+        return QuotaAlertTier::AuthFailed;
     }
-    if b(agy_accounts_snap, "liveDrifted") {
-        return true;
+    let accounts = agy_accounts_snap["accounts"].as_array();
+    if let Some(accts) = accounts {
+        for acct in accts {
+            if b(&acct["quota"], "identityMismatch") {
+                return QuotaAlertTier::AuthFailed;
+            }
+        }
     }
     if !agy_accounts::detect_quota_depletion_warnings(agy_accounts_snap).is_empty() {
-        return true;
+        return QuotaAlertTier::LowOrDepleting;
     }
-    if let Some(accounts) = agy_accounts_snap["accounts"].as_array() {
-        for acct in accounts {
+    let mut is_stale = false;
+    if let Some(accts) = accounts {
+        for acct in accts {
             let quota = &acct["quota"];
-            if b(quota, "identityMismatch") {
-                return true;
-            }
             if b(quota, "ok") {
+                if quota["ageSeconds"].as_u64().is_some_and(|a| a >= QUOTA_CACHE_STALE_SECS) {
+                    is_stale = true;
+                }
                 if let Some(entries) = quota["entries"].as_array() {
                     for e in entries {
                         if let Some(pct) = e["remainingPct"].as_f64() {
                             if pct < QUOTA_LOW_REMINDER_PCT {
-                                return true;
+                                return QuotaAlertTier::LowOrDepleting;
                             }
+                        }
+                        if e["resetInSeconds"].as_u64() == Some(0) {
+                            is_stale = true;
                         }
                     }
                 }
             }
         }
+        if !accts.is_empty()
+            && agy_accounts_snap["quotaAgeSeconds"]
+                .as_u64()
+                .is_some_and(|a| a >= QUOTA_CACHE_STALE_SECS)
+        {
+            is_stale = true;
+        }
     }
-    false
+    if is_stale {
+        QuotaAlertTier::Stale
+    } else {
+        QuotaAlertTier::None
+    }
+}
+
+/// True when ANY configured account (active OR backup) has `authFailedEpoch > 0`, a quota
+/// depletion-before-reset warning, remaining percentage `< 15%`, or `liveDrifted` / `identityMismatch`.
+/// Used for the `3 额度(!)` tab badge (advisory only; stale cache does NOT set `quota_alert`).
+#[allow(dead_code)]
+pub fn compute_quota_alert_flag(agy_accounts_snap: &Value) -> bool {
+    matches!(
+        compute_quota_alert_tier(agy_accounts_snap),
+        QuotaAlertTier::LowOrDepleting | QuotaAlertTier::AuthFailed
+    )
 }
 
 /// Unified worktable pool breakdown shared by `delegate work` and `delegate snapshot`.
@@ -954,7 +1025,11 @@ pub fn compute_pulse_and_alerts(
     //    `quota_depletion` and `quota_low` intentionally stay out of the global top alert banner
     //    to avoid layout jitter; they remain visible on the `3 额度` tab, the Overview quota card,
     //    the `3 额度(!)` tab badge (`pulse.quota_alert`), and `delegate status`.
-    let quota_alert = compute_quota_alert_flag(agy_accounts_snap);
+    let quota_alert_tier = compute_quota_alert_tier(agy_accounts_snap);
+    let quota_alert = matches!(
+        quota_alert_tier,
+        QuotaAlertTier::LowOrDepleting | QuotaAlertTier::AuthFailed
+    );
     if agy_accounts_snap.is_object() {
         let auth_failed = collect_agy_auth_failed_accounts(agy_accounts_snap);
         if !auth_failed.is_empty() {
@@ -1107,6 +1182,7 @@ pub fn compute_pulse_and_alerts(
         merged_today,
         pending_has_urgent,
         quota_alert,
+        quota_alert_tier,
         p0_alert,
     };
 
@@ -1170,6 +1246,7 @@ pub fn append_colab_auth_alerts(
     );
     pulse.p0_alert = true;
     pulse.quota_alert = true;
+    pulse.quota_alert_tier = QuotaAlertTier::AuthFailed;
 }
 
 /// Append advisory disk-health P0/P1 alerts (high/critical watermark and >24h/>10 GiB stale
@@ -2329,5 +2406,92 @@ mod tests {
         let (pulse, _alerts) = compute_pulse_and_alerts(&refs, &[], &Value::Null, 0, now_ep);
         assert_eq!(pulse.queued_runs, 1, "only unapplied/uncleaned blocked_mainline is queued");
         assert_eq!(pulse.controller_pending, 0);
+    }
+
+    #[test]
+    fn quota_alert_tier_separates_stale_low_and_auth_failures() {
+        let fresh = json!({
+            "active": "alpha",
+            "quotaAgeSeconds": 120,
+            "accounts": [{
+                "id": "alpha",
+                "active": true,
+                "quota": {
+                    "ok": true,
+                    "ageSeconds": 120,
+                    "entries": [
+                        {"pool": "Gemini", "window": "weekly", "remainingPct": 87.0, "resetInSeconds": 36000}
+                    ]
+                }
+            }]
+        });
+        assert_eq!(compute_quota_alert_tier(&fresh), QuotaAlertTier::None);
+        assert!(!compute_quota_alert_flag(&fresh));
+
+        let stale_age = json!({
+            "active": "alpha",
+            "quotaAgeSeconds": 25200,
+            "accounts": [{
+                "id": "alpha",
+                "active": true,
+                "quota": {
+                    "ok": true,
+                    "ageSeconds": 25200,
+                    "entries": [
+                        {"pool": "Gemini", "window": "weekly", "remainingPct": 87.0, "resetInSeconds": 36000}
+                    ]
+                }
+            }]
+        });
+        assert_eq!(compute_quota_alert_tier(&stale_age), QuotaAlertTier::Stale);
+        assert!(!compute_quota_alert_flag(&stale_age));
+
+        let past_reset = json!({
+            "active": "alpha",
+            "accounts": [{
+                "id": "alpha",
+                "active": true,
+                "quota": {
+                    "ok": true,
+                    "ageSeconds": 60,
+                    "entries": [
+                        {"pool": "Gemini", "window": "fiveHour", "remainingPct": 95.0, "resetInSeconds": 0}
+                    ]
+                }
+            }]
+        });
+        assert_eq!(compute_quota_alert_tier(&past_reset), QuotaAlertTier::Stale);
+
+        let low = json!({
+            "active": "alpha",
+            "accounts": [{
+                "id": "alpha",
+                "active": true,
+                "quota": {
+                    "ok": true,
+                    "ageSeconds": 25200,
+                    "entries": [
+                        {"pool": "Claude", "window": "fiveHour", "remainingPct": 10.0, "resetInSeconds": 3600}
+                    ]
+                }
+            }]
+        });
+        assert_eq!(compute_quota_alert_tier(&low), QuotaAlertTier::LowOrDepleting);
+        assert!(compute_quota_alert_flag(&low));
+
+        let auth_bad = json!({
+            "active": "alpha",
+            "accounts": [{
+                "id": "alpha",
+                "active": true,
+                "quota": {
+                    "ok": false,
+                    "authFailedEpoch": 1_764_000_000i64,
+                    "entries": []
+                }
+            }]
+        });
+        assert_eq!(compute_quota_alert_tier(&auth_bad), QuotaAlertTier::AuthFailed);
+        assert!(compute_quota_alert_flag(&auth_bad));
     }
 }

@@ -240,12 +240,12 @@ pub(crate) fn render_help_modal(frame: &mut Frame, area: Rect) {
 
     let rows = [
         ("1–4 / [ ]", "切换 4 个标签页（总览 / 工作 / 额度 / 事件）"),
-        ("L / .", "全局仓库作用域：循环切仓 / 当前目录仓↔全部（总览/工作页 l 同 L）"),
-        ("↑↓ / j k / Home G", "移动选择 / 滚动焦点区 / 跳顶跳底（无 GPU 时 g 同 Home）"),
-        ("g", "打开 GPU 节点 L2 详情浮层（已配置 gpus[] 时）"),
+        ("L / .", "全局仓库作用域：循环切仓 / 当前目录仓↔全部"),
+        ("↑↓ / j k / g G", "移动选择 / 滚动焦点区 / 回顶跳底（同 Home/End）"),
+        ("V", "打开 / 关闭 GPU 节点 L2 详情浮层（已配置 gpus[] 时）"),
         ("Tab / Shift+Tab", "切换焦点栏（总览跳过隐藏区域）"),
-        ("→ / ← / Space", "展开 / 收起工作项运行子行或折叠组（额度页展模型）"),
-        ("Enter", "工作项展开运行 / 运行子行看全文 / 总览下钻（绝不写盘）"),
+        ("Space / → / ←", "树形分组与工作项运行子行展开 / 收起（额度页展模型）"),
+        ("Enter", "进入选中项详情（总览下钻 / 工作卡或全文 / 额度详 / 事件跳工作）"),
         ("/ / Esc", "过滤 / 清除过滤与作用域或关闭浮层"),
         ("Ctrl-U / Ctrl-W", "过滤输入中清空全部 / 删除前一个词"),
         ("y / r / Q", "复制推荐命令 / 刷新快照 / 刷新额度"),
@@ -626,9 +626,9 @@ pub(crate) fn render_gpu_detail_modal(
         dev.display_id()
     );
     let footer = if gpu.devices.len() > 1 {
-        " ↑↓/jk 切卡 · PgUp/Dn 滚动 · y 复制命令 · r 刷新 · Esc/g 关闭 "
+        " ↑↓/jk 切卡 · PgUp/Dn 滚动 · y 复制命令 · r 刷新 · Esc/V 关闭 "
     } else {
-        " PgUp/Dn 滚动 · y 复制命令 · r 刷新 · Esc/g 关闭 "
+        " PgUp/Dn 滚动 · y 复制命令 · r 刷新 · Esc/V 关闭 "
     };
 
     let iw = w.saturating_sub(2) as usize;

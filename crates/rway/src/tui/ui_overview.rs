@@ -677,16 +677,18 @@ fn stats_summary(app: &App, width: usize) -> Line<'static> {
 }
 
 fn render_resources(frame: &mut Frame, app: &App, area: Rect, wide: bool) {
-    let risk = app.scoped_pulse().quota_alert;
-    let title = if risk {
-        " 资源健康 · 额度预警 "
-    } else {
-        " 资源健康 "
-    };
-    let style = if risk {
-        bold_primary().fg(STATUS_PENDING)
-    } else {
-        bold_primary()
+    let quota_summary = app.snapshot.quota_alert_summary(&app.revealed_accounts);
+    let (title, style) = match quota_summary.tier {
+        QuotaAlertTier::AuthFailed => (
+            " 资源健康 · 认证失效 ",
+            bold_primary().fg(STATUS_FAILED),
+        ),
+        QuotaAlertTier::LowOrDepleting => (
+            " 资源健康 · 额度预警 ",
+            bold_primary().fg(STATUS_PENDING),
+        ),
+        QuotaAlertTier::Stale => (" 资源健康 · 额度·旧 ", muted()),
+        QuotaAlertTier::None => (" 资源健康 ", bold_primary()),
     };
     let inner = if wide {
         let block = rounded_block(Line::styled(title, style), false);
@@ -803,7 +805,7 @@ fn render_resources(frame: &mut Frame, app: &App, area: Rect, wide: bool) {
         let mut compute = Vec::new();
         if let Some(gpu) = &app.gpu {
             let gpu_title = if gpu.is_managed_table() {
-                "GPU 节点表 (g) "
+                "GPU 节点表 (V) "
             } else {
                 "GPU 算力 "
             };
@@ -923,6 +925,36 @@ fn quota_lines(app: &App, inner_w: usize, inner_h: usize) -> Vec<Line<'static>> 
         )
     };
     let mut lines = vec![Line::styled(truncate(&title_str, inner_w), primary())];
+    let quota_summary = app.snapshot.quota_alert_summary(&app.revealed_accounts);
+    if let Some(first_reason) = quota_summary.reasons.first() {
+        let (prefix, rstyle) = match quota_summary.tier {
+            QuotaAlertTier::AuthFailed => (
+                " ⚠ 认证异常：",
+                Style::default()
+                    .fg(STATUS_FAILED)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            QuotaAlertTier::LowOrDepleting => (
+                " ⚠ 额度预警：",
+                Style::default()
+                    .fg(STATUS_PENDING)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            QuotaAlertTier::Stale => (" · 缓存陈旧：", muted()),
+            QuotaAlertTier::None => ("", muted()),
+        };
+        if !prefix.is_empty() {
+            let extra = if quota_summary.reasons.len() > 1 {
+                format!(" 等{}项", quota_summary.reasons.len())
+            } else {
+                String::new()
+            };
+            lines.push(Line::styled(
+                truncate(&format!("{prefix}{first_reason}{extra}"), inner_w),
+                rstyle,
+            ));
+        }
+    }
     if agy.accounts.is_empty() {
         lines.push(Line::from(Span::styled(
             truncate(
@@ -1070,7 +1102,9 @@ fn quota_lines(app: &App, inner_w: usize, inner_h: usize) -> Vec<Line<'static>> 
                 } else if q.identity_mismatch {
                     lines.push(Line::from(Span::styled(
                         truncate("  ⚠ 身份不符，未更新（按 3 核对）", inner_w),
-                        Style::default().fg(STATUS_PENDING),
+                        Style::default()
+                            .fg(STATUS_FAILED)
+                            .add_modifier(Modifier::BOLD),
                     )));
                 } else if q.ok && !q.entries.is_empty() {
                     let bar_w = if inner_w >= 68 {
@@ -1106,7 +1140,7 @@ fn quota_lines(app: &App, inner_w: usize, inner_h: usize) -> Vec<Line<'static>> 
                         };
                         let style = if warn_txt.contains('⚠') {
                             Style::default()
-                                .fg(STATUS_FAILED)
+                                .fg(STATUS_PENDING)
                                 .add_modifier(Modifier::BOLD)
                         } else {
                             muted()

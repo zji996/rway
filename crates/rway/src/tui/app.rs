@@ -334,6 +334,8 @@ pub struct App {
     pub focus: FocusPane,
     pub tab: ViewTab,
     pub filtered_events: Vec<usize>,
+    pub filtered_event_folded: Vec<Vec<usize>>,
+    pub hidden_folded_events: usize,
     pub selected_event: Option<usize>,
     pub events_scroll: usize,
     pub events_follow: bool,
@@ -420,6 +422,8 @@ impl App {
             focus: FocusPane::List,
             tab: ViewTab::Overview,
             filtered_events: Vec::new(),
+            filtered_event_folded: Vec::new(),
+            hidden_folded_events: 0,
             selected_event: None,
             events_scroll: 0,
             events_follow: true,
@@ -598,7 +602,7 @@ impl App {
             || query.contains("占槽")
             || query.contains("放槽");
         let mut hidden_lane = 0usize;
-        self.filtered_events = self
+        let raw_events: Vec<usize> = self
             .snapshot
             .events
             .iter()
@@ -617,6 +621,15 @@ impl App {
             .map(|(i, _)| i)
             .collect();
         self.hidden_lane_events = hidden_lane;
+        let (display_events, folded_groups, folded_count) = if query.is_empty() {
+            fold_event_noise(&self.snapshot.events, &raw_events)
+        } else {
+            let groups = raw_events.iter().map(|&i| vec![i]).collect();
+            (raw_events, groups, 0)
+        };
+        self.filtered_events = display_events;
+        self.filtered_event_folded = folded_groups;
+        self.hidden_folded_events = folded_count;
         if self.filtered_events.is_empty() {
             self.selected_event = None;
             self.events_scroll = 0;
@@ -624,9 +637,9 @@ impl App {
             self.selected_event = Some(self.filtered_events.len() - 1);
         } else if let Some(seq) = prev_event_seq {
             self.selected_event = self
-                .filtered_events
+                .filtered_event_folded
                 .iter()
-                .position(|&idx| self.snapshot.events[idx].seq == seq)
+                .position(|group| group.iter().any(|&idx| self.snapshot.events[idx].seq == seq))
                 .or(Some(self.filtered_events.len() - 1));
         } else {
             self.selected_event = Some(self.filtered_events.len() - 1);
@@ -1357,6 +1370,7 @@ impl App {
             merged_today,
             pending_has_urgent,
             quota_alert: base.quota_alert,
+            quota_alert_tier: base.quota_alert_tier,
             p0_alert,
         }
     }
@@ -2722,6 +2736,16 @@ impl App {
         self.snapshot.events.get(ev_idx)
     }
 
+    pub fn selected_event_folded_indices(&self) -> &[usize] {
+        let Some(pos) = self.selected_event else {
+            return &[];
+        };
+        self.filtered_event_folded
+            .get(pos)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     pub fn selected_merge_item(&self) -> Option<&MergeRunItem> {
         let pos = self.selected_merge?;
         let &idx = self.filtered_merges.get(pos)?;
@@ -2877,7 +2901,7 @@ impl App {
         }
         match self.selected_account_row() {
             Some(AccountRow::UntrackedHost) => {
-                self.set_toast("该账号已在主控登录，按 Enter 导入并设为委派账号");
+                self.set_toast("该账号已在主控登录，按 u 导入并设为委派账号");
                 AppAction::Redraw
             }
             Some(AccountRow::Auto) => {
@@ -3139,8 +3163,8 @@ impl App {
                     KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                     KeyCode::PageDown => *scroll = scroll.saturating_add(10),
                     KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
-                    KeyCode::Home => *scroll = 0,
-                    KeyCode::End => *scroll = usize::MAX,
+                    KeyCode::Home | KeyCode::Char('g') => *scroll = 0,
+                    KeyCode::End | KeyCode::Char('G') => *scroll = usize::MAX,
                     _ => return AppAction::None,
                 }
                 self.dirty = true;
@@ -3643,7 +3667,7 @@ impl App {
             KeyCode::Char('X') => {
                 return self.open_colab_stop_confirm();
             }
-            KeyCode::Char('g') if self.gpu.as_ref().is_some_and(|g| !g.devices.is_empty()) => {
+            KeyCode::Char('V') if self.gpu.as_ref().is_some_and(|g| !g.devices.is_empty()) => {
                 self.overlay = Overlay::GpuDetail {
                     selected: 0,
                     scroll: 0,
@@ -3763,37 +3787,16 @@ impl App {
                         AppAction::Redraw
                     }
                 },
-                // On list pane, Enter directly imports an untracked host login or opens the
-                // account-selection confirm modal for Slot / Auto (Tab or → moves focus to detail).
-                KeyCode::Enter => match self.focus {
-                    FocusPane::List => match self.selected_account_row() {
-                        Some(AccountRow::UntrackedHost) => {
-                            if self.switching_account.is_some() {
-                                self.set_toast("正在处理账号操作，请稍候…");
-                                AppAction::Redraw
-                            } else {
-                                self.switching_account = Some("host".to_string());
-                                self.account_switch_error = None;
-                                self.dirty = true;
-                                AppAction::ImportHostAgyAccount
-                            }
-                        }
-                        Some(AccountRow::Slot(_)) | Some(AccountRow::Auto) => {
-                            self.open_account_switch_confirm();
-                            AppAction::Redraw
-                        }
-                        None => {
-                            self.focus = FocusPane::Detail;
-                            self.dirty = true;
-                            AppAction::Redraw
-                        }
-                    },
-                    FocusPane::Detail => {
-                        self.focus = FocusPane::List;
-                        self.dirty = true;
-                        AppAction::Redraw
-                    }
-                },
+                // Enter on Tab 3 Quota ONLY enters/exits detail focus and NEVER imports or
+                // switches accounts (use `u` to import/fix delegation, `a` for auto, `m` for host).
+                KeyCode::Enter => {
+                    self.focus = match self.focus {
+                        FocusPane::List => FocusPane::Detail,
+                        FocusPane::Detail => FocusPane::List,
+                    };
+                    self.dirty = true;
+                    AppAction::Redraw
+                }
                 // `n` opens `rway init` command modal when no slots are configured yet.
                 KeyCode::Char('n') => {
                     if self.filtered_accounts.is_empty() && !self.snapshot.agy_accounts.is_host_mode() {
@@ -4194,18 +4197,14 @@ impl App {
                         AppAction::Redraw
                     } else if self.selected_run().is_some() {
                         AppAction::OpenFullResult
-                    } else if self.selected_work_item().is_some_and(|w| w.owner.is_some()) {
+                    } else if let Some(w) = self.selected_work_item().cloned() {
                         if !dual_pane(self.last_terminal_width) {
-                            if let Some(w) = self.selected_work_item().cloned() {
-                                self.overlay = Overlay::WorkCard {
-                                    work_id: w.id,
-                                    scroll: 0,
-                                };
-                                self.dirty = true;
-                                AppAction::Redraw
-                            } else {
-                                AppAction::None
-                            }
+                            self.overlay = Overlay::WorkCard {
+                                work_id: w.id,
+                                scroll: 0,
+                            };
+                            self.dirty = true;
+                            AppAction::Redraw
                         } else {
                             self.focus = match self.focus {
                                 FocusPane::List => FocusPane::Detail,
@@ -4214,26 +4213,8 @@ impl App {
                             self.dirty = true;
                             AppAction::Redraw
                         }
-                    } else if self.set_selected_work_item_runs_expanded(None) {
-                        AppAction::Redraw
-                    } else if !dual_pane(self.last_terminal_width) {
-                        if let Some(w) = self.selected_work_item().cloned() {
-                            self.overlay = Overlay::WorkCard {
-                                work_id: w.id,
-                                scroll: 0,
-                            };
-                            self.dirty = true;
-                            AppAction::Redraw
-                        } else {
-                            AppAction::None
-                        }
                     } else {
-                        self.focus = match self.focus {
-                            FocusPane::List => FocusPane::Detail,
-                            FocusPane::Detail => FocusPane::List,
-                        };
-                        self.dirty = true;
-                        AppAction::Redraw
+                        AppAction::None
                     }
                 }
                 KeyCode::Char(' ') => {
@@ -4649,17 +4630,36 @@ impl App {
                 }
                 KeyCode::Char('t') | KeyCode::Enter => {
                     if let Some(ev) = self.selected_event_item().cloned() {
+                        let work_id = if !ev.work_id.is_empty() {
+                            ev.work_id.clone()
+                        } else {
+                            self.selected_event_folded_indices()
+                                .iter()
+                                .filter_map(|&idx| self.snapshot.events.get(idx))
+                                .find(|e| !e.work_id.is_empty())
+                                .map(|e| e.work_id.clone())
+                                .unwrap_or_default()
+                        };
                         if !ev.run.is_empty() && self.jump_to_run_by_id(&ev.run) {
                             if self.needs_selected_result() {
                                 AppAction::LoadSelectedResult
                             } else {
                                 AppAction::Redraw
                             }
+                        } else if !work_id.is_empty() && self.jump_to_work_id(&work_id) {
+                            AppAction::Redraw
                         } else if !ev.run.is_empty() {
                             self.set_toast(format!("该运行已清理（rway show {}）", ev.run));
+                            self.focus = FocusPane::Detail;
+                            self.dirty = true;
                             AppAction::Redraw
                         } else {
-                            AppAction::None
+                            self.focus = match self.focus {
+                                FocusPane::List => FocusPane::Detail,
+                                FocusPane::Detail => FocusPane::List,
+                            };
+                            self.dirty = true;
+                            AppAction::Redraw
                         }
                     } else {
                         AppAction::None
@@ -5422,6 +5422,75 @@ pub fn build_work_next_command(delegate_bin: &Path, cwd: &Path, w: &WorkItem) ->
     } else {
         format_repo_cmd(cwd, Path::new(&w.repo), &cmd)
     }
+}
+
+fn events_same_second(a: &str, b: &str) -> bool {
+    if let (Some(ea), Some(eb)) = (crate::common::iso_epoch(a), crate::common::iso_epoch(b)) {
+        return (ea - eb).abs() <= 1;
+    }
+    a.len() >= 19 && b.len() >= 19 && a[..19] == b[..19]
+}
+
+fn events_share_target(a: &EventItem, b: &EventItem) -> bool {
+    (!a.run.is_empty() && a.run == b.run) || (!a.work_id.is_empty() && a.work_id == b.work_id)
+}
+
+fn is_active_work_update(ev: &EventItem) -> bool {
+    (ev.kind == "work_updated" && ev.work_state == "active") || ev.kind == "work_dispatched"
+}
+
+/// Collapse adjacent duplicate startup pairs (`work_updated(active)` + `started` within 1s
+/// for the same run/workId) and consecutive identical-state `work_updated` rows into a single
+/// high-signal display row, preserving all folded raw indices for the detail pane.
+fn fold_event_noise(
+    events: &[EventItem],
+    raw_indices: &[usize],
+) -> (Vec<usize>, Vec<Vec<usize>>, usize) {
+    let mut display: Vec<usize> = Vec::with_capacity(raw_indices.len());
+    let mut groups: Vec<Vec<usize>> = Vec::with_capacity(raw_indices.len());
+    let mut folded_count = 0usize;
+
+    for &idx in raw_indices {
+        let cur = &events[idx];
+        if let (Some(prev_primary), Some(prev_group)) = (display.last_mut(), groups.last_mut()) {
+            let prev = &events[*prev_primary];
+            if events_same_second(&prev.at, &cur.at) && events_share_target(prev, cur) {
+                if is_active_work_update(prev) && cur.kind == "started" {
+                    *prev_primary = idx;
+                    prev_group.push(idx);
+                    folded_count += 1;
+                    continue;
+                }
+                if prev.kind == "started" && is_active_work_update(cur) {
+                    prev_group.push(idx);
+                    folded_count += 1;
+                    continue;
+                }
+                if prev.kind == "started" && cur.kind == "started" {
+                    *prev_primary = idx;
+                    prev_group.push(idx);
+                    folded_count += 1;
+                    continue;
+                }
+            }
+            if prev.kind == "work_updated"
+                && cur.kind == "work_updated"
+                && !prev.work_id.is_empty()
+                && prev.work_id == cur.work_id
+                && !prev.work_state.is_empty()
+                && prev.work_state == cur.work_state
+            {
+                *prev_primary = idx;
+                prev_group.push(idx);
+                folded_count += 1;
+                continue;
+            }
+        }
+        display.push(idx);
+        groups.push(vec![idx]);
+    }
+
+    (display, groups, folded_count)
 }
 
 #[cfg(test)]

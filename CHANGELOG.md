@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rway`：TUI 事件时间线补齐 `work_updated` / `work_ready` 等工作事件中文语义、未知 `kind` 回退显示具体种类名（消除空白行与泛化 `事件 [仓]`），采用固定列宽并折叠同秒重复启动与连续同态更新（详情保留完整原始序号）；额度告警按 `pulse.rs` 真实状态分为缓存陈旧（灰 `额度·旧`）、低余量/耗尽预警（黄 `额度(!)`）与认证/身份失效（红 `额度(!)`）三层。
+- `rway`：统一 TUI 跨 Tab 快捷键语义——`g`/`Home` 恒定回顶、`G`/`End` 回底、`V` 开关 GPU 节点 L2 详情浮层、`Space` 负责树形展开/收起、`Enter` 统一进入详情（不再在额度页误触发导入/切号，改为 `u` 显式操作），并同步更新底栏提示与 `?` 帮助弹窗。
 - `rway`：新增 `redact.rs` 共用正向公开工作 ID 集合与类型化脱敏投影（W968）——`snapshot --json --redact` 增量输出 `work[].eta`、`activeRuns[]` 进度字段（`stageDetail`/`reviewRound`/`queueAhead`/`elapsedSeconds`/`stalled`/`blockerKind`/`eta`，匿名/私密运行保持 `workId: null` 且不填进度、不编造 `maxRounds`）与仅聚合公开运行的顶层 `wave`；`events --json --redact` 升级为「事件种类 + 公开工作/状态 + 字段值」三层正向白名单并补齐运行事件生产端及内部 `run -> work` 映射解析（零泄露 run ID 与自由字符串）。
 - `rway`：TUI 四页统一在 116 列切换双栏，工作表与总览独立显示进度和预计合入时间，工作卡按行动顺序展示前置条件与下一步。总览聚合运行、最近交付和资源健康，按 `i` 展开代码量统计。
 

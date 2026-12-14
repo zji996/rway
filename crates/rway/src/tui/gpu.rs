@@ -554,7 +554,7 @@ pub(crate) fn step_gpu_detail_key(
         *scroll = 0;
     }
     match code {
-        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('g') => GpuDetailKeyOutcome::Close,
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('V') => GpuDetailKeyOutcome::Close,
         KeyCode::Down | KeyCode::Char('j') | KeyCode::Right | KeyCode::Char('l') => {
             if count > 1 {
                 *selected = (*selected + 1) % count;

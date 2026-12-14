@@ -684,7 +684,7 @@ pub fn parse_snapshot_value(
             .unwrap_or(&[]),
     );
     let mut agy_accounts = parse_agy_accounts_value(&doc["agyAccounts"]);
-    enrich_run_names_from_groups(&groups, &mut events, &mut agy_accounts);
+    enrich_run_names_from_groups(&groups, &work, &mut events, &mut agy_accounts);
     let analytics = parse_analytics_value(&doc["analytics"]);
     let recent_deliveries = parse_recent_deliveries_value(&doc["recentDeliveries"]);
     let pulse = parse_pulse_value(&doc["pulse"]);
@@ -3463,10 +3463,25 @@ pub fn enrich_agy_procs_from_groups(groups: &[RepoGroup], agy_accounts: &mut Agy
 /// name or `reply to <name>`).
 fn enrich_run_names_from_groups(
     groups: &[RepoGroup],
+    work: &[WorkItem],
     events: &mut [EventItem],
     agy_accounts: &mut AgyAccountsState,
 ) {
     let mut id_to_display: HashMap<&str, String> = HashMap::new();
+    let mut run_to_work: HashMap<&str, &str> = HashMap::new();
+    let mut work_titles: HashMap<&str, &str> = HashMap::new();
+    for w in work {
+        if !w.id.is_empty() {
+            if !w.title.is_empty() {
+                work_titles.insert(w.id.as_str(), w.title.as_str());
+            }
+            for rid in &w.runs {
+                if !rid.is_empty() {
+                    run_to_work.entry(rid.as_str()).or_insert(w.id.as_str());
+                }
+            }
+        }
+    }
     for g in groups {
         for r in &g.runs {
             let label = if !r.display_name.is_empty() {
@@ -3477,12 +3492,34 @@ fn enrich_run_names_from_groups(
                 strip_run_id_timestamp(&r.run).to_string()
             };
             id_to_display.insert(r.run.as_str(), label.clone());
+            if let Some(wid) = r.work_id.as_deref().filter(|s| !s.is_empty()) {
+                run_to_work.entry(r.run.as_str()).or_insert(wid);
+            }
             for cid in &r.chain_ids {
                 id_to_display.entry(cid.as_str()).or_insert_with(|| label.clone());
+                if let Some(wid) = r.work_id.as_deref().filter(|s| !s.is_empty()) {
+                    run_to_work.entry(cid.as_str()).or_insert(wid);
+                }
             }
         }
     }
     for ev in events.iter_mut() {
+        if ev.work_id.is_empty() && !ev.run.is_empty() {
+            if let Some(&wid) = run_to_work.get(ev.run.as_str()) {
+                ev.work_id = wid.to_string();
+            }
+        }
+        if matches!(ev.kind.as_str(), "work_updated" | "work_ready") && !ev.work_id.is_empty() {
+            if let Some(&title) = work_titles.get(ev.work_id.as_str()) {
+                if !title.is_empty() && !ev.summary.contains(title) {
+                    if ev.summary.is_empty() || ev.summary == "工作项就绪" {
+                        ev.summary = format!("{title} · 已就绪");
+                    } else {
+                        ev.summary = format!("{} · {title}", ev.summary);
+                    }
+                }
+            }
+        }
         if ev.run.is_empty() {
             continue;
         }
@@ -3554,6 +3591,19 @@ fn parse_events_values(items: &[Value]) -> Vec<EventItem> {
             .unwrap_or("")
             .to_string();
         let p = &v["payload"];
+        let work_id = p
+            .get("workId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let work_state = p
+            .get("state")
+            .or_else(|| p.get("newState"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
         let summary = summarize_event_payload(&kind, &run, p);
         let payload_pretty =
             serde_json::to_string_pretty(p).unwrap_or_else(|_| p.to_string());
@@ -3562,6 +3612,8 @@ fn parse_events_values(items: &[Value]) -> Vec<EventItem> {
             at,
             run,
             repo,
+            work_id,
+            work_state,
             kind,
             summary,
             payload_pretty,
@@ -3760,7 +3812,94 @@ fn summarize_event_payload(kind: &str, run: &str, p: &Value) -> String {
             let total = p.get("total").and_then(Value::as_u64).unwrap_or(0);
             format!("新增 {added} · 共 {total} 条")
         }
-        _ => String::new(),
+        "work_updated" => {
+            let st_zh = format_work_state_zh(
+                ps("state"),
+                p.get("applied").and_then(Value::as_bool) == Some(true),
+            );
+            let title = if !name.is_empty() { name } else { ps("title") };
+            let prod = ps("product");
+            if !title.is_empty() {
+                return format!("{st_zh} · {}", single_line(title));
+            }
+            if p.get("applied").and_then(Value::as_bool) == Some(true) && ps("state") != "done" {
+                return format!("{st_zh} · 已合入");
+            }
+            if !prod.is_empty() {
+                return format!("{st_zh} · {}", single_line(prod));
+            }
+            return st_zh;
+        }
+        "work_ready" => {
+            let title = if !name.is_empty() { name } else { ps("title") };
+            let wait_on = string_list(p.get("waitOn"));
+            let brief = ps("brief");
+            if !title.is_empty() {
+                let suffix = if !wait_on.is_empty() { "前置已满足" } else { "已就绪" };
+                return format!("{} · {suffix}", single_line(title));
+            }
+            if !brief.is_empty() {
+                return format!("已就绪 · {}", single_line(brief));
+            }
+            if !wait_on.is_empty() {
+                return format!("前置已满足（{}）", wait_on.join(","));
+            }
+            return "工作项就绪".to_string();
+        }
+        "work_woken" => {
+            let trigger = ps("trigger");
+            let st_zh = format_work_state_zh(ps("newState"), false);
+            if !trigger.is_empty() {
+                return format!("→ {st_zh}（触发：{}）", single_line(trigger));
+            }
+            return format!("提前唤醒 → {st_zh}");
+        }
+        "work_dispatched" => {
+            let next = ps("nextRun");
+            if !next.is_empty() && ps("reason") == "fill" {
+                return format!("补位派发 -> {next}");
+            }
+            if !next.is_empty() {
+                return format!("自动派发 -> {next}");
+            }
+            return "工作项派发".to_string();
+        }
+        "work_defer_expired" => {
+            let reason = ps("reason");
+            if !reason.is_empty() {
+                return format!("暂缓到期 · {}", single_line(reason));
+            }
+            return "暂缓到期".to_string();
+        }
+        "work_stale" => {
+            let reason = ps("reason");
+            if !reason.is_empty() {
+                return format!("停滞 · {}", single_line(reason));
+            }
+            return "工作项停滞".to_string();
+        }
+        "work_migrated" => return "迁移去掉旧手动前置".to_string(),
+        _ => {
+            if EventItem::known_kind_badge(kind).is_none() {
+                let detail = [
+                    target.as_str(),
+                    ps("reason"),
+                    ps("detail"),
+                    ps("message"),
+                    ps("state"),
+                ]
+                .into_iter()
+                .find(|s| !s.trim().is_empty())
+                .map(single_line)
+                .unwrap_or_default();
+                let k = if kind.is_empty() { "未知" } else { kind };
+                if detail.is_empty() {
+                    return k.to_string();
+                }
+                return format!("{k} · {detail}");
+            }
+            String::new()
+        }
     };
     if extra.is_empty() {
         target
@@ -3768,6 +3907,26 @@ fn summarize_event_payload(kind: &str, run: &str, p: &Value) -> String {
         single_line(&extra)
     } else {
         format!("{target} · {}", single_line(&extra))
+    }
+}
+
+fn format_work_state_zh(state: &str, applied: bool) -> String {
+    match state {
+        "active" => "推进中".to_string(),
+        "ready" => "就绪".to_string(),
+        "blocked" => "阻塞等待".to_string(),
+        "deferred" => "已暂缓".to_string(),
+        "attention" => "需处理".to_string(),
+        "verify" => "待验收".to_string(),
+        "done" => {
+            if applied {
+                "已合入".to_string()
+            } else {
+                "已完成".to_string()
+            }
+        }
+        other if !other.is_empty() => other.to_string(),
+        _ => "状态变更".to_string(),
     }
 }
 
@@ -4599,6 +4758,17 @@ pub fn parse_pulse_value(v: &Value) -> Option<SnapshotPulse> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         quota_alert: v.get("quotaAlert").and_then(Value::as_bool).unwrap_or(false),
+        quota_alert_tier: v
+            .get("quotaAlertTier")
+            .and_then(Value::as_str)
+            .map(QuotaAlertTier::parse)
+            .unwrap_or_else(|| {
+                if v.get("quotaAlert").and_then(Value::as_bool).unwrap_or(false) {
+                    QuotaAlertTier::LowOrDepleting
+                } else {
+                    QuotaAlertTier::None
+                }
+            }),
         p0_alert: v.get("p0Alert").and_then(Value::as_bool).unwrap_or(false),
     })
 }

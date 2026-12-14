@@ -455,31 +455,29 @@ fn build_top_bar_tabs(app: &App, pulse: &SnapshotPulse, width: u16) -> Vec<Span<
         muted()
     };
 
+    let quota_tier = app.snapshot.quota_alert_summary(&app.revealed_accounts).tier;
     let quota_label = {
         let base = if wide { "3 额度" } else { "3额度" };
-        if pulse.quota_alert {
-            format!(" {base}(!) ")
-        } else {
-            format!(" {base} ")
+        match quota_tier {
+            QuotaAlertTier::AuthFailed | QuotaAlertTier::LowOrDepleting => {
+                format!(" {base}(!) ")
+            }
+            QuotaAlertTier::Stale => format!(" {base}·旧 "),
+            QuotaAlertTier::None => format!(" {base} "),
         }
     };
-    let has_auth_alert = app
-        .snapshot
-        .effective_alerts()
-        .iter()
-        .any(|a| matches!(a.kind.as_str(), "auth_failed" | "colab_auth_failed"));
     let quota_style = if app.tab == ViewTab::Quota {
         active_style
-    } else if has_auth_alert {
-        Style::default()
-            .fg(STATUS_FAILED)
-            .add_modifier(Modifier::BOLD)
-    } else if pulse.quota_alert {
-        Style::default()
-            .fg(STATUS_PENDING)
-            .add_modifier(Modifier::BOLD)
     } else {
-        muted()
+        match quota_tier {
+            QuotaAlertTier::AuthFailed => Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD),
+            QuotaAlertTier::LowOrDepleting => Style::default()
+                .fg(STATUS_PENDING)
+                .add_modifier(Modifier::BOLD),
+            QuotaAlertTier::Stale | QuotaAlertTier::None => muted(),
+        }
     };
 
     let events_label = if wide { " 4 事件 " } else { " 4事件 " };
@@ -1239,13 +1237,13 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                     if app.selected_run().is_some() {
                         " 1-4 切页  jk 选  ← 回工作  Enter 全文  d diff  a/c/s/p 命令  y 复制  L/. 切仓  u 在跑  / 过滤  ? 帮助  q 退出".to_string()
                     } else {
-                        " 1-4 切页  jk 选  →/Enter 展开/详情  ← 收起  i 详情  L/. 切仓  u 在跑  o 等你  x 已否  / 过滤  y 复制  ? 帮助  q 退出".to_string()
+                        " 1-4 切页  jk 选  Space/→ 展开  ← 收起  Enter 详情  i 工作卡  L/. 切仓  u 在跑  o 等你  x 已否  / 过滤  y 复制  ? 帮助  q 退出".to_string()
                     }
                 } else if area.width >= COMPACT_BREAKPOINT {
-                    " 1-4切页 jk选 →/Enter展 ←收 i卡 d diff L/.仓 u在跑 o等你 x已否 /滤 ?助 q退"
+                    " 1-4切页 jk选 Space/→展 ←收 Enter详 i卡 d diff L/.仓 u在跑 o等你 x已否 /滤 ?助 q退"
                         .to_string()
                 } else {
-                    " ↑↓选 Enter展 i卡 L/.仓 u跑 o等 x否 1-4页 q退".to_string()
+                    " ↑↓选 Space展 Enter详 i卡 L/.仓 u跑 o等 x否 1-4页 q退".to_string()
                 }
             }
             ViewTab::Overview => {
@@ -1259,7 +1257,7 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
             ViewTab::Quota => {
                 let (unacked_cnt, acked_cnt) = app.selected_quota_shift_counts();
                 if area.width >= 136 {
-                    let mut s = " Enter 启用/切换  jk 选  a 委派auto  u 委派固定  m 切主控  i 全称  Space 模型  Q 刷额度".to_string();
+                    let mut s = " Enter 详情  jk 选  a 委派auto  u 委派固定/导入  m 切主控  i 全称  Space 模型  Q 刷额度".to_string();
                     if unacked_cnt > 0 {
                         s.push_str("  c 确认费率");
                     }
@@ -1273,7 +1271,7 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                     s.push_str("  1-4 切页  L/. 切仓  y 复制  Tab 切栏  ? 帮助  q 退出");
                     s
                 } else if dual_pane(area.width) {
-                    let mut s = " Enter启用/切换 jk选 a 委派auto u 委派固定 m 切主控 i 全称 Space模型 Q刷额度".to_string();
+                    let mut s = " Enter详情 jk选 a 委派auto u 委派固定 m 切主控 i 全称 Space模型 Q刷额度".to_string();
                     if unacked_cnt > 0 {
                         s.push_str(" c 确认费率");
                     }
@@ -1283,7 +1281,7 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                     s.push_str(" ?帮助 q退出");
                     s
                 } else {
-                    let mut s = " Enter启用 jk选 a委派auto u委派固定 m切主控 i全称 Q刷额度".to_string();
+                    let mut s = " Enter详 jk选 a委派auto u委派固定 m切主控 i全称 Q刷额度".to_string();
                     if unacked_cnt > 0 {
                         s.push_str(" c确认费率");
                     }
@@ -1296,9 +1294,9 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
             }
             ViewTab::Events => {
                 if dual_pane(area.width) {
-                    " 1-4 切页  jk 选  f 跟随  l 显隐槽位  L/. 切仓  t/Enter 跳运行  Tab 切栏  / 过滤  r 刷新  ? 帮助  q 退出".to_string()
+                    " 1-4 切页  jk 选  f 跟随  l 显隐槽位  L/. 切仓  t/Enter 跳详情/工作  Tab 切栏  / 过滤  r 刷新  ? 帮助  q 退出".to_string()
                 } else {
-                    " 1-4切页 jk选 f跟随 l槽位 L/.仓 t/Enter运行 Tab栏 /滤 ?助 q退".to_string()
+                    " 1-4切页 jk选 f跟随 l槽位 L/.仓 t/Enter详 Tab栏 /滤 ?助 q退".to_string()
                 }
             }
         };

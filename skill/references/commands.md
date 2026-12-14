@@ -41,7 +41,7 @@
 | `stop <run>...` | 终止任务及其 scope、进程组；若丢弃未投递追加，输出丢弃条数与 `appends.json` 原文路径 |
 | `clean <run>...\|--finished [--force] [--sync]` | 删除已结束任务（默认原子移入 trash 异步回收，`--sync` 同步；清理前先归档全文与补丁，并检测是否已进 HEAD 以解锁 `run_applied`）；`.truncated` 不阻止清理，`--finished` 默认保留未合入工作树与未回报结果 |
 | `probe` | 走 Pi/`agy`/`codex` 本身测各档已登记模型连通性（`codex` 用 `--ephemeral --sandbox read-only` 零盘上残留），不建任务、不占名额 |
-| `tui` | 终端看板（`1` 总览 / `2` 工作 / `3` 额度 / `4` 事件，`Q` 刷新额度，`g` 展 GPU 节点 L2 详情浮层，`Enter`/`a`/`u`/`m` 切号） |
+| `tui` | 终端看板（`1` 总览 / `2` 工作 / `3` 额度 / `4` 事件，`g`/`G` 回顶跳底，`Q` 刷新额度，`V` 开关 GPU 节点 L2 详情浮层，`Enter` 进详情，`a`/`u`/`m` 切号或导入） |
 | `eta [<run>\|<Wxx>\|--work\|--queue]` | 查进度预估与停表归责（`status`/`work`/`queue`/`wait` 已直显），见 [容量与工期](capacity.md) |
 | `disk [status\|prune] [--dry-run] [--json]` | 查看主盘/溢出盘水位、溢出槽数与超 24h 占槽提醒（`status`），或按三信号在用判活执行零代价清理、整盘水位全局 LRU 与冷槽溢出/回迁并写 `<state>/disk-health.json`（`prune`，见 [磁盘健康](disk-health.md)） |
 | `colab <status\|stop\|login\|import\|list\|pick\|use> ...` | Colab 多账号隔离并发与算力监管：每槽位隔离存放 `~/.local/state/delegate/colab-accounts/<别名>/{data/python_keyring/keyring_pass.cfg,sessions.json,meta.json}`（`0700/0600`，兼容旧顶层 `keyring_pass.cfg` 自动迁移）；`colab login <别名>` 在槽位独立 `XDG_DATA_HOME` + `--config` 下无超时完成 OAuth 且绝不碰宿主默认凭据，写 `meta.json` 并清零 `authFailed*`；`colab import <别名>` 零打断快照宿主默认凭据与 `sessions.json` 进槽位并立刷状态；`colab list/status [--json]` 并发探测全部已存槽位并汇总各号余额、`active/maxConcurrent`（默认 2）、总并发容量与空转/掉登录告警（无槽位兼容单号默认 `colab`）；`colab pick [--exclude <a,b>] [--json]` 跳过掉登录/满槽/零余额后按最少活跃、次高余额自动选号（无可用槽位 fail-closed 逐槽报因），纯文本输出环境变量与直接可用的 `XDG_DATA_HOME=... colab --config ...`；`colab use <别名> [--force]` 保留向后兼容显式切宿主默认凭据（多号并发无需切默认号，直接用 `pick` / `run_on_colab.py --colab-account auto`）；`colab stop [session]` 停机并立刷状态；`status` 与 Stop 钩子只读本地状态零阻塞 |

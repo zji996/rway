@@ -272,7 +272,7 @@ fn build_work_next_command_accepts_both_rway_and_delegate_prefixes() {
 }
 
 #[test]
-fn first_run_untracked_host_auto_focuses_quota_and_enter_imports() {
+fn first_run_untracked_host_auto_focuses_quota_and_u_imports_while_enter_only_views_detail() {
     let snap = AppSnapshot {
         agy_accounts: AgyAccountsState {
             mode: "fixed".to_string(),
@@ -287,14 +287,21 @@ fn first_run_untracked_host_auto_focuses_quota_and_enter_imports() {
     let mut app = App::new(snap, PathBuf::from("rway"), PathBuf::from("."), 5);
     assert_eq!(app.tab, ViewTab::Quota);
     assert_eq!(app.selected_account_row(), Some(AccountRow::UntrackedHost));
+    // Enter must NEVER trigger import; it only shifts focus to Detail.
     assert_eq!(
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::Redraw
+    );
+    assert_eq!(app.focus, FocusPane::Detail);
+    // `u` explicitly imports and activates the untracked host login.
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE)),
         AppAction::ImportHostAgyAccount
     );
 }
 
 #[test]
-fn first_run_inactive_slots_auto_focus_quota_and_double_enter_switches() {
+fn first_run_inactive_slots_auto_focus_quota_and_u_opens_switch_confirm_while_enter_views_detail() {
     let snap = AppSnapshot {
         agy_accounts: AgyAccountsState {
             mode: "fixed".to_string(),
@@ -310,8 +317,12 @@ fn first_run_inactive_slots_auto_focus_quota_and_double_enter_switches() {
     let mut app = App::new(snap, PathBuf::from("rway"), PathBuf::from("."), 5);
     assert_eq!(app.tab, ViewTab::Quota);
     assert_eq!(app.selected_account_row(), Some(AccountRow::Slot(0)));
-    // First Enter opens confirm modal for alpha
+    // Enter only moves focus to Detail and never opens a switch modal.
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::None);
+    assert_eq!(app.focus, FocusPane::Detail);
+    // `u` opens confirm modal for alpha; Enter inside modal confirms.
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
     assert!(matches!(
         app.overlay,
         Overlay::ConfirmAccountSwitch { ref id, .. } if id == "alpha"
@@ -687,4 +698,114 @@ fn structured_active_alert_item_renders_cleanly_across_tabs_without_string_slici
     );
     // Non-navigation action hint stays visible even on its target tab (Overview = 1)
     assert_eq!(cmd_alert.render_for_tab(1), "磁盘超过高水位 → 可运行 rway disk prune");
+}
+
+#[test]
+fn quota_alert_summary_deduplicates_depletions_respects_fixed_mode_and_auth_priority() {
+    let empty_revealed = HashSet::new();
+    let depleting_win = QuotaWindowEstimate {
+        status: QuotaEtaStatus::Depletes,
+        alert: true,
+        mid_minutes: Some(90),
+        pool: Some("Gemini".to_string()),
+        ..Default::default()
+    };
+    let mut active_acct = mk_account("alpha", "alpha@example.test", true, false);
+    active_acct.quota = Some(AccountRealQuota {
+        fetched_at: "2026-12-14T14:00:00Z".to_string(),
+        age_seconds: 60,
+        ok: true,
+        entries: vec![QuotaPoolEntry {
+            pool: "Gemini".to_string(),
+            window: "weekly".to_string(),
+            remaining_pct_x100: 4500,
+            reset_in_seconds: Some(86400),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    // Both `pools[0].weekly` and top-level `weekly` report the same Gemini weekly depletion.
+    active_acct.quota_estimate = Some(QuotaEstimate {
+        weekly: Some(depleting_win.clone()),
+        five_hour: None,
+        pools: vec![QuotaPoolEstimate {
+            pool: "Gemini".to_string(),
+            weekly: Some(depleting_win.clone()),
+            five_hour: None,
+        }],
+    });
+
+    // Inactive backup account with a stale depletion estimate in `fixed` mode.
+    let mut backup_acct = mk_account("beta", "beta@example.test", false, false);
+    backup_acct.quota = Some(AccountRealQuota {
+        fetched_at: "2026-12-14T14:00:00Z".to_string(),
+        age_seconds: 60,
+        ok: true,
+        entries: vec![QuotaPoolEntry {
+            pool: "Claude".to_string(),
+            window: "fiveHour".to_string(),
+            remaining_pct_x100: 6000,
+            reset_in_seconds: Some(14400),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    backup_acct.quota_estimate = Some(QuotaEstimate {
+        weekly: None,
+        five_hour: Some(QuotaWindowEstimate {
+            status: QuotaEtaStatus::Depletes,
+            alert: true,
+            mid_minutes: Some(30),
+            pool: Some("Claude".to_string()),
+            ..Default::default()
+        }),
+        pools: vec![],
+    });
+
+    // 1. Deduplication + fixed-mode backup exclusion: only 1 reason (alpha Gemini weekly).
+    let snap = AppSnapshot {
+        agy_accounts: AgyAccountsState {
+            mode: "fixed".to_string(),
+            active: Some("alpha".to_string()),
+            accounts: vec![active_acct.clone(), backup_acct.clone()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let sum = snap.quota_alert_summary(&empty_revealed);
+    assert_eq!(sum.tier, QuotaAlertTier::LowOrDepleting);
+    assert_eq!(
+        sum.reasons.len(),
+        1,
+        "duplicate pool+top-level depletion and inactive backup estimate must not inflate reasons: {:?}",
+        sum.reasons
+    );
+    assert!(sum.reasons[0].contains("Gemini 本周预计 1h30m 耗尽"));
+
+    // 2. Fixed mode with healthy active account ignores inactive backup's depletion estimate.
+    let mut healthy_active = active_acct.clone();
+    healthy_active.quota_estimate = None;
+    let snap_fixed_healthy = AppSnapshot {
+        agy_accounts: AgyAccountsState {
+            mode: "fixed".to_string(),
+            active: Some("alpha".to_string()),
+            accounts: vec![healthy_active, backup_acct],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        snap_fixed_healthy.quota_alert_summary(&empty_revealed).tier,
+        QuotaAlertTier::None
+    );
+
+    // 3. `pulse.quota_alert_tier == AuthFailed` overrides local `low_reasons`.
+    let mut snap_auth_override = snap;
+    snap_auth_override.pulse = Some(SnapshotPulse {
+        quota_alert: true,
+        quota_alert_tier: QuotaAlertTier::AuthFailed,
+        ..Default::default()
+    });
+    let sum_auth = snap_auth_override.quota_alert_summary(&empty_revealed);
+    assert_eq!(sum_auth.tier, QuotaAlertTier::AuthFailed);
 }

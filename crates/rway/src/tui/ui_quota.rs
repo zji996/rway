@@ -122,7 +122,34 @@ fn earliest_depletion_cell(acct: &AgyAccountItem) -> (String, Style) {
                 .add_modifier(Modifier::BOLD),
         );
     }
+    if acct.quota.as_ref().is_some_and(|q| q.identity_mismatch) {
+        return (
+            "⚠ 身份不符".to_string(),
+            Style::default()
+                .fg(STATUS_FAILED)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
+    let lowest_low_entry = acct.quota.as_ref().filter(|q| q.ok).and_then(|q| {
+        q.entries
+            .iter()
+            .filter(|e| e.remaining_pct_x100 < 1500)
+            .min_by_key(|e| e.remaining_pct_x100)
+    });
     let Some(est) = &acct.quota_estimate else {
+        if let Some(low) = lowest_low_entry {
+            let win = if low.window == "fiveHour" { "5h" } else { "周" };
+            let pct = (low.remaining_pct_x100 + 50) / 100;
+            return (
+                format!("⚠ {win}剩{pct}%"),
+                Style::default()
+                    .fg(STATUS_PENDING)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+        if acct.quota.as_ref().is_some_and(AccountRealQuota::is_stale) {
+            return ("缓存·旧".to_string(), muted());
+        }
         return ("-".to_string(), muted());
     };
     let mut best_alert: Option<(u64, &'static str, String)> = None;
@@ -175,9 +202,20 @@ fn earliest_depletion_cell(acct: &AgyAccountItem) -> (String, Style) {
         (
             txt,
             Style::default()
-                .fg(STATUS_FAILED)
+                .fg(STATUS_PENDING)
                 .add_modifier(Modifier::BOLD),
         )
+    } else if let Some(low) = lowest_low_entry {
+        let win = if low.window == "fiveHour" { "5h" } else { "周" };
+        let pct = (low.remaining_pct_x100 + 50) / 100;
+        (
+            format!("⚠ {win}剩{pct}%"),
+            Style::default()
+                .fg(STATUS_PENDING)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if acct.quota.as_ref().is_some_and(AccountRealQuota::is_stale) {
+        ("缓存·旧".to_string(), muted())
     } else if has_safe {
         ("重置前够用".to_string(), muted())
     } else if has_insufficient {
@@ -454,9 +492,9 @@ fn render_quota_accounts_pane(
                 let host_disp = app.snapshot.agy_accounts.host_login_display();
                 let rest_w = iw.saturating_sub(2 + display_width(&badge_txt) + 1);
                 let row_text = if rest_w >= 34 {
-                    format!("本机已登录 ({host_disp}) · Enter 导入并启用")
+                    format!("本机已登录 ({host_disp}) · u 导入并启用")
                 } else {
-                    format!("{host_disp} · Enter启用")
+                    format!("{host_disp} · u 启用")
                 };
                 lines.push(Line::from(vec![
                     stripe,
@@ -1037,6 +1075,33 @@ fn render_quota_auto_detail_pane(frame: &mut Frame, app: &App, area: Rect, focus
     let iw = inner.width as usize;
     let mut out: Vec<Line<'static>> = Vec::new();
     push_wrapped(&mut out, &format_tui_auto_mode_line(agy), iw, bold_primary());
+    let qsum = app.snapshot.quota_alert_summary(&app.revealed_accounts);
+    if let Some(reason) = qsum.reasons.first() {
+        let (lbl, st) = match qsum.tier {
+            QuotaAlertTier::AuthFailed => (
+                "⚠ 认证异常：",
+                Style::default()
+                    .fg(STATUS_FAILED)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            QuotaAlertTier::LowOrDepleting => (
+                "⚠ 额度预警：",
+                Style::default()
+                    .fg(STATUS_PENDING)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            QuotaAlertTier::Stale => ("· 缓存陈旧：", muted()),
+            QuotaAlertTier::None => ("", muted()),
+        };
+        if !lbl.is_empty() {
+            let extra = if qsum.reasons.len() > 1 {
+                format!(" 等{}项", qsum.reasons.len())
+            } else {
+                String::new()
+            };
+            push_wrapped(&mut out, &format!("{lbl}{reason}{extra}"), iw, st);
+        }
+    }
     push_wrapped(&mut out, &format_tui_auto_policy_line(asw), iw, primary());
     push_wrapped(&mut out, &format_tui_auto_tier_line(asw), iw, muted());
     out.extend(build_quota_rate_shift_lines(
@@ -1117,7 +1182,7 @@ fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect
         lines.push(Line::raw(""));
         push_wrapped(
             &mut lines,
-            "按 Enter 一键执行 `rway agy account import --use`：",
+            "按 u 一键执行 `rway agy account import --use`：",
             iw,
             Style::default()
                 .fg(STATUS_RUNNING)
@@ -1259,6 +1324,40 @@ fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect
             }
         }
     }
+    let qsum = app.snapshot.quota_alert_summary(&app.revealed_accounts);
+    if let Some(first_reason) = qsum.reasons.first() {
+        let (lbl, st) = match qsum.tier {
+            QuotaAlertTier::AuthFailed => (
+                "⚠ 认证异常：",
+                Style::default()
+                    .fg(STATUS_FAILED)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            QuotaAlertTier::LowOrDepleting => (
+                "⚠ 额度预警：",
+                Style::default()
+                    .fg(STATUS_PENDING)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            QuotaAlertTier::Stale => ("· 缓存陈旧：", muted()),
+            QuotaAlertTier::None => ("", muted()),
+        };
+        if !lbl.is_empty() && y < bottom {
+            let extra = if qsum.reasons.len() > 1 {
+                format!(" 等{}项", qsum.reasons.len())
+            } else {
+                String::new()
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate(&format!("{lbl}{first_reason}{extra}"), iw),
+                    st,
+                ))),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y += 1;
+        }
+    }
     for shift_line in build_quota_rate_shift_lines(
         &app.snapshot.agy_accounts,
         Some(&acct.id),
@@ -1318,7 +1417,9 @@ fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
                         truncate("⚠ 身份不符，未更新（实时查询返回身份与该槽位不匹配）", iw),
-                        Style::default().fg(STATUS_PENDING),
+                        Style::default()
+                            .fg(STATUS_FAILED)
+                            .add_modifier(Modifier::BOLD),
                     ))),
                     Rect::new(inner.x, y, inner.width, 1),
                 );
@@ -1389,7 +1490,7 @@ fn render_quota_account_detail_pane(frame: &mut Frame, app: &mut App, area: Rect
     for (line_txt, is_warn) in format_quota_estimate_lines(&acct, false) {
         let st = if is_warn {
             Style::default()
-                .fg(STATUS_FAILED)
+                .fg(STATUS_PENDING)
                 .add_modifier(Modifier::BOLD)
         } else {
             muted()
@@ -1641,6 +1742,33 @@ fn render_quota_narrow_detail(
     let inner_h = area.height.saturating_sub(2) as usize;
 
     let mut out: Vec<Line<'static>> = Vec::new();
+    let qsum = app.snapshot.quota_alert_summary(&app.revealed_accounts);
+    if let Some(first_reason) = qsum.reasons.first() {
+        let (lbl, st) = match qsum.tier {
+            QuotaAlertTier::AuthFailed => (
+                "⚠ 认证异常：",
+                Style::default()
+                    .fg(STATUS_FAILED)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            QuotaAlertTier::LowOrDepleting => (
+                "⚠ 额度预警：",
+                Style::default()
+                    .fg(STATUS_PENDING)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            QuotaAlertTier::Stale => ("· 缓存陈旧：", muted()),
+            QuotaAlertTier::None => ("", muted()),
+        };
+        if !lbl.is_empty() {
+            let extra = if qsum.reasons.len() > 1 {
+                format!(" 等{}项", qsum.reasons.len())
+            } else {
+                String::new()
+            };
+            push_wrapped(&mut out, &format!("{lbl}{first_reason}{extra}"), inner_w, st);
+        }
+    }
     if let Some(ref gpu) = app.gpu {
         out.push(section_header("GPU 算力"));
         out.extend(build_gpu_detail_lines(
@@ -1667,7 +1795,7 @@ fn render_quota_narrow_detail(
         let host_disp = agy.host_login_display();
         push_wrapped(
             &mut out,
-            &format!("[待启用] 本机已登录 ({host_disp}) · 按 Enter 一键导入并设为委派账号"),
+            &format!("[待启用] 本机已登录 ({host_disp}) · 按 u 一键导入并设为委派账号"),
             inner_w,
             Style::default()
                 .fg(STATUS_PENDING)
@@ -1839,7 +1967,9 @@ fn render_quota_narrow_detail(
                     &mut out,
                     "⚠ 身份不符，未更新（实时查询返回身份与该槽位不匹配）",
                     inner_w,
-                    Style::default().fg(STATUS_PENDING),
+                    Style::default()
+                        .fg(STATUS_FAILED)
+                        .add_modifier(Modifier::BOLD),
                 );
             } else if q.ok {
                 let bar_w = inner_w.saturating_sub(44).clamp(8, 16);
@@ -1863,7 +1993,7 @@ fn render_quota_narrow_detail(
         for (txt, is_warn) in format_quota_estimate_lines(&acct, true) {
             let st = if is_warn {
                 Style::default()
-                    .fg(STATUS_FAILED)
+                    .fg(STATUS_PENDING)
                     .add_modifier(Modifier::BOLD)
             } else {
                 muted()
