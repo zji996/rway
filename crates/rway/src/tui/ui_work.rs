@@ -3356,7 +3356,11 @@ pub(super) fn render_work_item_wide(
     let short_repo = cols.mixed && cols.repo_w == 0 && overview;
     let prefix = if short_repo {
         let label = repo_prefix(&item.repo_label, 2);
-        format!("{branch}{}", pad_right(&label, 2))
+        if *depth == 0 {
+            format!("{} ", pad_right(&label, 2))
+        } else {
+            format!("{branch}{}", pad_right(&label, 2))
+        }
     } else {
         format!("{branch}{expand} ")
     };

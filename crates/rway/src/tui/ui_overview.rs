@@ -1262,7 +1262,7 @@ fn build_backup_accounts_compact_line(
             if q.is_auth_failed() {
                 (format!("{}{host_sfx} ⚠掉登录", acct.id), STATUS_FAILED)
             } else if q.identity_mismatch {
-                (format!("{short_id}{host_sfx} ⚠"), STATUS_PENDING)
+                (format!("{short_id}{host_sfx} ⚠"), STATUS_FAILED)
             } else if q.ok && !q.entries.is_empty() {
                 let entry = q
                     .entries

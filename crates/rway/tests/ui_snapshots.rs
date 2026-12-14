@@ -283,7 +283,7 @@ fn snapshot_events_tab_liveness_activity_and_dag_queue() {
 
 #[test]
 fn snapshot_review_states_and_review_events() {
-    use rway::tui::data::{parse_agy_accounts_json, parse_events_jsonl};
+    use rway::tui::data::parse_events_jsonl;
     let raw_runs = r#"
 {"run":"20261123-100000-r-ing","name":"审中任务","state":"running","mode":"write","modelName":"neon","elapsedSeconds":60,"ageSeconds":60,"review":{"status":"reviewing","round":1,"reworkRounds":0}}
 {"run":"20261123-100100-r-rw","name":"返工任务","state":"running","mode":"write","modelName":"neon","elapsedSeconds":120,"ageSeconds":120,"review":{"status":"reworking","verdict":"REWORK","round":2,"reworkRounds":2,"needsAttention":false}}
@@ -8841,7 +8841,7 @@ fn w969_quota_three_tier_alerts_stale_low_and_auth_across_widths() {
 }
 
 #[test]
-fn w969_unified_keybindings_g_G_V_L_Space_Enter_and_help_modal_parity() {
+fn w969_unified_keybindings_g_v_l_space_enter_and_help_modal_parity() {
     use rway::tui::app::{FocusPane, ViewTab, WorkRow};
     use rway::tui::data::{parse_agy_accounts_json, parse_events_jsonl};
     use rway::tui::gpu::parse_gpu_status_json;
