@@ -1296,15 +1296,19 @@ pub fn detect_applied_outcome(run: &Path, meta: &Value) -> DetectAppliedOutcome 
         crate::refs::pin_slot(run, &updated, "applied", s(&rec, "after"));
         crate::index::upsert_run(run);
         crate::history::record_apply(run, &updated, &at, &head, "detected", None);
+        let mut applied_ev = json!({
+            "name": s(&updated, "name"),
+            "appliedBy": "detected",
+            "head": head,
+        });
+        if !s(&updated, "workId").trim().is_empty() {
+            applied_ev["workId"] = json!(s(&updated, "workId").trim());
+        }
         crate::events::emit(
             &crate::events::run_id_for(run, &updated),
             &crate::events::repo_for_meta(&updated),
             "applied",
-            json!({
-                "name": s(&updated, "name"),
-                "appliedBy": "detected",
-                "head": head,
-            }),
+            applied_ev,
         );
         let applied_doc = json(run.join(".applied"));
         let mut applied_batch = vec![(run.to_path_buf(), updated.clone(), applied_doc)];

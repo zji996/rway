@@ -542,6 +542,9 @@ pub fn emit_run_finished(run: &Path, meta: &Value, summary: &Value) {
         "state": state,
         "mode": mode,
     });
+    if !s(meta, "workId").trim().is_empty() {
+        payload["workId"] = json!(s(meta, "workId").trim());
+    }
     if state == "blocked_mainline" && summary["mainlineBlock"].is_object() {
         let mb = &summary["mainlineBlock"];
         payload["blockingFiles"] = mb["blockingFiles"].clone();
@@ -1977,94 +1980,176 @@ pub fn format_human(ev: &Value) -> String {
     }
 }
 
-/// Collect IDs of private or owner (Q/D) work items so `--redact` skips their events.
-fn private_or_owner_work_ids_in(state: &Path) -> HashSet<String> {
-    crate::work::load_readonly_in(state)
-        .into_iter()
-        .filter(|w| w.private || w.owner.is_some())
-        .map(|w| w.id)
-        .collect()
-}
+/// Deterministic three-layer positive-whitelist redaction (`kind` + public `workId`/state + typed field values)
+/// for a single event record under `rway events --json --redact`.
+/// Returns `None` when the event kind is not whitelisted, references a private/owner/unknown work item,
+/// or is a run event whose public work association cannot be confirmed.
+pub(crate) fn redact_event(ev: &Value, ctx: &crate::redact::PublicWorkContext) -> Option<Value> {
+    use crate::redact::{
+        derive_started_stage_detail, sanitize_iso_timestamp, whitelist_review_verdict,
+        whitelist_work_state, RedactedEvent, RedactedEventPayload,
+    };
 
-/// Deterministic whitelist-only redaction for a single event record under `rway events --redact`.
-/// Returns `None` when the event must be skipped (e.g. private work item or owner Q/D item).
-pub(crate) fn redact_event(ev: &Value, hidden_work_ids: &HashSet<String>) -> Option<Value> {
-    let kind = s(ev, "kind");
     let p = &ev["payload"];
-
-    // Skip events explicitly marked private or referencing a private/owner work item.
     if p["private"].as_bool() == Some(true) {
         return None;
     }
-    let work_id = s(p, "workId");
-    if !work_id.is_empty()
-        && (hidden_work_ids.contains(work_id)
-            || work_id.starts_with('Q')
-            || work_id.starts_with('D'))
-    {
-        return None;
-    }
-    // Skip owner/account/gpu/drop/quota specific internal events if any.
-    if kind.starts_with("owner_") || kind.contains("account") || kind.contains("gpu") {
-        return None;
-    }
 
-    let mut clean_payload = serde_json::Map::new();
-    if kind == "work_updated" {
-        clean_payload.insert("workId".into(), json!(work_id));
-        clean_payload.insert("state".into(), json!(s(p, "state")));
-        clean_payload.insert("applied".into(), json!(b(p, "applied")));
-        clean_payload.insert("product".into(), json!(s(p, "product")));
-        clean_payload.insert("externalRefs".into(), json!(strings(&p["externalRefs"])));
-        clean_payload.insert("private".into(), json!(false));
+    let seq = ev.get("seq").and_then(Value::as_u64)?;
+    let at = sanitize_iso_timestamp(s(ev, "at"))?;
+
+    // Layer 1: positive event kind whitelist.
+    let kind: &'static str = match s(ev, "kind").trim() {
+        "work_updated" => "work_updated",
+        "work_ready" => "work_ready",
+        "work_woken" => "work_woken",
+        "queued" => "queued",
+        "started" => "started",
+        "review_started" => "review_started",
+        "rework_sent" => "rework_sent",
+        "review_verdict" => "review_verdict",
+        "stall_warning" => "stall_warning",
+        "delivered" => "delivered",
+        "applied" => "applied",
+        "failed" => "failed",
+        "stopped" => "stopped",
+        _ => return None,
+    };
+
+    let is_work_event = matches!(kind, "work_updated" | "work_ready" | "work_woken");
+
+    // Layer 2: positive public workId resolution (explicit payload.workId or internal run->work map).
+    let explicit_wid = s(p, "workId").trim();
+    let work_id: String = if !explicit_wid.is_empty() {
+        if !ctx.is_public_work(explicit_wid) {
+            return None;
+        }
+        explicit_wid.to_string()
+    } else if !is_work_event {
+        ctx.resolve_public_work_for_run(s(ev, "run"))?.to_string()
     } else {
-        if !work_id.is_empty() {
-            clean_payload.insert("workId".into(), json!(work_id));
+        return None;
+    };
+
+    // Layer 3: typed per-kind field whitelist (no arbitrary runtime strings).
+    let mut payload = RedactedEventPayload {
+        work_id,
+        state: None,
+        applied: None,
+        stage_detail: None,
+        review_round: None,
+        queue_ahead: None,
+        verdict: None,
+        stalled: None,
+    };
+
+    match kind {
+        "work_updated" => {
+            payload.state = p
+                .get("state")
+                .and_then(Value::as_str)
+                .and_then(whitelist_work_state);
+            payload.applied = p.get("applied").and_then(Value::as_bool);
         }
-        if let Some(arr) = p["workIds"].as_array() {
-            let kept: Vec<String> = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|id| {
-                    !hidden_work_ids.contains(*id)
-                        && !id.starts_with('Q')
-                        && !id.starts_with('D')
-                })
-                .map(str::to_string)
-                .collect();
-            if !arr.is_empty() && kept.is_empty() {
-                return None;
-            }
-            if !kept.is_empty() {
-                clean_payload.insert("workIds".into(), json!(kept));
-            }
+        "work_ready" => {
+            payload.state = p
+                .get("state")
+                .or_else(|| p.get("newState"))
+                .and_then(Value::as_str)
+                .and_then(whitelist_work_state)
+                .or(Some("ready"));
         }
-        for key in ["state", "newState", "status", "stage", "class", "product"] {
-            if let Some(val) = p.get(key).and_then(Value::as_str) {
-                if !val.is_empty() {
-                    clean_payload.insert(key.into(), json!(val));
-                }
-            }
+        "work_woken" => {
+            payload.state = p
+                .get("newState")
+                .or_else(|| p.get("state"))
+                .and_then(Value::as_str)
+                .and_then(whitelist_work_state);
         }
-        if let Some(applied) = p.get("applied").and_then(Value::as_bool) {
-            clean_payload.insert("applied".into(), json!(applied));
+        "queued" => {
+            payload.stage_detail = Some("queued");
+            payload.queue_ahead = p
+                .get("ahead")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
         }
-        if let Some(arr) = p.get("externalRefs").and_then(Value::as_array) {
-            let refs: Vec<String> = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
-            clean_payload.insert("externalRefs".into(), json!(refs));
+        "started" => {
+            payload.stage_detail = derive_started_stage_detail(p);
         }
+        "review_started" => {
+            payload.stage_detail = Some("reviewing");
+            payload.review_round = p
+                .get("round")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&r| r > 0);
+        }
+        "rework_sent" => {
+            payload.stage_detail = Some("reworking");
+            payload.review_round = p
+                .get("round")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&r| r > 0);
+        }
+        "review_verdict" => {
+            let verdict = p
+                .get("verdict")
+                .and_then(Value::as_str)
+                .and_then(whitelist_review_verdict)?;
+            payload.verdict = Some(verdict);
+            payload.review_round = p
+                .get("round")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&r| r > 0);
+        }
+        "stall_warning" => {
+            payload.stalled = Some(true);
+        }
+        "delivered" => {
+            payload.state = match s(p, "state").trim() {
+                "answered" => Some("answered"),
+                _ => Some("delivered"),
+            };
+            payload.applied = p.get("applied").and_then(Value::as_bool);
+        }
+        "applied" => {
+            payload.applied = Some(true);
+            payload.state = match s(p, "state").trim() {
+                "applied" => Some("applied"),
+                "delivered" => Some("delivered"),
+                "done" => Some("done"),
+                _ => None,
+            };
+        }
+        "failed" => {
+            payload.state = match s(p, "state").trim() {
+                "rejected" => Some("rejected"),
+                "error" => Some("error"),
+                "timed_out" => Some("timed_out"),
+                "cancelled" => Some("cancelled"),
+                _ => Some("failed"),
+            };
+        }
+        "stopped" => {
+            payload.state = match s(p, "state").trim() {
+                "cancelled" => Some("cancelled"),
+                _ => Some("stopped"),
+            };
+        }
+        _ => return None,
     }
 
-    Some(json!({
-        "seq": ev["seq"],
-        "at": ev["at"],
-        "kind": kind,
-        "payload": Value::Object(clean_payload),
-    }))
+    Some(
+        RedactedEvent {
+            seq,
+            at,
+            kind,
+            payload,
+        }
+        .to_json(),
+    )
 }
 
 /// `delegate events [--since SEQ] [--follow] [--rebuild] [--json] [--redact]`
@@ -2138,10 +2223,10 @@ pub fn command(args: &[String]) -> Res<i32> {
     let state = state_dir();
     let mut cursor = since;
     let initial = read_since(cursor);
-    let hidden_work_ids = if redact {
-        private_or_owner_work_ids_in(&state)
+    let public_ctx = if redact {
+        crate::redact::PublicWorkContext::from_state(&state)
     } else {
-        HashSet::new()
+        crate::redact::PublicWorkContext::default()
     };
     let mut last_printed_seq: Option<u64> = None;
     let mut write_ok = true;
@@ -2152,7 +2237,7 @@ pub fn command(args: &[String]) -> Res<i32> {
                 cursor = cursor.max(seq);
             }
             let effective = if redact {
-                match redact_event(ev, &hidden_work_ids) {
+                match redact_event(ev, &public_ctx) {
                     Some(v) => std::borrow::Cow::Owned(v),
                     None => continue,
                 }
@@ -2217,10 +2302,10 @@ pub fn command(args: &[String]) -> Res<i32> {
         };
         if !fresh.is_empty() {
             idle_poll_ms = if watcher.is_some() { 1000 } else { 500 };
-            let batch_hidden = if redact {
-                private_or_owner_work_ids_in(&state)
+            let batch_ctx = if redact {
+                crate::redact::PublicWorkContext::from_state(&state)
             } else {
-                HashSet::new()
+                crate::redact::PublicWorkContext::default()
             };
             let mut out = stdout.lock();
             for ev in &fresh {
@@ -2228,7 +2313,7 @@ pub fn command(args: &[String]) -> Res<i32> {
                     cursor = cursor.max(seq);
                 }
                 let effective = if redact {
-                    match redact_event(ev, &batch_hidden) {
+                    match redact_event(ev, &batch_ctx) {
                         Some(v) => std::borrow::Cow::Owned(v),
                         None => continue,
                     }
@@ -2926,8 +3011,33 @@ mod tests {
 
     #[test]
     fn redact_event_skips_private_and_owner_and_strips_sensitive_fields() {
-        let mut hidden = HashSet::new();
-        hidden.insert("W99".to_string());
+        let w_pub = crate::work::WorkItem {
+            id: "W1".into(),
+            title: "Public feature".into(),
+            state: "active".into(),
+            runs: vec!["20261208-run".into()],
+            ..Default::default()
+        };
+        let w_priv = crate::work::WorkItem {
+            id: "W99".into(),
+            title: "SECRET-PRIVATE".into(),
+            state: "active".into(),
+            private: true,
+            runs: vec!["20261208-priv-run".into()],
+            ..Default::default()
+        };
+        let q_owner = crate::work::WorkItem {
+            id: "Q1".into(),
+            title: "SECRET-OWNER".into(),
+            state: "attention".into(),
+            owner: Some(crate::work::OwnerInfo {
+                kind: "nod".into(),
+                ask: "SECRET".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ctx = crate::redact::PublicWorkContext::from_work_items(&[w_pub, w_priv, q_owner]);
 
         // 1. Private work_updated skipped via payload.private == true
         let ev_priv = json!({
@@ -2937,7 +3047,7 @@ mod tests {
             "repo": "/home/secret/repo",
             "kind": "work_updated",
             "payload": {
-                "workId": "W10",
+                "workId": "W1",
                 "state": "active",
                 "applied": false,
                 "product": "core",
@@ -2945,9 +3055,9 @@ mod tests {
                 "private": true
             }
         });
-        assert!(redact_event(&ev_priv, &hidden).is_none());
+        assert!(redact_event(&ev_priv, &ctx).is_none());
 
-        // 2. Private work item referenced via hidden_work_ids skipped
+        // 2. Private work item not in positive public_work_ids skipped
         let ev_hidden = json!({
             "seq": 11,
             "at": "2026-12-08T01:00:01Z",
@@ -2956,7 +3066,7 @@ mod tests {
             "kind": "work_ready",
             "payload": { "workId": "W99", "reason": "secret" }
         });
-        assert!(redact_event(&ev_hidden, &hidden).is_none());
+        assert!(redact_event(&ev_hidden, &ctx).is_none());
 
         // 3. Owner Q/D item skipped
         let ev_owner = json!({
@@ -2967,9 +3077,20 @@ mod tests {
             "kind": "work_updated",
             "payload": { "workId": "Q1", "state": "attention", "private": false }
         });
-        assert!(redact_event(&ev_owner, &hidden).is_none());
+        assert!(redact_event(&ev_owner, &ctx).is_none());
 
-        // 4. Public work_updated kept with repo path stripped
+        // 4. Unknown workId skipped (positive whitelist, not blacklist)
+        let ev_unknown_work = json!({
+            "seq": 12,
+            "at": "2026-12-08T01:00:02Z",
+            "run": "",
+            "repo": "/home/secret/repo",
+            "kind": "work_updated",
+            "payload": { "workId": "W999", "state": "active", "private": false }
+        });
+        assert!(redact_event(&ev_unknown_work, &ctx).is_none());
+
+        // 5. Public work_updated kept with repo/run/free-strings stripped
         let ev_pub = json!({
             "seq": 13,
             "at": "2026-12-08T01:00:03Z",
@@ -2980,24 +3101,301 @@ mod tests {
                 "workId": "W1",
                 "state": "active",
                 "applied": false,
-                "product": "norvane",
-                "externalRefs": ["feedback:288"],
+                "product": "/home/secret/leaked-product",
+                "externalRefs": ["secret:999"],
                 "private": false,
                 "command": "secret-cmd",
                 "account": "secret@example.com"
             }
         });
-        let clean = redact_event(&ev_pub, &hidden).expect("public event kept");
+        let clean = redact_event(&ev_pub, &ctx).expect("public event kept");
         assert!(clean.get("repo").is_none());
         assert!(clean.get("run").is_none());
-        assert_eq!(clean["seq"], 13);
-        assert_eq!(clean["kind"], "work_updated");
-        assert_eq!(clean["payload"]["workId"], "W1");
-        assert_eq!(clean["payload"]["product"], "norvane");
-        assert_eq!(clean["payload"]["externalRefs"], json!(["feedback:288"]));
+        assert_eq!(
+            clean,
+            json!({
+                "seq": 13,
+                "at": "2026-12-08T01:00:03Z",
+                "kind": "work_updated",
+                "payload": {
+                    "workId": "W1",
+                    "state": "active",
+                    "applied": false
+                }
+            })
+        );
         let serialized = clean.to_string();
-        for forbidden in ["/home/secret/repo", "secret-cmd", "secret@example.com"] {
+        for forbidden in [
+            "/home/secret/repo",
+            "leaked-product",
+            "secret:999",
+            "secret-cmd",
+            "secret@example.com",
+            "20261208-run",
+        ] {
             assert!(!serialized.contains(forbidden), "leaked {forbidden}: {serialized}");
         }
+    }
+
+    #[test]
+    fn redact_event_three_layer_whitelist_and_run_to_work_resolution() {
+        let w_pub = crate::work::WorkItem {
+            id: "W947".into(),
+            title: "Public task".into(),
+            state: "active".into(),
+            runs: vec!["20261214-pub-run".into()],
+            ..Default::default()
+        };
+        let w_priv = crate::work::WorkItem {
+            id: "W948".into(),
+            title: "Private task".into(),
+            state: "active".into(),
+            private: true,
+            runs: vec!["20261214-priv-run".into()],
+            ..Default::default()
+        };
+        let ctx = crate::redact::PublicWorkContext::from_work_items(&[w_pub, w_priv]);
+
+        // Unknown kind rejected even for public workId
+        let ev_unknown_kind = json!({
+            "seq": 100,
+            "at": "2026-12-14T14:30:00Z",
+            "run": "20261214-pub-run",
+            "kind": "custom_evil_kind",
+            "payload": { "workId": "W947", "detail": "SECRET" }
+        });
+        assert!(redact_event(&ev_unknown_kind, &ctx).is_none());
+
+        // Run event without workId resolved via internal run->work mapping; run ID never emitted
+        let ev_queued = json!({
+            "seq": 101,
+            "at": "2026-12-14T14:30:01Z",
+            "run": "20261214-pub-run",
+            "repo": "/home/secret/repo",
+            "kind": "queued",
+            "payload": { "ahead": 0, "reason": "SECRET-QUEUE-REASON" }
+        });
+        let clean_q = redact_event(&ev_queued, &ctx).expect("queued resolved via run->work");
+        assert_eq!(
+            clean_q,
+            json!({
+                "seq": 101,
+                "at": "2026-12-14T14:30:01Z",
+                "kind": "queued",
+                "payload": {
+                    "workId": "W947",
+                    "stageDetail": "queued",
+                    "queueAhead": 0
+                }
+            })
+        );
+        assert!(!clean_q.to_string().contains("20261214-pub-run"));
+
+        // Run event with unmapped or private run skipped
+        let ev_unmapped_run = json!({
+            "seq": 102,
+            "at": "2026-12-14T14:30:02Z",
+            "run": "20261214-unknown-run",
+            "kind": "started",
+            "payload": { "tier": "write" }
+        });
+        assert!(redact_event(&ev_unmapped_run, &ctx).is_none());
+
+        let ev_priv_run = json!({
+            "seq": 103,
+            "at": "2026-12-14T14:30:03Z",
+            "run": "20261214-priv-run",
+            "kind": "review_started",
+            "payload": { "round": 2 }
+        });
+        assert!(redact_event(&ev_priv_run, &ctx).is_none());
+
+        // started -> stageDetail whitelisted
+        let ev_started = json!({
+            "seq": 104,
+            "at": "2026-12-14T14:30:04Z",
+            "run": "20261214-pub-run",
+            "kind": "started",
+            "payload": { "tier": "write", "model": "secret-model", "name": "secret-name" }
+        });
+        assert_eq!(
+            redact_event(&ev_started, &ctx).unwrap(),
+            json!({
+                "seq": 104,
+                "at": "2026-12-14T14:30:04Z",
+                "kind": "started",
+                "payload": { "workId": "W947", "stageDetail": "coding" }
+            })
+        );
+
+        // review_started & rework_sent with round=4 (no artificial cap or maxRounds)
+        let ev_rev_start = json!({
+            "seq": 105,
+            "at": "2026-12-14T14:30:05Z",
+            "run": "20261214-pub-run",
+            "kind": "review_started",
+            "payload": { "round": 4, "model": "secret-reviewer" }
+        });
+        assert_eq!(
+            redact_event(&ev_rev_start, &ctx).unwrap(),
+            json!({
+                "seq": 105,
+                "at": "2026-12-14T14:30:05Z",
+                "kind": "review_started",
+                "payload": {
+                    "workId": "W947",
+                    "stageDetail": "reviewing",
+                    "reviewRound": 4
+                }
+            })
+        );
+
+        let ev_rework = json!({
+            "seq": 106,
+            "at": "2026-12-14T14:30:06Z",
+            "run": "20261214-pub-run",
+            "kind": "rework_sent",
+            "payload": { "round": 4, "verdictFile": "/home/secret/verdict.md" }
+        });
+        let clean_rework = redact_event(&ev_rework, &ctx).unwrap();
+        assert_eq!(
+            clean_rework,
+            json!({
+                "seq": 106,
+                "at": "2026-12-14T14:30:06Z",
+                "kind": "rework_sent",
+                "payload": {
+                    "workId": "W947",
+                    "stageDetail": "reworking",
+                    "reviewRound": 4
+                }
+            })
+        );
+        assert!(!clean_rework.to_string().contains("verdict.md"));
+
+        // review_verdict: 4 whitelisted enums pass; injected verdict rejected
+        for v in ["PASS", "REWORK", "NEEDS_CONTROLLER", "ENV_ERROR"] {
+            let ev_v = json!({
+                "seq": 107,
+                "at": "2026-12-14T14:30:07Z",
+                "run": "20261214-pub-run",
+                "kind": "review_verdict",
+                "payload": {
+                    "round": 2,
+                    "verdict": v,
+                    "verdictFile": "/home/secret/v.md",
+                    "error": "SECRET-ERR"
+                }
+            });
+            let clean_v = redact_event(&ev_v, &ctx).expect("valid verdict kept");
+            assert_eq!(
+                clean_v,
+                json!({
+                    "seq": 107,
+                    "at": "2026-12-14T14:30:07Z",
+                    "kind": "review_verdict",
+                    "payload": {
+                        "workId": "W947",
+                        "reviewRound": 2,
+                        "verdict": v
+                    }
+                })
+            );
+        }
+        let ev_bad_verdict = json!({
+            "seq": 108,
+            "at": "2026-12-14T14:30:08Z",
+            "run": "20261214-pub-run",
+            "kind": "review_verdict",
+            "payload": { "round": 2, "verdict": "PASS /home/secret/leak" }
+        });
+        assert!(redact_event(&ev_bad_verdict, &ctx).is_none());
+
+        // stall_warning -> stalled: true only
+        let ev_stall = json!({
+            "seq": 109,
+            "at": "2026-12-14T14:30:09Z",
+            "run": "20261214-pub-run",
+            "kind": "stall_warning",
+            "payload": { "cmd": "SECRET-CMD", "detail": "SECRET-DETAIL" }
+        });
+        assert_eq!(
+            redact_event(&ev_stall, &ctx).unwrap(),
+            json!({
+                "seq": 109,
+                "at": "2026-12-14T14:30:09Z",
+                "kind": "stall_warning",
+                "payload": { "workId": "W947", "stalled": true }
+            })
+        );
+
+        // delivered / applied / failed / stopped with malicious state string sanitized
+        let ev_delivered = json!({
+            "seq": 110,
+            "at": "2026-12-14T14:30:10Z",
+            "run": "20261214-pub-run",
+            "kind": "delivered",
+            "payload": { "state": "evil/state/path", "error": "SECRET-ERR" }
+        });
+        assert_eq!(
+            redact_event(&ev_delivered, &ctx).unwrap(),
+            json!({
+                "seq": 110,
+                "at": "2026-12-14T14:30:10Z",
+                "kind": "delivered",
+                "payload": { "workId": "W947", "state": "delivered" }
+            })
+        );
+
+        let ev_applied = json!({
+            "seq": 111,
+            "at": "2026-12-14T14:30:11Z",
+            "run": "20261214-pub-run",
+            "kind": "applied",
+            "payload": { "head": "abc12345", "appliedBy": "detected" }
+        });
+        assert_eq!(
+            redact_event(&ev_applied, &ctx).unwrap(),
+            json!({
+                "seq": 111,
+                "at": "2026-12-14T14:30:11Z",
+                "kind": "applied",
+                "payload": { "workId": "W947", "applied": true }
+            })
+        );
+
+        let ev_failed = json!({
+            "seq": 112,
+            "at": "2026-12-14T14:30:12Z",
+            "run": "20261214-pub-run",
+            "kind": "failed",
+            "payload": { "state": "timed_out", "error": "SECRET-TRACE" }
+        });
+        assert_eq!(
+            redact_event(&ev_failed, &ctx).unwrap(),
+            json!({
+                "seq": 112,
+                "at": "2026-12-14T14:30:12Z",
+                "kind": "failed",
+                "payload": { "workId": "W947", "state": "timed_out" }
+            })
+        );
+
+        let ev_stopped = json!({
+            "seq": 113,
+            "at": "2026-12-14T14:30:13Z",
+            "run": "20261214-pub-run",
+            "kind": "stopped",
+            "payload": { "state": "stopped" }
+        });
+        assert_eq!(
+            redact_event(&ev_stopped, &ctx).unwrap(),
+            json!({
+                "seq": 113,
+                "at": "2026-12-14T14:30:13Z",
+                "kind": "stopped",
+                "payload": { "workId": "W947", "state": "stopped" }
+            })
+        );
     }
 }

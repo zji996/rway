@@ -1054,46 +1054,30 @@ fn is_run_converged_or_terminal(r: &Value) -> bool {
         || !s(r, "finishedAt").trim().is_empty()
 }
 
-fn redact_active_run_stage(r: &Value) -> Value {
+fn redact_active_run_stage(r: &Value) -> Option<&'static str> {
     let eta_stage = s(&r["eta"], "stage").trim();
-    if matches!(
-        eta_stage,
-        "capacity_queue"
-            | "agent_work"
-            | "lane_queue"
-            | "accept"
-            | "review_parallel"
-            | "rework"
-            | "premerge"
-            | "merge_wait"
-            | "blocked"
-            | "review"
-    ) {
-        return json!(eta_stage);
+    match eta_stage {
+        "capacity_queue" => return Some("capacity_queue"),
+        "agent_work" => return Some("agent_work"),
+        "lane_queue" => return Some("lane_queue"),
+        "accept" => return Some("accept"),
+        "review_parallel" => return Some("review_parallel"),
+        "rework" => return Some("rework"),
+        "premerge" => return Some("premerge"),
+        "merge_wait" => return Some("merge_wait"),
+        "blocked" => return Some("blocked"),
+        "review" => return Some("review"),
+        _ => {}
     }
     let state = s(r, "state").trim();
-    if matches!(
-        state,
-        "running" | "starting" | "waiting" | "scouting" | "queued" | "blocked_mainline"
-    ) {
-        return json!(state);
-    }
-    Value::Null
-}
-
-fn redact_iso_timestamp(ts: &str) -> Value {
-    let ts = ts.trim();
-    if ts.len() == 20
-        && ts.as_bytes()[4] == b'-'
-        && ts.as_bytes()[7] == b'-'
-        && ts.as_bytes()[10] == b'T'
-        && ts.as_bytes()[13] == b':'
-        && ts.as_bytes()[16] == b':'
-        && iso_epoch(ts).is_some()
-    {
-        json!(ts)
-    } else {
-        Value::Null
+    match state {
+        "running" => Some("running"),
+        "starting" => Some("starting"),
+        "waiting" => Some("waiting"),
+        "scouting" => Some("scouting"),
+        "queued" => Some("queued"),
+        "blocked_mainline" => Some("blocked_mainline"),
+        _ => None,
     }
 }
 
@@ -1102,6 +1086,12 @@ fn redact_iso_timestamp(ts: &str) -> Value {
 /// ownerDrops, Qxx/Dxxx titles/bodies, private work items, private waitOn IDs, and all
 /// commands/logs/stack traces.
 pub(crate) fn redact_snapshot_value(payload: &Value, work_items: &[crate::work::WorkItem]) -> Value {
+    use crate::redact::{
+        derive_run_stage_detail, has_valid_stall_warning, is_public_work_item,
+        redact_eta_from_nested, sanitize_iso_timestamp, whitelist_blocker_kind,
+        PublicWaveAccumulator, PublicWorkContext, RedactedActiveRun,
+    };
+
     let mut pulse_obj = serde_json::Map::new();
     if let Some(p) = payload.get("pulse").and_then(Value::as_object) {
         for key in [
@@ -1156,15 +1146,11 @@ pub(crate) fn redact_snapshot_value(payload: &Value, work_items: &[crate::work::
         }
     }
 
-    let public_work_ids: HashSet<&str> = work_items
-        .iter()
-        .filter(|w| !w.private && w.owner.is_none() && !w.id.is_empty())
-        .map(|w| w.id.as_str())
-        .collect();
+    let public_ctx = PublicWorkContext::from_work_items(work_items);
 
     let mut redacted_work: Vec<Value> = Vec::new();
     for w in work_items {
-        if w.private || w.owner.is_some() {
+        if !is_public_work_item(w) {
             continue;
         }
         let wj_opt = work_json_by_id.get(w.id.as_str()).copied();
@@ -1198,11 +1184,10 @@ pub(crate) fn redact_snapshot_value(payload: &Value, work_items: &[crate::work::
             }
             None => Value::Null,
         };
-        let blocker_kind: Value = wj_opt
+        let blocker_kind = wj_opt
             .and_then(|wj| wj["eta"]["blocker"]["kind"].as_str())
-            .filter(|x| !x.is_empty())
-            .map(|k| json!(k))
-            .unwrap_or(Value::Null);
+            .and_then(whitelist_blocker_kind);
+        let work_eta = wj_opt.and_then(|wj| redact_eta_from_nested(&wj["eta"], "remaining"));
         let mut filtered_wait_on: Vec<String> = Vec::new();
         for cond in &w.wait_on {
             let candidate = cond
@@ -1210,7 +1195,7 @@ pub(crate) fn redact_snapshot_value(payload: &Value, work_items: &[crate::work::
                 .or_else(|| cond.strip_prefix("work_applied:"))
                 .unwrap_or(cond.as_str())
                 .trim();
-            if public_work_ids.contains(candidate)
+            if public_ctx.is_public_work(candidate)
                 && !filtered_wait_on.iter().any(|x| x == candidate)
             {
                 filtered_wait_on.push(candidate.to_string());
@@ -1229,10 +1214,12 @@ pub(crate) fn redact_snapshot_value(payload: &Value, work_items: &[crate::work::
             "goalSummary": goal_summary,
             "blockerKind": blocker_kind,
             "waitOn": filtered_wait_on,
+            "eta": work_eta.as_ref().map(crate::redact::RedactedEta::to_json),
         }));
     }
 
-    let mut redacted_active_runs: Vec<Value> = Vec::new();
+    let mut redacted_active_runs: Vec<RedactedActiveRun> = Vec::new();
+    let mut wave_acc = PublicWaveAccumulator::default();
     if let Some(repos) = payload.get("repos").and_then(Value::as_array) {
         for rg in repos {
             if let Some(runs) = rg.get("runs").and_then(Value::as_array) {
@@ -1243,31 +1230,95 @@ pub(crate) fn redact_snapshot_value(payload: &Value, work_items: &[crate::work::
                         continue;
                     }
                     let work_id_raw = s(r, "workId").trim();
-                    let work_id = if !work_id_raw.is_empty()
-                        && public_work_ids.contains(work_id_raw)
-                    {
-                        json!(work_id_raw)
+                    let public_work_id = if public_ctx.is_public_work(work_id_raw) {
+                        Some(work_id_raw.to_string())
                     } else {
-                        Value::Null
+                        None
                     };
                     let tier_raw = s(r, "tier").trim();
-                    let tier = if crate::agents::ALL_TIERS.contains(&tier_raw) {
-                        json!(tier_raw)
-                    } else {
-                        Value::Null
-                    };
+                    let tier = crate::agents::ALL_TIERS
+                        .iter()
+                        .copied()
+                        .find(|&t| t == tier_raw);
                     let stage = redact_active_run_stage(r);
-                    let started_at = redact_iso_timestamp(s(r, "startedAt"));
-                    redacted_active_runs.push(json!({
-                        "workId": work_id,
-                        "tier": tier,
-                        "stage": stage,
-                        "startedAt": started_at,
-                    }));
+                    let started_at = sanitize_iso_timestamp(s(r, "startedAt"));
+
+                    let entry = if let Some(wid) = public_work_id {
+                        let stage_detail = derive_run_stage_detail(r);
+                        let review_round = if matches!(stage_detail, Some("reviewing" | "reworking")) {
+                            r["review"]["round"]
+                                .as_u64()
+                                .and_then(|v| u32::try_from(v).ok())
+                                .filter(|&round| round > 0)
+                        } else {
+                            None
+                        };
+                        let queue_ahead = if stage_detail == Some("queued") {
+                            r["queue"]["ahead"]
+                                .as_u64()
+                                .or_else(|| r["eta"]["capacityWait"]["ahead"].as_u64())
+                                .or_else(|| r["eta"]["laneWait"]["ahead"].as_u64())
+                                .and_then(|v| u32::try_from(v).ok())
+                        } else {
+                            None
+                        };
+                        let elapsed_seconds = if stage_detail == Some("queued") {
+                            None
+                        } else {
+                            r.get("elapsedSeconds").and_then(Value::as_u64)
+                        };
+                        let stalled = has_valid_stall_warning(r);
+                        let blocker_kind = r["eta"]["blocker"]["kind"]
+                            .as_str()
+                            .and_then(whitelist_blocker_kind);
+                        let run_eta = redact_eta_from_nested(&r["eta"], "toDelivered");
+
+                        wave_acc.record_public_run(r, blocker_kind, run_eta.as_ref());
+
+                        RedactedActiveRun {
+                            work_id: Some(wid),
+                            tier,
+                            stage,
+                            started_at,
+                            stage_detail,
+                            review_round,
+                            queue_ahead,
+                            elapsed_seconds,
+                            stalled,
+                            blocker_kind,
+                            eta: run_eta,
+                        }
+                    } else {
+                        // Anonymous / private / owner / unknown run: preserve legacy 4 fields only,
+                        // never populate progress fields and never include in public wave.
+                        RedactedActiveRun {
+                            work_id: None,
+                            tier,
+                            stage,
+                            started_at,
+                            stage_detail: None,
+                            review_round: None,
+                            queue_ahead: None,
+                            elapsed_seconds: None,
+                            stalled: false,
+                            blocker_kind: None,
+                            eta: None,
+                        }
+                    };
+                    redacted_active_runs.push(entry);
                 }
             }
         }
     }
+
+    let active_runs_json: Vec<Value> = redacted_active_runs
+        .iter()
+        .map(RedactedActiveRun::to_json)
+        .collect();
+    let wave_json = wave_acc
+        .finish()
+        .as_ref()
+        .map(crate::redact::RedactedWave::to_json);
 
     json!({
         "generatedAt": payload["generatedAt"],
@@ -1275,7 +1326,8 @@ pub(crate) fn redact_snapshot_value(payload: &Value, work_items: &[crate::work::
         "pulse": Value::Object(pulse_obj),
         "waitingOwnerCount": waiting_owner_count,
         "work": redacted_work,
-        "activeRuns": redacted_active_runs,
+        "activeRuns": active_runs_json,
+        "wave": wave_json,
     })
 }
 
@@ -1973,11 +2025,13 @@ mod tests {
             "waitingOwnerCount",
             "work",
             "activeRuns",
+            "wave",
         ]
         .into_iter()
         .collect();
         assert_eq!(top_keys, expected_top);
         assert_eq!(redacted["activeRuns"], json!([]));
+        assert_eq!(redacted["wave"], Value::Null);
         assert_eq!(redacted["seq"], 42);
         assert_eq!(redacted["waitingOwnerCount"], 1);
         assert!(redacted["pulse"].get("leakedString").is_none());
@@ -2004,6 +2058,7 @@ mod tests {
             "goalSummary",
             "blockerKind",
             "waitOn",
+            "eta",
         ]
         .into_iter()
         .collect();
@@ -2013,6 +2068,7 @@ mod tests {
         assert_eq!(w1["activeStage"], "working");
         assert_eq!(w1["blockerKind"], "owner");
         assert_eq!(w1["waitOn"], json!(["W2"]));
+        assert_eq!(w1["eta"], Value::Null);
         assert_eq!(w1["goalSummary"]["status"], "active");
         assert_eq!(w1["goalSummary"]["round"], 2);
         assert_eq!(w1["goalSummary"]["primary"]["name"], "acc");
@@ -2100,8 +2156,21 @@ mod tests {
         let redacted = redact_snapshot_value(&raw_payload, &[w_pub]);
         let active = redacted["activeRuns"].as_array().unwrap();
         assert_eq!(active.len(), 3);
-        let expected_keys: std::collections::BTreeSet<&str> =
-            ["workId", "tier", "stage", "startedAt"].into_iter().collect();
+        let expected_keys: std::collections::BTreeSet<&str> = [
+            "workId",
+            "tier",
+            "stage",
+            "startedAt",
+            "stageDetail",
+            "reviewRound",
+            "queueAhead",
+            "elapsedSeconds",
+            "stalled",
+            "blockerKind",
+            "eta",
+        ]
+        .into_iter()
+        .collect();
         for item in active {
             let keys: std::collections::BTreeSet<&str> =
                 item.as_object().unwrap().keys().map(String::as_str).collect();
@@ -2109,15 +2178,51 @@ mod tests {
         }
         assert_eq!(
             active[0],
-            json!({ "workId": "W101", "tier": "write", "stage": "accept", "startedAt": "2026-12-08T01:55:00Z" })
+            json!({
+                "workId": "W101",
+                "tier": "write",
+                "stage": "accept",
+                "startedAt": "2026-12-08T01:55:00Z",
+                "stageDetail": "accepting",
+                "reviewRound": null,
+                "queueAhead": null,
+                "elapsedSeconds": null,
+                "stalled": false,
+                "blockerKind": null,
+                "eta": null
+            })
         );
         assert_eq!(
             active[1],
-            json!({ "workId": "W101", "tier": "scout", "stage": "queued", "startedAt": "2026-12-08T01:58:00Z" })
+            json!({
+                "workId": "W101",
+                "tier": "scout",
+                "stage": "queued",
+                "startedAt": "2026-12-08T01:58:00Z",
+                "stageDetail": "queued",
+                "reviewRound": null,
+                "queueAhead": null,
+                "elapsedSeconds": null,
+                "stalled": false,
+                "blockerKind": null,
+                "eta": null
+            })
         );
         assert_eq!(
             active[2],
-            json!({ "workId": "W101", "tier": null, "stage": "running", "startedAt": null })
+            json!({
+                "workId": "W101",
+                "tier": null,
+                "stage": "running",
+                "startedAt": null,
+                "stageDetail": "coding",
+                "reviewRound": null,
+                "queueAhead": null,
+                "elapsedSeconds": null,
+                "stalled": false,
+                "blockerKind": null,
+                "eta": null
+            })
         );
 
         let serialized = redacted.to_string();
@@ -2196,13 +2301,361 @@ mod tests {
         assert_eq!(
             redacted["activeRuns"],
             json!([
-                { "workId": null, "tier": "write", "stage": "running", "startedAt": "2026-12-08T01:59:00Z" },
-                { "workId": null, "tier": "review", "stage": "review_parallel", "startedAt": "2026-12-08T01:59:30Z" },
-                { "workId": null, "tier": "scout", "stage": "running", "startedAt": null }
+                {
+                    "workId": null,
+                    "tier": "write",
+                    "stage": "running",
+                    "startedAt": "2026-12-08T01:59:00Z",
+                    "stageDetail": null,
+                    "reviewRound": null,
+                    "queueAhead": null,
+                    "elapsedSeconds": null,
+                    "stalled": false,
+                    "blockerKind": null,
+                    "eta": null
+                },
+                {
+                    "workId": null,
+                    "tier": "review",
+                    "stage": "review_parallel",
+                    "startedAt": "2026-12-08T01:59:30Z",
+                    "stageDetail": null,
+                    "reviewRound": null,
+                    "queueAhead": null,
+                    "elapsedSeconds": null,
+                    "stalled": false,
+                    "blockerKind": null,
+                    "eta": null
+                },
+                {
+                    "workId": null,
+                    "tier": "scout",
+                    "stage": "running",
+                    "startedAt": null,
+                    "stageDetail": null,
+                    "reviewRound": null,
+                    "queueAhead": null,
+                    "elapsedSeconds": null,
+                    "stalled": false,
+                    "blockerKind": null,
+                    "eta": null
+                }
             ])
         );
+        assert_eq!(redacted["wave"], Value::Null);
         let serialized = redacted.to_string();
         for forbidden in ["W102", "Q77", "W999", "SECRET-PRIVATE-TASK", "SECRET-OWNER-Q77", "SECRET-ASK"] {
+            assert!(
+                !serialized.contains(forbidden),
+                "redacted snapshot leaked '{forbidden}': {serialized}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_snapshot_progress_projection_eta_wave_and_p7_boundaries() {
+        let w_pub_1 = crate::work::WorkItem {
+            id: "W947".into(),
+            title: "Public coding".into(),
+            state: "active".into(),
+            ..Default::default()
+        };
+        let w_pub_2 = crate::work::WorkItem {
+            id: "W948".into(),
+            title: "Public queued and stopped".into(),
+            state: "blocked".into(),
+            ..Default::default()
+        };
+        let w_pub_3 = crate::work::WorkItem {
+            id: "W949".into(),
+            title: "Public rework round 4".into(),
+            state: "active".into(),
+            ..Default::default()
+        };
+        let w_private = crate::work::WorkItem {
+            id: "W950".into(),
+            title: "SECRET-PRIVATE".into(),
+            state: "active".into(),
+            private: true,
+            ..Default::default()
+        };
+        let d_owner = crate::work::WorkItem {
+            id: "D12".into(),
+            title: "SECRET-OWNER-DROP".into(),
+            state: "attention".into(),
+            ..Default::default()
+        };
+
+        let raw_payload = json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "generatedAt": "2026-12-14T14:25:00Z",
+            "seq": 38435,
+            "pulse": { "ownerOpen": 1, "runningRuns": 4, "queuedRuns": 1 },
+            "eta": {
+                "wave": {
+                    "earliestP50Clock": "22:01",
+                    "blockers": [{ "run": "secret-run-leak", "label": "SECRET-BLOCKER-LABEL" }]
+                }
+            },
+            "repos": [{
+                "path": "/home/secret/repo-a",
+                "runs": [
+                    {
+                        "id": "run-pub-1",
+                        "state": "running",
+                        "workId": "W947",
+                        "tier": "write",
+                        "startedAt": "2026-12-14T14:24:00Z",
+                        "elapsedSeconds": 53,
+                        "stallWarning": { "kind": "command", "cmd": "SECRET-CMD" },
+                        "eta": {
+                            "stage": "agent_work",
+                            "stoppedClock": false,
+                            "isPrior": false,
+                            "shortText": "SECRET-SHORT-TEXT",
+                            "detailText": "SECRET-DETAIL-TEXT",
+                            "toDelivered": {
+                                "p50At": "2026-12-14T14:32:00Z",
+                                "p75At": "2026-12-14T14:45:00Z",
+                                "p50Clock": "22:32",
+                                "p75Clock": "22:45",
+                                "anomaly": false
+                            },
+                            "toApplied": {
+                                "p50At": "2026-12-14T15:00:00Z",
+                                "p75At": "2026-12-14T15:20:00Z",
+                                "p50Clock": "23:00",
+                                "p75Clock": "23:20",
+                                "anomaly": true
+                            }
+                        }
+                    },
+                    {
+                        "id": "run-pub-2",
+                        "state": "waiting",
+                        "workId": "W948",
+                        "tier": "write",
+                        "startedAt": "2026-12-14T14:20:00Z",
+                        "queuedSeconds": 300,
+                        "queue": { "ahead": 0, "reason": "SECRET-QUEUE-REASON" },
+                        "eta": {
+                            "stage": "capacity_queue",
+                            "stoppedClock": true,
+                            "isPrior": true,
+                            "blocker": { "kind": "memory_wait", "reason": "SECRET-MEM", "who": "host-01" },
+                            "toDelivered": {
+                                "p50At": "2026-12-14T14:40:00Z",
+                                "p75At": "2026-12-14T14:50:00Z",
+                                "p50Clock": "22:40",
+                                "p75Clock": "22:50",
+                                "anomaly": false
+                            }
+                        }
+                    },
+                    {
+                        "id": "run-pub-3",
+                        "state": "running",
+                        "workId": "W949",
+                        "tier": "write",
+                        "startedAt": "2026-12-14T14:10:00Z",
+                        "elapsedSeconds": 900,
+                        "review": { "status": "reworking", "round": 4, "verdictFile": "/home/secret/v.md" },
+                        "eta": {
+                            "stage": "rework",
+                            "stoppedClock": false,
+                            "isPrior": false,
+                            "toDelivered": {
+                                "p50At": "2026-12-14T14:55:00Z",
+                                "p75At": "2026-12-14T15:15:00Z",
+                                "p50Clock": "22:55",
+                                "p75Clock": "12-20 09:10",
+                                "anomaly": true
+                            }
+                        }
+                    },
+                    {
+                        "id": "run-priv",
+                        "state": "running",
+                        "workId": "W950",
+                        "tier": "write",
+                        "startedAt": "2026-12-14T14:20:00Z",
+                        "elapsedSeconds": 120,
+                        "review": { "status": "running", "round": 2 },
+                        "stallWarning": { "kind": "command", "cmd": "SECRET-PRIV-CMD" },
+                        "eta": {
+                            "stage": "review_parallel",
+                            "stoppedClock": false,
+                            "blocker": { "kind": "stall_warning", "reason": "SECRET-PRIV-BLOCK" },
+                            "toDelivered": {
+                                "p50At": "2026-12-14T14:26:00Z",
+                                "p75At": "2026-12-14T16:00:00Z",
+                                "p50Clock": "22:26",
+                                "p75Clock": "23:59"
+                            }
+                        }
+                    }
+                ]
+            }],
+            "work": [
+                {
+                    "id": "W947",
+                    "eta": {
+                        "stoppedClock": false,
+                        "isPrior": false,
+                        "p50Clock": "00:00",
+                        "remaining": {
+                            "p50Clock": "22:55",
+                            "p75Clock": "12-20 09:10",
+                            "anomaly": false
+                        }
+                    }
+                },
+                {
+                    "id": "W948",
+                    "eta": {
+                        "stoppedClock": true,
+                        "isPrior": true,
+                        "blocker": { "kind": "evil/injected/kind", "reason": "SECRET-INJ" },
+                        "remaining": {
+                            "p50Clock": "22:55",
+                            "p75Clock": "23:15",
+                            "anomaly": true
+                        }
+                    }
+                },
+                {
+                    "id": "W949",
+                    "eta": {
+                        "stoppedClock": false,
+                        "isPrior": false,
+                        "remaining": {
+                            "p50Clock": "~22:55",
+                            "p75Clock": "25:99/secret",
+                            "anomaly": false
+                        }
+                    }
+                }
+            ]
+        });
+
+        let redacted = redact_snapshot_value(
+            &raw_payload,
+            &[w_pub_1, w_pub_2, w_pub_3, w_private, d_owner],
+        );
+
+        // Work ETA checks: nested remaining, stoppedClock clears clocks, malformed clocks rejected,
+        // non-whitelisted blockerKind rejected.
+        let work = redacted["work"].as_array().unwrap();
+        assert_eq!(work.len(), 3);
+        let w947 = work.iter().find(|w| w["id"] == "W947").unwrap();
+        assert_eq!(
+            w947["eta"],
+            json!({
+                "p50Clock": "22:55",
+                "p75Clock": "12-20 09:10",
+                "stoppedClock": false,
+                "anomaly": false,
+                "isPrior": false
+            })
+        );
+        let w948 = work.iter().find(|w| w["id"] == "W948").unwrap();
+        assert_eq!(w948["blockerKind"], Value::Null);
+        assert_eq!(
+            w948["eta"],
+            json!({
+                "p50Clock": null,
+                "p75Clock": null,
+                "stoppedClock": true,
+                "anomaly": true,
+                "isPrior": true
+            })
+        );
+        let w949 = work.iter().find(|w| w["id"] == "W949").unwrap();
+        assert_eq!(
+            w949["eta"],
+            json!({
+                "p50Clock": null,
+                "p75Clock": null,
+                "stoppedClock": false,
+                "anomaly": false,
+                "isPrior": false
+            })
+        );
+
+        // Active runs checks:
+        let runs = redacted["activeRuns"].as_array().unwrap();
+        assert_eq!(runs.len(), 4);
+
+        // W947: coding, elapsedSeconds=53, stalled=true, uses toDelivered (NOT toApplied)
+        assert_eq!(runs[0]["workId"], "W947");
+        assert_eq!(runs[0]["stageDetail"], "coding");
+        assert_eq!(runs[0]["elapsedSeconds"], 53);
+        assert_eq!(runs[0]["stalled"], true);
+        assert_eq!(runs[0]["eta"]["p50Clock"], "22:32");
+        assert_eq!(runs[0]["eta"]["p75Clock"], "22:45");
+        assert_eq!(runs[0]["eta"]["anomaly"], false);
+
+        // W948: queued, queueAhead=0 preserved, elapsedSeconds NOT fabricated from queuedSeconds,
+        // stoppedClock clears clocks, blockerKind whitelisted
+        assert_eq!(runs[1]["workId"], "W948");
+        assert_eq!(runs[1]["stageDetail"], "queued");
+        assert_eq!(runs[1]["queueAhead"], 0);
+        assert_eq!(runs[1]["elapsedSeconds"], Value::Null);
+        assert_eq!(runs[1]["blockerKind"], "memory_wait");
+        assert_eq!(runs[1]["eta"]["stoppedClock"], true);
+        assert_eq!(runs[1]["eta"]["p50Clock"], Value::Null);
+        assert_eq!(runs[1]["eta"]["p75Clock"], Value::Null);
+
+        // W949: reworking, reviewRound=4 (no maxRounds cap/field)
+        assert_eq!(runs[2]["workId"], "W949");
+        assert_eq!(runs[2]["stageDetail"], "reworking");
+        assert_eq!(runs[2]["reviewRound"], 4);
+        assert!(runs[2].get("maxRounds").is_none());
+
+        // Private run W950: anonymous workId=null, legacy 4 fields kept, all progress fields null/false
+        assert_eq!(
+            runs[3],
+            json!({
+                "workId": null,
+                "tier": "write",
+                "stage": "review_parallel",
+                "startedAt": "2026-12-14T14:20:00Z",
+                "stageDetail": null,
+                "reviewRound": null,
+                "queueAhead": null,
+                "elapsedSeconds": null,
+                "stalled": false,
+                "blockerKind": null,
+                "eta": null
+            })
+        );
+
+        // Public wave: aggregated strictly from W947 + W948 (blocked) + W949,
+        // ignoring raw eta.wave (22:01) and private run W950 (22:26 / 23:59 / blocker).
+        assert_eq!(
+            redacted["wave"],
+            json!({
+                "earliestP50Clock": "22:32",
+                "waveP50Clock": "22:55",
+                "waveP75Clock": "12-20 09:10",
+                "blockedCount": 1
+            })
+        );
+
+        let serialized = redacted.to_string();
+        for forbidden in [
+            "W950",
+            "D12",
+            "SECRET-",
+            "secret-run-leak",
+            "host-01",
+            "evil/injected/kind",
+            "/home/secret",
+            "22:01",
+            "22:26",
+            "23:59",
+            "23:00",
+        ] {
             assert!(
                 !serialized.contains(forbidden),
                 "redacted snapshot leaked '{forbidden}': {serialized}"

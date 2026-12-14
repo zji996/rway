@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rway`：新增 `redact.rs` 共用正向公开工作 ID 集合与类型化脱敏投影（W968）——`snapshot --json --redact` 增量输出 `work[].eta`、`activeRuns[]` 进度字段（`stageDetail`/`reviewRound`/`queueAhead`/`elapsedSeconds`/`stalled`/`blockerKind`/`eta`，匿名/私密运行保持 `workId: null` 且不填进度、不编造 `maxRounds`）与仅聚合公开运行的顶层 `wave`；`events --json --redact` 升级为「事件种类 + 公开工作/状态 + 字段值」三层正向白名单并补齐运行事件生产端及内部 `run -> work` 映射解析（零泄露 run ID 与自由字符串）。
+
 ## rway 7.4.2 - 2026-12-14
 
 - `rway` 7.4.2：新增开源双后端推荐预设 `presets/recommended-agy-codex.json`（`neon-med` 主力 + `astra` 负责 `--class hard/design`、`carbon` 保留备选），`rway init` 支持 `--preset agy-codex` 并在检测到 `agy` 与已配置 `~/.codex` 的 `codex` 时自动启用（未配置时仍用纯 `agy` 预设并给升级提示），同步对齐 `fit.json` 基准、`--export-preset` 严格白名单与零内网泄露守门测试。

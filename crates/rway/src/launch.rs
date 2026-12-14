@@ -5592,16 +5592,20 @@ pub fn launch(
         crate::notes::register_repo();
         if deferred {
             let q_reason = reason.as_deref().unwrap_or("总路数");
+            let mut q_payload = json!({
+                "scope": "capacity",
+                "name": s(&meta, "name"),
+                "reason": q_reason,
+                "ahead": q_ahead,
+            });
+            if !s(&meta, "workId").trim().is_empty() {
+                q_payload["workId"] = json!(s(&meta, "workId").trim());
+            }
             crate::events::emit(
                 &crate::events::run_id_for(&run, &meta),
                 &crate::events::repo_for_meta(&meta),
                 "queued",
-                json!({
-                    "scope": "capacity",
-                    "name": s(&meta, "name"),
-                    "reason": q_reason,
-                    "ahead": q_ahead,
-                }),
+                q_payload,
             );
         } else {
             crate::events::emit(

@@ -56,6 +56,7 @@ mod pulse;
 mod queue;
 mod quota_rate;
 mod radar;
+mod redact;
 mod refs;
 mod remote;
 mod repo_scope;

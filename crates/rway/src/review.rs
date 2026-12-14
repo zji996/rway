@@ -5145,23 +5145,22 @@ pub fn run_accept_and_review(
         attach_review_model_fields(&mut live_review, &active_review_cfg, active_fallback.as_ref());
         write_json(run.join("review.json"), &live_review)?;
 
-        events::emit(
-            &run_id,
-            &repo,
-            "review_started",
-            json!({
-                "name": run_name,
-                "round": round,
-                "reworkRounds": rework_rounds,
-                "incremental": incremental,
-                "scope": review_scope,
-                "scopeFiles": scope_files,
-                "model": active_review_cfg["model"],
-                "modelName": active_review_cfg["modelName"],
-                "tier": active_review_cfg["tier"],
-                "parallelWithSlowAccept": !plan.slow.is_empty(),
-            }),
-        );
+        let mut rev_start_ev = json!({
+            "name": run_name,
+            "round": round,
+            "reworkRounds": rework_rounds,
+            "incremental": incremental,
+            "scope": review_scope,
+            "scopeFiles": scope_files,
+            "model": active_review_cfg["model"],
+            "modelName": active_review_cfg["modelName"],
+            "tier": active_review_cfg["tier"],
+            "parallelWithSlowAccept": !plan.slow.is_empty(),
+        });
+        if !s(meta, "workId").trim().is_empty() {
+            rev_start_ev["workId"] = json!(s(meta, "workId").trim());
+        }
+        events::emit(&run_id, &repo, "review_started", rev_start_ev);
 
         // Prepare isolated read-only workspace whenever running agy/codex OR running in parallel with slow accept.
         // Do this BEFORE building the prompt and deciding session continuation so we know the exact
@@ -6832,6 +6831,9 @@ pub fn run_accept_and_review(
             "model": active_review_cfg["model"],
             "modelName": active_review_cfg["modelName"],
         });
+        if !s(meta, "workId").trim().is_empty() {
+            verdict_ev["workId"] = json!(s(meta, "workId").trim());
+        }
         if format_error {
             verdict_ev["formatError"] = json!(true);
         }
@@ -7046,17 +7048,16 @@ pub fn run_accept_and_review(
         attach_review_model_fields(&mut reworking_doc, &active_review_cfg, active_fallback.as_ref());
         write_json(run.join("review.json"), &reworking_doc)?;
 
-        events::emit(
-            &run_id,
-            &repo,
-            "rework_sent",
-            json!({
-                "name": run_name,
-                "round": round,
-                "reworkRounds": rework_rounds,
-                "verdictFile": verdict_file.to_string_lossy(),
-            }),
-        );
+        let mut rework_ev = json!({
+            "name": run_name,
+            "round": round,
+            "reworkRounds": rework_rounds,
+            "verdictFile": verdict_file.to_string_lossy(),
+        });
+        if !s(meta, "workId").trim().is_empty() {
+            rework_ev["workId"] = json!(s(meta, "workId").trim());
+        }
+        events::emit(&run_id, &repo, "rework_sent", rework_ev);
 
         if attention_now {
             events::emit(
