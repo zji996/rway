@@ -2227,16 +2227,23 @@ fn filter_diff_excluding_paths(diff: &str, excluded: &BTreeSet<String>) -> (Stri
 
 /// Generate a reviewer-facing diff with rename & copy detection (`git diff -M -C -C`),
 /// stripping 100%-identical pure copies and optionally excluding pure-mainline-advance files.
+/// Returns `Err` when the repository directory or tree objects are missing or `git diff` fails,
+/// distinguishing a verified empty diff (`Ok((String::new(), 0))`) from a diff read failure.
 pub fn generate_reviewer_diff(
     top: &Path,
     from_tree: &str,
     to_tree: &str,
     exclude_paths: Option<&BTreeSet<String>>,
-) -> (String, usize) {
-    if !top.is_dir() || from_tree.is_empty() || to_tree.is_empty() {
-        return (String::new(), 0);
+) -> Res<(String, usize)> {
+    if !top.is_dir() {
+        return Err(format!("审查 diff 仓库目录缺失（{}）", top.display()));
     }
-    let raw = git(
+    if from_tree.is_empty() || to_tree.is_empty() {
+        return Err(format!(
+            "审查 diff 缺少必需 tree 对象（from={from_tree:?}, to={to_tree:?}）"
+        ));
+    }
+    let raw_bytes = git(
         top,
         &[
             "diff",
@@ -2250,14 +2257,15 @@ pub fn generate_reviewer_diff(
             to_tree,
         ],
     )
-    .map(|b| String::from_utf8_lossy(&b).into_owned())
-    .unwrap_or_default();
+    .map_err(|e| format!("读取审查 git diff 失败（{from_tree}..{to_tree}）：{e}"))?;
+    let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
     let (stripped, shown, _) = strip_identical_copy_stanzas(&raw);
-    if let Some(ex) = exclude_paths.filter(|s| !s.is_empty()) {
+    let result = if let Some(ex) = exclude_paths.filter(|s| !s.is_empty()) {
         filter_diff_excluding_paths(&stripped, ex)
     } else {
         (stripped, shown)
-    }
+    };
+    Ok(result)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2819,6 +2827,271 @@ pub(crate) fn diff_manifests(before: &BTreeMap<String, String>, after: &BTreeMap
         .collect()
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum ReviewRoBaseline {
+    /// Isolated read-only checkout at `ro_dir` with pre-run manifest.
+    RoManifest {
+        ro_dir: PathBuf,
+        before: BTreeMap<String, String>,
+    },
+    /// In-place read-only run (Pi without parallel slow accept) with pre-run git tree snapshot.
+    GitSnapshot { before: Value },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedReviewWorkspace {
+    pub(crate) workdir: PathBuf,
+    pub(crate) uses_ro_workspace: bool,
+    pub(crate) baseline: ReviewRoBaseline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RoCheckOutcome {
+    Clean,
+    Violations(Vec<String>),
+    EnvError(String),
+}
+
+/// Shared workspace + read-only baseline preparation helper for primary, fallback, extra
+/// reviewers and Radar scouts. Fails closed (never falls back to the author/source workdir
+/// when an isolated read-only snapshot is required or when baseline capture fails).
+pub(crate) fn prepare_reviewer_workspace(
+    needs_ro_workspace: bool,
+    top: &Path,
+    after_tree: &str,
+    ro_dest: &Path,
+    scratch_dir: &Path,
+    author_workdir: &Path,
+    excludes: &[String],
+) -> Res<PreparedReviewWorkspace> {
+    if needs_ro_workspace {
+        if top.as_os_str().is_empty() || !top.is_dir() {
+            return Err(format!("只读审查快照源仓库目录缺失（{}）", top.display()));
+        }
+        if after_tree.is_empty() {
+            return Err("缺少必需的 after_tree，无法创建只读审查快照".into());
+        }
+        prepare_ro_workspace(top, after_tree, ro_dest, scratch_dir).map_err(|err| {
+            format!(
+                "只读审查快照缺失或准备失败（{}）：{err}",
+                ro_dest.display()
+            )
+        })?;
+        if !ro_dest.is_dir() {
+            return Err(format!("只读审查快照缺失（{}）", ro_dest.display()));
+        }
+        let manifest = dir_manifest_for_repo(ro_dest, top).map_err(|err| {
+            format!(
+                "读取只读审查快照清单失败（{}）：{err}",
+                ro_dest.display()
+            )
+        })?;
+        Ok(PreparedReviewWorkspace {
+            workdir: ro_dest.to_path_buf(),
+            uses_ro_workspace: true,
+            baseline: ReviewRoBaseline::RoManifest {
+                ro_dir: ro_dest.to_path_buf(),
+                before: manifest,
+            },
+        })
+    } else {
+        if author_workdir.as_os_str().is_empty() || !author_workdir.is_dir() {
+            return Err(format!("审查工作目录缺失（{}）", author_workdir.display()));
+        }
+        if top.as_os_str().is_empty() || !top.is_dir() {
+            return Err(format!(
+                "审查仓库目录缺失（{}），无法建立只读核对基线",
+                top.display()
+            ));
+        }
+        let snap = changes::try_snapshot(top, scratch_dir, excludes)
+            .map_err(|err| format!("建立审查前只读核对快照失败：{err}"))?;
+        Ok(PreparedReviewWorkspace {
+            workdir: author_workdir.to_path_buf(),
+            uses_ro_workspace: false,
+            baseline: ReviewRoBaseline::GitSnapshot { before: snap },
+        })
+    }
+}
+
+/// Verify that a reviewer/scout did not modify its workspace relative to the captured baseline.
+/// Fails closed with `RoCheckOutcome::EnvError` if the snapshot vanished or post-run inspection fails.
+pub(crate) fn verify_reviewer_ro_baseline(
+    baseline: &ReviewRoBaseline,
+    top: &Path,
+    exec_dir: &Path,
+    excludes: &[String],
+    is_worktree: bool,
+) -> RoCheckOutcome {
+    match baseline {
+        ReviewRoBaseline::RoManifest { ro_dir, before } => {
+            if !ro_dir.is_dir() {
+                return RoCheckOutcome::EnvError(format!(
+                    "只读审查快照缺失（{}）",
+                    ro_dir.display()
+                ));
+            }
+            let after_m = match dir_manifest_for_repo(ro_dir, top) {
+                Ok(m) => m,
+                Err(err) => {
+                    return RoCheckOutcome::EnvError(format!(
+                        "读取审查后只读快照清单失败（{}）：{err}",
+                        ro_dir.display()
+                    ));
+                }
+            };
+            let violations = filter_ro_violations(top, diff_manifests(before, &after_m));
+            if violations.is_empty() {
+                RoCheckOutcome::Clean
+            } else {
+                RoCheckOutcome::Violations(violations)
+            }
+        }
+        ReviewRoBaseline::GitSnapshot { before } => {
+            let after_s = match changes::try_snapshot(top, exec_dir, excludes) {
+                Ok(s) => s,
+                Err(err) => {
+                    return RoCheckOutcome::EnvError(format!(
+                        "读取审查后只读核对快照失败：{err}"
+                    ));
+                }
+            };
+            if s(before, "tree") == s(&after_s, "tree") {
+                return RoCheckOutcome::Clean;
+            }
+            match changes::tree_changes(top, before, &after_s, is_worktree) {
+                Ok(entries) => {
+                    let raw: Vec<String> = entries
+                        .into_iter()
+                        .map(|c| s(&c, "path").to_string())
+                        .collect();
+                    let violations = filter_ro_violations(top, raw);
+                    if violations.is_empty() {
+                        RoCheckOutcome::Clean
+                    } else {
+                        RoCheckOutcome::Violations(violations)
+                    }
+                }
+                Err(err) => RoCheckOutcome::EnvError(format!(
+                    "比对审查前后只读快照失败：{err}"
+                )),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fallback_review_prompt(
+    round: u64,
+    incremental: bool,
+    use_ro_workspace: bool,
+    workdir: &Path,
+    prev_review_workdir: Option<&Path>,
+    diff_file: &Path,
+    diff_text: &str,
+    top: &Path,
+    diff_from: &str,
+    after_tree: &str,
+    rubric_source: &str,
+    rubric_text: &str,
+    task_brief: &str,
+    prev_verdict_section: &str,
+    diff_section: &str,
+    route_risks: &[crate::card::RiskItem],
+) -> String {
+    if incremental {
+        let fb_workdir_note =
+            format_review_workdir_note(use_ro_workspace, workdir, prev_review_workdir, false);
+        let incremental_rule =
+            "上一轮已 PASS 的部分不重审，只核对本轮改动是否引入问题、是否修好上一轮指出的问题。";
+        let output_guide = "开头先给一句明确结论（通过 / 需返工 / 需主控决定，或 PASS / REWORK / NEEDS_CONTROLLER），下面自然写核查依据与重点关注位置。";
+        format!(
+            "请作为独立只读审查员进行第 {round} 轮续审（已回退到备用审查模型，提供完整上下文、上一轮审查结论原文与本轮增量 diff）。\n\
+             {fb_workdir_note}\
+             {REVIEW_ACCEPT_OWNED_NOTE}\n\
+             {incremental_rule}\n\
+             {output_guide}\n\n\
+             ## 审查要点（{rubric_source}）\n\n\
+             {}\n\n\
+             ## 任务说明\n\n\
+             {}\n\n\
+             {prev_verdict_section}## 本轮增量 diff\n\n\
+             {diff_section}\n",
+            rubric_text.trim(),
+            task_brief.trim(),
+        )
+    } else {
+        build_full_review_prompt_with_risks(
+            use_ro_workspace,
+            workdir,
+            diff_file,
+            diff_text,
+            top,
+            diff_from,
+            after_tree,
+            rubric_source,
+            rubric_text,
+            task_brief,
+            route_risks,
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ReviewRoundTrees {
+    top: PathBuf,
+    before_tree: String,
+    after_tree: String,
+    current_total_base: String,
+}
+
+fn resolve_review_round_trees(
+    run: &Path,
+    meta: &Value,
+    rec_present: bool,
+) -> Res<ReviewRoundTrees> {
+    if !rec_present {
+        let rec_err = read(run.join("changes-error.txt")).trim().to_string();
+        if !rec_err.is_empty() {
+            return Err(format!("写入后快照或变更记录失败：{rec_err}"));
+        }
+        return Err("缺少写入后快照（changes.json / after_tree 不可用），无法安全审查".into());
+    }
+    let changes_doc = json(run.join("changes.json"));
+    if !changes_doc.is_object() {
+        return Err("缺少有效的 changes.json 快照清单，无法安全审查".into());
+    }
+    let top = {
+        let t = PathBuf::from(s(&changes_doc, "top"));
+        if t.is_dir() {
+            t
+        } else {
+            PathBuf::from(s(meta, "top"))
+        }
+    };
+    if top.as_os_str().is_empty() || !top.is_dir() {
+        return Err(format!("审查仓库目录缺失（{}）", top.display()));
+    }
+    let before_tree = s(&changes_doc, "base").to_string();
+    let after_tree = s(&changes_doc, "after").to_string();
+    if after_tree.is_empty() {
+        return Err("缺少必需的 after_tree 快照，无法生成审查 diff 或只读快照".into());
+    }
+    let (mut current_total_base, _) = worktree::effective_total_base(&top, meta);
+    if current_total_base.is_empty() {
+        current_total_base = before_tree.clone();
+    }
+    if current_total_base.is_empty() {
+        return Err("缺少必需的基线 tree（total_base），无法生成审查 diff".into());
+    }
+    Ok(ReviewRoundTrees {
+        top,
+        before_tree,
+        after_tree,
+        current_total_base,
+    })
+}
+
 pub(crate) fn build_reviewer_meta(
     author_meta: &Value,
     review_cfg: &Value,
@@ -2838,6 +3111,11 @@ pub(crate) fn build_reviewer_meta(
             map.insert("CUDA_VISIBLE_DEVICES".into(), json!(""));
         }
     }
+    let inherited_deny = author_meta
+        .get("agentDeny")
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     let mut m = json!({
         "run": author_meta["run"],
         "ownerRunDir": author_meta["dir"],
@@ -2866,7 +3144,7 @@ pub(crate) fn build_reviewer_meta(
         "timeoutSeconds": author_meta["timeoutSeconds"],
         "top": author_meta["top"],
         "worktree": author_meta["worktree"],
-        "agentDeny": [],
+        "agentDeny": inherited_deny,
     });
     if s(&m, "agent").is_empty() {
         m["agent"] = json!(agents::AGENT);
@@ -3040,6 +3318,10 @@ fn compact_extra_review(ex: &Value) -> Option<Value> {
         "weeklyPct",
         "verdictFile",
         "conclusion",
+        "envError",
+        "roViolationCount",
+        "roViolationSample",
+        "roViolationFile",
     ] {
         if let Some(v) = ex.get(key) {
             if !v.is_null() {
@@ -3679,17 +3961,17 @@ fn pure_mainline_advance_paths(
     let Some(mainline) = diff_tree_paths(top, old_base, new_base) else {
         return BTreeSet::new();
     };
-    let branch: BTreeSet<String> = diff_tree_paths(top, old_base, old_head)
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let Some(branch_paths) = diff_tree_paths(top, old_base, old_head) else {
+        return BTreeSet::new();
+    };
+    let branch: BTreeSet<String> = branch_paths.into_iter().collect();
     let author: BTreeSet<String> = if !before_tree.is_empty() && !after_tree.is_empty() {
-        diff_tree_paths(top, before_tree, after_tree)
-            .unwrap_or_default()
-            .into_iter()
-            .collect()
+        let Some(author_paths) = diff_tree_paths(top, before_tree, after_tree) else {
+            return BTreeSet::new();
+        };
+        author_paths.into_iter().collect()
     } else {
-        BTreeSet::new()
+        return BTreeSet::new();
     };
     mainline
         .into_iter()
@@ -3777,6 +4059,7 @@ struct ReviewRoundOutcome {
     verdict_file: PathBuf,
     diff_file: PathBuf,
     usage_dir: PathBuf,
+    actual_workdir: PathBuf,
     round_started: String,
     round_finished: String,
     next_continuation: Option<String>,
@@ -3790,6 +4073,8 @@ struct ExtraRoundOutcome {
     raw_answer: String,
     conclusion: Option<String>,
     error: Option<String>,
+    env_error: Option<String>,
+    ro_violations: Vec<String>,
 }
 
 enum ExtraPreDecision {
@@ -3808,12 +4093,14 @@ enum ExtraPreDecision {
         triggers: Vec<String>,
         error: String,
     },
+    EnvError(String),
     Run {
         model: String,
         model_name: String,
         triggers: Vec<String>,
         extra_dir: PathBuf,
         extra_meta: Value,
+        baseline: ReviewRoBaseline,
         verdict_file: PathBuf,
     },
 }
@@ -3953,6 +4240,156 @@ fn apply_fallback_cfg(current: &Value, fallback: &Value) -> Value {
         next["extra"] = current["extra"].clone();
     }
     next
+}
+
+struct PreReviewEnvErrCtx<'a> {
+    meta: &'a Value,
+    run: &'a Path,
+    run_id: &'a str,
+    repo: &'a str,
+    run_name: &'a str,
+    rubric_source: &'a str,
+    review_started_at: &'a str,
+    holder: &'a Arc<AtomicI32>,
+}
+
+/// Emit a fail-closed `ENV_ERROR` review outcome before launching reviewers, still running
+/// slow acceptance if configured so acceptance state stays accurate.
+#[allow(clippy::too_many_arguments)]
+fn fail_review_round_env_error(
+    ctx: &PreReviewEnvErrCtx<'_>,
+    plan: &crate::accept::AcceptPlan,
+    fast_outcome: Option<&crate::accept::PhaseOutcome>,
+    excluded: Vec<String>,
+    accept_before_snap: Option<&Value>,
+    round: u64,
+    rework_rounds: u64,
+    review_scope: &str,
+    scope_files: usize,
+    diff_file: Option<&Path>,
+    incremental: bool,
+    round_started: &str,
+    last_valid_reviewed_tree: Option<&String>,
+    prev_reviewed_base: Option<&String>,
+    active_review_cfg: &Value,
+    active_fallback: Option<&Value>,
+    rounds_history: &mut Vec<Value>,
+    state: &mut String,
+    sum: &mut Value,
+    env_err: &str,
+) -> Res<()> {
+    let slow_outcome = if !plan.slow.is_empty() {
+        Some(crate::accept::run_phase(
+            ctx.meta,
+            ctx.run,
+            &plan.slow,
+            fast_outcome.is_some(),
+            ctx.holder.as_ref(),
+            None,
+            None,
+        ))
+    } else {
+        None
+    };
+    let (_, accept_after_snap) = crate::accept::snapshot_for_accept(ctx.meta, ctx.run);
+    let mut accept_doc = crate::accept::build_accept_summary(
+        ctx.meta,
+        ctx.run,
+        plan,
+        fast_outcome,
+        slow_outcome.as_ref(),
+        false,
+        excluded,
+        accept_before_snap,
+        accept_after_snap.as_ref(),
+    );
+    let accept_ok = b(&accept_doc, "ok");
+    if b(&accept_doc, "infrastructureFailure") {
+        sum["infrastructureFailure"] = json!(true);
+        sum["error"] = json!("remote infrastructure failure; retry does not spend a rework round");
+    }
+    if !accept_ok {
+        apply_accept_failure_state(ctx.run, ctx.meta, &mut accept_doc, state, sum);
+    }
+    emit_accept_event(ctx.run, ctx.meta, &accept_doc);
+    sum["accept"] = accept_doc;
+
+    let now = iso();
+    let err_short = clip(env_err, MAX_PARSE_ERROR_CHARS);
+    let retry_cmd = review_env_error_retry_command(ctx.run_id);
+    let mut round_entry = json!({
+        "round": round,
+        "verdict": REVIEW_VERDICT_ENV_ERROR,
+        "scope": review_scope,
+        "scopeFiles": scope_files,
+        "incremental": incremental,
+        "envError": true,
+        "error": err_short,
+        "retryCommand": retry_cmd,
+        "startedAt": round_started,
+        "finishedAt": now,
+    });
+    if let Some(df) = diff_file {
+        round_entry["diffFile"] = json!(df.to_string_lossy());
+    }
+    rounds_history.push(round_entry);
+    let mut final_doc = json!({
+        "status": "env_error",
+        "verdict": REVIEW_VERDICT_ENV_ERROR,
+        "envError": true,
+        "error": err_short,
+        "parseError": err_short,
+        "retryCommand": retry_cmd,
+        "scope": review_scope,
+        "scopeFiles": scope_files,
+        "round": round,
+        "reworkRounds": rework_rounds,
+        "rubric": ctx.rubric_source,
+        "needsAttention": true,
+        "rounds": rounds_history,
+        "startedAt": ctx.review_started_at,
+        "updatedAt": now,
+        "finishedAt": now,
+    });
+    if let Some(tree) = last_valid_reviewed_tree {
+        final_doc["reviewedTree"] = json!(tree);
+    }
+    if let Some(base) = prev_reviewed_base {
+        final_doc["reviewedBaseTree"] = json!(base);
+    }
+    attach_review_model_fields(&mut final_doc, active_review_cfg, active_fallback);
+    crate::usage::attach_review_totals(rounds_history, &mut final_doc);
+    write_json(ctx.run.join("review.json"), &final_doc)?;
+    sum["review"] = compact_review_summary(&final_doc);
+    events::emit(
+        ctx.run_id,
+        ctx.repo,
+        "review_verdict",
+        json!({
+            "name": ctx.run_name,
+            "round": round,
+            "verdict": REVIEW_VERDICT_ENV_ERROR,
+            "envError": true,
+            "error": err_short,
+            "retryCommand": retry_cmd,
+        }),
+    );
+    events::emit(
+        ctx.run_id,
+        ctx.repo,
+        "needs_attention",
+        json!({
+            "name": ctx.run_name,
+            "round": round,
+            "reworkRounds": rework_rounds,
+            "reason": "reviewEnvError",
+            "verdict": REVIEW_VERDICT_ENV_ERROR,
+            "detail": err_short,
+        }),
+    );
+    *state = if accept_ok { "delivered" } else { "rejected" }.into();
+    sum["state"] = json!(*state);
+    Ok(())
 }
 
 /// Entry point called from `supervise::inner` after `settle_pre_accept()` (and escalation)
@@ -4348,22 +4785,38 @@ pub fn run_accept_and_review(
             }
         }
 
-        // Fast layers passed (or none configured). Resolve trees & check pure sync-round skip.
-        let changes_doc = json(run.join("changes.json"));
-        let top = {
-            let t = PathBuf::from(s(&changes_doc, "top"));
-            if t.is_dir() {
-                t
-            } else {
-                PathBuf::from(s(meta, "top"))
-            }
+        // Fast layers passed (or none configured). Validate snapshot/trees BEFORE sync-skip
+        // or small-diff skip so missing `after_tree` / snapshot failures always fail closed
+        // as `ENV_ERROR` instead of skipping review as PASS or running in the author workdir.
+        let round_started = iso();
+        let incremental = !review_full && prev_reviewed_tree.is_some();
+        let review_scope = if incremental { "incremental" } else { "full" };
+        let env_err_ctx = PreReviewEnvErrCtx {
+            meta,
+            run,
+            run_id: &run_id,
+            repo: &repo,
+            run_name: &run_name,
+            rubric_source: &rubric_source,
+            review_started_at: &review_started_at,
+            holder: &holder,
         };
-        let before_tree = s(&changes_doc, "base").to_string();
-        let after_tree = s(&changes_doc, "after").to_string();
-        let (current_total_base, _) = if top.is_dir() {
-            worktree::effective_total_base(&top, meta)
-        } else {
-            (s(meta, "chainBase").to_string(), "chain-base")
+        let ReviewRoundTrees {
+            top,
+            before_tree,
+            after_tree,
+            current_total_base,
+        } = match resolve_review_round_trees(run, meta, rec.is_some()) {
+            Ok(trees) => trees,
+            Err(env_err) => {
+                fail_review_round_env_error(
+                    &env_err_ctx, &plan, fast_outcome.as_ref(), excluded, accept_before_snap.as_ref(),
+                    round, rework_rounds, review_scope, 0, None, incremental, &round_started,
+                    last_valid_reviewed_tree.as_ref(), prev_reviewed_base.as_ref(),
+                    &active_review_cfg, active_fallback.as_ref(), &mut rounds_history, state, sum, &env_err,
+                )?;
+                break;
+            }
         };
 
         // Pure sync round (Host deterministic check, zero LLM calls):
@@ -4477,9 +4930,6 @@ pub fn run_accept_and_review(
 
         // Prepare review round inputs.
         let round_dir = review_root.join(format!("round-{round}"));
-        let round_started = iso();
-        let incremental = !review_full && prev_reviewed_tree.is_some();
-        let review_scope = if incremental { "incremental" } else { "full" };
 
         let (diff_from, diff_label) = if incremental {
             (prev_reviewed_tree.clone().unwrap(), "incremental")
@@ -4500,22 +4950,40 @@ pub fn run_accept_and_review(
         } else {
             None
         };
-        let (diff_text, scope_files) =
-            generate_reviewer_diff(&top, &diff_from, &after_tree, exclude_mainline.as_ref());
+        let (diff_text, scope_files, route_total_diff, route_controller_hit) =
+            match (|| -> Res<(String, usize, String, bool)> {
+                let (diff_text, scope_files) = generate_reviewer_diff(
+                    &top,
+                    &diff_from,
+                    &after_tree,
+                    exclude_mainline.as_ref(),
+                )?;
+                let route_total_diff = if diff_label == "total" {
+                    diff_text.clone()
+                } else {
+                    generate_reviewer_diff(&top, &current_total_base, &after_tree, None)?.0
+                };
+                let route_controller_hit = evaluate_controller_paths(run, meta, false)
+                    .map_err(|e| format!("检查 controllerReviewPaths diff 失败：{e}"))?
+                    .is_some();
+                Ok((diff_text, scope_files, route_total_diff, route_controller_hit))
+            })() {
+                Ok(inputs) => inputs,
+                Err(env_err) => {
+                    fail_review_round_env_error(
+                        &env_err_ctx, &plan, fast_outcome.as_ref(), excluded, accept_before_snap.as_ref(),
+                        round, rework_rounds, review_scope, 0, None, incremental, &round_started,
+                        last_valid_reviewed_tree.as_ref(), prev_reviewed_base.as_ref(),
+                        &active_review_cfg, active_fallback.as_ref(), &mut rounds_history, state, sum, &env_err,
+                    )?;
+                    break;
+                }
+            };
 
         // Evaluate tiered review routing funnel on round 1 (or current diff risks):
         // - Zero-risk small diff (<50 net lines, 0 high & 0 medium risk, acceptance passed) -> zero-LLM PASS
         // - High-risk rule hits / controllerReviewPaths / explicit high risk -> escalate to `neon` (`high`), never `carbon`
-        let route_total_diff = if diff_label == "total" {
-            diff_text.clone()
-        } else {
-            generate_reviewer_diff(&top, &current_total_base, &after_tree, None).0
-        };
         let route_risks = crate::card::evaluate_diff_rule_risks(meta, &route_total_diff);
-        let route_controller_hit = evaluate_controller_paths(run, meta, false)
-            .ok()
-            .flatten()
-            .is_some();
         let route_net_lines = count_diff_net_lines(&route_total_diff);
         let has_accept_plan = !plan.fast.is_empty() || !plan.slow.is_empty();
         let route_decision = decide_review_route(
@@ -4700,168 +5168,30 @@ pub fn run_accept_and_review(
         // workdir for this round and fail closed as `ENV_ERROR` (not `NEEDS_CONTROLLER`) if missing.
         let parallel_with_slow = !plan.slow.is_empty();
         let excludes = strings(&meta["snapshotExclude"]);
-        let use_ro_workspace = (reviewer_kind.needs_ro_workspace() || parallel_with_slow)
-            && top.is_dir()
-            && !after_tree.is_empty();
-        let ro_prep_result =
-            if use_ro_workspace {
-                match prepare_ro_workspace(&top, &after_tree, &ro_workspace, &round_dir) {
-                    Ok(()) => {
-                        if !ro_workspace.is_dir() {
-                            Err(format!(
-                                "只读审查快照缺失（{}）",
-                                ro_workspace.display()
-                            ))
-                        } else {
-                            match dir_manifest_for_repo(&ro_workspace, &top) {
-                                Ok(manifest) => Ok((ro_workspace.clone(), None, Some(manifest))),
-                                Err(err) => Err(format!(
-                                    "读取只读审查快照清单失败（{}）：{err}",
-                                    ro_workspace.display()
-                                )),
-                            }
-                        }
-                    }
-                    Err(err) => Err(format!(
-                        "只读审查快照缺失或准备失败（{}）：{err}",
-                        ro_workspace.display()
-                    )),
-                }
-            } else {
-                let wd = PathBuf::from(s(meta, "workdir"));
-                if wd.as_os_str().is_empty() || !wd.is_dir() {
-                    Err(format!("审查工作目录缺失（{}）", wd.display()))
-                } else {
-                    let snap = if top.is_dir() {
-                        changes::snapshot(&top, &round_dir, &excludes)
-                    } else {
-                        None
-                    };
-                    Ok((wd, snap, None))
-                }
-            };
-
-        let (reviewer_workdir, before_pi_snap, before_ro_manifest) = match ro_prep_result {
-            Ok(triple) => triple,
+        let author_workdir = PathBuf::from(s(meta, "workdir"));
+        let main_needs_ro = reviewer_kind.needs_ro_workspace() || parallel_with_slow;
+        let mut active_ws = match prepare_reviewer_workspace(
+            main_needs_ro,
+            &top,
+            &after_tree,
+            &ro_workspace,
+            &round_dir,
+            &author_workdir,
+            &excludes,
+        ) {
+            Ok(ws) => ws,
             Err(env_err) => {
-                // Still run slow acceptance if configured so acceptance status is accurate.
-                let slow_outcome = if parallel_with_slow {
-                    Some(crate::accept::run_phase(
-                        meta,
-                        run,
-                        &plan.slow,
-                        fast_outcome.is_some(),
-                        holder.as_ref(),
-                        None,
-                        None,
-                    ))
-                } else {
-                    None
-                };
-                let (_, accept_after_snap) = crate::accept::snapshot_for_accept(meta, run);
-                let mut accept_doc = crate::accept::build_accept_summary(
-                    meta,
-                    run,
-                    &plan,
-                    fast_outcome.as_ref(),
-                    slow_outcome.as_ref(),
-                    false,
-                    excluded,
-                    accept_before_snap.as_ref(),
-                    accept_after_snap.as_ref(),
-                );
-                let accept_ok = b(&accept_doc, "ok");
-                if b(&accept_doc, "infrastructureFailure") {
-                    sum["infrastructureFailure"] = json!(true);
-                    sum["error"] =
-                        json!("remote infrastructure failure; retry does not spend a rework round");
-                }
-                if !accept_ok {
-                    apply_accept_failure_state(run, meta, &mut accept_doc, state, sum);
-                }
-                emit_accept_event(run, meta, &accept_doc);
-                sum["accept"] = accept_doc;
-
-                let now = iso();
-                let err_short = clip(&env_err, MAX_PARSE_ERROR_CHARS);
-                let retry_cmd = review_env_error_retry_command(&run_id);
-                let round_entry = json!({
-                    "round": round,
-                    "verdict": REVIEW_VERDICT_ENV_ERROR,
-                    "scope": review_scope,
-                    "scopeFiles": scope_files,
-                    "diffFile": diff_file.to_string_lossy(),
-                    "incremental": incremental,
-                    "envError": true,
-                    "error": err_short,
-                    "retryCommand": retry_cmd,
-                    "startedAt": round_started,
-                    "finishedAt": now,
-                });
-                rounds_history.push(round_entry);
-                let mut final_doc = json!({
-                    "status": "env_error",
-                    "verdict": REVIEW_VERDICT_ENV_ERROR,
-                    "envError": true,
-                    "error": err_short,
-                    "parseError": err_short,
-                    "retryCommand": retry_cmd,
-                    "scope": review_scope,
-                    "scopeFiles": scope_files,
-                    "round": round,
-                    "reworkRounds": rework_rounds,
-                    "rubric": rubric_source,
-                    "needsAttention": true,
-                    "rounds": rounds_history,
-                    "startedAt": review_started_at,
-                    "updatedAt": now,
-                    "finishedAt": now,
-                });
-                if let Some(tree) = &last_valid_reviewed_tree {
-                    final_doc["reviewedTree"] = json!(tree);
-                }
-                if let Some(base) = &prev_reviewed_base {
-                    final_doc["reviewedBaseTree"] = json!(base);
-                }
-                attach_review_model_fields(
-                    &mut final_doc,
-                    &active_review_cfg,
-                    active_fallback.as_ref(),
-                );
-                crate::usage::attach_review_totals(&rounds_history, &mut final_doc);
-                write_json(run.join("review.json"), &final_doc)?;
-                sum["review"] = compact_review_summary(&final_doc);
-                events::emit(
-                    &run_id,
-                    &repo,
-                    "review_verdict",
-                    json!({
-                        "name": run_name,
-                        "round": round,
-                        "verdict": REVIEW_VERDICT_ENV_ERROR,
-                        "envError": true,
-                        "error": err_short,
-                        "retryCommand": retry_cmd,
-                    }),
-                );
-                events::emit(
-                    &run_id,
-                    &repo,
-                    "needs_attention",
-                    json!({
-                        "name": run_name,
-                        "round": round,
-                        "reworkRounds": rework_rounds,
-                        "reason": "reviewEnvError",
-                        "verdict": REVIEW_VERDICT_ENV_ERROR,
-                        "detail": err_short,
-                    }),
-                );
-                *state = if accept_ok { "delivered" } else { "rejected" }.into();
-                sum["state"] = json!(*state);
+                fail_review_round_env_error(
+                    &env_err_ctx, &plan, fast_outcome.as_ref(), excluded, accept_before_snap.as_ref(),
+                    round, rework_rounds, review_scope, scope_files, Some(&diff_file), incremental, &round_started,
+                    last_valid_reviewed_tree.as_ref(), prev_reviewed_base.as_ref(),
+                    &active_review_cfg, active_fallback.as_ref(), &mut rounds_history, state, sum, &env_err,
+                )?;
                 break;
             }
         };
+        let use_ro_workspace = active_ws.uses_ro_workspace;
+        let reviewer_workdir = active_ws.workdir.clone();
 
         let elapsed_since_prev_review_secs =
             prev_review_finished_epoch.map(|prev_ep| (epoch() - prev_ep).max(0.0));
@@ -4979,148 +5309,155 @@ pub fn run_accept_and_review(
         let extra_pre = {
             let extra_cfg = &active_review_cfg["extra"];
             if extra_cfg.is_object() && b(extra_cfg, "enabled") {
-                let total_diff_for_extra = if diff_label == "total" {
-                    diff_text.clone()
+                let total_diff_for_extra_res = if diff_label == "total" {
+                    Ok(diff_text.clone())
                 } else {
-                    let (total_base, _) = worktree::effective_total_base(&top, meta);
-                    if !top.is_dir() || total_base.is_empty() || after_tree.is_empty() {
-                        String::new()
-                    } else {
-                        git(
-                            &top,
-                            &[
-                                "diff",
-                                "--no-ext-diff",
-                                "--no-textconv",
-                                "--no-renames",
-                                "--color=never",
-                                &total_base,
-                                &after_tree,
-                            ],
-                        )
-                        .map(|b| String::from_utf8_lossy(&b).into_owned())
-                        .unwrap_or_default()
-                    }
+                    git(
+                        &top,
+                        &[
+                            "diff",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--no-renames",
+                            "--color=never",
+                            &current_total_base,
+                            &after_tree,
+                        ],
+                    )
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .map_err(|e| format!("读取补充审查触发检查 diff 失败：{e}"))
                 };
-                let triggers = evaluate_extra_triggers(extra_cfg, run, meta, &total_diff_for_extra);
-                if triggers.is_empty() {
-                    ExtraPreDecision::None
-                } else {
-                    let em_model = s(extra_cfg, "model").to_string();
-                    let em_name = {
-                        let mn = s(extra_cfg, "modelName");
-                        if !mn.is_empty() { mn.to_string() } else { em_model.clone() }
-                    };
-                    let res_err = s(extra_cfg, "resolveError");
-                    if !res_err.is_empty() || em_model.is_empty() {
-                        ExtraPreDecision::Error {
-                            model: em_model,
-                            model_name: em_name,
-                            triggers,
-                            error: if res_err.is_empty() {
-                                "补充审查模型未解析".to_string()
-                            } else {
-                                res_err.to_string()
-                            },
-                        }
-                    } else {
-                        let quota_cache = crate::agy_accounts::load_quota_cache();
-                        let pool_acct = crate::agy_accounts::current_account_for_model(&em_model);
-                        match check_extra_quota(extra_cfg, &quota_cache, pool_acct.as_deref()) {
-                            ExtraQuotaDecision::Skip {
-                                five_hour_pct,
-                                weekly_pct,
-                                reason,
-                            } => ExtraPreDecision::Skipped {
-                                model: em_model,
-                                model_name: em_name,
-                                triggers,
-                                five_hour_pct,
-                                weekly_pct,
-                                reason,
-                            },
-                            ExtraQuotaDecision::Allow => {
-                                let extra_dir = round_dir.join("extra");
-                                fs::create_dir_all(&extra_dir).map_err(|e| e.to_string())?;
-                                let (total_base, _) = worktree::effective_total_base(&top, meta);
-                                let (extra_rev_diff, _) = if diff_label == "total" {
-                                    (diff_text.clone(), scope_files)
+                match total_diff_for_extra_res {
+                    Err(env_err) => ExtraPreDecision::EnvError(env_err),
+                    Ok(total_diff_for_extra) => {
+                        let triggers =
+                            evaluate_extra_triggers(extra_cfg, run, meta, &total_diff_for_extra);
+                        if triggers.is_empty() {
+                            ExtraPreDecision::None
+                        } else {
+                            let em_model = s(extra_cfg, "model").to_string();
+                            let em_name = {
+                                let mn = s(extra_cfg, "modelName");
+                                if !mn.is_empty() {
+                                    mn.to_string()
                                 } else {
-                                    generate_reviewer_diff(&top, &total_base, &after_tree, None)
-                                };
-                                let extra_diff_file = extra_dir.join("total.diff");
-                                write(&extra_diff_file, &extra_rev_diff)?;
-                                let extra_diff_sec = format_diff_for_prompt(
-                                    &extra_rev_diff,
-                                    &extra_diff_file,
-                                    &top,
-                                    &total_base,
-                                    &after_tree,
-                                );
-                                let extra_prompt_body = format!(
-                                    "请作为独立只读补充审查员审查以下写入任务的交付结果（提供第二意见）。\n\
-                                     {REVIEW_ACCEPT_OWNED_NOTE}\n\
-                                     严格遵守：不修改任何文件，不委派子任务；{output_guide}\n\n\
-                                     ## 审查要点（{rubric_source}）\n\n\
-                                     {}\n\n\
-                                     ## 任务说明\n\n\
-                                     {}\n\n\
-                                     ## 本链净 diff（diff --total）\n\n\
-                                     {extra_diff_sec}\n",
-                                    rubric_text.trim(),
-                                    task_brief.trim(),
-                                );
-                                let extra_prompt_file = extra_dir.join("prompt.md");
-                                write(&extra_prompt_file, &extra_prompt_body)?;
-                                let extra_workdir_res: Result<PathBuf, String> =
-                                    if top.is_dir() && !after_tree.is_empty() {
-                                        prepare_ro_workspace(
+                                    em_model.clone()
+                                }
+                            };
+                            let res_err = s(extra_cfg, "resolveError");
+                            if !res_err.is_empty() || em_model.is_empty() {
+                                ExtraPreDecision::Error {
+                                    model: em_model,
+                                    model_name: em_name,
+                                    triggers,
+                                    error: if res_err.is_empty() {
+                                        "补充审查模型未解析".to_string()
+                                    } else {
+                                        res_err.to_string()
+                                    },
+                                }
+                            } else {
+                                let quota_cache = crate::agy_accounts::load_quota_cache();
+                                let pool_acct =
+                                    crate::agy_accounts::current_account_for_model(&em_model);
+                                match check_extra_quota(
+                                    extra_cfg,
+                                    &quota_cache,
+                                    pool_acct.as_deref(),
+                                ) {
+                                    ExtraQuotaDecision::Skip {
+                                        five_hour_pct,
+                                        weekly_pct,
+                                        reason,
+                                    } => ExtraPreDecision::Skipped {
+                                        model: em_model,
+                                        model_name: em_name,
+                                        triggers,
+                                        five_hour_pct,
+                                        weekly_pct,
+                                        reason,
+                                    },
+                                    ExtraQuotaDecision::Allow => {
+                                        let extra_dir = round_dir.join("extra");
+                                        fs::create_dir_all(&extra_dir)
+                                            .map_err(|e| e.to_string())?;
+                                        match prepare_reviewer_workspace(
+                                            true,
                                             &top,
                                             &after_tree,
                                             &extra_ro_workspace,
                                             &extra_dir,
-                                        )
-                                        .and_then(|()| {
-                                            if extra_ro_workspace.is_dir() {
-                                                Ok(extra_ro_workspace.clone())
-                                            } else {
-                                                Err(format!(
-                                                    "补充审查只读快照缺失（{}）",
-                                                    extra_ro_workspace.display()
-                                                ))
+                                            &author_workdir,
+                                            &excludes,
+                                        ) {
+                                            Ok(extra_ws) => {
+                                                let extra_diff_file = extra_dir.join("total.diff");
+                                                write(&extra_diff_file, &route_total_diff)?;
+                                                let extra_diff_sec = format_diff_for_prompt(
+                                                    &route_total_diff,
+                                                    &extra_diff_file,
+                                                    &top,
+                                                    &current_total_base,
+                                                    &after_tree,
+                                                );
+                                                let extra_workdir_note =
+                                                    format_review_workdir_note(
+                                                        extra_ws.uses_ro_workspace,
+                                                        &extra_ws.workdir,
+                                                        None,
+                                                        false,
+                                                    );
+                                                let extra_prompt_body = format!(
+                                                    "请作为独立只读补充审查员审查以下写入任务的交付结果（提供第二意见）。\n\
+                                                     {extra_workdir_note}\
+                                                     {REVIEW_ACCEPT_OWNED_NOTE}\n\
+                                                     严格遵守：不修改任何文件，不委派子任务；{output_guide}\n\n\
+                                                     ## 审查要点（{rubric_source}）\n\n\
+                                                     {}\n\n\
+                                                     ## 任务说明\n\n\
+                                                     {}\n\n\
+                                                     ## 本链净 diff（diff --total）\n\n\
+                                                     {extra_diff_sec}\n",
+                                                    rubric_text.trim(),
+                                                    task_brief.trim(),
+                                                );
+                                                let extra_prompt_file =
+                                                    extra_dir.join("prompt.md");
+                                                write(&extra_prompt_file, &extra_prompt_body)?;
+                                                let mut extra_meta = build_reviewer_meta(
+                                                    meta,
+                                                    extra_cfg,
+                                                    &extra_dir,
+                                                    &extra_ws.workdir,
+                                                    &extra_prompt_file,
+                                                    None,
+                                                );
+                                                extra_meta["isExtraReviewer"] = json!(true);
+                                                if let Err(err) =
+                                                    crate::deny::prepare(&extra_meta, &extra_dir)
+                                                {
+                                                    ExtraPreDecision::EnvError(format!(
+                                                        "准备补充审查 agentDeny shim 失败：{err}"
+                                                    ))
+                                                } else {
+                                                    ExtraPreDecision::Run {
+                                                        model: em_model,
+                                                        model_name: em_name,
+                                                        triggers,
+                                                        extra_dir,
+                                                        extra_meta,
+                                                        baseline: extra_ws.baseline,
+                                                        verdict_file: review_root.join(format!(
+                                                            "round-{round}-extra-verdict.md"
+                                                        )),
+                                                    }
+                                                }
                                             }
-                                        })
-                                    } else {
-                                        Ok(PathBuf::from(s(meta, "workdir")))
-                                    };
-                                match extra_workdir_res {
-                                    Ok(extra_workdir) => {
-                                        let mut extra_meta = build_reviewer_meta(
-                                            meta,
-                                            extra_cfg,
-                                            &extra_dir,
-                                            &extra_workdir,
-                                            &extra_prompt_file,
-                                            None,
-                                        );
-                                        extra_meta["isExtraReviewer"] = json!(true);
-                                        crate::deny::prepare(&extra_meta, &extra_dir)?;
-                                        ExtraPreDecision::Run {
-                                            model: em_model,
-                                            model_name: em_name,
-                                            triggers,
-                                            extra_dir,
-                                            extra_meta,
-                                            verdict_file: review_root
-                                                .join(format!("round-{round}-extra-verdict.md")),
+                                            Err(err) => ExtraPreDecision::EnvError(format!(
+                                                "补充审查{err}"
+                                            )),
                                         }
                                     }
-                                    Err(err) => ExtraPreDecision::Error {
-                                        model: em_model,
-                                        model_name: em_name,
-                                        triggers,
-                                        error: clip(&err, MAX_PARSE_ERROR_CHARS),
-                                    },
                                 }
                             }
                         }
@@ -5130,6 +5467,15 @@ pub fn run_accept_and_review(
                 ExtraPreDecision::None
             }
         };
+        if let ExtraPreDecision::EnvError(env_err) = &extra_pre {
+            fail_review_round_env_error(
+                &env_err_ctx, &plan, fast_outcome.as_ref(), excluded, accept_before_snap.as_ref(),
+                round, rework_rounds, review_scope, scope_files, Some(&diff_file), incremental, &round_started,
+                last_valid_reviewed_tree.as_ref(), prev_reviewed_base.as_ref(),
+                &active_review_cfg, active_fallback.as_ref(), &mut rounds_history, state, sum, env_err,
+            )?;
+            break;
+        }
 
         // Phase L2: run slow acceptance, main read-only reviewer, and optional extra reviewer in parallel.
         let slow_holder = Arc::new(AtomicI32::new(0));
@@ -5187,6 +5533,7 @@ pub fn run_accept_and_review(
                 ExtraPreDecision::Run {
                     extra_dir,
                     extra_meta,
+                    baseline,
                     ..
                 } => {
                     let eh = extra_holder.clone();
@@ -5194,8 +5541,13 @@ pub fn run_accept_and_review(
                     let ec = rev_cancel.clone();
                     let ed = extra_dir.clone();
                     let em = extra_meta.clone();
+                    let eb = baseline.clone();
+                    let etop = top.clone();
+                    let eexcludes = excludes.clone();
+                    let e_is_wt = meta["worktree"].is_object();
                     Some(scope.spawn(move || {
-                        let attempt = run_reviewer_with_loop_stop_retry(&em, &ed, eh, eg, ec.clone());
+                        let attempt =
+                            run_reviewer_with_loop_stop_retry(&em, &ed, eh, eg, ec.clone());
                         if ec.load(Ordering::SeqCst) {
                             return ExtraRoundOutcome {
                                 cancelled: true,
@@ -5203,10 +5555,59 @@ pub fn run_accept_and_review(
                                 raw_answer: String::new(),
                                 conclusion: None,
                                 error: None,
+                                env_error: None,
+                                ro_violations: Vec::new(),
+                            };
+                        }
+                        let mut ro_violations = Vec::new();
+                        let mut ro_env_error: Option<String> = None;
+                        let attempt_is_env_err = matches!(
+                            &attempt.res,
+                            Err(err) if err.starts_with(REVIEW_ENV_ERROR_PREFIX)
+                        );
+                        if !attempt_is_env_err && !lane::stopped() {
+                            match verify_reviewer_ro_baseline(&eb, &etop, &ed, &eexcludes, e_is_wt)
+                            {
+                                RoCheckOutcome::Clean => {}
+                                RoCheckOutcome::Violations(v) => ro_violations = v,
+                                RoCheckOutcome::EnvError(err) => {
+                                    ro_env_error = Some(clip(
+                                        &format!("补充审查{err}"),
+                                        MAX_PARSE_ERROR_CHARS,
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(env_err) = ro_env_error {
+                            return ExtraRoundOutcome {
+                                cancelled: false,
+                                verdict: None,
+                                raw_answer: String::new(),
+                                conclusion: None,
+                                error: Some(env_err.clone()),
+                                env_error: Some(env_err),
+                                ro_violations: Vec::new(),
                             };
                         }
                         match attempt.res {
                             Ok((outcome, text)) if outcome == "ok" => {
+                                if !ro_violations.is_empty() {
+                                    return ExtraRoundOutcome {
+                                        cancelled: false,
+                                        verdict: None,
+                                        raw_answer: text,
+                                        conclusion: None,
+                                        error: Some(clip(
+                                            &format!(
+                                                "extra reviewer violated read-only boundary ({} files)",
+                                                ro_violations.len()
+                                            ),
+                                            MAX_PARSE_ERROR_CHARS,
+                                        )),
+                                        env_error: None,
+                                        ro_violations,
+                                    };
+                                }
                                 let v = match parse_verdict(&text) {
                                     ParsedVerdict::Pass => Some("PASS".to_string()),
                                     ParsedVerdict::Rework => Some("REWORK".to_string()),
@@ -5220,6 +5621,8 @@ pub fn run_accept_and_review(
                                             raw_answer: text,
                                             conclusion: None,
                                             error: Some(VERDICT_MISSING_NOTE.to_string()),
+                                            env_error: None,
+                                            ro_violations: Vec::new(),
                                         };
                                     }
                                 };
@@ -5230,6 +5633,8 @@ pub fn run_accept_and_review(
                                     raw_answer: text,
                                     conclusion: concl,
                                     error: None,
+                                    env_error: None,
+                                    ro_violations: Vec::new(),
                                 }
                             }
                             Ok((outcome, _)) if outcome == "cancelled" => ExtraRoundOutcome {
@@ -5238,21 +5643,42 @@ pub fn run_accept_and_review(
                                 raw_answer: String::new(),
                                 conclusion: None,
                                 error: None,
+                                env_error: None,
+                                ro_violations: Vec::new(),
                             },
-                            Ok((outcome, _)) => ExtraRoundOutcome {
+                            Ok((outcome, text)) => ExtraRoundOutcome {
                                 cancelled: false,
                                 verdict: None,
-                                raw_answer: String::new(),
+                                raw_answer: text,
                                 conclusion: None,
                                 error: Some(format!("补充审查结束状态：{outcome}")),
+                                env_error: None,
+                                ro_violations,
                             },
-                            Err(err) => ExtraRoundOutcome {
-                                cancelled: false,
-                                verdict: None,
-                                raw_answer: String::new(),
-                                conclusion: None,
-                                error: Some(clip(&err, MAX_PARSE_ERROR_CHARS)),
-                            },
+                            Err(err) => {
+                                if let Some(reason) = err.strip_prefix(REVIEW_ENV_ERROR_PREFIX) {
+                                    let msg = clip(reason.trim(), MAX_PARSE_ERROR_CHARS);
+                                    ExtraRoundOutcome {
+                                        cancelled: false,
+                                        verdict: None,
+                                        raw_answer: String::new(),
+                                        conclusion: None,
+                                        error: Some(msg.clone()),
+                                        env_error: Some(msg),
+                                        ro_violations: Vec::new(),
+                                    }
+                                } else {
+                                    ExtraRoundOutcome {
+                                        cancelled: false,
+                                        verdict: None,
+                                        raw_answer: String::new(),
+                                        conclusion: None,
+                                        error: Some(clip(&err, MAX_PARSE_ERROR_CHARS)),
+                                        env_error: None,
+                                        ro_violations,
+                                    }
+                                }
+                            }
                         }
                     }))
                 }
@@ -5306,118 +5732,154 @@ pub fn run_accept_and_review(
                             );
                         }
                         let retry_dir = round_dir.join("acct-retry");
-                        if fs::create_dir_all(&retry_dir).is_ok() {
-                            let retry_workdir_note = format_review_workdir_note(
-                                use_ro_workspace,
-                                &reviewer_workdir,
-                                prev_review_workdir.as_deref(),
-                                false,
-                            );
-                            let retry_prompt_file = if fork_target.is_some() {
-                                let full_body = if incremental {
-                                    format!(
-                                        "请作为独立只读审查员进行续审（已提供上下文、上一轮审查结论原文与本轮增量 diff）。\n\
-                                         {retry_workdir_note}\
-                                         {REVIEW_ACCEPT_OWNED_NOTE}\n\
-                                         {incremental_rule}\n\
-                                         {output_guide}\n\n\
-                                         ## 审查要点（{rubric_source}）\n\n\
-                                         {}\n\n\
-                                         ## 任务说明\n\n\
-                                         {}\n\n\
-                                         {prev_verdict_section}## 本轮增量 diff\n\n\
-                                         {diff_section}\n",
-                                        rubric_text.trim(),
-                                        task_brief.trim(),
-                                    )
-                                } else {
-                                    format!(
-                                        "请作为独立只读审查员审查以下写入任务的交付结果。\n\
-                                         {retry_workdir_note}\
-                                         {REVIEW_ACCEPT_OWNED_NOTE}\n\
-                                         严格遵守：不修改任何文件，不委派子任务；{output_guide}\n\n\
-                                         ## 审查要点（{rubric_source}）\n\n\
-                                         {}\n\n\
-                                         ## 任务说明\n\n\
-                                         {}\n\n\
-                                         ## 本链净 diff（diff --total）\n\n\
-                                         {diff_section}\n",
-                                        rubric_text.trim(),
-                                        task_brief.trim(),
-                                    )
+                        match fs::create_dir_all(&retry_dir)
+                            .map_err(|e| format!("创建换号重审目录失败：{e}"))
+                            .and_then(|()| {
+                                prepare_reviewer_workspace(
+                                    true,
+                                    &top,
+                                    &after_tree,
+                                    &ro_workspace,
+                                    &retry_dir,
+                                    &author_workdir,
+                                    &excludes,
+                                )
+                            }) {
+                            Err(env_err) => {
+                                attempt = AgentAttemptWithRetry {
+                                    res: Err(format!("{REVIEW_ENV_ERROR_PREFIX}{env_err}")),
+                                    format_retried: false,
+                                    format_retry_failed: false,
                                 };
-                                let p = retry_dir.join("prompt.md");
-                                let _ = write(&p, &full_body);
-                                p
-                            } else {
-                                review_prompt_file.clone()
-                            };
-                            let reason = "审查中额度耗尽，完整模板换号重审".to_string();
-                            let at = iso();
-                            let pool_key = crate::agy_accounts::classify_model_pool(&rev_model)
-                                .map(|p| p.key().to_string());
-                            let mut sw_record = json!({
-                                "kind": "handoff",
-                                "from": from_acct,
-                                "to": to_acct,
-                                "reason": reason,
-                                "at": at,
-                            });
-                            if let Some(ref pk) = pool_key {
-                                sw_record["pool"] = json!(pk);
                             }
-                            let _ = update_run_meta(run, |owner_disk| {
-                                owner_disk["reviewAgyAccountSwitch"] = sw_record;
-                                true
-                            });
-                            let mut ev_payload = json!({
-                                "role": "reviewer",
-                                "mode": "review",
-                                "from": from_acct,
-                                "to": to_acct,
-                                "model": rev_model,
-                                "reason": reason,
-                            });
-                            if let Some(ref pk) = pool_key {
-                                ev_payload["pool"] = json!(pk);
-                            }
-                            let mut run_ev = ev_payload.clone();
-                            run_ev["e"] = json!("agy_account_handoff");
-                            run_ev["run"] = json!(&run_id);
-                            supervise::log_event(run, run_ev);
-                            events::emit(&run_id, &repo, "agy_account_handoff", ev_payload);
+                            Ok(retry_ws) => {
+                                active_ws = retry_ws;
+                                let retry_workdir_note = format_review_workdir_note(
+                                    active_ws.uses_ro_workspace,
+                                    &active_ws.workdir,
+                                    prev_review_workdir.as_deref(),
+                                    false,
+                                );
+                                let retry_prompt_file = if fork_target.is_some() {
+                                    let full_body = if incremental {
+                                        format!(
+                                            "请作为独立只读审查员进行续审（已提供上下文、上一轮审查结论原文与本轮增量 diff）。\n\
+                                             {retry_workdir_note}\
+                                             {REVIEW_ACCEPT_OWNED_NOTE}\n\
+                                             {incremental_rule}\n\
+                                             {output_guide}\n\n\
+                                             ## 审查要点（{rubric_source}）\n\n\
+                                             {}\n\n\
+                                             ## 任务说明\n\n\
+                                             {}\n\n\
+                                             {prev_verdict_section}## 本轮增量 diff\n\n\
+                                             {diff_section}\n",
+                                            rubric_text.trim(),
+                                            task_brief.trim(),
+                                        )
+                                    } else {
+                                        format!(
+                                            "请作为独立只读审查员审查以下写入任务的交付结果。\n\
+                                             {retry_workdir_note}\
+                                             {REVIEW_ACCEPT_OWNED_NOTE}\n\
+                                             严格遵守：不修改任何文件，不委派子任务；{output_guide}\n\n\
+                                             ## 审查要点（{rubric_source}）\n\n\
+                                             {}\n\n\
+                                             ## 任务说明\n\n\
+                                             {}\n\n\
+                                             ## 本链净 diff（diff --total）\n\n\
+                                             {diff_section}\n",
+                                            rubric_text.trim(),
+                                            task_brief.trim(),
+                                        )
+                                    };
+                                    let p = retry_dir.join("prompt.md");
+                                    let _ = write(&p, &full_body);
+                                    p
+                                } else {
+                                    review_prompt_file.clone()
+                                };
+                                let reason = "审查中额度耗尽，完整模板换号重审".to_string();
+                                let at = iso();
+                                let pool_key = crate::agy_accounts::classify_model_pool(&rev_model)
+                                    .map(|p| p.key().to_string());
+                                let mut sw_record = json!({
+                                    "kind": "handoff",
+                                    "from": from_acct,
+                                    "to": to_acct,
+                                    "reason": reason,
+                                    "at": at,
+                                });
+                                if let Some(ref pk) = pool_key {
+                                    sw_record["pool"] = json!(pk);
+                                }
+                                let _ = update_run_meta(run, |owner_disk| {
+                                    owner_disk["reviewAgyAccountSwitch"] = sw_record;
+                                    true
+                                });
+                                let mut ev_payload = json!({
+                                    "role": "reviewer",
+                                    "mode": "review",
+                                    "from": from_acct,
+                                    "to": to_acct,
+                                    "model": rev_model,
+                                    "reason": reason,
+                                });
+                                if let Some(ref pk) = pool_key {
+                                    ev_payload["pool"] = json!(pk);
+                                }
+                                let mut run_ev = ev_payload.clone();
+                                run_ev["e"] = json!("agy_account_handoff");
+                                run_ev["run"] = json!(&run_id);
+                                supervise::log_event(run, run_ev);
+                                events::emit(&run_id, &repo, "agy_account_handoff", ev_payload);
 
-                            let mut retry_meta = build_reviewer_meta(
-                                meta,
-                                &active_review_cfg,
-                                &retry_dir,
-                                &reviewer_workdir,
-                                &retry_prompt_file,
-                                None,
-                            );
-                            retry_meta["freshAgySession"] = json!(true);
-                            retry_meta["preferredAgyAccount"] = json!(&to_acct);
-                            retry_meta["isAgyHandoff"] = json!(true);
-                            let _ = crate::deny::prepare(&retry_meta, &retry_dir);
-                            active_exec_dir = retry_dir;
-                            active_exec_meta = retry_meta;
-                            attempt = run_reviewer_with_loop_stop_retry(
-                                &active_exec_meta,
-                                &active_exec_dir,
-                                rev_holder.clone(),
-                                grace.clone(),
-                                rev_cancel.clone(),
-                            );
-                            let retry_usage = active_exec_dir.join("usage.json");
-                            if retry_usage.is_file() {
-                                let _ = fs::copy(&retry_usage, round_dir.join("usage.json"));
+                                let mut retry_meta = build_reviewer_meta(
+                                    meta,
+                                    &active_review_cfg,
+                                    &retry_dir,
+                                    &active_ws.workdir,
+                                    &retry_prompt_file,
+                                    None,
+                                );
+                                retry_meta["freshAgySession"] = json!(true);
+                                retry_meta["preferredAgyAccount"] = json!(&to_acct);
+                                retry_meta["isAgyHandoff"] = json!(true);
+                                if let Err(err) = crate::deny::prepare(&retry_meta, &retry_dir) {
+                                    attempt = AgentAttemptWithRetry {
+                                        res: Err(format!(
+                                            "{REVIEW_ENV_ERROR_PREFIX}准备换号重审 agentDeny shim 失败：{err}"
+                                        )),
+                                        format_retried: false,
+                                        format_retry_failed: false,
+                                    };
+                                } else {
+                                    active_exec_dir = retry_dir;
+                                    active_exec_meta = retry_meta;
+                                    attempt = run_reviewer_with_loop_stop_retry(
+                                        &active_exec_meta,
+                                        &active_exec_dir,
+                                        rev_holder.clone(),
+                                        grace.clone(),
+                                        rev_cancel.clone(),
+                                    );
+                                    let retry_usage = active_exec_dir.join("usage.json");
+                                    if retry_usage.is_file() {
+                                        let _ = fs::copy(&retry_usage, round_dir.join("usage.json"));
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+            let attempt_is_env_err = matches!(
+                &attempt.res,
+                Err(err) if err.starts_with(REVIEW_ENV_ERROR_PREFIX)
+            );
             if !rev_cancel.load(Ordering::SeqCst)
                 && !lane::stopped()
+                && !attempt_is_env_err
                 && active_fallback.is_none()
                 && active_review_cfg["fallback"].is_object()
                 && !s(&active_review_cfg["fallback"], "model").is_empty()
@@ -5447,68 +5909,93 @@ pub fn run_accept_and_review(
                     active_review_cfg = apply_fallback_cfg(&active_review_cfg, &fb_cfg);
                     reviewer_kind = agents::BackendKind::from_model(s(&active_review_cfg, "model"));
                     let fallback_dir = round_dir.join("fallback");
-                    if fs::create_dir_all(&fallback_dir).is_ok() {
-                        let fb_needs_ro = reviewer_kind.needs_ro_workspace()
-                            && top.is_dir()
-                            && !after_tree.is_empty();
-                        let fb_workdir = if use_ro_workspace {
-                            ro_workspace.clone()
-                        } else if fb_needs_ro {
-                            let _ = prepare_ro_workspace(&top, &after_tree, &ro_workspace, &fallback_dir);
-                            ro_workspace.clone()
-                        } else {
-                            reviewer_workdir.clone()
-                        };
-                        let fb_workdir_note = format_review_workdir_note(
-                            use_ro_workspace || fb_needs_ro,
-                            &fb_workdir,
-                            prev_review_workdir.as_deref(),
-                            false,
-                        );
-                        let fb_prompt_file = if fork_target.is_some() {
-                            let fb_body = format!(
-                                "请作为独立只读审查员进行第 {round} 轮续审（已回退到备用审查模型，提供完整上下文、上一轮审查结论原文与本轮增量 diff）。\n\
-                                 {fb_workdir_note}\
-                                 {REVIEW_ACCEPT_OWNED_NOTE}\n\
-                                 {incremental_rule}\n\
-                                 {output_guide}\n\n\
-                                 ## 审查要点（{rubric_source}）\n\n\
-                                 {}\n\n\
-                                 ## 任务说明\n\n\
-                                 {}\n\n\
-                                 {prev_verdict_section}## 本轮增量 diff\n\n\
-                                 {diff_section}\n",
-                                rubric_text.trim(),
-                                task_brief.trim(),
+                    let fb_needs_ro = active_ws.uses_ro_workspace
+                        || reviewer_kind.needs_ro_workspace()
+                        || parallel_with_slow;
+                    let fb_prep = fs::create_dir_all(&fallback_dir)
+                        .map_err(|e| format!("创建备用审查目录失败：{e}"))
+                        .and_then(|()| {
+                            prepare_reviewer_workspace(
+                                fb_needs_ro,
+                                &top,
+                                &after_tree,
+                                &ro_workspace,
+                                &fallback_dir,
+                                &author_workdir,
+                                &excludes,
+                            )
+                        });
+                    match fb_prep {
+                        Err(env_err) => {
+                            attempt = AgentAttemptWithRetry {
+                                res: Err(format!("{REVIEW_ENV_ERROR_PREFIX}{env_err}")),
+                                format_retried: false,
+                                format_retry_failed: false,
+                            };
+                        }
+                        Ok(fb_ws) => {
+                            active_ws = fb_ws;
+                            let fb_body = build_fallback_review_prompt(
+                                round,
+                                incremental,
+                                active_ws.uses_ro_workspace,
+                                &active_ws.workdir,
+                                prev_review_workdir.as_deref(),
+                                &diff_file,
+                                &diff_text,
+                                &top,
+                                &diff_from,
+                                &after_tree,
+                                &rubric_source,
+                                &rubric_text,
+                                &task_brief,
+                                &prev_verdict_section,
+                                &diff_section,
+                                &route_risks,
                             );
-                            let p = fallback_dir.join("prompt.md");
-                            let _ = write(&p, &fb_body);
-                            p
-                        } else {
-                            review_prompt_file.clone()
-                        };
-                        let mut fb_meta = build_reviewer_meta(
-                            meta,
-                            &active_review_cfg,
-                            &fallback_dir,
-                            &fb_workdir,
-                            &fb_prompt_file,
-                            None,
-                        );
-                        fb_meta["freshAgySession"] = json!(true);
-                        let _ = crate::deny::prepare(&fb_meta, &fallback_dir);
-                        active_exec_dir = fallback_dir;
-                        active_exec_meta = fb_meta;
-                        attempt = run_reviewer_with_loop_stop_retry(
-                            &active_exec_meta,
-                            &active_exec_dir,
-                            rev_holder.clone(),
-                            grace.clone(),
-                            rev_cancel.clone(),
-                        );
-                        let fb_usage = active_exec_dir.join("usage.json");
-                        if fb_usage.is_file() {
-                            let _ = fs::copy(&fb_usage, round_dir.join("usage.json"));
+                            let fb_prompt_file = fallback_dir.join("prompt.md");
+                            if let Err(err) = write(&fb_prompt_file, &fb_body) {
+                                attempt = AgentAttemptWithRetry {
+                                    res: Err(format!(
+                                        "{REVIEW_ENV_ERROR_PREFIX}写入备用审查提示失败：{err}"
+                                    )),
+                                    format_retried: false,
+                                    format_retry_failed: false,
+                                };
+                            } else {
+                                let mut fb_meta = build_reviewer_meta(
+                                    meta,
+                                    &active_review_cfg,
+                                    &fallback_dir,
+                                    &active_ws.workdir,
+                                    &fb_prompt_file,
+                                    None,
+                                );
+                                fb_meta["freshAgySession"] = json!(true);
+                                if let Err(err) = crate::deny::prepare(&fb_meta, &fallback_dir) {
+                                    attempt = AgentAttemptWithRetry {
+                                        res: Err(format!(
+                                            "{REVIEW_ENV_ERROR_PREFIX}准备备用审查 agentDeny shim 失败：{err}"
+                                        )),
+                                        format_retried: false,
+                                        format_retry_failed: false,
+                                    };
+                                } else {
+                                    active_exec_dir = fallback_dir;
+                                    active_exec_meta = fb_meta;
+                                    attempt = run_reviewer_with_loop_stop_retry(
+                                        &active_exec_meta,
+                                        &active_exec_dir,
+                                        rev_holder.clone(),
+                                        grace.clone(),
+                                        rev_cancel.clone(),
+                                    );
+                                    let fb_usage = active_exec_dir.join("usage.json");
+                                    if fb_usage.is_file() {
+                                        let _ = fs::copy(&fb_usage, round_dir.join("usage.json"));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -5537,6 +6024,7 @@ pub fn run_accept_and_review(
                     verdict_file,
                     diff_file: diff_file.clone(),
                     usage_dir: active_exec_dir.clone(),
+                    actual_workdir: active_ws.workdir.clone(),
                     round_started: round_started.clone(),
                     round_finished,
                     next_continuation: None,
@@ -5544,32 +6032,6 @@ pub fn run_accept_and_review(
                     focus_count: 0,
                 }
             } else {
-                let raw_ro_violations: Vec<String> = if let Some(before_m) = before_ro_manifest {
-                    let after_m = dir_manifest_for_repo(&ro_workspace, &top).unwrap_or_default();
-                    diff_manifests(&before_m, &after_m)
-                } else if let Some(before_s) = before_pi_snap {
-                    if let Some(after_s) = changes::snapshot(&top, &active_exec_dir, &excludes) {
-                        if s(&before_s, "tree") != s(&after_s, "tree") {
-                            changes::tree_changes(
-                                &top,
-                                &before_s,
-                                &after_s,
-                                meta["worktree"].is_object(),
-                            )
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|c| s(&c, "path").to_string())
-                            .collect()
-                        } else {
-                            Vec::new()
-                        }
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
-                let ro_violations = filter_ro_violations(&top, raw_ro_violations);
                 let next_continuation =
                     find_session_continuation(&active_exec_dir, &active_exec_meta);
 
@@ -5645,6 +6107,7 @@ pub fn run_accept_and_review(
                                 verdict_file,
                                 diff_file: diff_file.clone(),
                                 usage_dir: active_exec_dir,
+                                actual_workdir: active_ws.workdir.clone(),
                                 round_started: round_started.clone(),
                                 round_finished,
                                 next_continuation: None,
@@ -5702,19 +6165,29 @@ pub fn run_accept_and_review(
                     }
                 };
 
-                // If the read-only snapshot vanished during review, fail closed as `ENV_ERROR`
-                // instead of letting the reviewer's verdict become `NEEDS_CONTROLLER`.
-                if !stopped_flag && env_error.is_none() && use_ro_workspace && !ro_workspace.is_dir()
-                {
-                    let msg = clip(
-                        &format!("只读审查快照缺失（{}）", ro_workspace.display()),
-                        MAX_PARSE_ERROR_CHARS,
-                    );
-                    env_error = Some(msg.clone());
-                    parse_error = Some(msg);
-                    upgraded_by = None;
-                    format_error = false;
-                    verdict_str = REVIEW_VERDICT_ENV_ERROR.to_string();
+                // Verify the actual workspace baseline (including after fallback/retry switches):
+                // - If the snapshot vanished or post-run inspection failed, fail closed as `ENV_ERROR`.
+                // - If files were modified, upgrade verdict to `NEEDS_CONTROLLER` (`readOnlyViolation`).
+                let mut ro_violations: Vec<String> = Vec::new();
+                if !stopped_flag && env_error.is_none() {
+                    match verify_reviewer_ro_baseline(
+                        &active_ws.baseline,
+                        &top,
+                        &active_exec_dir,
+                        &excludes,
+                        meta["worktree"].is_object(),
+                    ) {
+                        RoCheckOutcome::Clean => {}
+                        RoCheckOutcome::Violations(v) => ro_violations = v,
+                        RoCheckOutcome::EnvError(err) => {
+                            let msg = clip(&err, MAX_PARSE_ERROR_CHARS);
+                            env_error = Some(msg.clone());
+                            parse_error = Some(msg);
+                            upgraded_by = None;
+                            format_error = false;
+                            verdict_str = REVIEW_VERDICT_ENV_ERROR.to_string();
+                        }
+                    }
                 }
 
                 let mut ro_violation_file: Option<PathBuf> = None;
@@ -5784,6 +6257,7 @@ pub fn run_accept_and_review(
                     verdict_file,
                     diff_file: diff_file.clone(),
                     usage_dir: active_exec_dir,
+                    actual_workdir: active_ws.workdir,
                     round_started: round_started.clone(),
                     round_finished,
                     next_continuation,
@@ -5994,10 +6468,11 @@ pub fn run_accept_and_review(
         write(&rev_outcome.verdict_file, &round_raw_answer)?;
         let _ = write(run.join("review.md"), &round_raw_answer);
 
+        let reviewer_workdir = rev_outcome.actual_workdir;
         let mut verdict_str = rev_outcome.verdict_str;
         let mut upgraded_by = rev_outcome.upgraded_by;
-        let env_error = rev_outcome.env_error;
-        let parse_error = rev_outcome.parse_error;
+        let mut env_error = rev_outcome.env_error;
+        let mut parse_error = rev_outcome.parse_error;
         let format_error = rev_outcome.format_error;
         let format_retried = rev_outcome.format_retried;
         let format_retry_failed = rev_outcome.format_retry_failed;
@@ -6010,6 +6485,17 @@ pub fn run_accept_and_review(
         let conclusion = rev_outcome.conclusion;
         let focus_count = rev_outcome.focus_count;
         let mut original_verdict: Option<String> = None;
+
+        if verdict_str != REVIEW_VERDICT_ENV_ERROR {
+            if let Some(ex_env_err) = extra_outcome
+                .as_ref()
+                .filter(|ex| !ex.cancelled)
+                .and_then(|ex| ex.env_error.clone())
+            {
+                verdict_str = REVIEW_VERDICT_ENV_ERROR.to_string();
+                env_error = Some(ex_env_err);
+            }
+        }
 
         if verdict_str == REVIEW_VERDICT_ENV_ERROR {
             let err_msg = env_error
@@ -6102,7 +6588,7 @@ pub fn run_accept_and_review(
         // when both verdicts are valid and disagree, mark `意见不一致` and escalate to NEEDS_CONTROLLER.
         let mut extra_json: Option<Value> = None;
         match extra_pre {
-            ExtraPreDecision::None => {}
+            ExtraPreDecision::None | ExtraPreDecision::EnvError(_) => {}
             ExtraPreDecision::Skipped {
                 model,
                 model_name,
@@ -6154,7 +6640,60 @@ pub fn run_accept_and_review(
                         if !ex_out.raw_answer.is_empty() {
                             let _ = write(&extra_vf, &ex_out.raw_answer);
                         }
-                        if let Some(ex_v) = ex_out.verdict {
+                        if !ex_out.ro_violations.is_empty() {
+                            let vfile =
+                                review_root.join(format!("round-{round}-extra-ro-violations.txt"));
+                            let mut body = ex_out.ro_violations.join("\n");
+                            body.push('\n');
+                            let _ = write(&vfile, &body);
+                            let sample: Vec<String> = ex_out
+                                .ro_violations
+                                .iter()
+                                .take(RO_VIOLATION_SAMPLE_MAX)
+                                .cloned()
+                                .collect();
+                            let more = ex_out.ro_violations.len().saturating_sub(sample.len());
+                            let summary_msg = if more > 0 {
+                                format!(
+                                    "extra reviewer violated read-only boundary ({} files: {}, +{more} more; see {})",
+                                    ex_out.ro_violations.len(),
+                                    sample.join(", "),
+                                    vfile.display()
+                                )
+                            } else {
+                                format!(
+                                    "extra reviewer violated read-only boundary ({} files: {})",
+                                    ex_out.ro_violations.len(),
+                                    sample.join(", ")
+                                )
+                            };
+                            let err_short = clip(&summary_msg, MAX_PARSE_ERROR_CHARS);
+                            extra_json = Some(json!({
+                                "status": "error",
+                                "model": model,
+                                "modelName": model_name,
+                                "triggers": triggers,
+                                "error": err_short,
+                                "roViolationCount": ex_out.ro_violations.len(),
+                                "roViolationSample": sample,
+                                "roViolationFile": vfile.to_string_lossy(),
+                                "disagreed": false,
+                            }));
+                            if verdict_str != "REWORK" {
+                                if verdict_str != "NEEDS_CONTROLLER" {
+                                    original_verdict = Some(verdict_str.clone());
+                                    verdict_str = "NEEDS_CONTROLLER".to_string();
+                                } else if upgraded_by.is_none() {
+                                    original_verdict = Some("NEEDS_CONTROLLER".to_string());
+                                }
+                                if upgraded_by.is_none() {
+                                    upgraded_by = Some("readOnlyViolation".into());
+                                }
+                                if parse_error.is_none() {
+                                    parse_error = Some(err_short);
+                                }
+                            }
+                        } else if let Some(ex_v) = ex_out.verdict {
                             let disagreed = extra_verdict_disagrees(&verdict_str, Some(&ex_v));
                             let mut ex = json!({
                                 "status": "done",
@@ -7641,7 +8180,7 @@ mod tests {
         git(&tmp, &["add", "."]).unwrap();
         let t2 = git_text(&tmp, &["write-tree"]).unwrap();
 
-        let (diff, count) = generate_reviewer_diff(&tmp, &t1, &t2, None);
+        let (diff, count) = generate_reviewer_diff(&tmp, &t1, &t2, None).unwrap();
         assert_eq!(count, 1, "expected only 1 modified file in diff:\n{diff}");
         assert!(diff.contains("v2/f2.txt"), "{diff}");
         assert!(diff.contains("+only-changed-line"), "{diff}");
@@ -8090,5 +8629,344 @@ mod tests {
         assert!(big_out.contains("`src/locks.rs` — L1-L404（+400/-0）"), "{big_out}");
         assert!(big_out.contains("`src/ui.rs` — L405-"), "{big_out}");
         assert!(big_out.len() < 4096, "indexed prompt must stay compact, got {} bytes", big_out.len());
+    }
+
+    #[test]
+    fn generate_reviewer_diff_distinguishes_empty_diff_from_git_error() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-rev-diff-err-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let _guard = CleanupDir(tmp.clone());
+        fs::create_dir_all(&tmp).unwrap();
+        git(&tmp, &["init", "-q"]).unwrap();
+        git(&tmp, &["config", "user.name", "t"]).unwrap();
+        git(&tmp, &["config", "user.email", "t@t"]).unwrap();
+        write(tmp.join("a.txt"), "hello\n").unwrap();
+        git(&tmp, &["add", "."]).unwrap();
+        git(&tmp, &["commit", "-q", "-m", "init"]).unwrap();
+        let t1 = git_text(&tmp, &["rev-parse", "HEAD^{tree}"]).unwrap();
+
+        // Identical valid trees -> Ok((empty, 0)).
+        let (empty_diff, count) = generate_reviewer_diff(&tmp, &t1, &t1, None).unwrap();
+        assert!(empty_diff.is_empty());
+        assert_eq!(count, 0);
+
+        // Missing tree object / empty tree / missing dir -> Err (never silent empty diff).
+        assert!(generate_reviewer_diff(&tmp, &t1, "0000000000000000000000000000000000000000", None).is_err());
+        assert!(generate_reviewer_diff(&tmp, "", &t1, None).is_err());
+        assert!(generate_reviewer_diff(&tmp, &t1, "", None).is_err());
+        assert!(generate_reviewer_diff(&tmp.join("does-not-exist"), &t1, &t1, None).is_err());
+    }
+
+    #[test]
+    fn resolve_trees_and_run_accept_and_review_fail_closed_on_missing_snapshot_or_bad_diff() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-rev-fail-closed-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let _guard = CleanupDir(tmp.clone());
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        git(&repo, &["config", "user.name", "t"]).unwrap();
+        git(&repo, &["config", "user.email", "t@t"]).unwrap();
+        write(repo.join("a.txt"), "v1\n").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(&repo, &["commit", "-q", "-m", "init"]).unwrap();
+        let base_tree = git_text(&repo, &["rev-parse", "HEAD^{tree}"]).unwrap();
+
+        // Case 1: rec is None (snapshot failed) -> fail closed as ENV_ERROR, never SkipSmallZeroRisk PASS.
+        let run1 = tmp.join("run-missing-rec");
+        fs::create_dir_all(&run1).unwrap();
+        write(run1.join("changes-error.txt"), "git write-tree failed\n").unwrap();
+        let mut meta1 = json!({
+            "run": "run-missing-rec",
+            "name": "test-fail-closed-1",
+            "dir": run1,
+            "workdir": repo,
+            "top": repo,
+            "mode": "write",
+            "chainBase": base_tree,
+            "accept": "true",
+            "reviewConfig": {
+                "enabled": true,
+                "model": "codex/gpt-5.3-codex",
+                "modelName": "codex",
+                "agent": "codex",
+                "tier": "review",
+                "skipSmallZeroRisk": true,
+                "smallDiffMaxLines": 50
+            }
+        });
+        let err1 = resolve_review_round_trees(&run1, &meta1, false).unwrap_err();
+        assert!(err1.contains("git write-tree failed"), "{err1}");
+
+        let mut state1 = "answered".to_string();
+        let mut sum1 = json!({"state": "answered"});
+        let mut rec1 = None;
+        let mut changed1 = Vec::new();
+        let mut answer1 = "done".to_string();
+        let mut attempts1 = 1;
+        let mut policy_refused1 = false;
+        let mut policy_rewrite1 = false;
+        run_accept_and_review(
+            &mut meta1,
+            &run1,
+            true,
+            &mut state1,
+            &mut sum1,
+            &mut rec1,
+            &mut changed1,
+            &mut answer1,
+            &mut attempts1,
+            &mut policy_refused1,
+            &mut policy_rewrite1,
+            Arc::new(AtomicI32::new(0)),
+            Arc::new(Mutex::new(None)),
+        )
+        .unwrap();
+        let rev1 = json(run1.join("review.json"));
+        assert_eq!(s(&rev1, "status"), "env_error", "{rev1}");
+        assert_eq!(s(&rev1, "verdict"), REVIEW_VERDICT_ENV_ERROR, "{rev1}");
+        assert!(b(&rev1, "envError"), "{rev1}");
+        assert!(!b(&rev1, "smallZeroRiskSkip"), "{rev1}");
+        assert!(s(&rev1, "error").contains("git write-tree failed"), "{rev1}");
+
+        // Case 2: changes.json exists with corrupt/missing after_tree -> git diff fails -> ENV_ERROR, not PASS.
+        let run2 = tmp.join("run-bad-diff");
+        fs::create_dir_all(&run2).unwrap();
+        write_json(
+            run2.join("changes.json"),
+            &json!({
+                "top": repo,
+                "base": base_tree,
+                "after": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                "changes": []
+            }),
+        )
+        .unwrap();
+        let mut meta2 = meta1.clone();
+        meta2["run"] = json!("run-bad-diff");
+        meta2["dir"] = json!(run2);
+        let mut state2 = "answered".to_string();
+        let mut sum2 = json!({"state": "answered"});
+        let mut rec2 = Some((Vec::new(), json!({"files": 0})));
+        let mut changed2 = Vec::new();
+        let mut answer2 = "done".to_string();
+        let mut attempts2 = 1;
+        let mut policy_refused2 = false;
+        let mut policy_rewrite2 = false;
+        run_accept_and_review(
+            &mut meta2,
+            &run2,
+            true,
+            &mut state2,
+            &mut sum2,
+            &mut rec2,
+            &mut changed2,
+            &mut answer2,
+            &mut attempts2,
+            &mut policy_refused2,
+            &mut policy_rewrite2,
+            Arc::new(AtomicI32::new(0)),
+            Arc::new(Mutex::new(None)),
+        )
+        .unwrap();
+        let rev2 = json(run2.join("review.json"));
+        assert_eq!(s(&rev2, "status"), "env_error", "{rev2}");
+        assert_eq!(s(&rev2, "verdict"), REVIEW_VERDICT_ENV_ERROR, "{rev2}");
+        assert!(b(&rev2, "envError"), "{rev2}");
+        assert!(!b(&rev2, "smallZeroRiskSkip"), "{rev2}");
+        assert!(s(&rev2, "error").contains("git diff"), "{rev2}");
+    }
+
+    #[test]
+    fn shared_reviewer_workspace_helper_and_fallback_prompt_enforce_ro_isolation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-shared-ro-helper-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let _guard = CleanupDir(tmp.clone());
+        let repo = tmp.join("repo");
+        let scratch = tmp.join("scratch");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        git(&repo, &["config", "user.name", "t"]).unwrap();
+        git(&repo, &["config", "user.email", "t@t"]).unwrap();
+        write(repo.join("src.rs"), "pub fn a() {}\n").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(&repo, &["commit", "-q", "-m", "init"]).unwrap();
+        let tree = git_text(&repo, &["rev-parse", "HEAD^{tree}"]).unwrap();
+
+        // 1. Missing after_tree when needs_ro=true fails closed and never falls back to author dir.
+        let ro_dest = tmp.join("ro-ws");
+        assert!(
+            prepare_reviewer_workspace(true, &repo, "", &ro_dest, &scratch, &repo, &[]).is_err()
+        );
+
+        // 2. Blocked ro_dest fails closed (used by main, fallback, and extra alike).
+        let blocker = tmp.join("blocker-file");
+        write(&blocker, "not-a-dir").unwrap();
+        let blocked_ro = blocker.join("child-ro");
+        assert!(
+            prepare_reviewer_workspace(true, &repo, &tree, &blocked_ro, &scratch, &repo, &[])
+                .is_err()
+        );
+
+        // 3. Valid ro_dest builds isolated checkout + manifest baseline, detects writes and deletion.
+        let ws =
+            prepare_reviewer_workspace(true, &repo, &tree, &ro_dest, &scratch, &repo, &[]).unwrap();
+        assert!(ws.uses_ro_workspace);
+        assert_eq!(ws.workdir, ro_dest);
+        assert_eq!(
+            verify_reviewer_ro_baseline(&ws.baseline, &repo, &scratch, &[], false),
+            RoCheckOutcome::Clean
+        );
+        write(ro_dest.join("rogue.txt"), "oops\n").unwrap();
+        assert_eq!(
+            verify_reviewer_ro_baseline(&ws.baseline, &repo, &scratch, &[], false),
+            RoCheckOutcome::Violations(vec!["rogue.txt".into()])
+        );
+        fs::remove_dir_all(&ro_dest).unwrap();
+        assert!(matches!(
+            verify_reviewer_ro_baseline(&ws.baseline, &repo, &scratch, &[], false),
+            RoCheckOutcome::EnvError(_)
+        ));
+
+        // 4. In-place Pi mode (needs_ro=false) captures GitSnapshot baseline and detects edits.
+        let pi_ws =
+            prepare_reviewer_workspace(false, &repo, &tree, &ro_dest, &scratch, &repo, &[])
+                .unwrap();
+        assert!(!pi_ws.uses_ro_workspace);
+        assert_eq!(pi_ws.workdir, repo);
+        assert_eq!(
+            verify_reviewer_ro_baseline(&pi_ws.baseline, &repo, &scratch, &[], false),
+            RoCheckOutcome::Clean
+        );
+        write(repo.join("pi-rogue.txt"), "bad\n").unwrap();
+        assert_eq!(
+            verify_reviewer_ro_baseline(&pi_ws.baseline, &repo, &scratch, &[], false),
+            RoCheckOutcome::Violations(vec!["pi-rogue.txt".into()])
+        );
+
+        // 5. Fallback prompt rebuilt with updated ro_workspace path for both full and incremental modes.
+        let diff_file = scratch.join("total.diff");
+        let full_fb = build_fallback_review_prompt(
+            1,
+            false,
+            true,
+            &ro_dest,
+            Some(&repo),
+            &diff_file,
+            "diff --git a/src.rs b/src.rs\n+pub fn b() {}\n",
+            &repo,
+            &tree,
+            &tree,
+            "default",
+            "check bugs",
+            "add b",
+            "",
+            "",
+            &[],
+        );
+        assert!(full_fb.contains("只读快照"), "{full_fb}");
+        assert!(full_fb.contains(&ro_dest.display().to_string()), "{full_fb}");
+
+        let inc_fb = build_fallback_review_prompt(
+            2,
+            true,
+            true,
+            &ro_dest,
+            Some(&repo),
+            &diff_file,
+            "",
+            &repo,
+            &tree,
+            &tree,
+            "default",
+            "check bugs",
+            "add b",
+            "## 上一轮审查结论原文\n\nREWORK\n\n",
+            "diff section",
+            &[],
+        );
+        assert!(inc_fb.contains("只读快照"), "{inc_fb}");
+        assert!(inc_fb.contains(&ro_dest.display().to_string()), "{inc_fb}");
+    }
+
+    #[test]
+    fn build_reviewer_meta_inherits_agent_deny_and_preserves_env_filtering() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-rev-deny-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let _guard = CleanupDir(tmp.clone());
+        let rev_dir = tmp.join("rev-round-1");
+        let rev_dir_empty = tmp.join("rev-round-empty");
+        fs::create_dir_all(&rev_dir).unwrap();
+        fs::create_dir_all(&rev_dir_empty).unwrap();
+
+        let deny_rules = json!([
+            {
+                "argv": ["rway-forbidden-tool", "deploy"],
+                "hint": "do not deploy from reviewer"
+            }
+        ]);
+        let author_meta = json!({
+            "run": "r-deny-1",
+            "dir": tmp.join("author"),
+            "name": "author-task",
+            "top": tmp,
+            "env": {
+                "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+                "CUDA_VISIBLE_DEVICES": "0",
+                "KEEP_ENV": "ok"
+            },
+            "gpu": {"id": "gpu0", "local": true},
+            "agentDeny": deny_rules,
+        });
+        let review_cfg = json!({
+            "agent": "codex",
+            "tier": "review",
+            "model": "codex/gpt-5.3-codex"
+        });
+        let rm = build_reviewer_meta(
+            &author_meta,
+            &review_cfg,
+            &rev_dir,
+            &tmp,
+            &rev_dir.join("prompt.md"),
+            None,
+        );
+        assert_eq!(rm["agentDeny"], deny_rules);
+        assert!(rm.get("gpu").is_none());
+        assert_eq!(rm["env"]["CUDA_DEVICE_ORDER"], json!("PCI_BUS_ID"));
+        assert_eq!(rm["env"]["CUDA_VISIBLE_DEVICES"], json!(""));
+        assert_eq!(rm["env"]["KEEP_ENV"], json!("ok"));
+
+        crate::deny::prepare(&rm, &rev_dir).unwrap();
+        let shim = rev_dir.join("agent-shims").join("rway-forbidden-tool");
+        assert!(shim.is_file(), "expected deny shim at {}", shim.display());
+        let shim_body = read(&shim);
+        assert!(shim_body.contains("do not deploy from reviewer"), "{shim_body}");
+
+        // Legacy/minimal author_meta without agentDeny normalizes cleanly to [].
+        let minimal_author = json!({"run": "r-deny-2", "name": "min"});
+        let rm_empty = build_reviewer_meta(
+            &minimal_author,
+            &review_cfg,
+            &rev_dir_empty,
+            &tmp,
+            &rev_dir_empty.join("prompt.md"),
+            None,
+        );
+        assert_eq!(rm_empty["agentDeny"], json!([]));
+        crate::deny::prepare(&rm_empty, &rev_dir_empty).unwrap();
     }
 }

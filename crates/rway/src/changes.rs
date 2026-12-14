@@ -43,7 +43,10 @@ fn preserve_times(src: &Path, dst: &Path) {
         }
     }
 }
-pub fn snapshot(top: &Path, scratch: &Path, exclude: &[String]) -> Option<Value> {
+pub fn try_snapshot(top: &Path, scratch: &Path, exclude: &[String]) -> Res<Value> {
+    if top.as_os_str().is_empty() || !top.is_dir() {
+        return Err(format!("snapshot directory missing: {}", top.display()));
+    }
     let index = scratch.join(format!(".snapshot-index-{}", std::process::id()));
     let result = (|| -> Res<Value> {
         let real = git_text(top, &["rev-parse", "--git-path", "index"])?;
@@ -104,6 +107,9 @@ pub fn snapshot(top: &Path, scratch: &Path, exclude: &[String]) -> Option<Value>
         let tree = String::from_utf8_lossy(&git_index(top, &["write-tree".into()], &index)?)
             .trim()
             .to_string();
+        if tree.is_empty() {
+            return Err("git write-tree returned empty tree".into());
+        }
         let submodules = submodule_fingerprints(top, exclude);
         let mut out = json!({"tree":tree,"large":large,"submodules":submodules.as_ref().cloned().unwrap_or_default()});
         if let Err(error) = submodules {
@@ -112,7 +118,10 @@ pub fn snapshot(top: &Path, scratch: &Path, exclude: &[String]) -> Option<Value>
         Ok(out)
     })();
     let _ = fs::remove_file(index);
-    result.ok()
+    result
+}
+pub fn snapshot(top: &Path, scratch: &Path, exclude: &[String]) -> Option<Value> {
+    try_snapshot(top, scratch, exclude).ok()
 }
 /// Full repository evidence for reuse; metadata for out-of-tree content cannot prove equality.
 pub fn repository_snapshot(top: &Path, scratch: &Path) -> Option<Value> {
@@ -401,6 +410,11 @@ fn tree_changes_inner(
 ) -> Res<Vec<Value>> {
     let a = s(before, "tree");
     let b = s(after, "tree");
+    if a.is_empty() || b.is_empty() {
+        return Err(format!(
+            "missing tree object for diff (before={a:?}, after={b:?})"
+        ));
+    }
     let num = if detect_renames {
         git(top, &["diff", "--numstat", "-z", "-M", "-C", "-l0", a, b])?
     } else {
@@ -628,12 +642,21 @@ pub fn net_base_tree(top: &Path, meta: &Value) -> Option<String> {
     (!cached.is_empty()).then(|| cached.to_string())
 }
 
-pub fn record(meta: &mut Value, run: &Path) -> Option<(Vec<Value>, Value)> {
-    let base = meta.get("base")?.clone();
-    if base.is_null() {
-        return None;
+pub fn try_record(meta: &mut Value, run: &Path) -> Res<Option<(Vec<Value>, Value)>> {
+    let Some(base) = meta.get("base").filter(|v| !v.is_null()).cloned() else {
+        let _ = fs::remove_file(run.join("changes-error.txt"));
+        return Ok(None);
+    };
+    if s(&base, "tree").is_empty() {
+        return Err("missing base tree in meta.base".into());
     }
     let top = PathBuf::from(s(meta, "top"));
+    if top.as_os_str().is_empty() || !top.is_dir() {
+        return Err(format!(
+            "snapshot repository directory missing: {}",
+            top.display()
+        ));
+    }
     let excludes = meta["snapshotExclude"]
         .as_array()
         .map(|v| {
@@ -643,7 +666,8 @@ pub fn record(meta: &mut Value, run: &Path) -> Option<(Vec<Value>, Value)> {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let after = snapshot(&top, run, &excludes)?;
+    let after = try_snapshot(&top, run, &excludes)
+        .map_err(|e| format!("failed to snapshot working tree: {e}"))?;
     let nb = resolve_net_base(run, meta);
     let mut effective_base = base.clone();
     if let Some(nb) = &nb {
@@ -685,13 +709,8 @@ pub fn record(meta: &mut Value, run: &Path) -> Option<(Vec<Value>, Value)> {
             effective_base = json!({"tree": nb.tree, "large": {}, "submodules": {}});
         }
     }
-    let changes = tree_changes(&top, &effective_base, &after, meta["worktree"].is_object()).ok()?;
-    let mut recorded = json!({"base":s(&effective_base,"tree"),"after":s(&after,"tree"),"top":top,"afterLarge":after["large"],"changes":changes});
-    if !s(meta, "netBase").is_empty() {
-        recorded["netBase"] = meta["netBase"].clone();
-    }
-    write_json(run.join("changes.json"), &recorded).ok()?;
-    crate::refs::pin_slot(run, meta, "after", s(&after, "tree"));
+    let changes = tree_changes(&top, &effective_base, &after, meta["worktree"].is_object())
+        .map_err(|e| format!("failed to compute tree changes: {e}"))?;
     let patch = git(
         &top,
         &[
@@ -702,8 +721,15 @@ pub fn record(meta: &mut Value, run: &Path) -> Option<(Vec<Value>, Value)> {
             s(&after, "tree"),
         ],
     )
-    .ok()?;
-    write(run.join("changes.patch"), patch).ok()?;
+    .map_err(|e| format!("failed to compute changes.patch diff: {e}"))?;
+    let mut recorded = json!({"base":s(&effective_base,"tree"),"after":s(&after,"tree"),"top":top,"afterLarge":after["large"],"changes":changes});
+    if !s(meta, "netBase").is_empty() {
+        recorded["netBase"] = meta["netBase"].clone();
+    }
+    write(run.join("changes.patch"), patch)?;
+    write_json(run.join("changes.json"), &recorded)?;
+    let _ = fs::remove_file(run.join("changes-error.txt"));
+    crate::refs::pin_slot(run, meta, "after", s(&after, "tree"));
     let stat_changes = tree_changes_with_renames(
         &top,
         &effective_base,
@@ -712,7 +738,17 @@ pub fn record(meta: &mut Value, run: &Path) -> Option<(Vec<Value>, Value)> {
     )
     .unwrap_or_else(|_| changes.clone());
     let totals = summarize_change_totals(&stat_changes, Some(s(&after, "tree")));
-    Some((changes, totals))
+    Ok(Some((changes, totals)))
+}
+
+pub fn record(meta: &mut Value, run: &Path) -> Option<(Vec<Value>, Value)> {
+    match try_record(meta, run) {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = write(run.join("changes-error.txt"), format!("{err}\n"));
+            None
+        }
+    }
 }
 
 fn shape_limit() -> usize {
@@ -1086,5 +1122,58 @@ mod tests {
         assert_eq!(totals["renamed"], 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_snapshot_and_try_record_distinguish_empty_diff_from_failure() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-changes-err-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        let run = tmp.join("run");
+        let non_git = tmp.join("non-git");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        fs::create_dir_all(&non_git).unwrap();
+
+        // try_snapshot fails with Err on non-git or missing directory.
+        assert!(try_snapshot(&non_git, &run, &[]).is_err());
+        assert!(try_snapshot(&tmp.join("missing"), &run, &[]).is_err());
+
+        // Init valid git repo.
+        git(&repo, &["init", "-q"]).unwrap();
+        git(&repo, &["config", "user.name", "t"]).unwrap();
+        git(&repo, &["config", "user.email", "t@t"]).unwrap();
+        write(repo.join("a.txt"), "v1\n").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(&repo, &["commit", "-q", "-m", "init"]).unwrap();
+        let base_snap = try_snapshot(&repo, &run, &[]).unwrap();
+
+        // 1. Corrupt base tree causes git diff failure -> try_record returns Err, no changes.json written,
+        //    and record() records changes-error.txt instead of silently returning empty diff.
+        let mut bad_meta = json!({
+            "top": repo,
+            "base": {"tree": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "large": {}, "submodules": {}},
+        });
+        assert!(try_record(&mut bad_meta, &run).is_err());
+        assert!(!run.join("changes.json").exists());
+        assert!(record(&mut bad_meta, &run).is_none());
+        assert!(run.join("changes-error.txt").is_file());
+
+        // 2. Valid base with zero edits -> Ok(Some(([], totals))) and cleans up changes-error.txt.
+        let mut ok_meta = json!({
+            "top": repo,
+            "base": base_snap,
+        });
+        let (entries, totals) = try_record(&mut ok_meta, &run).unwrap().unwrap();
+        assert!(entries.is_empty());
+        assert_eq!(totals["files"], 0);
+        assert!(run.join("changes.json").is_file());
+        assert!(!run.join("changes-error.txt").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

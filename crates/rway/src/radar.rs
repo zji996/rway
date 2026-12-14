@@ -1034,28 +1034,66 @@ fn build_scout_prompt(
     )
 }
 
-fn run_scout_agent(
+fn prepare_radar_scout_workspace(
+    repo: &Path,
+    model: &str,
+    ro_workspace: &Path,
+    work_dir: &Path,
+    excludes: &[String],
+) -> Res<(PathBuf, Option<review::ReviewRoBaseline>)> {
+    let needs_ro = agents::BackendKind::from_model(model).needs_ro_workspace();
+    if needs_ro {
+        let head_tree = git_text(repo, &["rev-parse", "HEAD^{tree}"]).map_err(|e| {
+            format!(
+                "radar scout requires an isolated read-only snapshot for {model}, but failed to resolve HEAD^{{tree}} in {}: {e}",
+                repo.display()
+            )
+        })?;
+        if head_tree.is_empty() {
+            return Err(format!(
+                "radar scout requires an isolated read-only snapshot for {model}, but HEAD^{{tree}} is empty in {}",
+                repo.display()
+            ));
+        }
+        match review::prepare_reviewer_workspace(
+            true,
+            repo,
+            &head_tree,
+            ro_workspace,
+            work_dir,
+            repo,
+            excludes,
+        ) {
+            Ok(ws) => Ok((ws.workdir, Some(ws.baseline))),
+            Err(err) => {
+                if ro_workspace.exists() {
+                    let _ = fs::remove_dir_all(ro_workspace);
+                }
+                Err(format!(
+                    "radar scout failed to prepare read-only snapshot: {err}"
+                ))
+            }
+        }
+    } else {
+        let baseline = changes::snapshot(repo, work_dir, excludes)
+            .map(|before| review::ReviewRoBaseline::GitSnapshot { before });
+        Ok((repo.to_path_buf(), baseline))
+    }
+}
+
+fn build_radar_scout_meta(
     repo: &Path,
     cfg_val: &Value,
     scout_cfg: &Value,
     work_dir: &Path,
+    agent_workdir: &Path,
     prompt_file: &Path,
-) -> Res<String> {
-    let needs_ro = agents::BackendKind::from_model(s(scout_cfg, "model")).needs_ro_workspace();
-    let ro_workspace = work_dir.join("ro-workspace");
-    let excludes: Vec<String> = Vec::new();
-    let head_tree = git_text(repo, &["rev-parse", "HEAD^{tree}"]).unwrap_or_default();
-
-    let (agent_workdir, before_pi_snap, before_agy_manifest) =
-        if needs_ro && !head_tree.is_empty() {
-            review::prepare_ro_workspace(repo, &head_tree, &ro_workspace, work_dir)?;
-            let manifest = review::dir_manifest_for_repo(&ro_workspace, repo)?;
-            (ro_workspace.clone(), None, Some(manifest))
-        } else {
-            let snap = changes::snapshot(repo, work_dir, &excludes);
-            (repo.to_path_buf(), snap, None)
-        };
-
+) -> Value {
+    let inherited_deny = cfg_val
+        .get("agentDeny")
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     let run_id = format!("radar-{}", stamp());
     let mut scout_meta = json!({
         "run": run_id,
@@ -1082,12 +1120,45 @@ fn run_scout_agent(
         "stall": cfg_val["stall"],
         "timeoutSeconds": 900.0,
         "top": repo,
-        "agentDeny": [],
+        "agentDeny": inherited_deny,
     });
     if s(&scout_meta, "agent").is_empty() {
         scout_meta["agent"] = json!(agents::AGENT);
     }
-    crate::deny::prepare(&scout_meta, work_dir)?;
+    scout_meta
+}
+
+fn run_scout_agent(
+    repo: &Path,
+    cfg_val: &Value,
+    scout_cfg: &Value,
+    work_dir: &Path,
+    prompt_file: &Path,
+) -> Res<String> {
+    let ro_workspace = work_dir.join("ro-workspace");
+    let excludes: Vec<String> = Vec::new();
+    let (agent_workdir, ro_baseline) = prepare_radar_scout_workspace(
+        repo,
+        s(scout_cfg, "model"),
+        &ro_workspace,
+        work_dir,
+        &excludes,
+    )?;
+
+    let scout_meta = build_radar_scout_meta(
+        repo,
+        cfg_val,
+        scout_cfg,
+        work_dir,
+        &agent_workdir,
+        prompt_file,
+    );
+    if let Err(err) = crate::deny::prepare(&scout_meta, work_dir) {
+        if ro_workspace.exists() {
+            let _ = fs::remove_dir_all(&ro_workspace);
+        }
+        return Err(err);
+    }
 
     let holder = Arc::new(AtomicI32::new(0));
     let grace = Arc::new(Mutex::new(None));
@@ -1100,38 +1171,27 @@ fn run_scout_agent(
         end_group(pgid, 1.0);
     }
 
-    // Fail closed if the scout violated its read-only boundary.
-    let raw_ro_violations: Vec<String> = if let Some(before_m) = before_agy_manifest {
-        let after_m = review::dir_manifest_for_repo(&ro_workspace, repo).unwrap_or_default();
-        review::diff_manifests(&before_m, &after_m)
-    } else if let Some(before_s) = before_pi_snap {
-        if let Some(after_s) = changes::snapshot(repo, work_dir, &excludes) {
-            if s(&before_s, "tree") != s(&after_s, "tree") {
-                changes::tree_changes(repo, &before_s, &after_s, false)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|c| s(&c, "path").to_string())
-                    .collect()
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-    let ro_violations = review::filter_ro_violations(repo, raw_ro_violations);
+    // Fail closed if the scout violated its read-only boundary or its snapshot vanished.
+    let ro_check = ro_baseline
+        .as_ref()
+        .map(|baseline| review::verify_reviewer_ro_baseline(baseline, repo, work_dir, &excludes, false))
+        .unwrap_or(review::RoCheckOutcome::Clean);
 
     if ro_workspace.exists() {
         let _ = fs::remove_dir_all(&ro_workspace);
     }
 
-    if !ro_violations.is_empty() {
-        return Err(format!(
-            "radar scout violated read-only boundary and modified files: {}",
-            ro_violations.join(", ")
-        ));
+    match ro_check {
+        review::RoCheckOutcome::Clean => {}
+        review::RoCheckOutcome::Violations(ro_violations) => {
+            return Err(format!(
+                "radar scout violated read-only boundary and modified files: {}",
+                ro_violations.join(", ")
+            ));
+        }
+        review::RoCheckOutcome::EnvError(err) => {
+            return Err(format!("radar scout read-only verification failed: {err}"));
+        }
     }
 
     match res {
@@ -2009,5 +2069,143 @@ mod tests {
             "collect": [""]
         })))
         .is_err());
+    }
+
+    #[test]
+    fn prepare_radar_scout_workspace_fails_closed_for_agy_and_codex_without_snapshot() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-radar-ro-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let work_dir = tmp.join("work");
+        let non_git = tmp.join("non-git");
+        let empty_repo = tmp.join("empty-git");
+        let valid_repo = tmp.join("valid-git");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&non_git).unwrap();
+        fs::create_dir_all(&empty_repo).unwrap();
+        fs::create_dir_all(&valid_repo).unwrap();
+
+        git(&empty_repo, &["init", "-q"]).unwrap();
+        git(&valid_repo, &["init", "-q"]).unwrap();
+        git(&valid_repo, &["config", "user.name", "t"]).unwrap();
+        git(&valid_repo, &["config", "user.email", "t@t"]).unwrap();
+        write(valid_repo.join("README.md"), "hello\n").unwrap();
+        git(&valid_repo, &["add", "."]).unwrap();
+        git(&valid_repo, &["commit", "-q", "-m", "init"]).unwrap();
+
+        let ro_ws = work_dir.join("ro-workspace");
+        for model in ["agy/gemini-4-neon", "codex/gpt-5.3-codex"] {
+            // Non-git dir -> Err (never falls back to real repo).
+            assert!(
+                prepare_radar_scout_workspace(&non_git, model, &ro_ws, &work_dir, &[]).is_err(),
+                "expected Err for {model} on non-git dir"
+            );
+            // Git repo with unborn HEAD -> Err (never falls back to real repo).
+            assert!(
+                prepare_radar_scout_workspace(&empty_repo, model, &ro_ws, &work_dir, &[]).is_err(),
+                "expected Err for {model} on unborn HEAD"
+            );
+            // Blocked ro_workspace path -> prepare_ro_workspace fails -> Err (never falls back).
+            let blocker = tmp.join("ro-blocker");
+            write(&blocker, "blocker").unwrap();
+            let blocked_ro = blocker.join("ro");
+            assert!(
+                prepare_radar_scout_workspace(&valid_repo, model, &blocked_ro, &work_dir, &[])
+                    .is_err(),
+                "expected Err for {model} when ro_workspace cannot be created"
+            );
+        }
+
+        // Valid git repo with HEAD -> isolated ro_workspace + RoManifest baseline.
+        let (wd, baseline) = prepare_radar_scout_workspace(
+            &valid_repo,
+            "codex/gpt-5.3-codex",
+            &ro_ws,
+            &work_dir,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(wd, ro_ws);
+        assert_ne!(wd, valid_repo);
+        let bl = baseline.expect("expected ro manifest baseline");
+        assert_eq!(
+            review::verify_reviewer_ro_baseline(&bl, &valid_repo, &work_dir, &[], false),
+            review::RoCheckOutcome::Clean
+        );
+        write(ro_ws.join("mutated.txt"), "bad\n").unwrap();
+        assert_eq!(
+            review::verify_reviewer_ro_baseline(&bl, &valid_repo, &work_dir, &[], false),
+            review::RoCheckOutcome::Violations(vec!["mutated.txt".into()])
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_radar_scout_meta_inherits_merged_agent_deny_and_prepares_shims() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-radar-deny-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let work_dir = tmp.join("work");
+        let work_dir_empty = tmp.join("work-empty");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&work_dir_empty).unwrap();
+
+        let deny_rules = json!([
+            {
+                "argv": ["rway-radar-blocked", "push"],
+                "hint": "radar scout must not push"
+            }
+        ]);
+        let cfg_val = json!({
+            "env": {"RADAR_KEEP": "1"},
+            "agy": {},
+            "stall": {},
+            "agentDeny": deny_rules,
+        });
+        let scout_cfg = json!({
+            "agent": "codex",
+            "agentBin": "codex",
+            "agentVersion": "0.177.3",
+            "tier": "scout",
+            "model": "codex/gpt-5.3-codex",
+            "modelName": "codex",
+            "thinking": "medium"
+        });
+        let meta = build_radar_scout_meta(
+            &tmp,
+            &cfg_val,
+            &scout_cfg,
+            &work_dir,
+            &work_dir,
+            &work_dir.join("prompt.md"),
+        );
+        assert_eq!(meta["agentDeny"], deny_rules);
+        assert_eq!(meta["env"]["RADAR_KEEP"], json!("1"));
+        crate::deny::prepare(&meta, &work_dir).unwrap();
+        let shim = work_dir.join("agent-shims").join("rway-radar-blocked");
+        assert!(shim.is_file(), "expected deny shim at {}", shim.display());
+        assert!(read(&shim).contains("radar scout must not push"));
+
+        // Missing agentDeny in cfg_val normalizes to [] cleanly.
+        let empty_cfg = json!({"env": {}});
+        let meta_empty = build_radar_scout_meta(
+            &tmp,
+            &empty_cfg,
+            &scout_cfg,
+            &work_dir_empty,
+            &work_dir_empty,
+            &work_dir_empty.join("prompt.md"),
+        );
+        assert_eq!(meta_empty["agentDeny"], json!([]));
+        crate::deny::prepare(&meta_empty, &work_dir_empty).unwrap();
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
