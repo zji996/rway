@@ -799,6 +799,48 @@ class RwayInitOnboardingTests(unittest.TestCase):
         self.assertIn("下一步：", res_txt.stdout)
         self.assertIn("tiers --alias astra=codex/<model>", res_txt.stdout)
 
+    def test_init_without_agy_prefers_codex_fallback_over_pi(self):
+        pi_dir = self.tmp / "pi-only-bin"
+        pi_dir.mkdir(parents=True, exist_ok=True)
+        fake_pi = pi_dir / "pi"
+        fake_pi.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"--offline\" ] && [ \"$2\" = \"--list-models\" ]; then\n"
+            "  printf 'provider model context max-out thinking images\\nprovider gpt-sol 1M 32k yes yes\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_pi.chmod(0o755)
+
+        # Confirm fake pi alone yields pi_fallback.
+        env_pi_only = self._clean_env(path_dirs=[str(pi_dir), "/usr/bin", "/bin"])
+        res_pi = self._run_rway("init", "--auto", "--json", env=env_pi_only)
+        self.assertEqual(res_pi.returncode, 0, res_pi.stdout + res_pi.stderr)
+        doc_pi = json.loads(res_pi.stdout)
+        self.assertFalse(doc_pi["agyAvailable"])
+        self.assertEqual(doc_pi["account"]["status"], "pi_fallback")
+
+        # When both codex and configured pi exist without agy, prefer codex_fallback.
+        fake_codex = pi_dir / "codex"
+        fake_codex.write_text(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.177.3'; exit 0; fi\nexit 0\n",
+            encoding="utf-8",
+        )
+        fake_codex.chmod(0o755)
+        env_both = self._clean_env(
+            path_dirs=[str(pi_dir), "/usr/bin", "/bin"],
+            extra={"DELEGATE_CODEX_BIN": str(fake_codex)},
+        )
+        res_both = self._run_rway("init", "--auto", "--json", env=env_both)
+        self.assertEqual(res_both.returncode, 0, res_both.stdout + res_both.stderr)
+        doc_both = json.loads(res_both.stdout)
+        self.assertTrue(doc_both["ok"])
+        self.assertFalse(doc_both["agyAvailable"])
+        self.assertEqual(doc_both["account"]["status"], "codex_fallback")
+        self.assertIn("tiers --alias astra=codex/<model>", doc_both["account"]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

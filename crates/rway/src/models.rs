@@ -42,6 +42,11 @@ pub fn validate_model(model: &str) -> Res<()> {
     if model.is_empty() || model.contains(['\0', ' ', '\n']) {
         return Err("model must be a non-empty alias or provider/id".into());
     }
+    if let Some((provider, id)) = model.split_once('/') {
+        if provider.trim().is_empty() || id.trim().is_empty() {
+            return Err(format!("{model}: model must have non-empty provider/id"));
+        }
+    }
     Ok(())
 }
 pub fn validate_thinking(level: &str) -> Res<()> {
@@ -118,6 +123,12 @@ fn parse_backend_alias<'a>(
 /// Normalize `<backend>/<alias>` display syntax (e.g. `agy/neon-med` -> `neon-med`)
 /// for storing in `meta["modelName"]`, while preserving explicit `provider/id` inputs.
 pub fn normalize_model_name<'a>(input: &'a str, config: &'a Value) -> &'a str {
+    if config["models"]
+        .as_object()
+        .is_some_and(|aliases| aliases.values().any(|v| alias_model(v) == Some(input)))
+    {
+        return input;
+    }
     if let Some(Ok((alias, _))) = parse_backend_alias(input, config) {
         return alias;
     }
@@ -139,6 +150,12 @@ pub fn selected_alias<'a>(input: &'a str, config: &'a Value) -> &'a str {
     {
         return name;
     }
+    if let Some((name, _)) = aliases
+        .iter()
+        .find(|(_, v)| alias_model(v) == Some(input))
+    {
+        return name;
+    }
     if let Some(Ok((name, _))) = parse_backend_alias(input, config) {
         return name;
     }
@@ -157,10 +174,6 @@ pub fn resolve_model(input: &str, config: &Value, listed: &[PiModel]) -> Res<Str
     if let Some(id) = aliases.and_then(|a| a.get(input)).and_then(alias_model) {
         return check_full(id, listed);
     }
-    if let Some(res) = parse_backend_alias(input, config) {
-        let (_, id) = res?;
-        return check_full(id, listed);
-    }
     let entries = aliases
         .into_iter()
         .flatten()
@@ -168,6 +181,10 @@ pub fn resolve_model(input: &str, config: &Value, listed: &[PiModel]) -> Res<Str
         .collect::<Vec<_>>();
     if entries.iter().any(|(_, id)| *id == input) {
         return check_full(input, listed);
+    }
+    if let Some(res) = parse_backend_alias(input, config) {
+        let (_, id) = res?;
+        return check_full(id, listed);
     }
     let needle = input.to_lowercase();
     let mut matches = entries
@@ -361,8 +378,11 @@ pub fn model_cap(config: &Value, model: &str) -> Res<Value> {
     Ok(found)
 }
 
-/// Guard only explicitly unsupported images; no fallback, and no Pi list means no check.
+/// Guard only explicitly unsupported images for Pi models; no fallback, and no Pi list means no check.
 pub fn guard_images(model: &str, listed: &[PiModel]) -> Res<()> {
+    if crate::agents::BackendKind::from_model(model) != crate::agents::BackendKind::Pi {
+        return Ok(());
+    }
     if listed.iter().any(|m| m.name == model && !m.images) {
         return Err(format!("{model}: Pi reports images=no; add image to this model's input in Pi models.json, or use --model to choose an image-capable model"));
     }
@@ -683,5 +703,59 @@ mod tests {
             let err = resolve_model(bad, &c_codex, &pi).unwrap_err();
             assert!(err.contains("backend mismatch"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn registered_full_id_beats_same_named_alias_empty_id_rejected_and_guard_images_pi_only() {
+        let _guard = ENV.lock().unwrap();
+        let c = json!({
+            "models": {
+                "main": "codex/foo",
+                "foo": "agy/bar",
+                "main2": "codex/baz",
+                "baz": "codex/other",
+            }
+        });
+        let pi = listed();
+
+        // 1. Registered full ID wins over `<backend>/<alias>` parsing (no mismatch, no silent swap).
+        assert_eq!(resolve_model("codex/foo", &c, &pi).unwrap(), "codex/foo");
+        assert_eq!(resolve_model("codex/baz", &c, &pi).unwrap(), "codex/baz");
+        assert_eq!(selected_alias("codex/foo", &c), "main");
+        assert_eq!(selected_alias("codex/baz", &c), "main2");
+        assert_eq!(normalize_model_name("codex/foo", &c), "codex/foo");
+        assert_eq!(normalize_model_name("codex/baz", &c), "codex/baz");
+
+        // 2. Empty model id (or empty provider) is rejected by validate_model and check_full.
+        for bad in ["codex/", "agy/", "provider/", "/foo", "codex/\t"] {
+            assert!(
+                validate_model(bad).is_err(),
+                "validate_model must reject {bad:?}"
+            );
+            assert!(
+                check_full(bad, &pi).is_err(),
+                "check_full must reject {bad:?}"
+            );
+        }
+        let bad_cfg = json!({"models": {"empty": "codex/"}});
+        assert!(resolve_model("empty", &bad_cfg, &pi).is_err());
+
+        // 3. guard_images applies only to BackendKind::Pi; non-Pi models always pass.
+        let mut pi_with_non_pi = pi;
+        pi_with_non_pi.push(PiModel {
+            name: "codex/foo".into(),
+            context: "128k".into(),
+            thinking: true,
+            images: false,
+        });
+        pi_with_non_pi.push(PiModel {
+            name: "agy/bar".into(),
+            context: "128k".into(),
+            thinking: true,
+            images: false,
+        });
+        assert!(guard_images("codex/foo", &pi_with_non_pi).is_ok());
+        assert!(guard_images("agy/bar", &pi_with_non_pi).is_ok());
+        assert!(guard_images("provider/deepseek", &pi_with_non_pi).is_err());
     }
 }

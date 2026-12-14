@@ -234,6 +234,18 @@ pub(crate) fn attempts_from(
     (verdict, answer, attempt)
 }
 
+fn compression_continuation(meta: &Value, run: &Path, prompt: &Path) -> Res<Value> {
+    let _session = runs::events(run)
+        .into_iter()
+        .rev()
+        .find(|e| s(e, "e") == "session" && !s(e, "id").is_empty())
+        .ok_or("no saved session for answer compression")?;
+    let mut continuation = continuation_with_file(meta, run, prompt)
+        .ok_or("missing session file for answer compression")?;
+    continuation["noAppend"] = json!(true);
+    Ok(continuation)
+}
+
 fn compress_answer(
     meta: &Value,
     run: &Path,
@@ -255,18 +267,9 @@ fn compress_answer(
     let mut record = json!({"ok":false,"original":original,"maxAnswer":limit});
     let execute = || -> Res<(String, String)> {
         write(&original, &answer)?;
-        let session = runs::events(run)
-            .into_iter()
-            .rev()
-            .find(|e| s(e, "e") == "session" && !s(e, "id").is_empty())
-            .ok_or("no saved session for answer compression")?;
-        let mut continuation = meta.clone();
-        continuation["fork"] = json!(agents::continuation_target(meta, s(&session, "id"))
-            .ok_or("missing session file for answer compression")?);
         let prompt = run.join("compression-prompt.md");
+        let continuation = compression_continuation(meta, run, &prompt)?;
         write(&prompt, format!("压缩到 {limit} 字以内，保留结论与证据。只答复文字，不执行命令或修改文件。 / Compress your previous answer to at most {limit} characters, preserving conclusions and evidence. Respond with text only.\n"))?;
-        continuation["agentPromptFile"] = json!(prompt);
-        continuation["noAppend"] = json!(true);
         log_event(run, json!({"e":"answer_compression","maxAnswer":limit}));
         agents::run_agent(&continuation, run, attempt + 1, holder, grace)
     };
@@ -3740,6 +3743,10 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
         (verdict, answer, attempts) = (recovered.verdict, recovered.answer, recovered.attempts);
         policy_refused = recovered.refused;
         policy_rewrite_attempted = recovered.rewrite_attempted;
+        if verdict == "ok" && !policy_refused {
+            (answer, attempts) =
+                compress_answer(&meta, run, answer, attempts, holder.clone(), grace.clone());
+        }
     }
     if setup_error.is_some() || verdict == "ok" || lane::stopped() {
         let _ = crate::pending_reply::close_in_run(run);
@@ -4411,6 +4418,125 @@ mod token_tests {
         assert!(
             next.get("freshAgySession").is_none(),
             "continuation must strip freshAgySession so format-retry stays pinned"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compress_answer_clears_images_and_fresh_agy_session() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-compress-clean-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let state_root = base.join("state");
+        let config_root = base.join("config");
+        let run = base.join("run");
+        let workdir = base.join("work");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&config_root).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        let _state_guard = crate::common::override_test_state_dir(state_root.clone());
+        let _config_guard = crate::common::override_test_config_dir(config_root.clone());
+        seed_test_agy_account(&config_root, &state_root);
+
+        let fake_img = base.join("shot.png");
+        write(&fake_img, "fake-png").unwrap();
+
+        let meta_base = json!({
+            "run": "20261214-000000-compress-clean",
+            "dir": run,
+            "repo": workdir,
+            "workdir": workdir,
+            "mode": "read-only",
+            "agent": "agy",
+            "model": "agy/gemini-4-neon",
+            "thinking": "medium",
+            "maxAnswer": 20,
+            "images": [fake_img.to_string_lossy()],
+            "freshAgySession": true,
+            "preferredAgyAccount": "acct-a",
+            "timeoutSeconds": 30,
+        });
+
+        // 1. Without a saved session event, compression_continuation preserves the exact error text.
+        let prompt_file = run.join("compression-prompt.md");
+        let err_no_session = compression_continuation(&meta_base, &run, &prompt_file).unwrap_err();
+        assert!(
+            err_no_session.contains("no saved session for answer compression"),
+            "{err_no_session}"
+        );
+
+        // 2. With a saved session event, continuation strips freshAgySession/preferredAgyAccount
+        //    and resets images to an empty array while setting noAppend=true.
+        write(
+            run.join("events.jsonl"),
+            format!("{}\n", json!({"e":"session","id":"conv-compress-1"})),
+        )
+        .unwrap();
+        let cont = compression_continuation(&meta_base, &run, &prompt_file).unwrap();
+        assert_eq!(s(&cont, "fork"), "conv-compress-1");
+        assert_eq!(cont["images"], json!([]));
+        assert_eq!(cont["noAppend"], json!(true));
+        assert!(
+            cont.get("freshAgySession").is_none(),
+            "compression continuation must strip freshAgySession"
+        );
+        assert!(
+            cont.get("preferredAgyAccount").is_none(),
+            "compression continuation must strip preferredAgyAccount"
+        );
+
+        // 3. End-to-end compress_answer via mock agy binary: receives --conversation and no image.
+        let args_log = base.join("args.log");
+        let stdin_log = base.join("stdin.log");
+        let mock_bin = base.join("mock-agy.sh");
+        write_exec_script(
+            &mock_bin,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{alog}'\n\
+                 IFS= read -r first_line || true\n\
+                 printf '%s\\n' \"$first_line\" >> '{slog}'\n\
+                 printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"conv-compress-1\"}}'\n\
+                 printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-compress-1\",\"status\":\"SUCCESS\",\"response\":\"short summary\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":5}}}}}}'\n\
+                 exit 0\n",
+                alog = args_log.display(),
+                slog = stdin_log.display(),
+            ),
+        );
+        let mut meta = meta_base;
+        meta["agentBin"] = json!(mock_bin);
+        write_json(run.join("meta.json"), &meta).unwrap();
+
+        let holder = Arc::new(AtomicI32::new(0));
+        let grace = Arc::new(Mutex::new(None));
+        let long_answer = "x".repeat(80);
+        let (compressed, used_attempt) =
+            compress_answer(&meta, &run, long_answer, 1, holder, grace);
+        let comp = json(run.join("compression.json"));
+        assert_eq!(
+            compressed, "short summary",
+            "compression.json={comp} stderr={}",
+            read(run.join("stderr.log"))
+        );
+        assert_eq!(used_attempt, 2);
+        assert_eq!(comp["ok"], json!(true), "compression.json={comp}");
+        let args_txt = read(&args_log);
+        assert!(
+            args_txt.contains("--conversation conv-compress-1"),
+            "freshAgySession must be cleared so compression resumes the session: {args_txt}"
+        );
+        assert!(
+            !args_txt.contains("shot.png"),
+            "images must be cleared so compression does not re-pass image args: {args_txt}"
+        );
+        let stdin_txt = read(&stdin_log);
+        assert!(
+            !stdin_txt.contains("shot.png"),
+            "images must be cleared so compression does not re-attach images in stdin: {stdin_txt}"
         );
         let _ = fs::remove_dir_all(&base);
     }

@@ -434,7 +434,7 @@ fn probe_one_for_account(
     let Some(stdout) = child.stdout.take() else {
         kill_group(pid, 1.0);
         let _ = child.wait();
-        return result(false, "cannot read Pi's output".into(), None);
+        return result(false, format!("cannot read {}'s output", kind.bin()), None);
     };
     let (tx, rx) = channel::<String>();
     let reader = std::thread::spawn(move || {

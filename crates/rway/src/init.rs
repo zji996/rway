@@ -724,20 +724,20 @@ pub fn command(args: &[String]) -> Res<i32> {
                 }
             }
         } else {
-            // agy not installed; check if Pi already has configured models or codex CLI is available.
-            let pi_available = !agents::pi_models().is_empty();
+            // agy not installed; prefer codex CLI over Pi when both are available.
             let codex_available = agents::agent_available(crate::codex::BIN);
-            account_status = if pi_available {
-                "pi_fallback"
-            } else if codex_available {
+            let pi_available = !codex_available && !agents::pi_models().is_empty();
+            account_status = if codex_available {
                 "codex_fallback"
+            } else if pi_available {
+                "pi_fallback"
             } else {
                 "no_backend"
             };
-            account_detail = if pi_available {
-                format!("未检测到 agy，检测到已配置的 Pi 模型；可用 `{cli} tiers` 配置或安装 agy 后运行 `{cli} init`")
-            } else if codex_available {
+            account_detail = if codex_available {
                 format!("未检测到 agy，检测到本机已安装 codex；可用 `{cli} tiers --alias astra=codex/<model> --scout astra --review astra --write astra` 配置，或安装 agy 后运行 `{cli} init`")
+            } else if pi_available {
+                format!("未检测到 agy，检测到已配置的 Pi 模型；可用 `{cli} tiers` 配置或安装 agy 后运行 `{cli} init`")
             } else {
                 format!("未检测到 agy；安装 agy 后运行 `{cli} init` 即可开箱使用")
             };

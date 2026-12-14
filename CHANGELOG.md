@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rway`：修复 `compress_answer` 续跑复用 `continuation_with_file` 清理 `images` 与 `freshAgySession` 等临时字段并在瞬时恢复/追加排空后统一收口压缩、`rway init` 无 `agy` 时回退优先级改为 `codex > pi`、已登记完整模型 ID 优先于 `<backend>/<alias>` 解析并拒绝 `codex/` 等空 ID 且 `guard_images` 仅限 Pi，以及 `probe` 诊断信息改用实际 `kind.bin()`。
+
 ## rway 7.4.1 - 2026-12-14
 
 - `rway` 7.4.1：修复全局配置 `disk.primaryRoot` 时非 Rust 仓库的 worktree pool 与 premerge 集成槽位误挂 Cargo `target` 软链导致未跟踪符号链接触发审查假阳性返工的问题——仅在存在 `Cargo.toml` 或 `.delegate.json` 显式配置 `sourceBuild.paths` 含 `target` 时挂载并幂等写入 `info/exclude`，非 Rust 仓库自动跳过并清理历史残留托管软链。
