@@ -3187,6 +3187,10 @@ fn prepare_run_in_supervisor(run: &Path, meta: &mut Value) -> Res<()> {
             } else {
                 git_top_fast(Path::new(s(meta, "workdir")))
             };
+            if let Some(source) = snap_top.as_deref().filter(|_| meta["verifyFixes"].is_object()) {
+                let expected = Path::new(s(&meta["verifyFixes"], "prevGitCommonDir"));
+                crate::refs::check_verify_source(source, expected)?;
+            }
             let exclude = strings(&meta["snapshotExclude"]);
             let mut base = snap_top
                 .as_deref()
@@ -4009,6 +4013,152 @@ fn run_scout_phase(run: &Path, meta: &mut Value) -> Res<Option<()>> {
     Ok(None)
 }
 
+const VERIFY_FIXES_NO_DELTA_MSG: &str =
+    "未发现代码增量；纯截图或证据更新请走普通只读审查（去掉 --verify-fixes）。";
+
+/// Assemble the independent `--verify-fixes` two-tree incremental review prompt after the final
+/// baseline (`meta.base.tree`, including live `--in` re-snapshot or archive reconstruction) is fixed,
+/// and before `worktree::prepare` / `attempts_raw`.
+/// Returns `Ok(Some(()))` if `prevTree == currentTree` short-circuited the run with zero model calls.
+pub(crate) fn prepare_verify_fixes_in_supervisor(run: &Path, meta: &mut Value) -> Res<Option<()>> {
+    if !meta["verifyFixes"].is_object() {
+        return Ok(None);
+    }
+    let prev_run = s(&meta["verifyFixes"], "prevRun").to_string();
+    let root_review_run = {
+        let r = s(&meta["verifyFixes"], "rootReviewRun");
+        if r.is_empty() {
+            prev_run.clone()
+        } else {
+            r.to_string()
+        }
+    };
+    let round = meta["verifyFixes"]["round"].as_u64().unwrap_or(2);
+    let prev_tree = s(&meta["verifyFixes"], "prevTree").trim().to_string();
+    let current_tree = s(&meta["base"], "tree").trim().to_string();
+    if prev_tree.is_empty() || current_tree.is_empty() {
+        return Err(format!(
+            "--verify-fixes 缺少精确基线树（prevTree={prev_tree:?}, currentTree={current_tree:?}）；请重新发起完整只读审查"
+        ));
+    }
+    let repo_dir = PathBuf::from(s(&meta["worktree"], "source"));
+    let expected = Path::new(s(&meta["verifyFixes"], "prevGitCommonDir"));
+    crate::refs::check_verify_source(&repo_dir, expected)?;
+
+    // Re-verify the verify-from pin and both Git tree objects (fail-closed against clean/gc races).
+    crate::refs::pin_slot_verified(run, meta, "verify-from", &prev_tree).map_err(|e| {
+        format!("--verify-fixes 钉住上轮基线树校验失败（fail-closed）：{e}")
+    })?;
+    if crate::launch::git_object_type(&repo_dir, &prev_tree).as_deref() != Some("tree") {
+        return Err(format!(
+            "--verify-fixes 上轮基线树 {prev_tree} 不可用或非 Git tree（可能已被清理回收），请重新发起完整只读审查"
+        ));
+    }
+    if crate::launch::git_object_type(&repo_dir, &current_tree).as_deref() != Some("tree") {
+        return Err(format!(
+            "--verify-fixes 当前快照基线树 {current_tree} 不可用或非 Git tree，拒绝继续"
+        ));
+    }
+
+    crate::refs::pin_slot_verified(run, meta, "base", &current_tree)
+        .map_err(|e| format!("--verify-fixes 钉住当前基线树失败（fail-closed）：{e}"))?;
+
+    meta["verifyFixes"]["currentTree"] = json!(&current_tree);
+    write_meta_preserving_caller(run, meta)?;
+
+    // Same-tree short-circuit: terminate before any model call.
+    if prev_tree == current_tree {
+        let short = &current_tree[..current_tree.len().min(12)];
+        let msg = format!("{VERIFY_FIXES_NO_DELTA_MSG}（tree={short}）");
+        let _ = append(run.join("stderr.log"), &format!("{msg}\n"));
+        finish_run(
+            run,
+            json!({
+                "state": "failed",
+                "error": msg,
+                "verifyFixesNoDelta": true,
+            }),
+            1,
+        )?;
+        return Ok(Some(()));
+    }
+
+    let diff = crate::review::generate_verify_fixes_diff(&repo_dir, &prev_tree, &current_tree)?;
+    let patch_path = run.join("verify-fixes.patch");
+    write(&patch_path, &diff.raw_diff)?;
+    let patch_abs = fs::canonicalize(&patch_path).unwrap_or(patch_path);
+
+    let manifest_abs = if !diff.name_status.trim().is_empty() {
+        let mf = run.join("verify-fixes-files.txt");
+        write(&mf, &diff.name_status)?;
+        Some(fs::canonicalize(&mf).unwrap_or(mf))
+    } else {
+        None
+    };
+
+    let prev_result_path = run.join("verify-prev-result.md");
+    let prev_result_text = read(&prev_result_path);
+    if prev_result_text.trim().is_empty() {
+        return Err(format!(
+            "--verify-fixes 留存的上轮审查结论缺失或为空（{}），请重新发起完整只读审查",
+            prev_result_path.display()
+        ));
+    }
+    let prev_result_abs = fs::canonicalize(&prev_result_path).unwrap_or(prev_result_path);
+    let root_result_path = run.join("verify-root-result.md");
+    let root_result_abs = root_result_path
+        .is_file()
+        .then(|| fs::canonicalize(&root_result_path).unwrap_or(root_result_path));
+
+    let prompt_path = run.join("prompt.md");
+    let prompt_md = read(&prompt_path);
+    let split = meta["userPromptLen"]
+        .as_u64()
+        .map(|n| n as usize)
+        .filter(|&idx| idx <= prompt_md.len() && prompt_md.is_char_boundary(idx));
+    let raw_brief = {
+        let rb = read(run.join("raw-brief.md"));
+        if !rb.trim().is_empty() {
+            rb
+        } else if let Some(idx) = split {
+            prompt_md[..idx].to_string()
+        } else {
+            prompt_md.clone()
+        }
+    };
+
+    let risks = crate::card::evaluate_diff_rule_risks(meta, &diff.raw_diff);
+    let composed = crate::review::build_verify_fixes_prompt(
+        &raw_brief,
+        &prev_run,
+        &root_review_run,
+        round,
+        &prev_tree,
+        &current_tree,
+        &prev_result_text,
+        &prev_result_abs,
+        root_result_abs.as_deref(),
+        &diff,
+        &patch_abs,
+        manifest_abs.as_deref(),
+        &repo_dir,
+        &risks,
+    );
+    let suffix_body = split
+        .map(|idx| prompt_md[idx..].trim_start_matches('\n'))
+        .unwrap_or("");
+    let rewritten = if suffix_body.is_empty() {
+        format!("{}\n", composed.trim_end_matches('\n'))
+    } else {
+        format!("{}\n\n{suffix_body}", composed.trim_end_matches('\n'))
+    };
+    write(&prompt_path, &rewritten)?;
+    meta["userPromptLen"] = json!(composed.trim_end_matches('\n').len());
+    write_meta_preserving_caller(run, meta)?;
+    crate::refs::pin_run(run, meta);
+    Ok(None)
+}
+
 fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> Res<()> {
     let mut meta = json(run.join("meta.json"));
     if !s(&meta, "after").is_empty() {
@@ -4086,6 +4236,9 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
             write_meta_preserving_caller(run, &mut meta)?;
             crate::refs::pin_run(run, &meta);
         }
+    }
+    if prepare_verify_fixes_in_supervisor(run, &mut meta)?.is_some() {
+        return Ok(());
     }
     let started = epoch();
     let mut setup_error = None;
@@ -6689,6 +6842,306 @@ mod token_tests {
             drained.error
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_fixes_supervisor_same_tree_short_circuit_uncommitted_delta_in_and_chain() {
+        let base = std::env::temp_dir().join(format!(
+            "rway-vf-sup-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        git(&repo, &["config", "user.name", "t"]).unwrap();
+        git(&repo, &["config", "user.email", "t@t"]).unwrap();
+        write(repo.join("src.rs"), "pub fn answer() -> i32 { 1 }\n").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(&repo, &["commit", "-q", "-m", "init"]).unwrap();
+        let tree_a = git_text(&repo, &["rev-parse", "HEAD^{tree}"]).unwrap();
+
+        // 1. Same-tree short-circuit (zero model calls)
+        let run_same = base.join("run-same");
+        fs::create_dir_all(&run_same).unwrap();
+        write(run_same.join("raw-brief.md"), "复审无改动场景").unwrap();
+        write(run_same.join("verify-prev-result.md"), "上轮指出 1 个问题").unwrap();
+        write(run_same.join("prompt.md"), "复审无改动场景\n\n[contract suffix]\n").unwrap();
+        let mut meta_same = json!({
+            "run": "run-same",
+            "dir": run_same,
+            "repoKey": repo,
+            "top": repo,
+            "workdir": repo,
+            "mode": "read-only",
+            "parent": Value::Null,
+            "worktree": { "source": repo, "path": repo },
+            "base": { "tree": tree_a },
+            "userPromptLen": "复审无改动场景".len(),
+            "verifyFixes": {
+                "prevGitCommonDir": repo.canonicalize().unwrap().join(".git"),
+                "prevRun": "rev-A",
+                "rootReviewRun": "rev-A",
+                "round": 2,
+                "prevTree": tree_a,
+                "currentTree": "",
+            }
+        });
+        write_json(run_same.join("meta.json"), &meta_same).unwrap();
+        let short = prepare_verify_fixes_in_supervisor(&run_same, &mut meta_same).unwrap();
+        assert!(short.is_some(), "same tree must short-circuit before model invocation");
+        let sum = json(run_same.join("summary.json"));
+        assert_eq!(s(&sum, "state"), "failed");
+        assert!(b(&sum, "verifyFixesNoDelta"));
+        assert!(s(&sum, "error").contains("未发现代码增量"), "got: {}", s(&sum, "error"));
+        assert!(s(&sum, "error").contains("普通只读审查"), "got: {}", s(&sum, "error"));
+        assert!(meta_same["parent"].is_null());
+        // Verify refs/delegate/run-same/verify-from was pinned!
+        let pinned = git_text(&repo, &["rev-parse", "--verify", "refs/delegate/run-same/verify-from"]).unwrap();
+        assert_eq!(pinned, tree_a);
+
+        // 2. Uncommitted working-tree fix snapshot delta (A -> B)
+        write(repo.join("src.rs"), "pub fn answer() -> i32 { 42 }\n").unwrap();
+        let run_b = base.join("run-b");
+        fs::create_dir_all(&run_b).unwrap();
+        let snap_b = changes::snapshot(&repo, &run_b, &[]).expect("snapshot uncommitted edit");
+        let tree_b = s(&snap_b, "tree").to_string();
+        assert_ne!(tree_a, tree_b);
+        write(run_b.join("raw-brief.md"), "核验未提交修复").unwrap();
+        write(run_b.join("verify-prev-result.md"), "A 结论：answer() 返回 1 错误").unwrap();
+        write(run_b.join("prompt.md"), "核验未提交修复\n\n只读约束尾巴\n").unwrap();
+        let mut meta_b = json!({
+            "run": "run-b",
+            "dir": run_b,
+            "repoKey": repo,
+            "top": repo,
+            "workdir": repo,
+            "mode": "read-only",
+            "parent": Value::Null,
+            "worktree": { "source": repo, "path": repo },
+            "base": snap_b,
+            "userPromptLen": "核验未提交修复".len(),
+            "verifyFixes": {
+                "prevGitCommonDir": repo.canonicalize().unwrap().join(".git"),
+                "prevRun": "rev-A",
+                "rootReviewRun": "rev-A",
+                "round": 2,
+                "prevTree": tree_a,
+                "currentTree": "",
+            }
+        });
+        write_json(run_b.join("meta.json"), &meta_b).unwrap();
+        assert!(prepare_verify_fixes_in_supervisor(&run_b, &mut meta_b).unwrap().is_none());
+        assert_eq!(s(&meta_b["verifyFixes"], "currentTree"), tree_b);
+        assert!(meta_b["parent"].is_null());
+        let prompt_b = read(run_b.join("prompt.md"));
+        assert!(prompt_b.contains("## 1. 当前复审任务与范围"), "{prompt_b}");
+        assert!(prompt_b.contains("## 2. 上轮审查结论"), "{prompt_b}");
+        assert!(prompt_b.contains("## 3. 两树增量 diff"), "{prompt_b}");
+        assert!(prompt_b.contains("## 4. 复审输出约定"), "{prompt_b}");
+        assert!(prompt_b.contains("+pub fn answer() -> i32 { 42 }"), "{prompt_b}");
+        assert!(prompt_b.contains("只读约束尾巴"), "contract suffix must be preserved: {prompt_b}");
+        assert!(run_b.join("verify-fixes.patch").is_file());
+
+        // 3. A -> B -> C chain with reconstructed --in tree (round=3, rootReviewRun=rev-A, parent=null)
+        write(repo.join("src.rs"), "pub fn answer() -> i32 { 100 }\n").unwrap();
+        let run_c = base.join("run-c");
+        fs::create_dir_all(&run_c).unwrap();
+        let snap_c = changes::snapshot(&repo, &run_c, &[]).expect("snapshot C");
+        let tree_c = s(&snap_c, "tree").to_string();
+        assert_ne!(tree_b, tree_c);
+        write(run_c.join("raw-brief.md"), "第 3 轮复审归档 --in 快照").unwrap();
+        write(run_c.join("verify-prev-result.md"), "B 结论：需改为 100").unwrap();
+        write(run_c.join("verify-root-result.md"), "A 根审查结论原文").unwrap();
+        write(run_c.join("prompt.md"), "第 3 轮复审归档 --in 快照\n\n只读尾巴\n").unwrap();
+        let mut meta_c = json!({
+            "run": "run-c",
+            "dir": run_c,
+            "repoKey": repo,
+            "top": repo,
+            "workdir": repo,
+            "mode": "read-only",
+            "parent": Value::Null,
+            "worktree": {
+                "source": repo,
+                "in": base.join("archived-writer"),
+                "reconstructedTree": tree_c,
+            },
+            "base": { "tree": tree_c },
+            "userPromptLen": "第 3 轮复审归档 --in 快照".len(),
+            "verifyFixes": {
+                "prevGitCommonDir": repo.canonicalize().unwrap().join(".git"),
+                "prevRun": "run-b",
+                "rootReviewRun": "rev-A",
+                "round": 3,
+                "prevTree": tree_b,
+                "currentTree": "",
+            }
+        });
+        write_json(run_c.join("meta.json"), &meta_c).unwrap();
+        assert!(prepare_verify_fixes_in_supervisor(&run_c, &mut meta_c).unwrap().is_none());
+        assert_eq!(s(&meta_c["verifyFixes"], "prevRun"), "run-b");
+        assert_eq!(s(&meta_c["verifyFixes"], "rootReviewRun"), "rev-A");
+        assert_eq!(meta_c["verifyFixes"]["round"], json!(3));
+        assert_eq!(s(&meta_c["verifyFixes"], "prevTree"), tree_b);
+        assert_eq!(s(&meta_c["verifyFixes"], "currentTree"), tree_c);
+        assert!(meta_c["parent"].is_null());
+        let prompt_c = read(run_c.join("prompt.md"));
+        assert!(prompt_c.contains("第 3 轮复审，根审查：`rev-A`"), "{prompt_c}");
+        assert!(prompt_c.contains("verify-root-result.md"), "A->B->C must include root review pointer: {prompt_c}");
+        assert!(prompt_c.contains("+pub fn answer() -> i32 { 100 }"), "{prompt_c}");
+        let pinned_c = git_text(&repo, &["rev-parse", "--verify", "refs/delegate/run-c/verify-from"]).unwrap();
+        assert_eq!(pinned_c, tree_b);
+
+        // 4. Cleanup race / missing prevTree fails closed
+        let run_race = base.join("run-race");
+        fs::create_dir_all(&run_race).unwrap();
+        write(run_race.join("verify-prev-result.md"), "prev").unwrap();
+        let mut meta_race = json!({
+            "run": "run-race",
+            "dir": run_race,
+            "repoKey": repo,
+            "top": repo,
+            "workdir": repo,
+            "mode": "read-only",
+            "worktree": { "source": repo, "path": repo },
+            "base": { "tree": tree_c },
+            "verifyFixes": {
+                "prevGitCommonDir": repo.canonicalize().unwrap().join(".git"),
+                "prevRun": "rev-gone",
+                "rootReviewRun": "rev-gone",
+                "round": 2,
+                "prevTree": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                "currentTree": "",
+            }
+        });
+        write_json(run_race.join("meta.json"), &meta_race).unwrap();
+        let race_err = prepare_verify_fixes_in_supervisor(&run_race, &mut meta_race).unwrap_err();
+        assert!(
+            race_err.contains("fail-closed") || race_err.contains("不可用"),
+            "missing prevTree must fail closed, got: {race_err}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_fixes_supervisor_rejects_changed_source_and_failed_base_pin() {
+        let base = std::env::temp_dir().join(format!("rway-vf-pin-{}", now_ns()));
+        let repo = base.join("repo");
+        let other = base.join("other");
+        let run = base.join("verify");
+        fs::create_dir_all(&run).unwrap();
+        for dir in [&repo, &other] {
+            fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q"]).unwrap();
+            git(dir, &["write-tree"]).unwrap();
+            write(dir.join("fix"), "fixed").unwrap();
+            git(dir, &["add", "fix"]).unwrap();
+            git(dir, &["write-tree"]).unwrap();
+        }
+        let tree = git_text(&repo, &["write-tree"]).unwrap();
+        let prev = git_text(&repo, &["hash-object", "-t", "tree", "-w", "/dev/null"]).unwrap();
+        assert_ne!(tree, prev);
+        let mut meta = json!({
+            "run": "verify", "repoKey": repo, "workdir": repo,
+            "worktree": {"source": other, "in": base.join("writer")},
+            "base": {"tree": tree},
+            "verifyFixes": {
+                "prevGitCommonDir": repo.canonicalize().unwrap().join(".git"),
+                "prevTree": prev, "prevRun": "previous", "currentTree": "",
+            }
+        });
+        write(run.join("prompt.md"), "original").unwrap();
+        write(run.join("verify-prev-result.md"), "previous result").unwrap();
+        write_json(run.join("meta.json"), &meta).unwrap();
+        let err = prepare_verify_fixes_in_supervisor(&run, &mut meta).unwrap_err();
+        assert!(err.contains("拒绝跨仓"), "{err}");
+        assert!(!run.join("verify-fixes.patch").exists());
+
+        // A real Git ref namespace collision blocks only the base update.
+        meta["worktree"]["source"] = json!(repo);
+        write_json(run.join("meta.json"), &meta).unwrap();
+        git(&repo, &["update-ref", "refs/delegate/verify/base/blocked", &tree]).unwrap();
+        let err = prepare_verify_fixes_in_supervisor(&run, &mut meta).unwrap_err();
+        assert!(err.contains("钉住当前基线树失败") && err.contains("/verify/base"), "{err}");
+        assert_eq!(git_text(&repo, &["rev-parse", "--verify", "refs/delegate/verify/verify-from"]).unwrap(), prev);
+        assert_eq!(meta["verifyFixes"]["currentTree"], "");
+        assert_eq!(read(run.join("prompt.md")), "original");
+        assert!(!run.join("verify-fixes.patch").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn verify_fixes_active_in_worktree_snapshot_and_pin_cleanup() {
+        let base = std::env::temp_dir().join(format!(
+            "rway-vf-active-in-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let repo = base.join("repo");
+        let wt = base.join("writer-wt");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        git(&repo, &["config", "user.name", "t"]).unwrap();
+        git(&repo, &["config", "user.email", "t@t"]).unwrap();
+        write(repo.join("app.rs"), "pub fn run() { println!(\"v1\"); }\n").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(&repo, &["commit", "-q", "-m", "init"]).unwrap();
+        let tree_prev = git_text(&repo, &["rev-parse", "HEAD^{tree}"]).unwrap();
+
+        // Create a live linked worktree representing an active `--in` writer run with uncommitted fix
+        git(&repo, &["worktree", "add", "--detach", &wt.to_string_lossy(), "HEAD"]).unwrap();
+        write(wt.join("app.rs"), "pub fn run() { println!(\"v2-fixed\"); }\n").unwrap();
+
+        let run_dir = base.join("run-in-vf");
+        fs::create_dir_all(&run_dir).unwrap();
+        let in_snap = changes::snapshot(&wt, &run_dir, &[]).expect("snapshot live --in worktree");
+        let in_tree = s(&in_snap, "tree").to_string();
+        assert_ne!(tree_prev, in_tree);
+
+        write(run_dir.join("raw-brief.md"), "复审活跃 --in worktree 修复").unwrap();
+        write(run_dir.join("verify-prev-result.md"), "上轮指出输出仍为 v1").unwrap();
+        write(run_dir.join("prompt.md"), "复审活跃 --in worktree 修复\n\n[ro]\n").unwrap();
+        let mut meta = json!({
+            "run": "run-in-vf",
+            "dir": run_dir,
+            "repoKey": repo,
+            "top": repo,
+            "workdir": repo,
+            "mode": "read-only",
+            "parent": Value::Null,
+            "worktree": {
+                "source": wt,
+                "in": base.join("writer-run"),
+            },
+            "base": in_snap,
+            "userPromptLen": "复审活跃 --in worktree 修复".len(),
+            "verifyFixes": {
+                "prevGitCommonDir": repo.canonicalize().unwrap().join(".git"),
+                "prevRun": "rev-1",
+                "rootReviewRun": "rev-1",
+                "round": 2,
+                "prevTree": tree_prev,
+                "currentTree": "",
+            }
+        });
+        write_json(run_dir.join("meta.json"), &meta).unwrap();
+
+        assert!(prepare_verify_fixes_in_supervisor(&run_dir, &mut meta).unwrap().is_none());
+        let prompt = read(run_dir.join("prompt.md"));
+        assert!(prompt.contains("v2-fixed"), "expected live --in worktree delta in prompt: {prompt}");
+        let pinned = git_text(&repo, &["rev-parse", "--verify", "refs/delegate/run-in-vf/verify-from"]).unwrap();
+        assert_eq!(pinned, tree_prev);
+        let pinned_base = git_text(&repo, &["rev-parse", "--verify", "refs/delegate/run-in-vf/base"]).unwrap();
+        assert_eq!(pinned_base, in_tree);
+
+        // Cleanup removes verify-from ref cleanly
+        crate::refs::delete_run(&run_dir, &meta);
+        assert!(git_text(&repo, &["rev-parse", "--verify", "refs/delegate/run-in-vf/verify-from"]).is_err());
+
+        let _ = git(&repo, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
         let _ = fs::remove_dir_all(&base);
     }
 }

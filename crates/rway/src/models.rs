@@ -1253,14 +1253,13 @@ mod tests {
         }
         assert!(guard_images(&pick.model, &[]).is_ok());
         assert!(guard_images("provider/gpt-sol", &pi).is_ok());
-        std::env::set_var("DELEGATE_REVIEW_MODEL", "spot");
-        assert_eq!(
-            super::pick(&c, "review", None, &pi, now, &|_| 0)
-                .unwrap()
-                .model,
-            "spot/deepseek"
-        );
-        std::env::remove_var("DELEGATE_REVIEW_MODEL");
+        // Other modules resolve the review tier in parallel without taking ENV.
+        // Exercise the same rule override using a test-only tier name.
+        c["tiers"]["test_review"] = c["tiers"]["review"].clone();
+        std::env::set_var("DELEGATE_TEST_REVIEW_MODEL", "spot");
+        let overridden = super::pick(&c, "test_review", None, &pi, now, &|_| 0);
+        std::env::remove_var("DELEGATE_TEST_REVIEW_MODEL");
+        assert_eq!(overridden.unwrap().model, "spot/deepseek");
     }
     #[test]
     fn alias_object_validation_and_resolution() {

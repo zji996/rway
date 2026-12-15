@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rway`：新增 `--read-only --verify-fixes <prev-run>` 独立增量复审，核对实际快照来源、校验两树引用，同树时跳过模型调用，归档保留上轮与根审查结论。大 diff 索引含复制提示最多 8 KiB，长地图首屏含章节目录、原文路径和脚注最多 6 KiB。
+
 - `rway`：新增只读客观指标聚合子命令 `rway fit stats [--class build|hard|review|design] [--days 30] [--json]`（`fit_stats.rs`）——基于 `history.jsonl` 并按 `runId` 左连接 `agy-usage.jsonl` 补齐缺失费率，严格按 `(class, alias, model, thinking)` 跨代分桶统计样本数（`<10` 显式标 `样本不足`）、首通率、返工率、耗时 P50/P90 及仅计 `known` 样本的 fail-closed 均价/总价，并只读附带 `fit.json` 人工短评，永不改写 `fit.json` 或 `config.json`（W1018 M9）。
 
 - `rway`：完成模型无关路由收官（W1016 M7）——`skill/SKILL.md`、`skill/references/{model-routing,configuration,worktable}.md`、`evals/rway.md` 及核心运行时注释/提示全面去固定代际型号脱钩，确立按 `--class`/`--tier` 经配置 `roles`/`classModels`/`tiers` 派发及 `route explain`/`promote`/`rollback` + `config migrate-models` 工作流；在 `scripts/check.sh` 新增静态回归守卫防止硬编码型号回流（豁免 `config_migrate.rs`、`presets/*.json`、测试代码与历史 `CHANGELOG.md`），并新增 `tests/test_rway_model_agnostic.py` 以全新虚构型号与别名纯改配置端到端验收常规委派、高危升审、返工升档、显式 `quotaPool` 自动切池与 fail-closed、试飞晋级及秒级回滚与在途隔离。

@@ -73,6 +73,7 @@ pub struct Options {
     pub full: bool,
     pub run: Option<String>,
     pub in_run: Option<String>,
+    pub verify_fixes: Option<String>,
     pub minor: bool,
     pub over_limit: Option<String>,
     pub rework: Option<Value>,
@@ -160,6 +161,7 @@ pub(crate) fn launch_valid_flags(reply: bool, collect: bool) -> Vec<&'static str
             "--in-place",
             "--worktree",
             "--in",
+            "--verify-fixes",
             "--protect",
             "--protect-reason",
             "--retries",
@@ -204,6 +206,7 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
                 "--in-place",
                 "--worktree",
                 "--in",
+                "--verify-fixes",
                 "--share",
                 "--protect",
                 "--protect-reason",
@@ -271,6 +274,7 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
             "--max",
             "--after",
             "--in",
+            "--verify-fixes",
             "--map",
             "--over-limit",
             "--work",
@@ -342,6 +346,13 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
                     return Err("--after was removed in 6.22.0: wait for the upstream run and start the next step directly".into())
                 }
                 "--in" => o.in_run = Some(v),
+                "--verify-fixes" if !reply => {
+                    let trimmed = v.trim();
+                    if trimmed.is_empty() {
+                        return Err("--verify-fixes requires a non-empty previous review run id".into());
+                    }
+                    o.verify_fixes = Some(trimmed.to_string());
+                }
                 "--map" if !reply => o.map = Some(v),
                 "--over-limit" if reply => o.over_limit = Some(v),
                 "--work" => {
@@ -475,17 +486,33 @@ pub fn parse_launch(args: &[String], reply: bool, collect: bool) -> Res<Options>
             || o.parallel
             || o.provider.is_some()
             || o.in_run.is_some()
+            || o.verify_fixes.is_some()
         {
             return Err("unrecognized reply option".into());
         }
     } else if o.fresh || o.sync || o.no_sync || o.wait {
         return Err("--fresh, --sync, --no-sync and --wait are only for reply".into());
     }
-    if o.in_run.is_some() && !o.read_only {
+    if o.in_run.is_some() && !o.read_only && o.tier.as_deref() != Some("review") {
         return Err("--in requires --read-only".into());
     }
     if o.in_run.is_some() && o.in_place {
         return Err("--in and --in-place contradict each other".into());
+    }
+    if o.verify_fixes.is_some() {
+        let is_review_tier = o.tier.as_deref() == Some("review");
+        if o.tier.as_deref() == Some("scout") {
+            return Err("--verify-fixes cannot combine with --tier scout".into());
+        }
+        if !o.read_only && !is_review_tier {
+            return Err("--verify-fixes requires --read-only or --tier review".into());
+        }
+        if o.in_place {
+            return Err("--verify-fixes and --in-place are mutually exclusive; incremental re-review requires an isolated snapshot".into());
+        }
+        if o.map.is_some() {
+            return Err("--verify-fixes and --map are mutually exclusive".into());
+        }
     }
     if o.card.is_some() && !o.work.is_empty() {
         return Err("--card and --work are mutually exclusive; pass --name \"<title>\" to name the run".into());
@@ -537,6 +564,14 @@ fn choose_tier(o: &mut Options) -> Res<()> {
     }
     if o.shell && !o.read_only {
         return Err("--shell requires --read-only or --tier scout|review".into());
+    }
+    if o.verify_fixes.is_some() {
+        if o.tier.as_deref() == Some("scout") {
+            return Err("--verify-fixes cannot combine with --tier scout".into());
+        }
+        if !o.read_only {
+            return Err("--verify-fixes requires --read-only or --tier review".into());
+        }
     }
     if o.model.is_some() {
         o.agent_pinned = true;
@@ -2041,7 +2076,11 @@ fn run_slug_for_name(name: &str) -> String {
 }
 
 fn should_scout_high_cost_review(o: &Options, in_run: Option<&Path>, config: &Value) -> bool {
-    if !o.read_only || o.tier.as_deref() == Some("scout") || !o.images.is_empty() || in_run.is_some()
+    if !o.read_only
+        || o.tier.as_deref() == Some("scout")
+        || !o.images.is_empty()
+        || in_run.is_some()
+        || o.verify_fixes.is_some()
     {
         return false;
     }
@@ -2377,6 +2416,302 @@ fn validate_and_dedup_work_ids(raw_ids: &[String]) -> Res<Vec<crate::work::WorkI
     Ok(items)
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedVerifyFixes {
+    pub prev_run_id: String,
+    pub prev_git_common_dir: PathBuf,
+    pub root_review_run: String,
+    pub round: u64,
+    pub prev_tree: String,
+    pub prev_result_text: String,
+    pub root_result_text: Option<String>,
+}
+
+fn is_valid_git_oid(oid: &str) -> bool {
+    let len = oid.len();
+    (len == 40 || len == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn resolve_verify_fixes_prev(prev_arg: &str, repo: &Path) -> Res<ResolvedVerifyFixes> {
+    let prev_arg = prev_arg.trim();
+    if prev_arg.is_empty() {
+        return Err("--verify-fixes requires a non-empty previous review run id".into());
+    }
+    let prev_dir = runs::resolve(prev_arg)
+        .map_err(|e| format!("--verify-fixes 无法解析上轮审查运行 {prev_arg:?}：{e}"))?;
+    let prev_meta = json(prev_dir.join("meta.json"));
+    if !prev_meta.is_object() {
+        return Err(format!(
+            "--verify-fixes 上轮审查 {prev_arg:?} 缺少有效 meta.json，无法安全复审；请重新发起完整只读审查"
+        ));
+    }
+    let prev_run_id = {
+        let r = s(&prev_meta, "run");
+        if !r.is_empty() {
+            r.to_string()
+        } else if crate::archive::is_record(&prev_dir) {
+            prev_dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            prev_dir
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+
+    // 1. Same Git common-dir identity check (reuse refs::repo_git_dir)
+    let prev_git = crate::refs::repo_git_dir(&prev_dir, &prev_meta).ok_or_else(|| {
+        format!(
+            "--verify-fixes {prev_run_id}: 无法识别上轮审查所属 Git 仓库，拒绝复审；请重新发起完整只读审查"
+        )
+    })?;
+    let prev_git_common_dir = fs::canonicalize(prev_git)
+        .map_err(|e| format!("--verify-fixes 无法确认上轮审查的 Git common-dir：{e}"))?;
+    crate::refs::check_verify_source(repo, &prev_git_common_dir)?;
+
+    // 2. Must be finished successfully
+    let st = runs::state(&prev_dir);
+    if runs::active(&st) {
+        return Err(format!(
+            "--verify-fixes {prev_run_id}: 上轮审查尚未完成（当前状态：{st}），请等待完成后再发起增量复审"
+        ));
+    }
+    if st != "answered" {
+        return Err(format!(
+            "--verify-fixes {prev_run_id}: 上轮审查未成功完成（状态：{st}），无法作为增量复审基线；请重新发起完整只读审查"
+        ));
+    }
+
+    // 3. Must be a read-only review with a provable isolated snapshot (reject --in-place)
+    let prev_mode = s(&prev_meta, "mode");
+    if prev_mode != "read-only" {
+        return Err(format!(
+            "--verify-fixes {prev_run_id}: 上轮运行不是只读审查（mode={prev_mode}），仅支持基于已完成只读审查增量复审"
+        ));
+    }
+    if !prev_meta["worktree"].is_object() {
+        return Err(format!(
+            "--verify-fixes {prev_run_id}: 上轮审查未使用隔离快照（如 --in-place），无法证明基线树与审查视图一致；首版拒绝增量复审，请重新发起完整只读审查"
+        ));
+    }
+
+    // 4. Non-empty result.md (supports cleaned/archived runs when result is preserved)
+    let archive_dir = resolve_upstream_archive_dir(&prev_dir, &prev_meta);
+    let Some(result_path) =
+        find_upstream_record_file(&prev_dir, archive_dir.as_deref(), "result.md")
+    else {
+        return Err(format!(
+            "--verify-fixes {prev_run_id}: 上轮审查结果已缺失（找不到 result.md），无法复审；请重新发起完整只读审查"
+        ));
+    };
+    let prev_result_text = fs::read_to_string(&result_path).map_err(|e| {
+        format!(
+            "--verify-fixes {prev_run_id}: 无法读取上轮审查结果 {}：{e}",
+            result_path.display()
+        )
+    })?;
+    if prev_result_text.trim().is_empty() {
+        return Err(format!(
+            "--verify-fixes {prev_run_id}: 上轮审查结果为空（result.md 为空），无法复审；请重新发起完整只读审查"
+        ));
+    }
+
+    // 5. Strict Git tree baseline: must be prev.meta.base.tree, existing, and a Git tree object.
+    // Never fall back to HEAD, chainBase, or changes.patch.
+    let prev_tree = s(&prev_meta["base"], "tree").trim().to_string();
+    if !is_valid_git_oid(&prev_tree) {
+        return Err(format!(
+            "--verify-fixes {prev_run_id}: 上轮审查缺少精确基线树（meta.base.tree 缺失或无效），拒绝猜测性回退；请重新发起完整只读审查"
+        ));
+    }
+    match git_object_type(repo, &prev_tree).as_deref() {
+        Some("tree") => {}
+        Some(other) => {
+            return Err(format!(
+                "--verify-fixes {prev_run_id}: 上轮基线对象 {prev_tree} 类型为 {other} 而非 Git tree，拒绝复审；请重新发起完整只读审查"
+            ));
+        }
+        None => {
+            return Err(format!(
+                "--verify-fixes {prev_run_id}: 上轮精确基线树 {prev_tree} 在当前仓库中不存在（可能已被清理回收），请重新发起完整只读审查"
+            ));
+        }
+    }
+
+    // 6. A -> B -> C chain metadata (never sets `parent`)
+    let (root_review_run, round, root_result_text) = if prev_meta["verifyFixes"].is_object() {
+        let vf = &prev_meta["verifyFixes"];
+        let root_id = {
+            let r = s(vf, "rootReviewRun");
+            if !r.is_empty() {
+                r.to_string()
+            } else {
+                prev_run_id.clone()
+            }
+        };
+        let prev_round = vf["round"].as_u64().unwrap_or(2);
+        let root_text = find_upstream_record_file(
+            &prev_dir,
+            archive_dir.as_deref(),
+            "verify-root-result.md",
+        )
+        .or_else(|| {
+            (prev_round == 2)
+                .then(|| {
+                    find_upstream_record_file(
+                        &prev_dir,
+                        archive_dir.as_deref(),
+                        "verify-prev-result.md",
+                    )
+                })
+                .flatten()
+        })
+        .and_then(|p| fs::read_to_string(p).ok())
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| {
+            let root_dir = runs::resolve(&root_id).ok()?;
+            let root_meta = json(root_dir.join("meta.json"));
+            let root_arch = resolve_upstream_archive_dir(&root_dir, &root_meta);
+            let p = find_upstream_record_file(&root_dir, root_arch.as_deref(), "result.md")?;
+            fs::read_to_string(p).ok().filter(|t| !t.trim().is_empty())
+        });
+        (root_id, prev_round.saturating_add(1), root_text)
+    } else {
+        (prev_run_id.clone(), 2, None)
+    };
+
+    Ok(ResolvedVerifyFixes {
+        prev_run_id,
+        prev_git_common_dir,
+        root_review_run,
+        round,
+        prev_tree,
+        prev_result_text,
+        root_result_text,
+    })
+}
+
+struct StartSnapshot {
+    in_run: Option<PathBuf>,
+    prior: Value,
+    workdir: PathBuf,
+    repo: Option<PathBuf>,
+    resolved_verify_fixes: Option<ResolvedVerifyFixes>,
+    reconstructed_in: Option<ReconstructedInSnapshot>,
+}
+
+fn resolve_start_snapshot(o: &Options) -> Res<StartSnapshot> {
+    let in_run = o.in_run.as_deref().map(runs::resolve).transpose()?;
+    let prior = if let Some(upstream) = &in_run {
+        if active(&state(upstream)) {
+            return Err("--in requires a finished run".into());
+        }
+        let prior = json(upstream.join("meta.json"));
+        if !prior["worktree"].is_object() || s(&prior["worktree"], "path").is_empty() {
+            return Err("--in requires a run with a worktree".into());
+        }
+        prior
+    } else {
+        Value::Null
+    };
+    let workdir = PathBuf::from(
+        o.workdir
+            .clone()
+            .or_else(|| {
+                in_run.as_ref().and_then(|_| {
+                    let sw = s(&prior["worktree"], "sourceWorkdir");
+                    if !sw.is_empty() && Path::new(sw).is_dir() {
+                        Some(sw.to_string())
+                    } else {
+                        let src = s(&prior["worktree"], "source");
+                        (!src.is_empty() && Path::new(src).is_dir()).then(|| src.to_string())
+                    }
+                })
+            })
+            .unwrap_or_else(|| {
+                env::current_dir()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into()
+            }),
+    );
+    if !workdir.is_dir() {
+        return Err(format!("workdir does not exist: {}", workdir.display()));
+    }
+    let workdir = workdir.canonicalize().map_err(|e| e.to_string())?;
+    if o.in_place && o.worktree {
+        return Err("--in-place and --worktree contradict each other".into());
+    }
+    let repo = git_top_fast(&workdir);
+    if o.shell && (repo.is_none() || o.in_place) {
+        return Err("--shell requires a git worktree snapshot (not --in-place)".into());
+    }
+    let resolved_verify_fixes = if let Some(prev_arg) = o.verify_fixes.as_deref() {
+        let top = repo.as_deref().ok_or_else(|| {
+            format!(
+                "--verify-fixes requires a git repository: {}",
+                workdir.display()
+            )
+        })?;
+        Some(resolve_verify_fixes_prev(prev_arg, top)?)
+    } else {
+        None
+    };
+    let reconstructed_in = if let Some(upstream) = &in_run {
+        if is_upstream_worktree_live(upstream, &prior) {
+            if let Some(vf) = &resolved_verify_fixes {
+                let source = Path::new(s(&prior["worktree"], "path"));
+                crate::refs::check_verify_source(source, &vf.prev_git_common_dir)?;
+            }
+            None
+        } else {
+            if let Some(vf) = &resolved_verify_fixes {
+                // Reconstruction can fall back to --workdir if the original source vanished.
+                let origin = crate::refs::repo_git_dir(upstream, &prior)
+                    .ok_or("--verify-fixes 无法确认 --in 上游仓库的 Git common-dir")?;
+                crate::refs::check_verify_source(&origin, &vf.prev_git_common_dir)?;
+            }
+            let rec = reconstruct_in_snapshot(upstream, &prior, &workdir)?;
+            if let Some(vf) = &resolved_verify_fixes {
+                crate::refs::check_verify_source(&rec.origin_repo, &vf.prev_git_common_dir)?;
+            }
+            let rid = {
+                let r = s(&prior, "run");
+                if !r.is_empty() {
+                    r.to_string()
+                } else {
+                    upstream
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            };
+            eprintln!(
+                "{cli}: --in {rid} 的原 worktree 已清理，已从归档（{}）重建只读快照",
+                rec.summary, cli = crate::common::cli_name()
+            );
+            Some(rec)
+        }
+    } else {
+        None
+    };
+    Ok(StartSnapshot {
+        in_run,
+        prior,
+        workdir,
+        repo,
+        resolved_verify_fixes,
+        reconstructed_in,
+    })
+}
+
 pub fn start(mut o: Options) -> Res<PathBuf> {
     if let Some(e) = nesting_error() {
         return Err(e);
@@ -2400,76 +2735,14 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
             ));
         }
     }
-    let in_run = o.in_run.as_deref().map(runs::resolve).transpose()?;
-    if let Some(upstream) = &in_run {
-        if active(&state(upstream)) {
-            return Err("--in requires a finished run".into());
-        }
-        let prior = json(upstream.join("meta.json"));
-        if !prior["worktree"].is_object() || s(&prior["worktree"], "path").is_empty() {
-            return Err("--in requires a run with a worktree".into());
-        }
-    }
-    let workdir = PathBuf::from(
-        o.workdir
-            .clone()
-            .or_else(|| {
-                in_run.as_ref().and_then(|r| {
-                    let prior = json(r.join("meta.json"));
-                    let sw = s(&prior["worktree"], "sourceWorkdir");
-                    if !sw.is_empty() && Path::new(sw).is_dir() {
-                        Some(sw.to_string())
-                    } else {
-                        let src = s(&prior["worktree"], "source");
-                        (!src.is_empty() && Path::new(src).is_dir()).then(|| src.to_string())
-                    }
-                })
-            })
-            .unwrap_or_else(|| {
-                env::current_dir()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into()
-            }),
-    );
-    if !workdir.is_dir() {
-        return Err(format!("workdir does not exist: {}", workdir.display()));
-    }
-    let workdir = workdir.canonicalize().map_err(|e| e.to_string())?;
-    let reconstructed_in = if let Some(upstream) = &in_run {
-        let prior = json(upstream.join("meta.json"));
-        if is_upstream_worktree_live(upstream, &prior) {
-            None
-        } else {
-            let rec = reconstruct_in_snapshot(upstream, &prior, &workdir)?;
-            let rid = {
-                let r = s(&prior, "run");
-                if !r.is_empty() {
-                    r.to_string()
-                } else {
-                    upstream
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                }
-            };
-            eprintln!(
-                "{cli}: --in {rid} 的原 worktree 已清理，已从归档（{}）重建只读快照",
-                rec.summary, cli = crate::common::cli_name()
-            );
-            Some(rec)
-        }
-    } else {
-        None
-    };
-    if o.in_place && o.worktree {
-        return Err("--in-place and --worktree contradict each other".into());
-    }
-    let repo = git_top_fast(&workdir);
-    if o.shell && (repo.is_none() || o.in_place) {
-        return Err("--shell requires a git worktree snapshot (not --in-place)".into());
-    }
+    let StartSnapshot {
+        in_run,
+        prior,
+        workdir,
+        repo,
+        resolved_verify_fixes,
+        reconstructed_in,
+    } = resolve_start_snapshot(&o)?;
     for item in &mut o.share {
         let path = std::path::absolute(&*item).map_err(|e| e.to_string())?;
         if !path.exists() {
@@ -2695,7 +2968,6 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
             }
         }
         if let Some(upstream) = &in_run {
-            let prior = json(upstream.join("meta.json"));
             if let Some(rec) = &reconstructed_in {
                 let mut wt = json!({
                     "source": rec.origin_repo,
@@ -2771,6 +3043,20 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
     }
     if !prompt_protected.is_empty() {
         extra["promptProtectedPaths"] = json!(prompt_protected);
+    }
+    if let Some(ref vf) = resolved_verify_fixes {
+        extra["verifyFixes"] = json!({
+            "prevRun": vf.prev_run_id,
+            "prevGitCommonDir": vf.prev_git_common_dir,
+            "rootReviewRun": vf.root_review_run,
+            "round": vf.round,
+            "prevTree": vf.prev_tree,
+            "currentTree": "",
+        });
+        extra["verifyFixesPrevResult"] = json!(&vf.prev_result_text);
+        if let Some(ref root_text) = vf.root_result_text {
+            extra["verifyFixesRootResult"] = json!(root_text);
+        }
     }
     if crate::agy::is_agy(o.model.as_deref().unwrap_or("")) {
         crate::agy_accounts::preflight_agy_model_for_dispatch(
@@ -4646,6 +4932,27 @@ where
     Ok(())
 }
 
+struct LaunchRollback {
+    run: PathBuf,
+    slot_file: PathBuf,
+    claimed_slot: Option<PathBuf>,
+    armed: bool,
+}
+impl Drop for LaunchRollback {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.run.join("launch.pid"));
+        if self.armed {
+            if let Some(slot) = &self.claimed_slot {
+                crate::pool::release(slot, &self.run);
+            }
+            let _ = fs::remove_file(&self.slot_file);
+            let meta = json(self.run.join("meta.json"));
+            crate::refs::delete_run(&self.run, &meta);
+            let _ = fs::remove_dir_all(&self.run);
+        }
+    }
+}
+
 pub fn launch(
     mut o: Options,
     prompt: &str,
@@ -4929,24 +5236,6 @@ pub fn launch(
         )
     };
 
-    struct LaunchRollback {
-        run: PathBuf,
-        slot_file: PathBuf,
-        claimed_slot: Option<PathBuf>,
-        armed: bool,
-    }
-    impl Drop for LaunchRollback {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(self.run.join("launch.pid"));
-            if self.armed {
-                if let Some(slot) = &self.claimed_slot {
-                    crate::pool::release(slot, &self.run);
-                }
-                let _ = fs::remove_file(&self.slot_file);
-                let _ = fs::remove_dir_all(&self.run);
-            }
-        }
-    }
     let mut rollback = LaunchRollback {
         run: run.clone(),
         slot_file,
@@ -5730,7 +6019,25 @@ pub fn launch(
         prompt.trim_end_matches('\n').len()
     };
     meta["userPromptLen"] = json!(user_prompt_len);
+    if extra["verifyFixes"].is_object() {
+        meta["verifyFixes"] = extra["verifyFixes"].clone();
+        write(run.join("raw-brief.md"), prompt)?;
+        let prev_res = s(extra, "verifyFixesPrevResult");
+        if !prev_res.is_empty() {
+            write(run.join("verify-prev-result.md"), prev_res)?;
+        }
+        let root_res = s(extra, "verifyFixesRootResult");
+        if !root_res.is_empty() {
+            write(run.join("verify-root-result.md"), root_res)?;
+        }
+    }
     write_json(run.join("meta.json"), &meta)?;
+    if extra["verifyFixes"].is_object() {
+        let prev_tree = s(&meta["verifyFixes"], "prevTree");
+        crate::refs::pin_slot_verified(&run, &meta, "verify-from", prev_tree).map_err(|e| {
+            format!("--verify-fixes 钉住上轮基线树失败（fail-closed）：{e}")
+        })?;
+    }
     if !s(&extra["syncedBase"], "commit").is_empty() {
         let commit = s(&extra["syncedBase"], "commit");
         write(run.join("worktree-base-commit"), commit)?;
@@ -7072,5 +7379,364 @@ mod purpose_tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_fixes_cli_flags_and_mutual_exclusions() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // Valid combinations on start and run
+        let o1 = parse_launch(&s(&["--read-only", "--verify-fixes", "prev-run-1", "核验修复"]), false, false).unwrap();
+        assert_eq!(o1.verify_fixes.as_deref(), Some("prev-run-1"));
+        assert!(o1.read_only);
+
+        let o2 = parse_launch(
+            &s(&[
+                "--tier", "review",
+                "--verify-fixes", "prev-run-1",
+                "--in", "writer-run-1",
+                "--image", "/tmp/shot.png",
+                "--no-scout",
+                "--model", "any-alias",
+                "--class", "review",
+                "跨模型复审",
+            ]),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(o2.verify_fixes.as_deref(), Some("prev-run-1"));
+        assert_eq!(o2.in_run.as_deref(), Some("writer-run-1"));
+        assert_eq!(o2.images, vec!["/tmp/shot.png".to_string()]);
+        assert!(o2.no_scout);
+
+        // Implies disabling auto scout even for high-cost read-only reviews
+        let high_cfg = json!({
+            "models": {
+                "expensive": { "id": "pi/model-x", "cost": "high" }
+            }
+        });
+        let mut o_high = Options::new();
+        o_high.read_only = true;
+        o_high.model = Some("pi/model-x".into());
+        o_high.model_name = Some("expensive".into());
+        assert!(should_scout_high_cost_review(&o_high, None, &high_cfg));
+        o_high.verify_fixes = Some("prev-run-1".into());
+        assert!(
+            !should_scout_high_cost_review(&o_high, None, &high_cfg),
+            "--verify-fixes must implicitly disable auto scout"
+        );
+
+        // Reject write mode (neither --read-only nor --tier review)
+        assert!(parse_launch(&s(&["--verify-fixes", "prev-1", "brief"]), false, false).is_err());
+        assert!(parse_launch(&s(&["--tier", "write", "--verify-fixes", "prev-1", "brief"]), false, false).is_err());
+        // Reject reply
+        assert!(parse_launch(&s(&["run-1", "--verify-fixes", "prev-1", "brief"]), true, false).is_err());
+        // Reject --map
+        assert!(parse_launch(&s(&["--read-only", "--verify-fixes", "prev-1", "--map", "m1", "brief"]), false, false).is_err());
+        // Reject --in-place
+        assert!(parse_launch(&s(&["--read-only", "--verify-fixes", "prev-1", "--in-place", "brief"]), false, false).is_err());
+        // Reject --tier scout
+        assert!(parse_launch(&s(&["--read-only", "--verify-fixes", "prev-1", "--tier", "scout", "brief"]), false, false).is_err());
+        // Reject empty run id
+        assert!(parse_launch(&s(&["--read-only", "--verify-fixes", "   ", "brief"]), false, false).is_err());
+    }
+
+    #[test]
+    fn verify_fixes_launch_rollback_deletes_only_its_own_refs() {
+        let base = std::env::temp_dir().join(format!("rway-vf-rollback-{}", now_ns()));
+        let repo = base.join("repo");
+        let run = base.join("review");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        let tree = git_text(&repo, &["write-tree"]).unwrap();
+        let meta = json!({
+            "run": "review", "repoKey": repo,
+            "verifyFixes": {"prevGitCommonDir": repo.canonicalize().unwrap().join(".git")}
+        });
+        write_json(run.join("meta.json"), &meta).unwrap();
+        let guard = LaunchRollback {
+            run: run.clone(),
+            slot_file: base.join("review.slot"),
+            claimed_slot: None,
+            armed: true,
+        };
+        let sibling = "refs/delegate/review-other/base";
+        git(&repo, &["update-ref", sibling, &tree]).unwrap();
+        for slot in ["verify-from", "base"] {
+            crate::refs::pin_slot_verified(&run, &meta, slot, &tree).unwrap();
+        }
+        drop(guard);
+        assert!(!run.exists());
+        let refs = git_text(&repo, &["for-each-ref", "--format=%(refname)", "refs/delegate/"]).unwrap();
+        assert_eq!(refs, sibling);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn verify_fixes_prev_validation_contract_and_chain_resolution() {
+        let base = std::env::temp_dir().join(format!(
+            "rway-vf-prev-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        for repo in [&repo_a, &repo_b] {
+            git(repo, &["init", "-q"]).unwrap();
+            git(repo, &["config", "user.name", "t"]).unwrap();
+            git(repo, &["config", "user.email", "t@t"]).unwrap();
+            write(repo.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+            git(repo, &["add", "."]).unwrap();
+            git(repo, &["commit", "-q", "-m", "init"]).unwrap();
+        }
+        let tree_a1 = git_text(&repo_a, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        let blob_a1 = git_text(&repo_a, &["rev-parse", "HEAD:lib.rs"]).unwrap();
+        let tree_b1 = git_text(&repo_b, &["rev-parse", "HEAD^{tree}"]).unwrap();
+
+        let make_run = |name: &str, meta: Value, summary: Value, result: Option<&str>| -> PathBuf {
+            let dir = base.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            write_json(dir.join("meta.json"), &meta).unwrap();
+            write_json(dir.join("summary.json"), &summary).unwrap();
+            write(dir.join("exit_code"), "0\n").unwrap();
+            if let Some(text) = result {
+                write(dir.join("result.md"), text).unwrap();
+            }
+            dir
+        };
+
+        // 1. Cross-repo rejected
+        let run_other_repo = make_run(
+            "run-other-repo",
+            json!({
+                "run": "run-other-repo",
+                "mode": "read-only",
+                "repoKey": repo_b,
+                "top": repo_b,
+                "workdir": repo_b,
+                "worktree": { "source": repo_b, "path": repo_b },
+                "base": { "tree": tree_b1 },
+            }),
+            json!({"state": "answered"}),
+            Some("other repo review"),
+        );
+        let err = resolve_verify_fixes_prev(&run_other_repo.to_string_lossy(), &repo_a).unwrap_err();
+        assert!(err.contains("其他 Git 仓库"), "got: {err}");
+
+        // 2. Prev --in-place (worktree: null) rejected
+        let run_in_place = make_run(
+            "run-in-place",
+            json!({
+                "run": "run-in-place",
+                "mode": "read-only",
+                "repoKey": repo_a,
+                "top": repo_a,
+                "workdir": repo_a,
+                "worktree": Value::Null,
+                "base": { "tree": tree_a1 },
+            }),
+            json!({"state": "answered"}),
+            Some("in-place review"),
+        );
+        let err = resolve_verify_fixes_prev(&run_in_place.to_string_lossy(), &repo_a).unwrap_err();
+        assert!(err.contains("隔离快照"), "got: {err}");
+
+        // 3. Missing tree / bogus tree / blob OID rejected (never falls back to HEAD or chainBase)
+        let run_missing_tree = make_run(
+            "run-missing-tree",
+            json!({
+                "run": "run-missing-tree",
+                "mode": "read-only",
+                "repoKey": repo_a,
+                "top": repo_a,
+                "workdir": repo_a,
+                "worktree": { "source": repo_a, "path": repo_a },
+                "chainBase": tree_a1,
+                "base": { "tree": "0000000000000000000000000000000000000000" },
+            }),
+            json!({"state": "answered"}),
+            Some("missing tree review"),
+        );
+        assert!(resolve_verify_fixes_prev(&run_missing_tree.to_string_lossy(), &repo_a).is_err());
+
+        let run_blob_tree = make_run(
+            "run-blob-tree",
+            json!({
+                "run": "run-blob-tree",
+                "mode": "read-only",
+                "repoKey": repo_a,
+                "top": repo_a,
+                "workdir": repo_a,
+                "worktree": { "source": repo_a, "path": repo_a },
+                "base": { "tree": blob_a1 },
+            }),
+            json!({"state": "answered"}),
+            Some("blob not tree"),
+        );
+        let err = resolve_verify_fixes_prev(&run_blob_tree.to_string_lossy(), &repo_a).unwrap_err();
+        assert!(err.contains("而非 Git tree"), "got: {err}");
+
+        // 4. Write mode / failed state / empty result rejected
+        let run_write = make_run(
+            "run-write",
+            json!({
+                "run": "run-write",
+                "mode": "write",
+                "repoKey": repo_a,
+                "worktree": { "source": repo_a, "path": repo_a },
+                "base": { "tree": tree_a1 },
+            }),
+            json!({"state": "answered"}),
+            Some("write run"),
+        );
+        assert!(resolve_verify_fixes_prev(&run_write.to_string_lossy(), &repo_a).is_err());
+
+        let run_failed = make_run(
+            "run-failed",
+            json!({
+                "run": "run-failed",
+                "mode": "read-only",
+                "repoKey": repo_a,
+                "worktree": { "source": repo_a, "path": repo_a },
+                "base": { "tree": tree_a1 },
+            }),
+            json!({"state": "failed"}),
+            Some("failed review"),
+        );
+        assert!(resolve_verify_fixes_prev(&run_failed.to_string_lossy(), &repo_a).is_err());
+
+        let run_empty = make_run(
+            "run-empty",
+            json!({
+                "run": "run-empty",
+                "mode": "read-only",
+                "repoKey": repo_a,
+                "worktree": { "source": repo_a, "path": repo_a },
+                "base": { "tree": tree_a1 },
+            }),
+            json!({"state": "answered"}),
+            Some("   \n"),
+        );
+        assert!(resolve_verify_fixes_prev(&run_empty.to_string_lossy(), &repo_a).is_err());
+
+        // 5. Valid A -> B -> C chain resolution (plus archived/cleaned run with recoverable tree & result)
+        let run_a = make_run(
+            "review-A",
+            json!({
+                "run": "review-A",
+                "mode": "read-only",
+                "repoKey": repo_a,
+                "top": repo_a,
+                "workdir": repo_a,
+                "worktree": { "source": repo_a, "path": repo_a },
+                "base": { "tree": tree_a1 },
+            }),
+            json!({"state": "answered"}),
+            Some("A 审查结论：发现 2 项阻塞问题"),
+        );
+        let vf_b = resolve_verify_fixes_prev(&run_a.to_string_lossy(), &repo_a).unwrap();
+        assert_eq!(vf_b.prev_run_id, "review-A");
+        assert_eq!(vf_b.root_review_run, "review-A");
+        assert_eq!(vf_b.round, 2);
+        assert_eq!(vf_b.prev_tree, tree_a1);
+        assert!(vf_b.root_result_text.is_none());
+
+        // Shared trees do not authorize --workdir A --in B. Even a stale repoKey
+        // pointing to A must not hide the live writer worktree in B.
+        assert_eq!(tree_a1, tree_b1);
+        let writer = make_run(
+            "writer-B",
+            json!({
+                "run": "writer-B", "mode": "write", "repoKey": repo_a,
+                "worktree": { "source": repo_b, "path": repo_b },
+            }),
+            json!({"state": "answered"}),
+            Some("writer result"),
+        );
+        let args = [
+            "--read-only", "--verify-fixes", &run_a.to_string_lossy(),
+            "--workdir", &repo_a.to_string_lossy(), "--in", &writer.to_string_lossy(), "核验",
+        ].map(str::to_owned);
+        let opts = parse_launch(&args, false, false).unwrap();
+        let err = resolve_start_snapshot(&opts).err().expect("cross-repo live --in");
+        assert!(err.contains("拒绝跨仓"), "{err}");
+        let mut archived = json(writer.join("meta.json"));
+        archived["repoKey"] = json!(repo_b);
+        archived["worktree"]["path"] = json!(base.join("removed-wt"));
+        write_json(writer.join("meta.json"), &archived).unwrap();
+        let err = resolve_start_snapshot(&opts).err().expect("cross-repo archived --in");
+        assert!(err.contains("拒绝跨仓"), "{err}");
+
+        // Commit a change for B's tree
+        write(repo_a.join("lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+        git(&repo_a, &["add", "."]).unwrap();
+        git(&repo_a, &["commit", "-q", "-m", "fix 1"]).unwrap();
+        let tree_a2 = git_text(&repo_a, &["rev-parse", "HEAD^{tree}"]).unwrap();
+
+        let run_b = make_run(
+            "review-B",
+            json!({
+                "run": "review-B",
+                "mode": "read-only",
+                "repoKey": repo_a,
+                "top": repo_a,
+                "workdir": repo_a,
+                "worktree": { "source": repo_a, "path": repo_a },
+                "base": { "tree": tree_a2 },
+                "verifyFixes": {
+                    "prevRun": "review-A",
+                    "rootReviewRun": "review-A",
+                    "round": 2,
+                    "prevTree": tree_a1,
+                    "currentTree": tree_a2,
+                }
+            }),
+            json!({"state": "answered"}),
+            Some("B 复审结论：1 项已闭环，1 项仍未闭环"),
+        );
+        write(run_b.join("verify-prev-result.md"), "A 审查结论：发现 2 项阻塞问题").unwrap();
+
+        // The next review must work using only B's archive after A and B are cleaned.
+        let archive = crate::archive::preserve(&run_b).unwrap().unwrap();
+        fs::remove_dir_all(&run_a).unwrap();
+        fs::remove_dir_all(&run_b).unwrap();
+        let run_b = archive.join("record");
+        let vf_c = resolve_verify_fixes_prev(&run_b.to_string_lossy(), &repo_a).unwrap();
+        assert_eq!(vf_c.prev_run_id, "review-B");
+        assert_eq!(vf_c.root_review_run, "review-A");
+        assert_eq!(vf_c.round, 3);
+        assert_eq!(vf_c.prev_tree, tree_a2);
+        assert_eq!(vf_c.prev_result_text, "B 复审结论：1 项已闭环，1 项仍未闭环");
+        assert_eq!(
+            vf_c.root_result_text.as_deref(),
+            Some("A 审查结论：发现 2 项阻塞问题")
+        );
+
+        let run_c = make_run(
+            "review-C",
+            json!({
+                "run": "review-C", "mode": "read-only", "repoKey": repo_a,
+                "worktree": {"source": repo_a}, "base": {"tree": tree_a2},
+                "verifyFixes": {"rootReviewRun": "review-A", "round": 3},
+            }),
+            json!({"state": "answered"}),
+            Some("C 复审结论"),
+        );
+        write(run_c.join("verify-prev-result.md"), vf_c.prev_result_text).unwrap();
+        write(run_c.join("verify-root-result.md"), vf_c.root_result_text.unwrap()).unwrap();
+        let archive_c = crate::archive::preserve(&run_c).unwrap().unwrap();
+        fs::remove_dir_all(&run_c).unwrap();
+        fs::remove_dir_all(archive).unwrap();
+        let record = archive_c.join("record");
+        let vf_d = resolve_verify_fixes_prev(&record.to_string_lossy(), &repo_a).unwrap();
+        assert_eq!(vf_d.round, 4);
+        assert_eq!(vf_d.root_result_text.as_deref(), Some("A 审查结论：发现 2 项阻塞问题"));
+        fs::remove_dir_all(archive_c).unwrap();
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -356,3 +356,8 @@
 
 - 主控查看 `delegate status` / `status <run>`（含 `--json`）：活跃任务行尾追加单段交付预估（如 `预计 03:40 交付（p75 04:10）` 或 `等 lane(前2)·预计 …`），`status <run>` 展开一行阶段拆解与返工率；提问、待签字、预合并冲突、主干阻塞、疑似卡住或等内存时立即停表显示「卡在谁」，绝不因 ETA 超时停任务。
 - 主控查看 `delegate work` / `work show <Wxx>` / `queue list` / `wait`：工作表 L0 首行追加关键路径研发墙钟与外部等待/所有者计数，L1 仍守 6 列与 100 字上限并在 `focus` 列内嵌 `~HH:MM` / `等Wxx(~HH:MM)` / `卡所有者Qxx`，`work show` 列出上游关键路径拆解，`queue list` 顶部显示 `DAG 关键路径`，`wait`/`wait --since` 尾部追加其余在跑波次与剩余链预估；`delegate speed --backtest` 输出 14 天严格因果滚动回测的 p75 覆盖率与 p50 偏差。
+
+## 独立只读增量复审（`--verify-fixes`）、有界 diff 索引与长地图首屏目录
+
+- 修复完成后对上轮独立只读审查做定点复审：`rway start --read-only --verify-fixes <prev-run> "核验上轮 3 项阻塞问题是否闭环"`（可搭配 `--in <writer-run>`、`--image`、`--model`、`--class` 且隐含关闭自动探路）；启动和出队时核对快照来源（即使共享 Git 对象也拒绝跨仓 `--workdir A --in B`），校验 `verify-from` 和 `base` 两个引用，任意钉住失败都不调用模型，启动回滚清理本轮引用，支持 A→B→C 多轮链（`rootReviewRun` 保持 A、`round` 递增、不写 `parent`），两树相同在模型启动前零调用短路并提示纯截图/证据更新走普通只读审查，树不同但展示 diff 被纯复制过滤为空时保留完整原始变化清单绝不误判无改动。Independent read-only incremental re-review with strict two-tree baseline pinning, A->B->C chaining without polluting `parent`, same-tree zero-LLM short-circuit, and empty-display-diff guard.
+- 超大 diff（>24 KB，含超长路径或数千文件）触发索引化：`format_diff_for_prompt_with_risks` 对整段索引正文（含路径、纯复制提示、清单、`git diff --stat`、风险命中与行号表）实施 8192 字节硬上限，完整原始 diff 仍完整保存至文件；长复用地图（`--map` / `scout-map.md` > 6 KB）截断时，首屏在头部摘要与完整文件路径指针之间提取并展示带行号的 Markdown 标题章节目录（TOC，忽略围栏内的标题，短围栏不能提前闭合），即使缺失路径脚注过长也保留原文指针并守住 6144 字节上限，避免中后段验收/边界章节被截断后不可见。Bounded P11 diff index total byte budget and first-screen Markdown heading TOC for truncated reused maps.

@@ -501,6 +501,8 @@ pub fn preserve(run: &Path) -> Res<Option<PathBuf>> {
         "appends.json",
         "prompt.md",
         "raw-brief.md",
+        "verify-prev-result.md",
+        "verify-root-result.md",
         "scout-map.md",
         "result.md",
         "result-original.md",

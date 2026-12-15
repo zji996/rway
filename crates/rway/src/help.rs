@@ -40,6 +40,7 @@ const LAUNCH: &[(&str, &str)] = &[
     ("--allow-parallel-writes", "Allow concurrent write runs in one workdir."),
     ("--worktree", "Write in a detached git worktree seeded from the current tree; merge with apply."),
     ("--in RUN", "Read-only: review a separate snapshot of a finished RUN's worktree."),
+    ("--verify-fixes RUN", "Read-only incremental re-review against a previous finished isolated read-only review RUN: pins prev.meta.base.tree under refs/delegate/<run-id>/verify-from, injects previous conclusion (<=6 KB inline + full file pointer) and two-tree diff (<=24 KB inline or bounded index), short-circuits with zero model calls when prevTree == currentTree. Mutually exclusive with write mode, reply, --map, --in-place, and --tier scout; implies --no-scout."),
     ("--work ID", "Attach this run to a persistent work item (e.g. W019); replies inherit workId automatically."),
     ("--card TITLE", "Create a new work item (Wxxx) with TITLE and attach this write run in one step (auto-closes on apply/land). Mutually exclusive with --work, --no-card, and --read-only."),
     ("--no-card", "Opt out of automatic work item creation for this write run (overrides autoCard / --tier write auto-card)."),

@@ -98,6 +98,22 @@ pub fn git_common_dir(path: &Path) -> Option<PathBuf> {
     .filter(|dir| dir.is_dir())
 }
 
+/// Compare the actual snapshot or pin destination with the canonical common-dir
+/// captured from the previous review. Shared object IDs alone do not prove identity.
+pub fn check_verify_source(source: &Path, expected: &Path) -> Res<()> {
+    let actual = git_common_dir(source)
+        .and_then(|dir| std::fs::canonicalize(dir).ok())
+        .ok_or_else(|| format!("--verify-fixes 无法识别 Git common-dir（{}）", source.display()))?;
+    if actual != expected {
+        return Err(format!(
+            "--verify-fixes 上轮审查属于其他 Git 仓库（{} != {}），拒绝跨仓增量复审",
+            expected.display(),
+            actual.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn repo_git_dir(run: &Path, meta: &Value) -> Option<PathBuf> {
     let rec = json(run.join("changes.json"));
     for candidate in [
@@ -146,6 +162,7 @@ pub fn collect_slots(run: &Path, meta: &Value) -> Vec<(&'static str, String)> {
     let applied = json(run.join(".applied"));
     push("applied", s(&applied, "tree"));
     push("applied-base", s(&meta["appliedBase"], "tree"));
+    push("verify-from", s(&meta["verifyFixes"], "prevTree"));
     slots
 }
 
@@ -345,6 +362,51 @@ pub fn pin_slots(run: &Path, meta: &Value, slots: &[(&str, &str)]) {
 
 pub fn pin_slot(run: &Path, meta: &Value, slot: &str, oid: &str) {
     pin_slots(run, meta, &[(slot, oid)]);
+}
+
+/// Pin `oid` under `refs/delegate/<run-id>/<slot>` and verify the ref points to `oid`.
+/// Fails closed if `oid` is invalid, the repo git-dir cannot be located, `update-ref` fails,
+/// or the ref does not resolve back to `oid`.
+pub fn pin_slot_verified(run: &Path, meta: &Value, slot: &str, oid: &str) -> Res<String> {
+    let oid = oid.trim();
+    if !is_oid(oid) {
+        return Err(format!("cannot pin invalid git object id for {slot}: {oid:?}"));
+    }
+    let git_dir = repo_git_dir(run, meta)
+        .ok_or_else(|| format!("cannot locate git common-dir to pin {slot} ({oid})"))?;
+    if meta["verifyFixes"].is_object() {
+        check_verify_source(&git_dir, Path::new(s(&meta["verifyFixes"], "prevGitCommonDir")))?;
+    }
+    let refname = format!("{}{slot}", ref_prefix(&run_id(run, meta)));
+    let update = cmd_output({
+        let mut cmd = git_command();
+        cmd.arg("--git-dir")
+            .arg(&git_dir)
+            .args(["update-ref", &refname, oid]);
+        cmd
+    })
+    .map_err(|e| format!("git update-ref failed for {refname}: {e}"))?;
+    if !update.status.success() {
+        let stderr = String::from_utf8_lossy(&update.stderr).trim().to_string();
+        return Err(format!(
+            "git update-ref failed for {refname} -> {oid}: {stderr}"
+        ));
+    }
+    let verify = cmd_output({
+        let mut cmd = git_command();
+        cmd.arg("--git-dir")
+            .arg(&git_dir)
+            .args(["rev-parse", "--verify", "--quiet", &refname]);
+        cmd
+    })
+    .map_err(|e| format!("git rev-parse verify failed for {refname}: {e}"))?;
+    let resolved = String::from_utf8_lossy(&verify.stdout).trim().to_string();
+    if !verify.status.success() || resolved != oid {
+        return Err(format!(
+            "git ref pin verification failed for {refname}: expected {oid}, got {resolved:?}"
+        ));
+    }
+    Ok(refname)
 }
 
 pub fn premerge_ref_name(run_id: &str) -> String {

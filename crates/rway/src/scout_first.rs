@@ -32,18 +32,109 @@ pub fn build_scout_prompt(raw_brief: &str) -> String {
 /// Disk `run/scout-map.md` is always written losslessly; only the injected view is capped.
 pub const SCOUT_MAP_INJECT_MAX_BYTES: usize = 6144;
 
+const SCOUT_MAP_TOC_MAX_BYTES: usize = 1536;
+const SCOUT_MAP_TOC_MAX_HEADINGS: usize = 40;
+
 const MISSING_PATHS_FOOTNOTE_MARKER: &str =
     "\n\n注：探路提及的以下路径在基线中尚不存在（可能是待新建文件或路径笔误）：";
 
+fn clip_heading_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Extract a bounded Markdown heading table of contents (with 1-based line numbers) from `body`,
+/// ignoring lines inside fenced code blocks (```` ``` ```` or `~~~`).
+pub fn extract_markdown_toc(body: &str, line_offset: usize, max_bytes: usize) -> Option<String> {
+    if max_bytes < 96 {
+        return None;
+    }
+    let mut headings: Vec<(usize, usize, String)> = Vec::new();
+    let mut in_fence: Option<(u8, usize)> = None;
+    for (idx, line) in body.lines().enumerate() {
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() > 3 {
+            continue;
+        }
+        if let Some((marker, minimum)) = in_fence {
+            let width = trimmed.bytes().take_while(|&b| b == marker).count();
+            if width >= minimum && trimmed[width..].trim_matches([' ', '\t']).is_empty() {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(marker @ (b'`' | b'~')) = trimmed.bytes().next() {
+            let width = trimmed.bytes().take_while(|&b| b == marker).count();
+            if width >= 3 && (marker != b'`' || !trimmed[width..].contains('`')) {
+                in_fence = Some((marker, width));
+            }
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = &trimmed[hashes..];
+            if rest.starts_with(' ') || rest.starts_with('\t') {
+                let mut title = rest.trim();
+                // Strip optional closing ATX hashes (`## Title ##`)
+                if let Some(stripped) = title.strip_suffix('#') {
+                    let without_hashes = stripped.trim_end_matches('#');
+                    if without_hashes.ends_with(' ') || without_hashes.ends_with('\t') {
+                        title = without_hashes.trim();
+                    }
+                }
+                if !title.is_empty() {
+                    headings.push((line_offset + idx + 1, hashes, clip_heading_chars(title, 80)));
+                }
+            }
+        }
+    }
+    if headings.is_empty() {
+        return None;
+    }
+
+    let header = "### 完整地图章节目录（按行号检索）\n";
+    let mut out = String::from(header);
+    let mut shown = 0usize;
+    let total = headings.len();
+    for (lineno, level, title) in headings.iter().take(SCOUT_MAP_TOC_MAX_HEADINGS) {
+        let hashes = "#".repeat(*level);
+        let entry = format!("- L{lineno} {hashes} {title}\n");
+        let remaining_after = total.saturating_sub(shown + 1);
+        let ellipsis_reserve = if remaining_after > 0 { 48 } else { 0 };
+        if out.len() + entry.len() + ellipsis_reserve > max_bytes {
+            break;
+        }
+        out.push_str(&entry);
+        shown += 1;
+    }
+    if shown == 0 {
+        return None;
+    }
+    if shown < total {
+        out.push_str(&format!("- … 其余 {} 节见完整原文\n", total - shown));
+    }
+    Some(out.trim_end().to_string())
+}
+
 /// Truncate a scout handoff note to at most `SCOUT_MAP_INJECT_MAX_BYTES` on a UTF-8 line
-/// boundary, appending a deterministic absolute-path pointer back to `<run_dir>/scout-map.md`
-/// when truncated (while preserving any trailing host-generated missing-paths footnote).
+/// boundary, appending a Markdown heading TOC (when headings exist) and a deterministic
+/// absolute-path pointer back to `<run_dir>/scout-map.md` when truncated (while preserving
+/// as much of the trailing missing-paths footnote as fits).
 pub fn truncate_scout_map_for_prompt(note: &str, map_path: Option<&Path>) -> String {
     let trimmed = note.trim();
     let total_bytes = trimmed.len();
     if total_bytes <= SCOUT_MAP_INJECT_MAX_BYTES {
         return trimmed.to_string();
     }
+    let leading_newlines = note
+        .get(..note.len().saturating_sub(note.trim_start().len()))
+        .map(|prefix| prefix.bytes().filter(|&b| b == b'\n').count())
+        .unwrap_or(0);
     let (body, preserved_footnote) = match trimmed.rfind(MISSING_PATHS_FOOTNOTE_MARKER) {
         Some(idx) => (&trimmed[..idx], Some(trimmed[idx + 2..].trim())),
         None => (trimmed, None),
@@ -59,9 +150,42 @@ pub fn truncate_scout_map_for_prompt(note: &str, map_path: Option<&Path>) -> Str
     let pointer = format!(
         "[探路笔记共 {total_bytes} 字节，已按 6 KB 截断；完整原文可按需检索：{path_str}]"
     );
-    let tail = match preserved_footnote {
-        Some(fn_note) => format!("{pointer}\n\n{fn_note}"),
-        None => pointer,
+    if pointer.len() > SCOUT_MAP_INJECT_MAX_BYTES {
+        return if path_str.len() <= SCOUT_MAP_INJECT_MAX_BYTES {
+            path_str
+        } else {
+            "scout-map.md".to_string()
+        };
+    }
+    let mut footer = pointer;
+    if let Some(footnote) = preserved_footnote {
+        // The path count alone does not bound a list of deep UTF-8 paths. Give
+        // the pointer first priority and leave room for the excerpt and TOC.
+        let available = SCOUT_MAP_INJECT_MAX_BYTES.saturating_sub(footer.len() + 2);
+        let limit = available / 3;
+        let marker = "…（其余路径见完整原文）";
+        if footnote.len() <= limit {
+            footer.push_str("\n\n");
+            footer.push_str(footnote);
+        } else if limit >= MISSING_PATHS_FOOTNOTE_MARKER.len() + marker.len() {
+            let mut cut = limit - marker.len();
+            while !footnote.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            footer.push_str("\n\n");
+            footer.push_str(&footnote[..cut]);
+            footer.push_str(marker);
+        }
+    }
+    // Reserve at least half the 6 KB budget for the head excerpt when adding a TOC.
+    let toc_budget = SCOUT_MAP_INJECT_MAX_BYTES
+        .saturating_sub(footer.len() + 4)
+        .saturating_div(2)
+        .min(SCOUT_MAP_TOC_MAX_BYTES);
+    let toc = extract_markdown_toc(body, leading_newlines, toc_budget);
+    let tail = match toc {
+        Some(toc_block) => format!("{toc_block}\n\n{footer}"),
+        None => footer,
     };
     let budget = SCOUT_MAP_INJECT_MAX_BYTES.saturating_sub(tail.len() + 2);
     let mut cut = budget.min(body.len());
@@ -2104,6 +2228,77 @@ mod tests {
         // Short notes pass through unchanged without footer
         let short = "简短探路笔记";
         assert_eq!(truncate_scout_map_for_prompt(short, Some(&map_path)), short);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scout_first_toc_requires_matching_fence_width_and_whitespace_only_suffix() {
+        let body = "# Start\n````md\n```\n# hidden short\n````rust\n## hidden info\n~~~~\n# hidden wrong\n  ````` \t\n## Middle\n~~~~~\n~~~~\n# hidden tilde\n~~~~~ tail\n# hidden suffix\n~~~~~\n# End";
+        let toc = extract_markdown_toc(body, 0, SCOUT_MAP_TOC_MAX_BYTES).unwrap();
+        assert!(toc.contains("L1 # Start"), "{toc}");
+        assert!(toc.contains("L10 ## Middle"), "{toc}");
+        assert!(toc.contains("L17 # End"), "{toc}");
+        assert!(!toc.contains("hidden"), "{toc}");
+    }
+
+    #[test]
+    fn scout_first_map_keeps_pointer_and_toc_with_oversized_utf8_footnote() {
+        let dir = temp_dir("scout-long-footnote");
+        let path = dir.join("scout-map.md");
+        let missing = vec![format!("{}文件.rs", "深层目录/".repeat(180)); 21];
+        let footnote = format_missing_paths_note(&missing).unwrap();
+        assert!(footnote.len() > SCOUT_MAP_INJECT_MAX_BYTES);
+        let note = format!("# 摘要\n{}\n## 验收\n\n{footnote}", "正文\n".repeat(1100));
+        fs::write(&path, &note).unwrap();
+        let injected = truncate_scout_map_for_prompt(&note, Some(&path));
+        assert!(injected.len() <= SCOUT_MAP_INJECT_MAX_BYTES);
+        assert!(injected.starts_with("# 摘要"));
+        assert!(injected.contains("L1103 ## 验收"), "{injected}");
+        assert!(injected.contains(&path.canonicalize().unwrap().display().to_string()));
+        assert!(injected.contains(MISSING_PATHS_FOOTNOTE_MARKER));
+        assert!(injected.ends_with("…（其余路径见完整原文）"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), note);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verify_fixes_long_reused_map_truncation_includes_markdown_toc_with_line_numbers() {
+        let dir = temp_dir("scout-map-toc");
+        let map_path = dir.join("scout-map.md");
+        let mut note = String::from("# 架构探路总览\n\n");
+        note.push_str("## 1. 入口与路由\n\n");
+        note.push_str("```bash\n# 代码块里的注释不应被识别为章节标题\n## 假标题\n```\n\n");
+        for i in 0..160 {
+            note.push_str(&format!(
+                "- 锚点 {i:03}：检查 `crates/rway/src/launch.rs:{}` 的参数校验与基线快照逻辑。\n",
+                100 + i
+            ));
+        }
+        note.push_str("\n## 2. 验收与统计口径\n\n关键统计与验收细节。\n");
+        note.push_str("\n### 2.1 边界与失败关闭\n\n边界细节。\n");
+        assert!(note.len() > SCOUT_MAP_INJECT_MAX_BYTES * 2);
+        fs::write(&map_path, &note).unwrap();
+
+        let injected = truncate_scout_map_for_prompt(&note, Some(&map_path));
+        assert!(
+            injected.len() <= SCOUT_MAP_INJECT_MAX_BYTES,
+            "len {} > {}",
+            injected.len(),
+            SCOUT_MAP_INJECT_MAX_BYTES
+        );
+        assert!(injected.contains("### 完整地图章节目录（按行号检索）"), "{injected}");
+        let toc_part = injected
+            .split("### 完整地图章节目录（按行号检索）")
+            .nth(1)
+            .expect("TOC section present");
+        assert!(toc_part.contains("- L1 # 架构探路总览"), "{toc_part}");
+        assert!(toc_part.contains("## 2. 验收与统计口径"), "late heading must be visible in TOC: {toc_part}");
+        assert!(toc_part.contains("### 2.1 边界与失败关闭"), "nested late heading must be visible in TOC: {toc_part}");
+        assert!(!toc_part.contains("代码块里的注释"), "fenced code block comments must not appear in TOC: {toc_part}");
+        assert!(!toc_part.contains("## 假标题"), "fenced code block heading must not appear in TOC: {toc_part}");
+        let canon = fs::canonicalize(&map_path).unwrap();
+        assert!(injected.contains(&canon.display().to_string()), "{injected}");
 
         let _ = fs::remove_dir_all(&dir);
     }

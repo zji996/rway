@@ -37,6 +37,10 @@ const DEFAULT_EXTRA_MIN_FIVE_HOUR_PCT: f64 = 50.0;
 const DEFAULT_EXTRA_MIN_WEEKLY_PCT: f64 = 30.0;
 
 pub const MAX_INLINE_DIFF_BYTES: usize = 24 * 1024;
+/// Hard total byte cap for the indexed diff summary (`--stat` + risk hits + file line-range index).
+pub const MAX_DIFF_INDEX_BYTES: usize = 8 * 1024;
+/// Default inline byte cap for the previous review conclusion in `--verify-fixes` prompts.
+pub const VERIFY_FIXES_PREV_RESULT_MAX_BYTES: usize = 6 * 1024;
 pub const DEFAULT_SMALL_DIFF_MAX_LINES: usize = 50;
 const MAX_INDEXED_DIFF_FILES: usize = 60;
 const NEEDS_ATTENTION_REWORK_ROUND: u64 = 3;
@@ -2652,13 +2656,93 @@ pub fn decide_review_route(
     ReviewRouteDecision::Standard { risk_level }
 }
 
-fn format_diff_for_prompt_with_risks(
+fn clip_index_text(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes < 3 {
+        return ".".repeat(max_bytes);
+    }
+    let keep = max_bytes - 3;
+    let mut end = keep.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+fn bound_stat_for_index(stat: &str, max_bytes: usize, omit_note: &str) -> String {
+    let trimmed = stat.trim();
+    if trimmed.is_empty() || trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let summary_line = lines.last().copied().unwrap_or("");
+    let tail = if lines.len() > 1 && !summary_line.is_empty() {
+        format!("{omit_note}\n{}", clip_index_text(summary_line, 240))
+    } else {
+        omit_note.to_string()
+    };
+    if tail.len() >= max_bytes {
+        return clip_index_text(&tail, max_bytes);
+    }
+    let body_budget = max_bytes.saturating_sub(tail.len() + 1);
+    let mut out = String::new();
+    let body_lines = if lines.len() > 1 {
+        &lines[..lines.len() - 1]
+    } else {
+        &lines[..]
+    };
+    for line in body_lines {
+        let clipped = clip_index_text(line, 240);
+        let add_len = clipped.len() + usize::from(!out.is_empty());
+        if out.len() + add_len > body_budget {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&clipped);
+    }
+    if out.is_empty() {
+        tail
+    } else {
+        format!("{out}\n{tail}")
+    }
+}
+
+pub(crate) fn format_diff_for_prompt_with_risks(
     diff_text: &str,
     diff_file: &Path,
     top: &Path,
     from_tree: &str,
     to_tree: &str,
     risks: &[crate::card::RiskItem],
+) -> String {
+    format_diff_with_notice(diff_text, diff_file, top, from_tree, to_tree, risks, "")
+}
+
+// Put the full patch pointer and any copy warning ahead of all optional index
+// sections. Never repeat a potentially long absolute path in the line table.
+fn diff_index_header(file: &Path, notice: &str) -> String {
+    let path = file.display().to_string();
+    let header = format!("完整 diff 文件：`{path}`\n{notice}");
+    if header.len() + "...".len() <= MAX_DIFF_INDEX_BYTES {
+        header
+    } else {
+        // Even a synthetic path nearly as long as the entire budget gets priority.
+        clip_index_text(&format!("{path}\n{notice}..."), MAX_DIFF_INDEX_BYTES)
+    }
+}
+
+fn format_diff_with_notice(
+    diff_text: &str,
+    diff_file: &Path,
+    top: &Path,
+    from_tree: &str,
+    to_tree: &str,
+    risks: &[crate::card::RiskItem],
+    notice: &str,
 ) -> String {
     if diff_text.trim().is_empty() {
         return "（无改动 / empty diff）".to_string();
@@ -2672,57 +2756,315 @@ fn format_diff_for_prompt_with_risks(
     } else {
         let stat = git_text(top, &["diff", "--stat", "-M", "-C", "-C", from_tree, to_tree])
             .unwrap_or_default();
-        let mut out = format!(
-            "完整 diff 文件（{} 字节，超过 {} KB 阈值已索引化，请按需读取对应行号区间或源码文件）：`{}`\n",
+        let budget = MAX_DIFF_INDEX_BYTES;
+        let mut out = diff_index_header(diff_file, notice);
+        let note = format!(
+            "{} 字节，超过 {} KB 阈值已索引化，请按需读取对应行号区间或源码文件。\n",
             diff_text.len(),
             MAX_INLINE_DIFF_BYTES / 1024,
-            diff_file.display(),
         );
+        if out.len() + note.len() + "...".len() > budget {
+            return clip_index_text(&format!("{out}..."), budget);
+        }
+        out.push_str(&note);
+
         if !stat.trim().is_empty() {
-            out.push_str(&format!("\n### 改动概览（git diff --stat）\n\n```text\n{}\n```\n", stat.trim()));
+            let section_overhead = "\n### 改动概览（git diff --stat）\n\n```text\n\n```\n".len();
+            let remaining = budget.saturating_sub(out.len());
+            let stat_budget = remaining
+                .saturating_div(3)
+                .min(2560)
+                .saturating_sub(section_overhead);
+            if stat_budget >= 64 {
+                let bounded_stat = bound_stat_for_index(
+                    &stat, stat_budget, "...（其余 stat 行已省略）",
+                );
+                if !bounded_stat.is_empty() {
+                    out.push_str(&format!(
+                        "\n### 改动概览（git diff --stat）\n\n```text\n{bounded_stat}\n```\n"
+                    ));
+                }
+            }
         }
+
         if !risks.is_empty() {
-            out.push_str("\n### 风险命中文件列表（优先核查）\n\n");
-            for item in risks.iter().take(30) {
-                let loc = if item.line > 0 {
-                    format!("{}:{}", item.file, item.line)
-                } else {
-                    item.file.clone()
-                };
-                out.push_str(&format!(
-                    "- [{}] `{}`（{}）— {}\n",
-                    item.severity.zh_label(),
-                    loc,
-                    item.rule_id,
-                    item.reason
-                ));
-            }
-            if risks.len() > 30 {
-                out.push_str(&format!("- … 另有 {} 项规则风险\n", risks.len() - 30));
+            let risk_header = "\n### 风险命中文件列表（优先核查）\n\n";
+            let remaining_after_header = budget.saturating_sub(out.len() + risk_header.len());
+            if remaining_after_header > 128 {
+                // Keep at least half of remaining budget for the file line-range index.
+                let risk_limit = out.len() + risk_header.len() + (remaining_after_header / 2).max(1024).min(remaining_after_header);
+                out.push_str(risk_header);
+                let mut shown_risks = 0usize;
+                for item in risks.iter().take(30) {
+                    let loc = if item.line > 0 {
+                        format!("{}:{}", clip_index_text(&item.file, 160), item.line)
+                    } else {
+                        clip_index_text(&item.file, 160)
+                    };
+                    let line = format!(
+                        "- [{}] `{}`（{}）— {}\n",
+                        item.severity.zh_label(),
+                        loc,
+                        clip_index_text(&item.rule_id, 64),
+                        clip_index_text(&item.reason, 160),
+                    );
+                    let more_reserve = if shown_risks + 1 < risks.len() { 48 } else { 0 };
+                    if out.len() + line.len() + more_reserve > risk_limit {
+                        break;
+                    }
+                    out.push_str(&line);
+                    shown_risks += 1;
+                }
+                if shown_risks < risks.len() {
+                    let note = format!("- … 另有 {} 项规则风险\n", risks.len() - shown_risks);
+                    if out.len() + note.len() <= budget {
+                        out.push_str(&note);
+                    }
+                }
             }
         }
+
         let indexed = index_diff_file_ranges(diff_text);
         if !indexed.is_empty() {
-            out.push_str(&format!(
-                "\n### 完整 diff 行号索引（`{}`）\n\n",
-                diff_file.display()
-            ));
-            for entry in indexed.iter().take(MAX_INDEXED_DIFF_FILES) {
-                out.push_str(&format!(
-                    "- `{}` — L{}-L{}（+{}/-{}）\n",
-                    entry.path, entry.start_line, entry.end_line, entry.added, entry.deleted
-                ));
-            }
-            if indexed.len() > MAX_INDEXED_DIFF_FILES {
-                out.push_str(&format!(
-                    "- … 其余 {} 个文件请直接按需查看 `{}`\n",
-                    indexed.len() - MAX_INDEXED_DIFF_FILES,
-                    diff_file.display()
-                ));
+            let idx_header = "\n### 完整 diff 行号索引\n\n";
+            let tail_template_len = format!(
+                "- … 其余 {} 个文件请查看完整 diff\n",
+                indexed.len()
+            )
+            .len();
+            if out.len() + idx_header.len() + tail_template_len <= budget {
+                out.push_str(idx_header);
+                let mut shown_files = 0usize;
+                for entry in indexed.iter().take(MAX_INDEXED_DIFF_FILES) {
+                    let display_path = clip_index_text(&entry.path, 160);
+                    let line = format!(
+                        "- `{}` — L{}-L{}（+{}/-{}）\n",
+                        display_path, entry.start_line, entry.end_line, entry.added, entry.deleted
+                    );
+                    let reserve = if shown_files + 1 < indexed.len() {
+                        tail_template_len
+                    } else {
+                        0
+                    };
+                    if out.len() + line.len() + reserve > budget {
+                        break;
+                    }
+                    out.push_str(&line);
+                    shown_files += 1;
+                }
+                if shown_files < indexed.len() {
+                    out.push_str(&format!(
+                        "- … 其余 {} 个文件请查看完整 diff\n",
+                        indexed.len() - shown_files,
+                    ));
+                }
+            } else {
+                let compact_tail = format!(
+                    "\n- … 共 {} 个文件变更，请查看完整 diff\n",
+                    indexed.len()
+                );
+                if out.len() + compact_tail.len() <= budget {
+                    out.push_str(&compact_tail);
+                } else {
+                    out.push_str("...");
+                }
             }
         }
-        out.trim_end().to_string()
+        clip_index_text(out.trim_end(), budget)
     }
+}
+
+/// Result of computing an independent `--verify-fixes` two-tree diff without excluding mainline advance.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifyFixesDiff {
+    pub raw_diff: String,
+    pub shown_diff: String,
+    pub name_status: String,
+    pub shown_files: usize,
+    pub stripped_copies: usize,
+}
+
+/// Generate the exact two-tree diff for independent `--verify-fixes` re-review.
+/// Unlike built-in automatic review, this NEVER excludes mainline-advance paths and always retains
+/// the full raw patch + `--name-status` change manifest so pure copies or filtered views are never
+/// misclassified as "no changes".
+pub(crate) fn generate_verify_fixes_diff(
+    top: &Path,
+    from_tree: &str,
+    to_tree: &str,
+) -> Res<VerifyFixesDiff> {
+    if !top.is_dir() {
+        return Err(format!("复审 diff 仓库目录缺失（{}）", top.display()));
+    }
+    if from_tree.is_empty() || to_tree.is_empty() {
+        return Err(format!(
+            "复审 diff 缺少必需 tree 对象（from={from_tree:?}, to={to_tree:?}）"
+        ));
+    }
+    let raw_bytes = git(
+        top,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--color=never",
+            "-M",
+            "-C",
+            "-C",
+            from_tree,
+            to_tree,
+        ],
+    )
+    .map_err(|e| format!("读取复审 git diff 失败（{from_tree}..{to_tree}）：{e}"))?;
+    let raw_diff = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let name_status_bytes = git(
+        top,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--color=never",
+            "--name-status",
+            "-M",
+            "-C",
+            "-C",
+            from_tree,
+            to_tree,
+        ],
+    )
+    .map_err(|e| format!("读取复审变更清单失败（{from_tree}..{to_tree}）：{e}"))?;
+    let name_status = String::from_utf8_lossy(&name_status_bytes).into_owned();
+    let (shown_diff, shown_files, stripped_copies) = strip_identical_copy_stanzas(&raw_diff);
+    Ok(VerifyFixesDiff {
+        raw_diff,
+        shown_diff,
+        name_status,
+        shown_files,
+        stripped_copies,
+    })
+}
+
+fn truncate_prev_result_for_verify_fixes(text: &str, max_bytes: usize) -> (String, bool) {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return (trimmed.to_string(), false);
+    }
+    let mut cut = max_bytes.min(trimmed.len());
+    while cut > 0 && !trimmed.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let slice = &trimmed[..cut];
+    let head = match slice.rfind('\n') {
+        Some(nl) if nl > 0 => slice[..nl].trim_end(),
+        _ => slice.trim_end(),
+    };
+    (head.to_string(), true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_verify_fixes_prompt(
+    raw_brief: &str,
+    prev_run: &str,
+    root_review_run: &str,
+    round: u64,
+    prev_tree: &str,
+    current_tree: &str,
+    prev_result_text: &str,
+    prev_result_file: &Path,
+    root_result_file: Option<&Path>,
+    diff: &VerifyFixesDiff,
+    patch_file: &Path,
+    manifest_file: Option<&Path>,
+    top: &Path,
+    risks: &[crate::card::RiskItem],
+) -> String {
+    let prev_short = &prev_tree[..prev_tree.len().min(12)];
+    let cur_short = &current_tree[..current_tree.len().min(12)];
+
+    // 1. Brief & scope
+    let scope_section = format!(
+        "## 1. 当前复审任务与范围\n\n{}\n\n- 上轮审查：`{prev_run}`（第 {round} 轮复审，根审查：`{root_review_run}`）\n- 增量基线：`{prev_short}..{cur_short}`（`{prev_tree}` -> `{current_tree}`）",
+        raw_brief.trim()
+    );
+
+    // 2. Previous review conclusion (<= 6 KiB inline + preserved full-text file pointer + root pointer for A->B->C)
+    let (prev_excerpt, truncated) =
+        truncate_prev_result_for_verify_fixes(prev_result_text, VERIFY_FIXES_PREV_RESULT_MAX_BYTES);
+    let mut prev_section = format!("## 2. 上轮审查结论（`{prev_run}`）\n\n{prev_excerpt}\n\n");
+    if truncated {
+        prev_section.push_str(&format!(
+            "[上轮结论共 {} 字节，已按 {} KB 截断；完整原文：`{}`]",
+            prev_result_text.trim().len(),
+            VERIFY_FIXES_PREV_RESULT_MAX_BYTES / 1024,
+            prev_result_file.display()
+        ));
+    } else {
+        prev_section.push_str(&format!(
+            "完整上轮结论原文：`{}`",
+            prev_result_file.display()
+        ));
+    }
+    if round >= 3 {
+        if let Some(root_file) = root_result_file {
+            prev_section.push_str(&format!(
+                "\n根审查（`{root_review_run}`）完整原文：`{}`",
+                root_file.display()
+            ));
+        }
+    }
+
+    // 3. Two-tree incremental diff (24 KiB inline threshold, bounded P11 index, empty-display-diff guard)
+    let diff_body = if (diff.shown_files == 0 || diff.shown_diff.trim().is_empty())
+        && prev_tree != current_tree
+    {
+        let warning = format!(
+            "过滤 {} 处纯复制后为空，严禁视为无改动。\n",
+            diff.stripped_copies,
+        );
+        let mut out = diff_index_header(patch_file, &warning);
+        if let Some(mf) = manifest_file {
+            let pointer = format!("完整原始变化清单文件：`{}`\n", mf.display());
+            if out.len() + pointer.len() + "...".len() <= MAX_DIFF_INDEX_BYTES {
+                out.push_str(&pointer);
+            } else if mf.parent() == patch_file.parent() {
+                let name = mf.file_name().unwrap_or_default().to_string_lossy();
+                out.push_str(&format!("同目录清单：`{name}`\n"));
+            }
+        }
+        let remaining = MAX_DIFF_INDEX_BYTES.saturating_sub(out.len() + "\n```text\n\n```".len());
+        if !diff.name_status.trim().is_empty() {
+            if remaining >= 64 {
+                let bounded = bound_stat_for_index(
+                    &diff.name_status, remaining, "...（其余清单行已省略）",
+                );
+                out.push_str(&format!("\n```text\n{bounded}\n```"));
+            } else {
+                out.push_str("...");
+            }
+        }
+        let raw = diff.raw_diff.trim_end_matches('\n');
+        if !raw.is_empty() && out.len() + raw.len() + "\n\n```diff\n\n```".len() <= MAX_DIFF_INDEX_BYTES {
+            out.push_str(&format!("\n\n```diff\n{raw}\n```"));
+        }
+        clip_index_text(&out, MAX_DIFF_INDEX_BYTES)
+    } else {
+        let notice = if diff.stripped_copies > 0 {
+            format!("包含 {} 处 100% 纯复制，已保留在完整 diff 中。\n", diff.stripped_copies)
+        } else {
+            String::new()
+        };
+        format_diff_with_notice(
+            &diff.raw_diff, patch_file, top, prev_tree, current_tree, risks, &notice,
+        )
+    };
+    let diff_section = format!(
+        "## 3. 两树增量 diff（`{prev_short}..{cur_short}`）\n\n{diff_body}"
+    );
+
+    // 4. Concise output contract (single sentence, no extra model extraction, no regex closure)
+    let output_section = "## 4. 复审输出约定\n\n请逐项说明已闭环、仍未闭环、证据不足及新增回归，并完整保留所有仍未闭环项。";
+
+    format!("{scope_section}\n\n{prev_section}\n\n{diff_section}\n\n{output_section}")
 }
 
 fn format_diff_for_prompt(diff_text: &str, diff_file: &Path, top: &Path, from_tree: &str, to_tree: &str) -> String {
@@ -9471,5 +9813,170 @@ mod tests {
         );
         assert_eq!(rm_empty["agentDeny"], json!([]));
         crate::deny::prepare(&rm_empty, &rev_dir_empty).unwrap();
+    }
+
+    #[test]
+    fn diff_prompt_enforces_total_byte_budget_for_thousands_of_files_and_long_paths() {
+        // Construct a synthetic >24 KB diff with 200 files having 220-char paths plus 40 risks
+        let mut big = String::new();
+        let mut risks = Vec::new();
+        for i in 0..200 {
+            let long_path = format!(
+                "crates/very_deep_module_directory_{i:04}/sub_component_alpha/sub_component_beta/sub_component_gamma/sub_component_delta/implementation_file_with_long_name_{i:04}.rs"
+            );
+            big.push_str(&format!(
+                "diff --git a/{long_path} b/{long_path}\n--- a/{long_path}\n+++ b/{long_path}\n@@ -1 +1,5 @@\n+pub fn f_{i}() -> usize {{ {i} }}\n+pub fn g_{i}() -> usize {{ {i} + 1 }}\n"
+            ));
+            if i < 40 {
+                risks.push(crate::card::RiskItem {
+                    severity: crate::card::Severity::High,
+                    file: long_path,
+                    line: i + 1,
+                    rule_id: "concurrency_unsafe".into(),
+                    category: "并发/锁".into(),
+                    source: "规则".into(),
+                    reason: "锁顺序调整可能引起死锁风险，需要重点核查调用路径与释放顺序".into(),
+                    hunk_index: None,
+                    file_level: false,
+                    verdict_file: None,
+                });
+            }
+        }
+        assert!(big.len() > MAX_INLINE_DIFF_BYTES, "len={}", big.len());
+        let diff_path = Path::new("/tmp/huge-verify-fixes.patch");
+        let out = format_diff_for_prompt_with_risks(
+            &big,
+            diff_path,
+            Path::new("/nonexistent"),
+            "base",
+            "head",
+            &risks,
+        );
+        assert!(
+            out.len() <= MAX_DIFF_INDEX_BYTES,
+            "indexed diff prompt {} bytes exceeded MAX_DIFF_INDEX_BYTES ({})",
+            out.len(),
+            MAX_DIFF_INDEX_BYTES
+        );
+        assert!(out.contains("/tmp/huge-verify-fixes.patch"), "{out}");
+        assert!(out.contains("其余"), "should note omitted files: {out}");
+        assert!(!out.contains("```diff"), "must not inline raw diff");
+    }
+
+    #[test]
+    fn diff_prompt_verify_fixes_caps_final_copy_indexes_with_long_patch_paths() {
+        let tmp = std::env::temp_dir().join(format!("rway-vf-index-{}", now_ns()));
+        let _guard = CleanupDir(tmp.clone());
+        fs::create_dir_all(&tmp).unwrap();
+        git(&tmp, &["init", "-q"]).unwrap();
+        write(tmp.join("original.txt"), "original content\n").unwrap();
+        git(&tmp, &["add", "."]).unwrap();
+        let from = git_text(&tmp, &["write-tree"]).unwrap();
+        for n in 0..180 {
+            let copy = format!("copy-{n:03}-{}.txt", "abcdefghij".repeat(12));
+            fs::copy(tmp.join("original.txt"), tmp.join(copy)).unwrap();
+        }
+        for pure in [true, false] {
+            if !pure {
+                write(tmp.join("change.txt"), "new content\n").unwrap();
+            }
+            git(&tmp, &["add", "."]).unwrap();
+            let to = git_text(&tmp, &["write-tree"]).unwrap();
+            let diff = generate_verify_fixes_diff(&tmp, &from, &to).unwrap();
+            assert_eq!(diff.shown_files == 0, pure);
+            assert_eq!(diff.stripped_copies, 180);
+            assert!(diff.name_status.len() > MAX_DIFF_INDEX_BYTES);
+            assert!(diff.raw_diff.len() > MAX_INLINE_DIFF_BYTES);
+            // Only the display paths are synthetic. Keep their byte lengths
+            // independent of TMPDIR, especially near the 8 KiB boundary.
+            for depth in [1, 560, 1140] {
+                let dir = Path::new("/review").join("路径/".repeat(depth));
+                let patch = dir.join("verify-fixes.patch");
+                let manifest = dir.join("verify-fixes-files.txt");
+                let prompt = build_verify_fixes_prompt(
+                    "复审", "prev", "prev", 2, &from, &to, "结论",
+                    &tmp.join("verify-prev-result.md"), None, &diff,
+                    &patch, Some(&manifest), &tmp, &[],
+                );
+                let (_, section) = prompt.split_once("## 3. 两树增量 diff").unwrap();
+                let (_, body) = section.split_once("\n\n").unwrap();
+                let (body, _) = body.split_once("\n\n## 4.").unwrap();
+                assert!(body.len() <= MAX_DIFF_INDEX_BYTES, "index bytes={}", body.len());
+                assert!(body.contains(&patch.display().to_string()), "lost patch pointer");
+                assert!(body.contains("纯复制"), "lost copy notice");
+                assert!(body.contains("其余") || body.contains("..."), "lost omission marker");
+                if pure {
+                    assert!(body.contains("严禁视为无改动"));
+                    assert!(body.contains("verify-fixes-files.txt"));
+                } else {
+                    assert!(body.contains("100% 纯复制"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diff_prompt_verify_fixes_preserves_pure_copy_manifest_and_binary_diff() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-vf-copy-bin-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let _guard = CleanupDir(tmp.clone());
+        fs::create_dir_all(&tmp).unwrap();
+        git(&tmp, &["init", "-q"]).unwrap();
+        git(&tmp, &["config", "user.name", "t"]).unwrap();
+        git(&tmp, &["config", "user.email", "t@t"]).unwrap();
+        write(tmp.join("orig.txt"), "line1\nline2\nline3\nline4\n").unwrap();
+        git(&tmp, &["add", "."]).unwrap();
+        git(&tmp, &["commit", "-q", "-m", "init"]).unwrap();
+        let t1 = git_text(&tmp, &["rev-parse", "HEAD^{tree}"]).unwrap();
+
+        // Pure 100% copy (strip_identical_copy_stanzas empties shown_diff!)
+        write(tmp.join("copied.txt"), "line1\nline2\nline3\nline4\n").unwrap();
+        git(&tmp, &["add", "."]).unwrap();
+        git(&tmp, &["commit", "-q", "-m", "pure copy"]).unwrap();
+        let t2 = git_text(&tmp, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        assert_ne!(t1, t2);
+
+        let vf_diff = generate_verify_fixes_diff(&tmp, &t1, &t2).unwrap();
+        assert_eq!(
+            vf_diff.shown_files, 0,
+            "expected shown_files == 0 for pure 100% copy, got: {}",
+            vf_diff.shown_diff
+        );
+        assert!(vf_diff.stripped_copies >= 1);
+        assert!(vf_diff.name_status.contains("copied.txt"), "{}", vf_diff.name_status);
+
+        let prompt = build_verify_fixes_prompt(
+            "核验复制文件",
+            "rev-A",
+            "rev-A",
+            2,
+            &t1,
+            &t2,
+            "上轮结论",
+            Path::new("/tmp/verify-prev-result.md"),
+            None,
+            &vf_diff,
+            Path::new("/tmp/verify-fixes.patch"),
+            Some(Path::new("/tmp/verify-fixes-files.txt")),
+            &tmp,
+            &[],
+        );
+        assert!(!prompt.contains("（无改动 / empty diff）"), "must NEVER claim empty diff: {prompt}");
+        assert!(prompt.contains("严禁视为无改动"), "{prompt}");
+        assert!(prompt.contains("copied.txt"), "{prompt}");
+        assert!(prompt.contains("/tmp/verify-fixes.patch"), "{prompt}");
+        assert!(prompt.contains("/tmp/verify-fixes-files.txt"), "{prompt}");
+
+        // Binary file change
+        fs::write(tmp.join("icon.bin"), [0u8, 159, 146, 150, 0, 1, 2, 3]).unwrap();
+        git(&tmp, &["add", "."]).unwrap();
+        git(&tmp, &["commit", "-q", "-m", "add binary"]).unwrap();
+        let t3 = git_text(&tmp, &["rev-parse", "HEAD^{tree}"]).unwrap();
+        let bin_diff = generate_verify_fixes_diff(&tmp, &t2, &t3).unwrap();
+        assert!(bin_diff.name_status.contains("icon.bin"), "{}", bin_diff.name_status);
+        assert!(bin_diff.raw_diff.contains("Binary files") || bin_diff.raw_diff.contains("icon.bin"));
     }
 }
