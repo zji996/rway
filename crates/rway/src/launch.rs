@@ -5479,6 +5479,23 @@ pub fn launch(
     if let Some(decision) = &o.route_decision {
         meta["routeDecision"] = decision.clone();
     }
+    let price_alias = o
+        .route_decision
+        .as_ref()
+        .map(|d| s(d, "alias"))
+        .filter(|a| !a.is_empty())
+        .or(o.model_name.as_deref())
+        .unwrap_or("");
+    if let Some(price) = models::price_snapshot_for_alias(price_alias, &extra["tierConfig"]) {
+        meta["priceSnapshot"] = price.to_value();
+    } else if parent.is_object()
+        && parent["priceSnapshot"].is_object()
+        && !price_alias.is_empty()
+        && s(parent, "modelName") == price_alias
+        && o.model.as_deref().unwrap_or("") == s(parent, "model")
+    {
+        meta["priceSnapshot"] = parent["priceSnapshot"].clone();
+    }
     for key in [
         "standing",
         "standingSources",

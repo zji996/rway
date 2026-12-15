@@ -1202,6 +1202,7 @@ mod tests {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
                 live: false,
+                ..UsageEntry::default()
             })
             .collect()
     }
@@ -1322,6 +1323,7 @@ mod tests {
                 tokens: TokenCounts::new(1_000_000, 125_000, 0), // 1M + 1M = 2M
                 agy_version: None,
                 live: false,
+                ..UsageEntry::default()
             });
         }
         // Noise during reset segment (should be ignored!)
@@ -1339,6 +1341,7 @@ mod tests {
             tokens: TokenCounts::new(900_000_000, 0, 0),
             agy_version: Some("9.9.9".into()),
             live: false,
+            ..UsageEntry::default()
         });
         // 20 current records (agyVersion 1.5.18): 1M weighted each = 20M / 20% = 1M/1% (4x drop)
         for i in 0..20 {
@@ -1356,6 +1359,7 @@ mod tests {
                 tokens: TokenCounts::new(1_000_000, 0, 0),
                 agy_version: Some("1.5.18".into()),
                 live: false,
+                ..UsageEntry::default()
             });
         }
 
@@ -1402,6 +1406,7 @@ mod tests {
                 tokens: TokenCounts::new(2_000_000, 0, 0),
                 agy_version: Some("1.5.16".into()),
                 live: false,
+                ..UsageEntry::default()
             });
             entries.push(UsageEntry {
                 epoch: base_ep - 5 * 3600 + i * 60,
@@ -1417,6 +1422,7 @@ mod tests {
                 tokens: TokenCounts::new(100_000, 0, 0),
                 agy_version: Some("1.5.17".into()),
                 live: false,
+                ..UsageEntry::default()
             });
         }
         let model_cfg = crate::init::recommended_agy_preset();

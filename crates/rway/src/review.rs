@@ -804,6 +804,9 @@ pub fn resolve_launch_config(
         "skipSmallZeroRisk": skip_small_zero_risk,
         "smallDiffMaxLines": small_diff_max_lines,
     });
+    if let Some(price) = models::price_snapshot_for_alias(&model_name, config_val) {
+        out["priceSnapshot"] = price.to_value();
+    }
     if let Some(fb) = fallback_json {
         out["fallback"] = fb;
     }
@@ -833,6 +836,9 @@ pub fn resolve_launch_config(
                     });
                     if let Some(role) = hr.matched_role {
                         hr_doc["matchedRole"] = json!(role);
+                    }
+                    if let Some(price) = models::price_snapshot_for_alias(&hr.alias, config_val) {
+                        hr_doc["priceSnapshot"] = price.to_value();
                     }
                     out["highRisk"] = hr_doc;
                 }
@@ -3299,6 +3305,15 @@ pub(crate) fn build_reviewer_meta(
     if s(&m, "agent").is_empty() {
         m["agent"] = json!(agents::AGENT);
     }
+    if review_cfg["priceSnapshot"].is_object() {
+        m["priceSnapshot"] = review_cfg["priceSnapshot"].clone();
+    }
+    if review_cfg["routeDecision"].is_object() {
+        m["routeDecision"] = review_cfg["routeDecision"].clone();
+    }
+    if !s(author_meta, "class").is_empty() {
+        m["class"] = author_meta["class"].clone();
+    }
     if fork.is_some() {
         let owner_dir = s(author_meta, "dir");
         let pinned = if !owner_dir.is_empty() {
@@ -5267,6 +5282,11 @@ pub fn run_accept_and_review(
                     }
                     if !s(&hr, "agentVersion").is_empty() {
                         active_review_cfg["agentVersion"] = hr["agentVersion"].clone();
+                    }
+                    if hr["priceSnapshot"].is_object() {
+                        active_review_cfg["priceSnapshot"] = hr["priceSnapshot"].clone();
+                    } else if let Some(obj) = active_review_cfg.as_object_mut() {
+                        obj.remove("priceSnapshot");
                     }
                 }
                 active_review_cfg["escalatedBy"] = json!(reasons);

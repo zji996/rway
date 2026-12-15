@@ -154,6 +154,19 @@ impl ModelPrice {
         price.validate(field)?;
         Ok(price)
     }
+
+    pub fn to_value(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("input".into(), json!(self.input));
+        obj.insert("output".into(), json!(self.output));
+        if let Some(cached) = self.cached_input {
+            obj.insert("cachedInput".into(), json!(cached));
+        }
+        if let Some(ref as_of) = self.as_of {
+            obj.insert("asOf".into(), json!(as_of));
+        }
+        Value::Object(obj)
+    }
 }
 
 /// Parsed model registry entry (`models.<alias>`).
@@ -679,6 +692,19 @@ pub fn model_profile(alias: &str, config: &Value) -> Res<Option<ModelProfile>> {
         return Ok(None);
     };
     ModelProfile::from_value(alias, val).map(Some)
+}
+
+/// Capture the active `models.<alias>.price` snapshot from `config` at dispatch/review time.
+pub fn price_snapshot_for_alias(alias: &str, config: &Value) -> Option<ModelPrice> {
+    let trimmed = alias.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = selected_alias(trimmed, config);
+    model_profile(normalized, config)
+        .ok()
+        .flatten()
+        .and_then(|p| p.price)
 }
 
 #[allow(dead_code)]

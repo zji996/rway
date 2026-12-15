@@ -21,6 +21,168 @@ pub const TWENTY_FOUR_HOURS_SECS: i64 = 24 * 3600;
 pub const SEVEN_DAYS_SECS: i64 = 7 * 86400;
 pub const UNASSIGNED_ACCOUNT: &str = "(unassigned)";
 
+pub const COST_STATUS_KNOWN: &str = "known";
+pub const COST_STATUS_UNKNOWN: &str = "unknown";
+
+/// Result of linear token-cost estimation (`estimate_usage_cost`).
+/// Never fabricates `0.0` when pricing or cache-read rate is missing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageCostEstimate {
+    pub estimated_cost_usd: Option<f64>,
+    pub cost_status: &'static str,
+}
+
+impl UsageCostEstimate {
+    pub fn unknown() -> Self {
+        Self {
+            estimated_cost_usd: None,
+            cost_status: COST_STATUS_UNKNOWN,
+        }
+    }
+
+    pub fn known(cost_usd: f64) -> Self {
+        if cost_usd.is_finite() && cost_usd >= 0.0 {
+            Self {
+                estimated_cost_usd: Some(cost_usd),
+                cost_status: COST_STATUS_KNOWN,
+            }
+        } else {
+            Self::unknown()
+        }
+    }
+}
+
+/// Pure linear cost estimator in USD from canonical `rway` token counts and an optional
+/// `ModelPrice` snapshot (USD per 1M tokens).
+///
+/// Token accounting invariant verified across all three backends (`pi`, `agy`, `codex`):
+/// - `tokens.input`: non-cached input tokens (`codex.rs` subtracts `cached_input_tokens` from
+///   Codex's inclusive `input_tokens` before emitting `events.jsonl` / `TokenCounts`; `agy.rs`
+///   and Pi's `agents.rs` report uncached `input` and `cacheRead` as disjoint counts).
+/// - `tokens.cache_read`: cached input tokens.
+/// - `tokens.output`: output tokens.
+///
+/// Fail-closed rules (Astra §1.1 & §3):
+/// - `price == None` -> `cost_status = "unknown"`, `estimated_cost_usd = None` (never `0.0`).
+/// - `tokens.cache_read > 0` with `price.cached_input == None` -> `"unknown"` / `None`
+///   (never treat cached reads as free or guess a discount).
+/// - Non-finite or negative rates -> `"unknown"` / `None`.
+pub fn estimate_usage_cost(
+    tokens: TokenCounts,
+    price: Option<&crate::models::ModelPrice>,
+) -> UsageCostEstimate {
+    let Some(p) = price else {
+        return UsageCostEstimate::unknown();
+    };
+    if !p.input.is_finite() || p.input < 0.0 || !p.output.is_finite() || p.output < 0.0 {
+        return UsageCostEstimate::unknown();
+    }
+    let non_cached_input = tokens.input.max(0) as f64;
+    let cache_read = tokens.cache_read.max(0) as f64;
+    let output = tokens.output.max(0) as f64;
+    let cached_cost = if tokens.cache_read > 0 {
+        let Some(cached_rate) = p.cached_input else {
+            return UsageCostEstimate::unknown();
+        };
+        if !cached_rate.is_finite() || cached_rate < 0.0 {
+            return UsageCostEstimate::unknown();
+        }
+        cache_read * cached_rate
+    } else {
+        0.0
+    };
+    let total_usd = (non_cached_input * p.input + cached_cost + output * p.output) / 1_000_000.0;
+    UsageCostEstimate::known(total_usd)
+}
+
+/// Cross-generation grouping key for ledger analytics and fit tracking (Astra §3).
+/// Groups strictly by `(alias, model, thinking)` so swapping the underlying model ID or
+/// thinking level behind an alias accumulates independently and never inherits prior-generation stats.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModelIdentityKey {
+    pub alias: String,
+    pub model: String,
+    pub thinking: String,
+}
+
+#[allow(dead_code)]
+impl ModelIdentityKey {
+    pub fn new(alias: Option<&str>, model: Option<&str>, thinking: Option<&str>) -> Self {
+        let norm = |v: Option<&str>| -> String {
+            v.map(str::trim)
+                .filter(|x| !x.is_empty())
+                .unwrap_or("unknown")
+                .to_string()
+        };
+        Self {
+            alias: norm(alias),
+            model: norm(model),
+            thinking: norm(thinking),
+        }
+    }
+}
+
+/// Routing & pricing decision metadata captured from `meta.json` (and optional `summary.json`)
+/// for recording into `agy-usage.jsonl` and `history.jsonl`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DecisionSnapshot {
+    pub alias: Option<String>,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub backend: Option<String>,
+    pub role: Option<String>,
+    pub class: Option<String>,
+    pub config_digest: Option<String>,
+    pub price_snapshot: Option<crate::models::ModelPrice>,
+}
+
+impl DecisionSnapshot {
+    pub fn from_meta(meta: &Value, sum: Option<&Value>) -> Self {
+        let non_empty = |v: &Value, key: &str| -> Option<String> {
+            let raw = s(v, key).trim();
+            (!raw.is_empty()).then(|| raw.to_string())
+        };
+        let rd = &meta["routeDecision"];
+        let alias = non_empty(rd, "alias").or_else(|| non_empty(meta, "modelName"));
+        let model = sum
+            .and_then(|sv| non_empty(sv, "model"))
+            .or_else(|| non_empty(meta, "model"))
+            .or_else(|| non_empty(rd, "modelId"));
+        let thinking = sum
+            .and_then(|sv| non_empty(sv, "thinking"))
+            .or_else(|| non_empty(meta, "thinking"))
+            .or_else(|| non_empty(rd, "thinking"));
+        let backend = non_empty(rd, "backend").or_else(|| {
+            if model.is_some() || !s(meta, "agent").is_empty() {
+                let kind = model
+                    .as_deref()
+                    .map(crate::agents::BackendKind::from_model)
+                    .unwrap_or_else(|| crate::agents::BackendKind::from_meta(meta));
+                Some(kind.bin().to_string())
+            } else {
+                None
+            }
+        });
+        let role = non_empty(rd, "matchedRole");
+        let class = non_empty(meta, "class");
+        let config_digest = non_empty(rd, "configDigest");
+        let price_snapshot = meta
+            .get("priceSnapshot")
+            .and_then(|v| crate::models::ModelPrice::from_value(v, "priceSnapshot").ok());
+        Self {
+            alias,
+            model,
+            thinking,
+            backend,
+            role,
+            class,
+            config_digest,
+            price_snapshot,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TokenCounts {
     pub input: i64,
@@ -304,6 +466,7 @@ pub struct LiveTracker {
     cumulative_session_usage: bool,
     provider: String,
     model: String,
+    decision: DecisionSnapshot,
     account: Option<String>,
     agy_version: Option<String>,
     session: String,
@@ -410,6 +573,7 @@ impl LiveTracker {
                 model.split('/').next().unwrap_or("pi").to_string()
             }
         };
+        let decision = DecisionSnapshot::from_meta(meta, None);
         let started_at = iso();
         let tracker = Self {
             run_dir: run_dir.to_path_buf(),
@@ -426,6 +590,7 @@ impl LiveTracker {
             cumulative_session_usage,
             provider,
             model,
+            decision,
             account,
             agy_version,
             session: s(meta, "fork").to_string(),
@@ -593,11 +758,13 @@ impl LiveTracker {
             return;
         }
 
+        let cost_est = estimate_usage_cost(delta, self.decision.price_snapshot.as_ref());
         let mut rec = json!({
             "v": 1,
             "at": finished_at,
             "epoch": now_ep,
             "run": self.run_id,
+            "runId": self.run_id,
             "repo": self.repo,
             "repoName": self.repo_name,
             "role": self.role,
@@ -612,7 +779,32 @@ impl LiveTracker {
             "session": self.session,
             "tokens": delta.to_json(),
             "status": status,
+            "costStatus": cost_est.cost_status,
         });
+        if let Some(ref alias) = self.decision.alias {
+            rec["alias"] = json!(alias);
+        }
+        if let Some(ref thinking) = self.decision.thinking {
+            rec["thinking"] = json!(thinking);
+        }
+        if let Some(ref backend) = self.decision.backend {
+            rec["backend"] = json!(backend);
+        }
+        if let Some(ref route_role) = self.decision.role {
+            rec["routeRole"] = json!(route_role);
+        }
+        if let Some(ref class) = self.decision.class {
+            rec["class"] = json!(class);
+        }
+        if let Some(ref digest) = self.decision.config_digest {
+            rec["configDigest"] = json!(digest);
+        }
+        if let Some(ref price) = self.decision.price_snapshot {
+            rec["priceSnapshot"] = price.to_value();
+        }
+        if let Some(cost_usd) = cost_est.estimated_cost_usd {
+            rec["estimatedCostUsd"] = json!(cost_usd);
+        }
         if let Some(ref ver) = self.agy_version {
             rec["agyVersion"] = json!(ver);
         }
@@ -846,6 +1038,7 @@ pub fn summarize_run_into_summary(run: &Path, meta: &Value, sum: &mut Value) {
 // Query, Aggregation, Running Discovery, and Quota Estimation
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct UsageEntry {
     pub epoch: i64,
@@ -856,11 +1049,61 @@ pub struct UsageEntry {
     pub mode: String, // "write" | "read-only" | ""
     pub rework: bool,
     pub model: String,
+    pub alias: Option<String>,
+    pub thinking: Option<String>,
+    pub backend: Option<String>,
+    pub route_role: Option<String>,
+    pub class: Option<String>,
+    pub config_digest: Option<String>,
+    pub price_snapshot: Option<crate::models::ModelPrice>,
+    pub estimated_cost_usd: Option<f64>,
+    pub cost_status: String, // "known" | "unknown"
     pub is_agy: bool,
     pub account: Option<String>,
     pub agy_version: Option<String>,
     pub tokens: TokenCounts,
     pub live: bool,
+}
+
+impl Default for UsageEntry {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            run: String::new(),
+            repo: String::new(),
+            repo_name: String::new(),
+            role: String::new(),
+            mode: String::new(),
+            rework: false,
+            model: String::new(),
+            alias: None,
+            thinking: None,
+            backend: None,
+            route_role: None,
+            class: None,
+            config_digest: None,
+            price_snapshot: None,
+            estimated_cost_usd: None,
+            cost_status: COST_STATUS_UNKNOWN.to_string(),
+            is_agy: false,
+            account: None,
+            agy_version: None,
+            tokens: TokenCounts::default(),
+            live: false,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl UsageEntry {
+    /// Canonical cross-generation identity key `(alias, model, thinking)` for analytics.
+    pub fn identity_key(&self) -> ModelIdentityKey {
+        ModelIdentityKey::new(
+            self.alias.as_deref(),
+            Some(self.model.as_str()),
+            self.thinking.as_deref(),
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -898,7 +1141,14 @@ pub(crate) fn parse_ledger_entries_from(
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let run = s(&v, "run").to_string();
+        let run = {
+            let rid = s(&v, "runId").trim();
+            if !rid.is_empty() {
+                rid.to_string()
+            } else {
+                s(&v, "run").to_string()
+            }
+        };
         if !run.is_empty() {
             ledger_runs.insert(run.clone());
         }
@@ -946,6 +1196,31 @@ pub(crate) fn parse_ledger_entries_from(
             .map(str::trim)
             .filter(|ver| !ver.is_empty())
             .map(str::to_string);
+        let opt_str = |key: &str| -> Option<String> {
+            v[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+        };
+        let alias = opt_str("alias");
+        let thinking = opt_str("thinking");
+        let backend = opt_str("backend");
+        let route_role = opt_str("routeRole");
+        let class = opt_str("class");
+        let config_digest = opt_str("configDigest");
+        let price_snapshot = v
+            .get("priceSnapshot")
+            .and_then(|p| crate::models::ModelPrice::from_value(p, "priceSnapshot").ok());
+        let raw_cost = v["estimatedCostUsd"]
+            .as_f64()
+            .filter(|c| c.is_finite() && *c >= 0.0);
+        let (estimated_cost_usd, cost_status) =
+            if s(&v, "costStatus") == COST_STATUS_KNOWN && raw_cost.is_some() {
+                (raw_cost, COST_STATUS_KNOWN.to_string())
+            } else {
+                (None, COST_STATUS_UNKNOWN.to_string())
+            };
         entries.push(UsageEntry {
             epoch: ep,
             run,
@@ -955,6 +1230,15 @@ pub(crate) fn parse_ledger_entries_from(
             mode,
             rework,
             model,
+            alias,
+            thinking,
+            backend,
+            route_role,
+            class,
+            config_digest,
+            price_snapshot,
+            estimated_cost_usd,
+            cost_status,
             is_agy,
             account,
             agy_version,
@@ -1035,6 +1319,8 @@ fn extract_disk_run_entries(
             .map(|v| TokenCounts::from_json(&v))
             .unwrap_or_default();
         if !author_tok.is_zero() {
+            let dec = DecisionSnapshot::from_meta(&meta, Some(&sum));
+            let cost_est = estimate_usage_cost(author_tok, dec.price_snapshot.as_ref());
             out.push(UsageEntry {
                 epoch: ep,
                 run: run_id.clone(),
@@ -1044,6 +1330,15 @@ fn extract_disk_run_entries(
                 mode: mode.clone(),
                 rework: author_rework,
                 model: author_model.clone(),
+                alias: dec.alias,
+                thinking: dec.thinking,
+                backend: dec.backend,
+                route_role: dec.role,
+                class: dec.class,
+                config_digest: dec.config_digest,
+                price_snapshot: dec.price_snapshot,
+                estimated_cost_usd: cost_est.estimated_cost_usd,
+                cost_status: cost_est.cost_status.to_string(),
                 is_agy,
                 account: acct.clone(),
                 agy_version: None,
@@ -1090,6 +1385,7 @@ fn extract_disk_run_entries(
                     .map(str::to_string),
                 tokens: rtok,
                 live: false,
+                ..UsageEntry::default()
             });
         }
     } else if sum["reviewTokens"].is_object() {
@@ -1120,6 +1416,7 @@ fn extract_disk_run_entries(
                     agy_version: None,
                     tokens: rtok,
                     live: false,
+                    ..UsageEntry::default()
                 });
             }
         }
@@ -2106,6 +2403,7 @@ pub fn command(args: &[String]) -> Res<i32> {
                 agy_version: None,
                 tokens: tok,
                 live: true,
+                ..UsageEntry::default()
             });
         }
     }
@@ -2548,6 +2846,7 @@ pub fn collect_snapshot_usage_7d(now_ep: i64) -> PrecollectedUsage {
                 agy_version: None,
                 tokens: tok,
                 live: true,
+                ..UsageEntry::default()
             });
         }
     }
@@ -2582,6 +2881,7 @@ pub fn accounts_usage_snapshot(accounts_map: &Map<String, Value>) -> AccountsUsa
                 agy_version: None,
                 tokens: tok,
                 live: true,
+                ..UsageEntry::default()
             });
         }
     }
@@ -3293,6 +3593,7 @@ mod tests {
             agy_version: None,
             tokens: TokenCounts::new(total_tokens, 0, 0),
             live,
+            ..UsageEntry::default()
         };
         let mut accounts_map = Map::new();
         accounts_map.insert(
@@ -3338,6 +3639,7 @@ mod tests {
             agy_version: None,
             tokens: TokenCounts::new(1000, 0, 0),
             live: false,
+            ..UsageEntry::default()
         };
         let e_prev = UsageEntry {
             epoch: now - 23 * 3600 - 10, // oldest hour -> bucket 0
@@ -3725,6 +4027,280 @@ mod tests {
             live["tokens"],
             json!({"input": 1211, "output": 48, "cacheRead": 19968})
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn estimate_usage_cost_deduplicates_all_three_backends_without_double_counting() {
+        let price = crate::models::ModelPrice {
+            input: 3.0,
+            output: 15.0,
+            cached_input: Some(0.30),
+            as_of: Some("2026-12-15".into()),
+        };
+
+        // 1. Codex: real recorded fixture (`tests/fixtures/codex-0.177.3/exec_tool.jsonl`).
+        // Raw Codex reports `input_tokens: 21179` INCLUSIVE of `cached_input_tokens: 19968`, `output_tokens: 48`.
+        // `codex::extract_usage` & `codex::Filter` subtract cached tokens -> uncached_input = 1211.
+        let codex_fixture = include_str!("../../../tests/fixtures/codex-0.177.3/exec_tool.jsonl");
+        let turn_line = codex_fixture
+            .lines()
+            .find(|l| l.contains("\"turn.completed\""))
+            .expect("codex fixture turn.completed line");
+        let raw_codex: Value = serde_json::from_str(turn_line).unwrap();
+        let codex_tuple = crate::codex::extract_usage(&raw_codex).expect("codex usage");
+        assert_eq!(codex_tuple, (1211, 48, 19968));
+        let mut codex_filter = crate::codex::Filter::default();
+        let codex_evs = codex_filter.events(&raw_codex);
+        let codex_tc = TokenCounts::from_json(&codex_evs[0]["usage"]);
+        assert_eq!(codex_tc, TokenCounts::new(1211, 48, 19968));
+        let codex_cost = estimate_usage_cost(codex_tc, Some(&price));
+        let expected_codex = (1211.0 * 3.0 + 19968.0 * 0.30 + 48.0 * 15.0) / 1_000_000.0;
+        assert_eq!(codex_cost.cost_status, COST_STATUS_KNOWN);
+        assert!(
+            (codex_cost.estimated_cost_usd.unwrap() - expected_codex).abs() < 1e-12,
+            "codex cost must not double-count cached tokens"
+        );
+        // Explicitly assert it does NOT equal the double-counted 21179*3.0 + 19968*0.30 formula.
+        let wrong_double = (21179.0 * 3.0 + 19968.0 * 0.30 + 48.0 * 15.0) / 1_000_000.0;
+        assert!((codex_cost.estimated_cost_usd.unwrap() - wrong_double).abs() > 1e-4);
+
+        // 2. Agy: `input_tokens` and `cache_read_tokens` are disjoint.
+        let raw_agy = json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "c-1",
+                "status": "SUCCESS",
+                "response": "ok",
+                "usage": {"input_tokens": 12000, "output_tokens": 3000, "cache_read_tokens": 80000}
+            }
+        });
+        let agy_tuple = crate::agy::extract_usage(&raw_agy).expect("agy usage");
+        assert_eq!(agy_tuple, (12000, 3000, 80000));
+        let mut agy_filter = crate::agy::Filter::default();
+        let agy_evs = agy_filter.events(&raw_agy);
+        let agy_tc = TokenCounts::from_json(&agy_evs[0]["usage"]);
+        assert_eq!(agy_tc, TokenCounts::new(12000, 3000, 80000));
+        let agy_cost = estimate_usage_cost(agy_tc, Some(&price));
+        let expected_agy = (12000.0 * 3.0 + 80000.0 * 0.30 + 3000.0 * 15.0) / 1_000_000.0;
+        assert_eq!(agy_cost.cost_status, COST_STATUS_KNOWN);
+        assert!((agy_cost.estimated_cost_usd.unwrap() - expected_agy).abs() < 1e-12);
+
+        // 3. Pi: `input` and `cacheRead` are disjoint.
+        let pi_usage = json!({"input": 5000, "output": 1500, "cacheRead": 20000});
+        let pi_tc = TokenCounts::from_json(&pi_usage);
+        assert_eq!(pi_tc, TokenCounts::new(5000, 1500, 20000));
+        let pi_cost = estimate_usage_cost(pi_tc, Some(&price));
+        let expected_pi = (5000.0 * 3.0 + 20000.0 * 0.30 + 1500.0 * 15.0) / 1_000_000.0;
+        assert_eq!(pi_cost.cost_status, COST_STATUS_KNOWN);
+        assert!((pi_cost.estimated_cost_usd.unwrap() - expected_pi).abs() < 1e-12);
+    }
+
+    #[test]
+    fn estimate_usage_cost_fails_closed_on_missing_price_or_missing_cached_rate() {
+        let with_cache = TokenCounts::new(10_000, 2_000, 50_000);
+        let no_cache = TokenCounts::new(10_000, 2_000, 0);
+
+        // Missing price -> unknown / None (NEVER 0.0)
+        let est_no_price = estimate_usage_cost(with_cache, None);
+        assert_eq!(est_no_price.cost_status, COST_STATUS_UNKNOWN);
+        assert_eq!(est_no_price.estimated_cost_usd, None);
+
+        // cacheRead > 0 but cachedInput is None -> unknown / None (NEVER 0.0 or guessed discount)
+        let price_no_cache_rate = crate::models::ModelPrice {
+            input: 2.0,
+            output: 10.0,
+            cached_input: None,
+            as_of: None,
+        };
+        let est_missing_cached = estimate_usage_cost(with_cache, Some(&price_no_cache_rate));
+        assert_eq!(est_missing_cached.cost_status, COST_STATUS_UNKNOWN);
+        assert_eq!(est_missing_cached.estimated_cost_usd, None);
+
+        // cacheRead == 0 with cachedInput == None -> known and exact
+        let est_zero_cache = estimate_usage_cost(no_cache, Some(&price_no_cache_rate));
+        assert_eq!(est_zero_cache.cost_status, COST_STATUS_KNOWN);
+        let expected = (10_000.0 * 2.0 + 2_000.0 * 10.0) / 1_000_000.0;
+        assert!((est_zero_cache.estimated_cost_usd.unwrap() - expected).abs() < 1e-12);
+
+        // Non-finite or negative price -> unknown / None
+        let bad_price = crate::models::ModelPrice {
+            input: f64::NAN,
+            output: 10.0,
+            cached_input: Some(0.2),
+            as_of: None,
+        };
+        assert_eq!(
+            estimate_usage_cost(no_cache, Some(&bad_price)),
+            UsageCostEstimate::unknown()
+        );
+    }
+
+    #[test]
+    fn usage_ledger_legacy_compat_identity_grouping_and_run_id_correlation() {
+        let base = std::env::temp_dir().join(format!(
+            "rway-usage-m8-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state_root = base.join("state");
+        let run_dir = base.join("20261215-160000-m8-join");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        let _state_guard = crate::common::override_test_state_dir(state_root.clone());
+
+        // 1. Legacy usage ledger line (no M8 fields) parses cleanly with None / "unknown".
+        let ledger = ledger_path();
+        let legacy_line = json!({
+            "v": 1,
+            "at": "2026-11-01T00:00:00Z",
+            "epoch": 1793491200,
+            "run": "20261101-000000-legacy",
+            "repo": "/repo",
+            "repoName": "repo",
+            "role": "author",
+            "mode": "write",
+            "round": 1,
+            "rework": false,
+            "attempt": 1,
+            "provider": "agy",
+            "model": "agy/gemini-4-neon",
+            "isAgy": true,
+            "account": "work",
+            "session": "s-old",
+            "tokens": {"input": 1000, "output": 200, "cacheRead": 5000},
+            "status": "done"
+        });
+        fs::write(&ledger, format!("{legacy_line}\n")).unwrap();
+        let (legacy_entries, _) = parse_ledger_entries_from(&ledger, None, true);
+        assert_eq!(legacy_entries.len(), 1);
+        assert_eq!(legacy_entries[0].run, "20261101-000000-legacy");
+        assert_eq!(legacy_entries[0].alias, None);
+        assert_eq!(legacy_entries[0].thinking, None);
+        assert_eq!(legacy_entries[0].backend, None);
+        assert_eq!(legacy_entries[0].route_role, None);
+        assert_eq!(legacy_entries[0].class, None);
+        assert_eq!(legacy_entries[0].config_digest, None);
+        assert_eq!(legacy_entries[0].price_snapshot, None);
+        assert_eq!(legacy_entries[0].estimated_cost_usd, None);
+        assert_eq!(legacy_entries[0].cost_status, COST_STATUS_UNKNOWN);
+
+        // 2. New LiveTracker::finish writes full decision snapshot + priceSnapshot + runId.
+        let run_id = "20261215-160000-m8-join";
+        let meta = json!({
+            "run": run_id,
+            "name": "m8-join",
+            "dir": run_dir,
+            "top": base,
+            "mode": "write",
+            "agent": "agy",
+            "model": "agy/nova-v2",
+            "modelName": "nova-a",
+            "thinking": "medium",
+            "class": "build",
+            "startedAt": "2026-12-15T16:00:00Z",
+            "routeDecision": {
+                "alias": "nova-a",
+                "modelId": "agy/nova-v2",
+                "backend": "agy",
+                "thinking": "medium",
+                "matchedRole": "implement",
+                "matchedPolicy": "roles.implement",
+                "configDigest": "sha1:deadbeef1234"
+            },
+            "priceSnapshot": {
+                "input": 2.5,
+                "cachedInput": 0.25,
+                "output": 12.0,
+                "asOf": "2026-12-15"
+            }
+        });
+        write_json(run_dir.join("meta.json"), &meta).unwrap();
+        write_json(
+            run_dir.join("summary.json"),
+            &json!({
+                "state": "delivered",
+                "finishedAt": "2026-12-15T16:02:00Z",
+                "tokens": {"input": 4000, "output": 1000, "cacheRead": 20000}
+            }),
+        )
+        .unwrap();
+
+        let tracker = LiveTracker::start_with_account(&meta, &run_dir, 1, Some("work".into()));
+        tracker.finish(
+            &[json!({"e":"turn","provider":"agy","usage":{"input":4000,"output":1000,"cacheRead":20000}})],
+            "done",
+        );
+
+        let (entries, _) = parse_ledger_entries_from(&ledger, None, true);
+        let new_entry = entries
+            .iter()
+            .find(|e| e.run == run_id)
+            .expect("new usage entry by runId");
+        let expected_cost = (4000.0 * 2.5 + 20000.0 * 0.25 + 1000.0 * 12.0) / 1_000_000.0;
+        assert_eq!(new_entry.alias.as_deref(), Some("nova-a"));
+        assert_eq!(new_entry.model, "agy/nova-v2");
+        assert_eq!(new_entry.thinking.as_deref(), Some("medium"));
+        assert_eq!(new_entry.backend.as_deref(), Some("agy"));
+        assert_eq!(new_entry.route_role.as_deref(), Some("implement"));
+        assert_eq!(new_entry.class.as_deref(), Some("build"));
+        assert_eq!(new_entry.config_digest.as_deref(), Some("sha1:deadbeef1234"));
+        assert_eq!(new_entry.cost_status, COST_STATUS_KNOWN);
+        assert!((new_entry.estimated_cost_usd.unwrap() - expected_cost).abs() < 1e-12);
+        assert_eq!(
+            new_entry.price_snapshot.as_ref().unwrap().as_of.as_deref(),
+            Some("2026-12-15")
+        );
+
+        // 3. Exact runId correlation with history.jsonl.
+        crate::history::record_finish(&run_dir);
+        let hist_key = crate::history::history_key_for_run(&meta);
+        let hist_entries = crate::history::load_entries(&hist_key);
+        let hist_match = hist_entries
+            .iter()
+            .find(|h| h.run == new_entry.run)
+            .expect("exact runId join in history.jsonl");
+        assert_eq!(hist_match.alias, new_entry.alias);
+        assert_eq!(hist_match.model, new_entry.model);
+        assert_eq!(hist_match.thinking, "medium");
+        assert_eq!(hist_match.backend, new_entry.backend);
+        assert_eq!(hist_match.role, new_entry.route_role);
+        assert_eq!(hist_match.class, new_entry.class);
+        assert_eq!(hist_match.config_digest, new_entry.config_digest);
+        assert_eq!(hist_match.price_snapshot, new_entry.price_snapshot);
+        assert_eq!(hist_match.effective_cost_status(), COST_STATUS_KNOWN);
+        assert!((hist_match.estimated_cost_usd.unwrap() - expected_cost).abs() < 1e-12);
+        assert_eq!(hist_match.identity_key(), new_entry.identity_key());
+
+        // 4. Cross-generation grouping: swapping model or thinking behind same alias
+        // produces distinct ModelIdentityKey buckets.
+        let gen1 = UsageEntry {
+            alias: Some("nova-a".into()),
+            model: "agy/nova-v1".into(),
+            thinking: Some("medium".into()),
+            ..UsageEntry::default()
+        };
+        let gen2_med = UsageEntry {
+            alias: Some("nova-a".into()),
+            model: "agy/nova-v2".into(),
+            thinking: Some("medium".into()),
+            ..UsageEntry::default()
+        };
+        let gen2_high = UsageEntry {
+            alias: Some("nova-a".into()),
+            model: "agy/nova-v2".into(),
+            thinking: Some("high".into()),
+            ..UsageEntry::default()
+        };
+        let mut buckets: BTreeMap<ModelIdentityKey, usize> = BTreeMap::new();
+        for e in [&gen1, &gen2_med, &gen2_high, new_entry] {
+            *buckets.entry(e.identity_key()).or_insert(0) += 1;
+        }
+        assert_eq!(buckets.len(), 3);
+        assert_eq!(buckets[&gen1.identity_key()], 1);
+        assert_eq!(buckets[&gen2_med.identity_key()], 2); // gen2_med + new_entry
+        assert_eq!(buckets[&gen2_high.identity_key()], 1);
 
         let _ = fs::remove_dir_all(&base);
     }

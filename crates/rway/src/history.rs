@@ -31,7 +31,15 @@ pub struct HistoryEntry {
     pub tier: String,
     pub model: String,
     pub model_name: String,
+    pub alias: Option<String>,
     pub thinking: String,
+    pub backend: Option<String>,
+    pub role: Option<String>,
+    pub class: Option<String>,
+    pub config_digest: Option<String>,
+    pub price_snapshot: Option<crate::models::ModelPrice>,
+    pub estimated_cost_usd: Option<f64>,
+    pub cost_status: String,
     pub risk_level: String,
     pub diff_lines: Option<i64>,
     pub review_usage: Value,
@@ -77,6 +85,31 @@ impl HistoryEntry {
         }
     }
 
+    /// Canonical cost status (`"known"` iff `estimated_cost_usd` is present and finite, else `"unknown"`).
+    pub fn effective_cost_status(&self) -> &str {
+        if self.cost_status == crate::usage::COST_STATUS_KNOWN
+            && self
+                .estimated_cost_usd
+                .is_some_and(|c| c.is_finite() && c >= 0.0)
+        {
+            crate::usage::COST_STATUS_KNOWN
+        } else {
+            crate::usage::COST_STATUS_UNKNOWN
+        }
+    }
+
+    /// Cross-generation identity grouping key `(alias, model, thinking)` for analytics.
+    #[allow(dead_code)]
+    pub fn identity_key(&self) -> crate::usage::ModelIdentityKey {
+        crate::usage::ModelIdentityKey::new(
+            self.alias
+                .as_deref()
+                .or((!self.model_name.is_empty()).then_some(self.model_name.as_str())),
+            (!self.model.is_empty()).then_some(self.model.as_str()),
+            (!self.thinking.is_empty()).then_some(self.thinking.as_str()),
+        )
+    }
+
     fn sort_ts(&self) -> i64 {
         iso_epoch(&self.started_at)
             .or_else(|| iso_epoch(&self.finished_at))
@@ -92,6 +125,9 @@ impl HistoryEntry {
     fn to_json(&self) -> Value {
         let mut obj = serde_json::Map::new();
         obj.insert("run".into(), json!(self.run));
+        if !self.run.is_empty() {
+            obj.insert("runId".into(), json!(self.run));
+        }
         obj.insert("name".into(), json!(self.name));
         if !self.mode.is_empty() {
             obj.insert("mode".into(), json!(self.mode));
@@ -114,8 +150,34 @@ impl HistoryEntry {
         if !self.model_name.is_empty() {
             obj.insert("modelName".into(), json!(self.model_name));
         }
+        if let Some(ref alias) = self.alias {
+            obj.insert("alias".into(), json!(alias));
+        }
         if !self.thinking.is_empty() {
             obj.insert("thinking".into(), json!(self.thinking));
+        }
+        if let Some(ref backend) = self.backend {
+            obj.insert("backend".into(), json!(backend));
+        }
+        if let Some(ref role) = self.role {
+            obj.insert("role".into(), json!(role));
+        }
+        if let Some(ref class) = self.class {
+            obj.insert("class".into(), json!(class));
+        }
+        if let Some(ref digest) = self.config_digest {
+            obj.insert("configDigest".into(), json!(digest));
+        }
+        if let Some(ref price) = self.price_snapshot {
+            obj.insert("priceSnapshot".into(), price.to_value());
+        }
+        if let Some(cost_usd) = self.estimated_cost_usd {
+            if self.effective_cost_status() == crate::usage::COST_STATUS_KNOWN {
+                obj.insert("estimatedCostUsd".into(), json!(cost_usd));
+            }
+        }
+        if !self.cost_status.is_empty() {
+            obj.insert("costStatus".into(), json!(self.effective_cost_status()));
         }
         if !self.risk_level.is_empty() {
             obj.insert("riskLevel".into(), json!(self.risk_level));
@@ -692,6 +754,7 @@ fn build_finish_record(run: &Path) -> Option<(String, Value)> {
     rec.insert("event".into(), json!("finish"));
     rec.insert("at".into(), json!(finished_at));
     rec.insert("run".into(), json!(run_id));
+    rec.insert("runId".into(), json!(run_id));
     rec.insert("name".into(), json!(s(&meta, "name")));
     if !s(&meta, "mode").is_empty() {
         rec.insert("mode".into(), json!(s(&meta, "mode")));
@@ -706,22 +769,66 @@ fn build_finish_record(run: &Path) -> Option<(String, Value)> {
     if !s(&meta, "tier").is_empty() {
         rec.insert("tier".into(), json!(s(&meta, "tier")));
     }
+    let decision = crate::usage::DecisionSnapshot::from_meta(&meta, Some(&sum));
     if !model.is_empty() {
         rec.insert("model".into(), json!(model));
+    } else if let Some(ref dec_model) = decision.model {
+        rec.insert("model".into(), json!(dec_model));
     }
     if !s(&meta, "modelName").is_empty() {
         rec.insert("modelName".into(), json!(s(&meta, "modelName")));
+    }
+    if let Some(ref alias) = decision.alias {
+        rec.insert("alias".into(), json!(alias));
     }
     let thinking = {
         let t = s(&sum, "thinking");
         if !t.is_empty() {
             t.to_string()
-        } else {
+        } else if !s(&meta, "thinking").is_empty() {
             s(&meta, "thinking").to_string()
+        } else {
+            decision.thinking.clone().unwrap_or_default()
         }
     };
     if !thinking.is_empty() {
         rec.insert("thinking".into(), json!(thinking));
+    }
+    if let Some(ref backend) = decision.backend {
+        rec.insert("backend".into(), json!(backend));
+    }
+    if let Some(ref role) = decision.role {
+        rec.insert("role".into(), json!(role));
+    }
+    if let Some(ref class) = decision.class {
+        rec.insert("class".into(), json!(class));
+    }
+    if let Some(ref digest) = decision.config_digest {
+        rec.insert("configDigest".into(), json!(digest));
+    }
+    if let Some(ref price) = decision.price_snapshot {
+        rec.insert("priceSnapshot".into(), price.to_value());
+    }
+    let effective_tok_val = if sum["tokensDelta"]
+        .as_object()
+        .is_some_and(|o| !o.is_empty())
+    {
+        Some(&sum["tokensDelta"])
+    } else if sum["tokens"].as_object().is_some_and(|o| !o.is_empty()) {
+        Some(&sum["tokens"])
+    } else {
+        None
+    };
+    let cost_est = match effective_tok_val {
+        Some(tv) => crate::usage::estimate_usage_cost(
+            crate::usage::TokenCounts::from_json(tv),
+            decision.price_snapshot.as_ref(),
+        ),
+        None => crate::usage::UsageCostEstimate::unknown(),
+    };
+    rec.insert("costStatus".into(), json!(cost_est.cost_status));
+    if let Some(cost_usd) = cost_est.estimated_cost_usd {
+        rec.insert("estimatedCostUsd".into(), json!(cost_usd));
     }
     let review_doc = json(run.join("review.json"));
     let risk_level = {
@@ -1028,7 +1135,14 @@ fn load_entries_from_text(content: &str) -> Vec<HistoryEntry> {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let run_id = s(&v, "run").to_string();
+        let run_id = {
+            let rid = s(&v, "runId").trim();
+            if !rid.is_empty() {
+                rid.to_string()
+            } else {
+                s(&v, "run").to_string()
+            }
+        };
         if run_id.is_empty() {
             continue;
         }
@@ -1061,8 +1175,39 @@ fn load_entries_from_text(content: &str) -> Vec<HistoryEntry> {
                 if !s(&v, "modelName").is_empty() {
                     entry.model_name = s(&v, "modelName").to_string();
                 }
+                if !s(&v, "alias").is_empty() {
+                    entry.alias = Some(s(&v, "alias").trim().to_string());
+                }
                 if !s(&v, "thinking").is_empty() {
                     entry.thinking = s(&v, "thinking").to_string();
+                }
+                if !s(&v, "backend").is_empty() {
+                    entry.backend = Some(s(&v, "backend").trim().to_string());
+                }
+                if !s(&v, "role").is_empty() {
+                    entry.role = Some(s(&v, "role").trim().to_string());
+                }
+                if !s(&v, "class").is_empty() {
+                    entry.class = Some(s(&v, "class").trim().to_string());
+                }
+                if !s(&v, "configDigest").is_empty() {
+                    entry.config_digest = Some(s(&v, "configDigest").trim().to_string());
+                }
+                if let Some(ps) = v
+                    .get("priceSnapshot")
+                    .and_then(|p| crate::models::ModelPrice::from_value(p, "priceSnapshot").ok())
+                {
+                    entry.price_snapshot = Some(ps);
+                }
+                let raw_cost = v["estimatedCostUsd"]
+                    .as_f64()
+                    .filter(|c| c.is_finite() && *c >= 0.0);
+                if s(&v, "costStatus") == crate::usage::COST_STATUS_KNOWN && raw_cost.is_some() {
+                    entry.estimated_cost_usd = raw_cost;
+                    entry.cost_status = crate::usage::COST_STATUS_KNOWN.to_string();
+                } else if entry.cost_status.is_empty() || !s(&v, "costStatus").is_empty() {
+                    entry.estimated_cost_usd = None;
+                    entry.cost_status = crate::usage::COST_STATUS_UNKNOWN.to_string();
                 }
                 if !s(&v, "riskLevel").is_empty() {
                     entry.risk_level = s(&v, "riskLevel").to_string();
@@ -3955,6 +4100,102 @@ mod tests {
         );
         let hit_ids: Vec<&str> = hits.iter().map(|h| h.3.as_str()).collect();
         assert_eq!(hit_ids, vec!["20261210-120000-prev-wechat-review"]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn history_decision_snapshot_cost_estimation_and_legacy_compat() {
+        // 1. Legacy history.jsonl line without M8 fields parses with None / "unknown".
+        let legacy = json!({
+            "event": "finish",
+            "run": "20261101-010000-legacy",
+            "name": "legacy-run",
+            "state": "delivered",
+            "model": "agy/gemini-4-neon",
+            "modelName": "neon-med"
+        });
+        let entries = load_entries_from_text(&format!("{legacy}\n"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].run, "20261101-010000-legacy");
+        assert_eq!(entries[0].alias, None);
+        assert_eq!(entries[0].backend, None);
+        assert_eq!(entries[0].role, None);
+        assert_eq!(entries[0].class, None);
+        assert_eq!(entries[0].config_digest, None);
+        assert_eq!(entries[0].price_snapshot, None);
+        assert_eq!(entries[0].estimated_cost_usd, None);
+        assert_eq!(entries[0].effective_cost_status(), crate::usage::COST_STATUS_UNKNOWN);
+
+        // 2. Run with cacheRead > 0 but priceSnapshot missing cachedInput -> costStatus = "unknown", None.
+        let tmp = std::env::temp_dir().join(format!(
+            "rway-history-m8-{}-{}",
+            std::process::id(),
+            crate::common::epoch()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let run_unknown = tmp.join("20261215-161000-no-cache-rate");
+        fs::create_dir_all(&run_unknown).unwrap();
+        write_json(
+            run_unknown.join("meta.json"),
+            &json!({
+                "run": "20261215-161000-no-cache-rate",
+                "name": "no-cache-rate",
+                "mode": "write",
+                "model": "codex/gpt-6.3-astra",
+                "modelName": "astra",
+                "thinking": "high",
+                "class": "hard",
+                "routeDecision": {
+                    "alias": "astra",
+                    "modelId": "codex/gpt-6.3-astra",
+                    "backend": "codex",
+                    "thinking": "high",
+                    "matchedRole": "critical-review",
+                    "configDigest": "sha1:abc123"
+                },
+                "priceSnapshot": {
+                    "input": 5.0,
+                    "output": 20.0
+                }
+            }),
+        )
+        .unwrap();
+        write_json(
+            run_unknown.join("summary.json"),
+            &json!({
+                "state": "delivered",
+                "finishedAt": "2026-12-15T16:12:00Z",
+                "tokens": {"input": 1000, "output": 500, "cacheRead": 8000}
+            }),
+        )
+        .unwrap();
+        let (_, rec_u) = build_finish_record(&run_unknown).expect("finish record");
+        assert_eq!(rec_u["runId"], "20261215-161000-no-cache-rate");
+        assert_eq!(rec_u["alias"], "astra");
+        assert_eq!(rec_u["backend"], "codex");
+        assert_eq!(rec_u["role"], "critical-review");
+        assert_eq!(rec_u["class"], "hard");
+        assert_eq!(rec_u["configDigest"], "sha1:abc123");
+        assert_eq!(rec_u["costStatus"], crate::usage::COST_STATUS_UNKNOWN);
+        assert!(rec_u.get("estimatedCostUsd").is_none());
+
+        let reloaded = load_entries_from_text(&format!("{rec_u}\n"));
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].effective_cost_status(), crate::usage::COST_STATUS_UNKNOWN);
+        assert_eq!(reloaded[0].estimated_cost_usd, None);
+
+        // 3. Identity key distinguishes same alias with different model or thinking.
+        let mut h1 = reloaded[0].clone();
+        h1.alias = Some("nova-a".into());
+        h1.model = "agy/nova-v1".into();
+        h1.thinking = "medium".into();
+        let mut h2 = h1.clone();
+        h2.model = "agy/nova-v2".into();
+        let mut h3 = h2.clone();
+        h3.thinking = "high".into();
+        assert_ne!(h1.identity_key(), h2.identity_key());
+        assert_ne!(h2.identity_key(), h3.identity_key());
 
         let _ = fs::remove_dir_all(&tmp);
     }
