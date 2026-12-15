@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `rway`：完成模型无关路由收官（W1016 M7）——`skill/SKILL.md`、`skill/references/{model-routing,configuration,worktable}.md`、`evals/rway.md` 及核心运行时注释/提示全面去固定代际型号脱钩，确立按 `--class`/`--tier` 经配置 `roles`/`classModels`/`tiers` 派发及 `route explain`/`promote`/`rollback` + `config migrate-models` 工作流；在 `scripts/check.sh` 新增静态回归守卫防止硬编码型号回流（豁免 `config_migrate.rs`、`presets/*.json`、测试代码与历史 `CHANGELOG.md`），并新增 `tests/test_rway_model_agnostic.py` 以全新虚构型号与别名纯改配置端到端验收常规委派、高危升审、返工升档、显式 `quotaPool` 自动切池与 fail-closed、试飞晋级及秒级回滚与在途隔离。
+- `rway`：新增跨后端通用模型级限流冷却账本 `cooldown.rs`（持久化至 `<state>/model-cooldowns.json`，原子写入与到期清理），按 `(backend, account_or_default, scope: model|pool, target)` 精确隔离范围（`agy` 仅在显式配置 `quotaPool` 时按池冷却，未知池仅按模型 ID 冷却不猜池），仅对明确 429/`RESOURCE_EXHAUSTED`/`rate_limit`/`Too Many Requests` 及 `Retry-After`/`reset_at` 写入冷却（默认 120s，严禁对 500/网络/超时/工具错误误写）；接入 `route::live_availability()`（`route explain` 支持 `--state-dir` 与 `launch.rs` 角色路由共用）自动跳过冷却中候选、全冷却时 fail-closed 返回最早恢复秒数，并在 `supervise.rs` 失败收口点回写明确限流记录（W1019 O3）。
 
 - `rway`：新增 `rway route promote <role> <alias> [--config <path>] [--dry-run] [--json]` 与 `rway route rollback [--config <path>] [--dry-run] [--json]` 原子角色切流与秒级回滚（`route_ops.rs`）——晋级前经 `route::resolve()` 以 `candidate_override` 严格 fail-closed 预检静态能力/模态/上下文/预算与高危或返工角色 `autoEscalate=true`、全量复核配置合法性并保持首位幂等不覆写快照；采用单份 `<config_dir>/route-rollback.json` 快照 + 同目录临时文件/`fsync`/原子重命名落盘，回滚前严格比对磁盘 `configDigest` 与 `afterDigest` 拒绝覆盖并发手工修改，且对在途任务已落盘 `meta.json` 完全零干扰（W1015 M6）。
 

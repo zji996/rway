@@ -16,6 +16,7 @@ mod common;
 mod completion;
 mod config;
 mod config_migrate;
+pub mod cooldown;
 mod dag_queue;
 mod deny;
 mod disk;

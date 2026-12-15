@@ -635,7 +635,7 @@ fn apply_tier_model(o: &mut Options, config: &Value) -> Res<Value> {
         .then_some(env_thinking.as_str())
         .or(thinking_override.as_deref());
     let eff_cfg = route::effective_config(config);
-    let avail = route::RouteAvailability::default().with_clock(agents::local_clock().into());
+    let avail = route::live_availability(&[]);
     o.class_model_picked = false;
     o.class_model_fallback = None;
     o.route_decision = None;
@@ -791,7 +791,8 @@ fn pick_tier_under_cap(
     o.thinking = pick.thinking;
     let env_thinking = setting("THINKING", "");
     let eff_cfg = route::effective_config(config);
-    let avail = route::availability_from_models(&busy, clock);
+    let avail =
+        route::availability_from_models(&busy, clock).with_live_cooldowns_in(&state_dir());
     let mut route_req = route::RouteRequest::new(
         route::RoutePurpose::Launch,
         route::RouteTarget::Tier(tier.into()),

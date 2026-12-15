@@ -11,7 +11,7 @@ use crate::models::{self, validate_thinking};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use crate::models::{
     CostTier, ModelOrRoleRef, ModelPrice, ModelProfile, RoleMaxPrice, RolePrefer, RoleSpec,
@@ -165,6 +165,14 @@ impl RouteRequest {
     }
 }
 
+/// Structured cooldown match returned by [`AvailabilityView::cooldown_for_candidate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CooldownHit {
+    pub reason: String,
+    pub remaining_seconds: Option<i64>,
+    pub until_epoch: Option<i64>,
+}
+
 /// Pure runtime availability view injected by the caller (no hidden IO).
 pub trait AvailabilityView {
     /// Active concurrent runs for this candidate (alias or full model ID).
@@ -175,6 +183,23 @@ pub trait AvailabilityView {
     /// If this candidate is currently in cooldown, returns a human-readable reason.
     fn cooldown_reason(&self, _alias: &str, _model_id: &str) -> Option<String> {
         None
+    }
+
+    /// Scoped cooldown check taking backend, model ID, and explicit `quotaPool` into account.
+    /// Defaults to delegating to [`Self::cooldown_reason`] for backward compatibility.
+    fn cooldown_for_candidate(
+        &self,
+        alias: &str,
+        _backend: &str,
+        model_id: &str,
+        _quota_pool: Option<&str>,
+    ) -> Option<CooldownHit> {
+        self.cooldown_reason(alias, model_id)
+            .map(|reason| CooldownHit {
+                reason,
+                remaining_seconds: None,
+                until_epoch: None,
+            })
     }
 
     /// If the candidate's declared `quotaPool` is unavailable/exhausted, returns a reason.
@@ -200,6 +225,9 @@ pub struct RouteAvailability {
     pub active_by_model: BTreeMap<String, usize>,
     pub cooldown_by_alias: BTreeMap<String, String>,
     pub cooldown_by_model: BTreeMap<String, String>,
+    pub scoped_cooldowns: Vec<crate::cooldown::ActiveCooldown>,
+    pub active_accounts: BTreeMap<String, String>,
+    pub active_pool_accounts: BTreeMap<(String, String), String>,
     pub unavailable_quota_pools: BTreeMap<String, String>,
     pub capacity_blocked_by_alias: BTreeMap<String, String>,
     pub capacity_blocked_by_model: BTreeMap<String, String>,
@@ -270,6 +298,57 @@ impl RouteAvailability {
         self.clock = Some(clock);
         self
     }
+
+    pub fn with_scoped_cooldown(mut self, cooldown: crate::cooldown::ActiveCooldown) -> Self {
+        self.scoped_cooldowns.push(cooldown);
+        self
+    }
+
+    pub fn with_scoped_cooldowns(mut self, cooldowns: Vec<crate::cooldown::ActiveCooldown>) -> Self {
+        self.scoped_cooldowns.extend(cooldowns);
+        self
+    }
+
+    pub fn with_active_account(
+        mut self,
+        backend: impl Into<String>,
+        account: impl Into<String>,
+    ) -> Self {
+        self.active_accounts
+            .insert(backend.into().to_ascii_lowercase(), account.into());
+        self
+    }
+
+    pub fn with_active_pool_account(
+        mut self,
+        backend: impl Into<String>,
+        quota_pool: impl Into<String>,
+        account: impl Into<String>,
+    ) -> Self {
+        self.active_pool_accounts.insert(
+            (
+                backend.into().to_ascii_lowercase(),
+                quota_pool.into().trim().to_ascii_lowercase(),
+            ),
+            account.into(),
+        );
+        self
+    }
+
+    /// Populate active scoped cooldowns from `<state_dir>/model-cooldowns.json`, the global active
+    /// `agy` account slot, and per-pool `agy` active accounts from `<state_dir>/agy-auto-switch.json`.
+    pub fn with_live_cooldowns_in(mut self, state_dir: &Path) -> Self {
+        let now = common::epoch() as i64;
+        self.scoped_cooldowns = crate::cooldown::load_active_in(state_dir, now);
+        if let Some(acct) = crate::agy_accounts::active_account_id() {
+            self.active_accounts.insert("agy".to_string(), acct);
+        }
+        for (pool, acct) in crate::agy_accounts::load_pool_current_in(state_dir) {
+            self.active_pool_accounts
+                .insert(("agy".to_string(), pool.key().to_string()), acct);
+        }
+        self
+    }
 }
 
 impl AvailabilityView for RouteAvailability {
@@ -284,6 +363,53 @@ impl AvailabilityView for RouteAvailability {
             .get(alias)
             .or_else(|| self.cooldown_by_model.get(model_id))
             .cloned()
+    }
+
+    fn cooldown_for_candidate(
+        &self,
+        alias: &str,
+        backend: &str,
+        model_id: &str,
+        quota_pool: Option<&str>,
+    ) -> Option<CooldownHit> {
+        if let Some(reason) = self.cooldown_reason(alias, model_id) {
+            return Some(CooldownHit {
+                reason,
+                remaining_seconds: None,
+                until_epoch: None,
+            });
+        }
+        let backend_norm = backend.trim().to_ascii_lowercase();
+        let account = quota_pool
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .and_then(|pool| {
+                let pool_lc = pool.to_ascii_lowercase();
+                self.active_pool_accounts
+                    .get(&(backend_norm.clone(), pool_lc))
+                    .or_else(|| {
+                        if backend_norm == crate::agy::BIN {
+                            crate::agy_accounts::classify_quota_pool_name(pool).and_then(|qp| {
+                                self.active_pool_accounts
+                                    .get(&(backend_norm.clone(), qp.key().to_string()))
+                            })
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .or_else(|| self.active_accounts.get(&backend_norm))
+            .map(String::as_str)
+            .unwrap_or(crate::cooldown::DEFAULT_ACCOUNT);
+        self.scoped_cooldowns
+            .iter()
+            .filter(|cd| cd.matches(&backend_norm, account, model_id, quota_pool))
+            .max_by_key(|cd| cd.remaining_seconds)
+            .map(|cd| CooldownHit {
+                reason: cd.format_reason(),
+                remaining_seconds: Some(cd.remaining_seconds),
+                until_epoch: Some(cd.entry.until_epoch),
+            })
     }
 
     fn quota_pool_unavailable_reason(&self, quota_pool: &str) -> Option<String> {
@@ -402,11 +528,13 @@ pub struct CandidateEvaluation {
     pub outcome: CandidateOutcome,
     pub reason: String,
     pub rejections: Vec<CandidateRejection>,
+    pub cooldown_remaining_seconds: Option<i64>,
+    pub cooldown_until_epoch: Option<i64>,
 }
 
 impl CandidateEvaluation {
     pub fn to_value(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "alias": self.alias,
             "modelId": self.model_id,
             "backend": self.backend,
@@ -415,7 +543,14 @@ impl CandidateEvaluation {
             "outcome": self.outcome.as_str(),
             "reason": self.reason,
             "rejections": self.rejections.iter().map(CandidateRejection::to_value).collect::<Vec<_>>(),
-        })
+        });
+        if let Some(rem) = self.cooldown_remaining_seconds {
+            obj["cooldownRemainingSeconds"] = json!(rem);
+        }
+        if let Some(until) = self.cooldown_until_epoch {
+            obj["cooldownUntilEpoch"] = json!(until);
+        }
+        obj
     }
 }
 
@@ -472,15 +607,38 @@ pub struct NoEligibleModel {
     pub code: String,
     pub summary: String,
     pub evaluations: Vec<CandidateEvaluation>,
+    pub earliest_recovery_seconds: Option<i64>,
+    pub earliest_recovery_epoch: Option<i64>,
 }
 
 impl NoEligibleModel {
+    fn new(
+        code: impl Into<String>,
+        summary: impl Into<String>,
+        evaluations: Vec<CandidateEvaluation>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            summary: summary.into(),
+            evaluations,
+            earliest_recovery_seconds: None,
+            earliest_recovery_epoch: None,
+        }
+    }
+
     pub fn to_value(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "code": self.code,
             "summary": self.summary,
             "evaluations": self.evaluations.iter().map(CandidateEvaluation::to_value).collect::<Vec<_>>(),
-        })
+        });
+        if let Some(secs) = self.earliest_recovery_seconds {
+            obj["earliestRecoverySeconds"] = json!(secs);
+        }
+        if let Some(ep) = self.earliest_recovery_epoch {
+            obj["earliestRecoveryEpoch"] = json!(ep);
+        }
+        obj
     }
 }
 
@@ -535,11 +693,11 @@ pub fn resolve(
 ) -> Result<RouteDecision, NoEligibleModel> {
     if let Some(level) = request.thinking.as_deref() {
         if let Err(err) = validate_thinking(level) {
-            return Err(NoEligibleModel {
-                code: "invalid_thinking".to_string(),
-                summary: format!("无效的 thinking 参数：{err}"),
-                evaluations: Vec::new(),
-            });
+            return Err(NoEligibleModel::new(
+                "invalid_thinking",
+                format!("无效的 thinking 参数：{err}"),
+                Vec::new(),
+            ));
         }
     }
 
@@ -621,11 +779,19 @@ pub fn resolve(
 
     if passing_indices.is_empty() {
         let code = classify_empty_failure_code(&evaluations);
-        let summary = format_failure_summary(&policy.matched_policy, &evaluations);
+        let (earliest_recovery_seconds, earliest_recovery_epoch) =
+            earliest_cooldown_recovery(&evaluations);
+        let summary = format_failure_summary(
+            &policy.matched_policy,
+            &evaluations,
+            earliest_recovery_seconds,
+        );
         return Err(NoEligibleModel {
             code,
             summary,
             evaluations,
+            earliest_recovery_seconds,
+            earliest_recovery_epoch,
         });
     }
 
@@ -664,11 +830,11 @@ pub fn resolve(
                     "策略 '{}' 使用 prefer=cheapest，但所有通过前置过滤的候选均缺少 price（未知价格不可参与低价选型）",
                     policy.matched_policy
                 );
-                return Err(NoEligibleModel {
-                    code: "unknown_price_for_cheapest".to_string(),
+                return Err(NoEligibleModel::new(
+                    "unknown_price_for_cheapest",
                     summary,
                     evaluations,
-                });
+                ));
             }
             let (mut winner, mut best_cost) = priced[0];
             for &(idx, cost) in priced.iter().skip(1) {
@@ -757,18 +923,20 @@ fn expand_target(request: &RouteRequest, config: &Value) -> Result<ExpandedPolic
                 .and_then(Value::as_object)
                 .and_then(|m| m.get(class_name));
             let Some(val) = class_val else {
-                return Err(NoEligibleModel {
-                    code: "class_not_configured".to_string(),
-                    summary: format!("未配置 classModels.{class_name}"),
-                    evaluations: Vec::new(),
-                });
+                return Err(NoEligibleModel::new(
+                    "class_not_configured",
+                    format!("未配置 classModels.{class_name}"),
+                    Vec::new(),
+                ));
             };
             let parsed_ref =
                 ModelOrRoleRef::from_value(val, &format!("classModels.{class_name}")).map_err(
-                    |err| NoEligibleModel {
-                        code: "invalid_class_policy".to_string(),
-                        summary: format!("classModels.{class_name} 配置非法：{err}"),
-                        evaluations: Vec::new(),
+                    |err| {
+                        NoEligibleModel::new(
+                            "invalid_class_policy",
+                            format!("classModels.{class_name} 配置非法：{err}"),
+                            Vec::new(),
+                        )
                     },
                 )?;
             let class_default_thinking = crate::fit::default_thinking(class_name).map(str::to_string);
@@ -806,11 +974,11 @@ fn expand_target(request: &RouteRequest, config: &Value) -> Result<ExpandedPolic
                 Some(Value::String(s)) if !s.is_empty() => vec![raw_tier.unwrap()],
                 Some(Value::Array(arr)) if !arr.is_empty() => arr.iter().collect(),
                 _ => {
-                    return Err(NoEligibleModel {
-                        code: "tier_not_configured".to_string(),
-                        summary: format!("未配置档位 tiers.{tier_name}"),
-                        evaluations: Vec::new(),
-                    });
+                    return Err(NoEligibleModel::new(
+                        "tier_not_configured",
+                        format!("未配置档位 tiers.{tier_name}"),
+                        Vec::new(),
+                    ));
                 }
             };
             let mut candidates = Vec::with_capacity(rules.len());
@@ -853,16 +1021,16 @@ fn expand_target(request: &RouteRequest, config: &Value) -> Result<ExpandedPolic
 fn load_role_spec(role_name: &str, config: &Value) -> Result<RoleSpec, NoEligibleModel> {
     match models::role_spec(role_name, config) {
         Ok(Some(spec)) => Ok(spec),
-        Ok(None) => Err(NoEligibleModel {
-            code: "role_not_found".to_string(),
-            summary: format!("未找到角色 '{role_name}'（roles.{role_name} 未定义）"),
-            evaluations: Vec::new(),
-        }),
-        Err(err) => Err(NoEligibleModel {
-            code: "invalid_role_spec".to_string(),
-            summary: format!("角色 '{role_name}' 定义非法：{err}"),
-            evaluations: Vec::new(),
-        }),
+        Ok(None) => Err(NoEligibleModel::new(
+            "role_not_found",
+            format!("未找到角色 '{role_name}'（roles.{role_name} 未定义）"),
+            Vec::new(),
+        )),
+        Err(err) => Err(NoEligibleModel::new(
+            "invalid_role_spec",
+            format!("角色 '{role_name}' 定义非法：{err}"),
+            Vec::new(),
+        )),
     }
 }
 
@@ -952,6 +1120,8 @@ fn evaluate_candidate(
                     outcome: CandidateOutcome::Rejected,
                     reason: msg,
                     rejections,
+                    cooldown_remaining_seconds: None,
+                    cooldown_until_epoch: None,
                 },
                 None,
             );
@@ -972,6 +1142,8 @@ fn evaluate_candidate(
                     outcome: CandidateOutcome::Rejected,
                     reason: detail,
                     rejections,
+                    cooldown_remaining_seconds: None,
+                    cooldown_until_epoch: None,
                 },
                 None,
             );
@@ -996,6 +1168,8 @@ fn evaluate_candidate(
                     outcome: CandidateOutcome::Rejected,
                     reason: detail,
                     rejections,
+                    cooldown_remaining_seconds: None,
+                    cooldown_until_epoch: None,
                 },
                 None,
             );
@@ -1156,10 +1330,19 @@ fn evaluate_candidate(
         }
     }
 
-    if let Some(reason) = availability.cooldown_reason(&profile.alias, &profile.model) {
+    let mut cooldown_remaining_seconds = None;
+    let mut cooldown_until_epoch = None;
+    if let Some(hit) = availability.cooldown_for_candidate(
+        &profile.alias,
+        &backend,
+        &profile.model,
+        profile.quota_pool.as_deref(),
+    ) {
+        cooldown_remaining_seconds = hit.remaining_seconds;
+        cooldown_until_epoch = hit.until_epoch;
         rejections.push(CandidateRejection {
             code: RejectionCode::CooldownActive,
-            detail: format!("冷却中：{reason}"),
+            detail: format!("冷却中：{}", hit.reason),
         });
     }
 
@@ -1213,6 +1396,8 @@ fn evaluate_candidate(
         outcome,
         reason,
         rejections,
+        cooldown_remaining_seconds,
+        cooldown_until_epoch,
     };
     (eval, Some((profile, cand.rule_thinking.clone())))
 }
@@ -1231,10 +1416,12 @@ fn resolve_thinking(
         .or(alias_thinking)
         .or(config_thinking);
     if let Some(level) = chosen {
-        validate_thinking(level).map_err(|err| NoEligibleModel {
-            code: "invalid_thinking".to_string(),
-            summary: format!("无效的 thinking 配置：{err}"),
-            evaluations: Vec::new(),
+        validate_thinking(level).map_err(|err| {
+            NoEligibleModel::new(
+                "invalid_thinking",
+                format!("无效的 thinking 配置：{err}"),
+                Vec::new(),
+            )
         })?;
     }
     Ok(chosen.map(str::to_string))
@@ -1277,6 +1464,16 @@ fn classify_empty_failure_code(evaluations: &[CandidateEvaluation]) -> String {
     {
         return "auto_escalate_denied".to_string();
     }
+    if !evaluations.is_empty()
+        && evaluations.iter().all(|e| {
+            !e.rejections.is_empty()
+                && e.rejections
+                    .iter()
+                    .all(|r| r.code == RejectionCode::CooldownActive)
+        })
+    {
+        return "all_candidates_in_cooldown".to_string();
+    }
     if evaluations.len() == 1
         && evaluations[0].rejections.len() == 1
         && evaluations[0].rejections[0].code == RejectionCode::BackendMismatch
@@ -1286,7 +1483,39 @@ fn classify_empty_failure_code(evaluations: &[CandidateEvaluation]) -> String {
     "no_eligible_candidate".to_string()
 }
 
-fn format_failure_summary(policy: &str, evaluations: &[CandidateEvaluation]) -> String {
+/// Compute the earliest recovery time across candidates whose only blocker is active cooldown.
+fn earliest_cooldown_recovery(evaluations: &[CandidateEvaluation]) -> (Option<i64>, Option<i64>) {
+    let mut best: Option<(i64, Option<i64>)> = None;
+    for eval in evaluations {
+        let cooldown_only = !eval.rejections.is_empty()
+            && eval
+                .rejections
+                .iter()
+                .all(|r| r.code == RejectionCode::CooldownActive);
+        if !cooldown_only {
+            continue;
+        }
+        if let Some(rem) = eval.cooldown_remaining_seconds {
+            match best {
+                None => best = Some((rem, eval.cooldown_until_epoch)),
+                Some((cur_rem, _)) if rem < cur_rem => {
+                    best = Some((rem, eval.cooldown_until_epoch))
+                }
+                _ => {}
+            }
+        }
+    }
+    match best {
+        Some((rem, ep)) => (Some(rem), ep),
+        None => (None, None),
+    }
+}
+
+fn format_failure_summary(
+    policy: &str,
+    evaluations: &[CandidateEvaluation],
+    earliest_recovery_seconds: Option<i64>,
+) -> String {
     if evaluations.is_empty() {
         return format!("策略 '{policy}' 无可用候选模型");
     }
@@ -1295,6 +1524,12 @@ fn format_failure_summary(policy: &str, evaluations: &[CandidateEvaluation]) -> 
         .map(|e| format!("{}: {}", e.alias, e.reason))
         .collect::<Vec<_>>()
         .join(" | ");
+    if let Some(secs) = earliest_recovery_seconds {
+        return format!(
+            "策略 '{policy}' 无合格候选，最早恢复剩余 {secs}s（共 {} 个候选全部被拒：{details}）",
+            evaluations.len()
+        );
+    }
     format!(
         "策略 '{policy}' 无合格候选（共 {} 个候选全部被拒：{details}）",
         evaluations.len()
@@ -1332,13 +1567,21 @@ pub fn availability_from_models(
     avail
 }
 
-/// Build a pure-data [`RouteAvailability`] snapshot from live active runs and the local clock.
-pub fn live_availability(active_runs: &[PathBuf]) -> RouteAvailability {
+/// Build a pure-data [`RouteAvailability`] snapshot from live active runs, the local clock,
+/// and active model cooldowns persisted under `state_dir`.
+pub fn live_availability_in(state_dir: &Path, active_runs: &[PathBuf]) -> RouteAvailability {
     let active_models: Vec<String> = active_runs
         .iter()
         .map(|run| common::s(&common::json(run.join("meta.json")), "model").to_string())
         .collect();
     availability_from_models(&active_models, agents::local_clock())
+        .with_live_cooldowns_in(state_dir)
+}
+
+/// Build a pure-data [`RouteAvailability`] snapshot from live active runs, the local clock,
+/// and active model cooldowns persisted under the default state directory.
+pub fn live_availability(active_runs: &[PathBuf]) -> RouteAvailability {
+    live_availability_in(&common::state_dir(), active_runs)
 }
 
 /// Format a [`NoEligibleModel`] failure into a structured, human-readable Chinese error message
@@ -1379,6 +1622,7 @@ struct ExplainArgs {
     thinking: Option<String>,
     image: bool,
     candidate: Option<String>,
+    state_dir: Option<PathBuf>,
     json: bool,
 }
 
@@ -1446,6 +1690,13 @@ fn parse_explain_args(args: &[String]) -> Res<ExplainArgs> {
                 models::validate_model(&v)?;
                 out.candidate = Some(v);
             }
+            "--state-dir" => {
+                let v = next_val(&mut i, "--state-dir")?;
+                if v.trim().is_empty() {
+                    return Err("--state-dir requires a non-empty path".into());
+                }
+                out.state_dir = Some(PathBuf::from(v));
+            }
             "--image" => out.image = true,
             "--json" => out.json = true,
             _ => {
@@ -1460,6 +1711,7 @@ fn parse_explain_args(args: &[String]) -> Res<ExplainArgs> {
                         "--thinking",
                         "--image",
                         "--candidate",
+                        "--state-dir",
                         "--json",
                     ],
                     "route explain",
@@ -1711,6 +1963,9 @@ fn render_explain_text(
             lines.push(format!("路由决策失败（purpose={}）", req.purpose.as_str()));
             lines.push(format!("  错误代码：  {}", err.code));
             lines.push(format!("  失败原因：  {}", err.summary));
+            if let Some(secs) = err.earliest_recovery_seconds {
+                lines.push(format!("  最早恢复：  约 {secs}s 后"));
+            }
             lines.push(format!("  参考基准：  {PRICING_BASIS}"));
             lines.push(format!("  配置摘要：  {digest}"));
             if !err.evaluations.is_empty() {
@@ -1864,9 +2119,9 @@ pub fn command(args: &[String]) -> Res<i32> {
     let repo = common::git_top_fast(&cwd);
     let loaded = crate::config::load(repo.as_deref())?;
     let eff_cfg = effective_config(&loaded.value);
-    let slots = common::state_dir();
+    let slots = parsed.state_dir.clone().unwrap_or_else(common::state_dir);
     let active_runs = crate::launch::active_machine_readonly(&slots);
-    let avail = live_availability(&active_runs);
+    let avail = live_availability_in(&slots, &active_runs);
     let req = build_explain_request(&parsed, &eff_cfg)?;
     let digest = config_digest(&eff_cfg);
     let production = resolve(&req, &eff_cfg, &avail);
@@ -2657,5 +2912,261 @@ mod tests {
         assert!(formatted.contains("路由选型失败"), "{formatted}");
         assert!(formatted.contains("missing_capability"), "{formatted}");
         assert!(formatted.contains("insufficient_context_tokens"), "{formatted}");
+    }
+
+    #[test]
+    fn scoped_cooldown_skips_cooled_candidate_and_fails_closed_when_all_cooled() {
+        let mut cfg = sample_config();
+        cfg["models"]["codex-a"] = json!({
+            "model": "codex/gpt-6.3-astra",
+            "cost": "main",
+            "capabilities": ["code", "deep"],
+            "modalities": ["text"],
+            "contextTokens": 200000
+        });
+        cfg["models"]["codex-b"] = json!({
+            "model": "codex/gpt-5.3-codex",
+            "cost": "main",
+            "capabilities": ["code", "deep"],
+            "modalities": ["text"],
+            "contextTokens": 200000
+        });
+        cfg["models"]["agy-mystery"] = json!({
+            "model": "agy/mystery-v1",
+            "cost": "main",
+            "capabilities": ["code", "deep"],
+            "modalities": ["text"],
+            "contextTokens": 200000
+        });
+        cfg["roles"]["codex-pair"] = json!({
+            "candidates": ["codex-a", "codex-b"],
+            "require": ["deep"],
+            "prefer": "ordered"
+        });
+        cfg["roles"]["agy-pool-mix"] = json!({
+            "candidates": ["main", "agy-mystery"],
+            "require": ["code"],
+            "prefer": "ordered"
+        });
+
+        let state_dir = std::env::temp_dir().join(format!(
+            "rway-route-cooldown-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let now = 1_765_000_000;
+
+        // 1. Cool down codex-a for 90s -> role switches automatically to codex-b
+        crate::cooldown::record_rate_limit_in(
+            &state_dir,
+            "codex",
+            None,
+            "codex/gpt-6.3-astra",
+            None,
+            "HTTP 429 Too Many Requests\nRetry-After: 90",
+            now,
+        )
+        .unwrap();
+
+        let avail = RouteAvailability::default()
+            .with_scoped_cooldowns(crate::cooldown::load_active_in(&state_dir, now));
+        let req = RouteRequest::new(
+            RoutePurpose::Launch,
+            RouteTarget::ModelOrRole(ModelOrRoleRef::Role("codex-pair".into())),
+        );
+        let dec = resolve(&req, &cfg, &avail).unwrap();
+        assert_eq!(dec.alias, "codex-b");
+        assert_eq!(dec.evaluations[0].alias, "codex-a");
+        assert_eq!(dec.evaluations[0].outcome, CandidateOutcome::Rejected);
+        assert_eq!(
+            dec.evaluations[0].rejections[0].code,
+            RejectionCode::CooldownActive
+        );
+        assert_eq!(dec.evaluations[0].cooldown_remaining_seconds, Some(90));
+        assert!(dec.evaluations[0].rejections[0].detail.contains("90s"));
+
+        // 2. Also cool down codex-b for 45s -> fail-closed with earliest recovery 45s
+        crate::cooldown::record_rate_limit_in(
+            &state_dir,
+            "codex",
+            None,
+            "codex/gpt-5.3-codex",
+            None,
+            "HTTP 429 Too Many Requests\nRetry-After: 45",
+            now,
+        )
+        .unwrap();
+        let avail_all = RouteAvailability::default()
+            .with_scoped_cooldowns(crate::cooldown::load_active_in(&state_dir, now));
+        let err = resolve(&req, &cfg, &avail_all).unwrap_err();
+        assert_eq!(err.code, "all_candidates_in_cooldown");
+        assert_eq!(err.earliest_recovery_seconds, Some(45));
+        assert_eq!(err.earliest_recovery_epoch, Some(now + 45));
+        assert!(err.summary.contains("45s"), "{}", err.summary);
+        let err_json = err.to_value();
+        assert_eq!(err_json["earliestRecoverySeconds"], 45);
+
+        // 3. After 45s, codex-b recovers while codex-a is still cooling (45s left)
+        let avail_mid = RouteAvailability::default()
+            .with_scoped_cooldowns(crate::cooldown::load_active_in(&state_dir, now + 45));
+        let dec_mid = resolve(&req, &cfg, &avail_mid).unwrap();
+        assert_eq!(dec_mid.alias, "codex-b");
+
+        // 4. After 90s, codex-a recovers and is selected first again
+        let avail_done = RouteAvailability::default()
+            .with_scoped_cooldowns(crate::cooldown::load_active_in(&state_dir, now + 90));
+        let dec_done = resolve(&req, &cfg, &avail_done).unwrap();
+        assert_eq!(dec_done.alias, "codex-a");
+
+        // 5. Cross-account and unknown-pool isolation for `agy`:
+        //    Cool down (agy, acct-a, pool:gemini) -> blocks `main` (quotaPool=gemini) on acct-a,
+        //    switches to `agy-mystery` (no quotaPool — never guessed into gemini pool!),
+        //    and does NOT block `main` on acct-b.
+        crate::cooldown::record_rate_limit_in(
+            &state_dir,
+            "agy",
+            Some("acct-a"),
+            "agy/gemini-4-neon",
+            Some("gemini"),
+            "429 RESOURCE_EXHAUSTED Retry-After: 180",
+            now,
+        )
+        .unwrap();
+        let agy_req = RouteRequest::new(
+            RoutePurpose::Launch,
+            RouteTarget::ModelOrRole(ModelOrRoleRef::Role("agy-pool-mix".into())),
+        );
+        let avail_a = RouteAvailability::default()
+            .with_scoped_cooldowns(crate::cooldown::load_active_in(&state_dir, now))
+            .with_active_account("agy", "acct-a");
+        let dec_a = resolve(&agy_req, &cfg, &avail_a).unwrap();
+        assert_eq!(dec_a.alias, "agy-mystery");
+        assert_eq!(
+            dec_a.evaluations[0].rejections[0].code,
+            RejectionCode::CooldownActive
+        );
+
+        let avail_b = RouteAvailability::default()
+            .with_scoped_cooldowns(crate::cooldown::load_active_in(&state_dir, now))
+            .with_active_account("agy", "acct-b");
+        let dec_b = resolve(&agy_req, &cfg, &avail_b).unwrap();
+        assert_eq!(dec_b.alias, "main");
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn agy_pool_current_overrides_global_active_account_for_cooldown_matching() {
+        let mut cfg = sample_config();
+        cfg["models"]["agy-claude"] = json!({
+            "model": "agy/claude-sonnet",
+            "cost": "main",
+            "capabilities": ["code"],
+            "modalities": ["text"],
+            "contextTokens": 200000,
+            "quotaPool": "claude_gpt"
+        });
+        cfg["models"]["agy-mystery"] = json!({
+            "model": "agy/mystery-v1",
+            "cost": "main",
+            "capabilities": ["code"],
+            "modalities": ["text"],
+            "contextTokens": 200000
+        });
+        cfg["roles"]["agy-multi"] = json!({
+            "candidates": ["main", "agy-claude", "agy-mystery"],
+            "require": ["code"],
+            "prefer": "ordered"
+        });
+
+        let state_dir = std::env::temp_dir().join(format!(
+            "rway-route-pool-current-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // Persist `agy-auto-switch.json` where `gemini` runs on `acct-b`, while `claude_gpt`
+        // (and global active fallback) runs on `acct-a`.
+        common::write_json(
+            state_dir.join("agy-auto-switch.json"),
+            &json!({
+                "schemaVersion": 1,
+                "poolCurrent": {
+                    "gemini": "acct-b",
+                    "claude_gpt": "acct-a"
+                }
+            }),
+        )
+        .unwrap();
+
+        let now = common::epoch() as i64;
+
+        // Case 1: Cooldown on `(agy, acct-b, pool:gemini)` MUST block `main` (poolCurrent=acct-b)
+        // even when global active account is `acct-a`, and route to `agy-claude` (acct-a).
+        crate::cooldown::record_rate_limit_in(
+            &state_dir,
+            "agy",
+            Some("acct-b"),
+            "agy/gemini-4-neon",
+            Some("gemini"),
+            "429 RESOURCE_EXHAUSTED Retry-After: 180",
+            now,
+        )
+        .unwrap();
+
+        let avail = live_availability_in(&state_dir, &[]).with_active_account("agy", "acct-a");
+        let req = RouteRequest::new(
+            RoutePurpose::Launch,
+            RouteTarget::ModelOrRole(ModelOrRoleRef::Role("agy-multi".into())),
+        );
+        let dec = resolve(&req, &cfg, &avail).unwrap();
+        assert_eq!(dec.alias, "agy-claude");
+        assert_eq!(dec.evaluations[0].alias, "main");
+        assert_eq!(
+            dec.evaluations[0].rejections[0].code,
+            RejectionCode::CooldownActive
+        );
+
+        // Case 2: Clear cooldowns and cool down `(agy, acct-a, pool:gemini)` instead.
+        // Because `poolCurrent.gemini` is `acct-b`, `main` MUST remain healthy and be selected!
+        let _ = std::fs::remove_file(crate::cooldown::cooldowns_path(&state_dir));
+        crate::cooldown::record_rate_limit_in(
+            &state_dir,
+            "agy",
+            Some("acct-a"),
+            "agy/gemini-4-neon",
+            Some("gemini"),
+            "429 RESOURCE_EXHAUSTED Retry-After: 180",
+            now,
+        )
+        .unwrap();
+
+        let avail2 = live_availability_in(&state_dir, &[]).with_active_account("agy", "acct-a");
+        let dec2 = resolve(&req, &cfg, &avail2).unwrap();
+        assert_eq!(dec2.alias, "main");
+
+        // Case 3: Unknown-pool model (`agy-mystery`) still falls back to global active (`acct-a`)
+        // and never guesses `gemini` pool.
+        crate::cooldown::record_rate_limit_in(
+            &state_dir,
+            "agy",
+            Some("acct-a"),
+            "agy/mystery-v1",
+            None,
+            "HTTP 429 Too Many Requests Retry-After: 90",
+            now,
+        )
+        .unwrap();
+        let avail3 = live_availability_in(&state_dir, &[]).with_active_account("agy", "acct-a");
+        let mystery_req = RouteRequest::new(
+            RoutePurpose::Launch,
+            RouteTarget::ExplicitModel("agy-mystery".into()),
+        );
+        let err3 = resolve(&mystery_req, &cfg, &avail3).unwrap_err();
+        assert_eq!(err3.code, "all_candidates_in_cooldown");
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

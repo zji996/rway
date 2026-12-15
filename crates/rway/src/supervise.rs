@@ -4202,6 +4202,7 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
         &answer,
     );
     if verdict == "failed" {
+        crate::cooldown::record_run_attempt_rate_limit(&meta, run, attempts);
         if auth_failed {
             transient_error.clear();
         } else {
@@ -4265,6 +4266,9 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
                 holder.clone(),
                 &answer,
             );
+            if verdict == "failed" {
+                crate::cooldown::record_run_attempt_rate_limit(&meta, run, attempts);
+            }
             pre.sum["escalatedFrom"] = json!(original_model);
         }
     }

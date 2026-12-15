@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -637,6 +638,230 @@ class RwayRouteTests(unittest.TestCase):
         self.assertEqual(meta3_json["modelName"], "m-primary")
         self.assertEqual(meta3_json["model"], "p/scout-m")
         self.assertEqual(meta3_json["routeDecision"]["configDigest"], digest_before)
+
+    def test_model_cooldown_failover_fail_closed_expiry_and_isolation(self):
+        self._write_user_config(self._route_config())
+        now = int(time.time())
+        isolated_state = self.work / "isolated-state"
+        isolated_state.mkdir(parents=True, exist_ok=True)
+        cd_file = isolated_state / "model-cooldowns.json"
+
+        # 1. Active cooldown on `p/scout-m` (text-cheap) -> `route explain --state-dir` skips it
+        #    and selects next cheapest eligible candidate (`vision-cheap` = p/review-m).
+        cd_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "entries": [
+                        {
+                            "backend": "pi",
+                            "account": "default",
+                            "scope": "model",
+                            "target": "p/scout-m",
+                            "untilEpoch": now + 90,
+                            "recordedAtEpoch": now,
+                            "retryAfterSeconds": 90,
+                            "reason": "HTTP 429 Too Many Requests",
+                        }
+                    ],
+                }
+            )
+        )
+        exp = self.cli(
+            "route",
+            "explain",
+            "--state-dir",
+            str(isolated_state),
+            "--role",
+            "deep-cheapest",
+            "--json",
+            human=True,
+        )
+        self.assertEqual(exp.returncode, 0, exp.stdout + exp.stderr)
+        data = json.loads(exp.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["alias"], "vision-cheap")
+        self.assertEqual(data["modelId"], "p/review-m")
+        eval0 = data["evaluations"][0]
+        self.assertEqual(eval0["alias"], "text-cheap")
+        self.assertEqual(eval0["outcome"], "rejected")
+        self.assertEqual(eval0["rejections"][0]["code"], "cooldown_active")
+        self.assertGreater(eval0["cooldownRemainingSeconds"], 0)
+
+        # 2. All 3 candidates in `deep-cheapest` cooled down -> fail-closed with earliest recovery
+        cd_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "entries": [
+                        {
+                            "backend": "pi",
+                            "account": "default",
+                            "scope": "model",
+                            "target": "p/scout-m",
+                            "untilEpoch": now + 120,
+                            "recordedAtEpoch": now,
+                            "retryAfterSeconds": 120,
+                            "reason": "HTTP 429",
+                        },
+                        {
+                            "backend": "pi",
+                            "account": "default",
+                            "scope": "model",
+                            "target": "p/write-m",
+                            "untilEpoch": now + 60,
+                            "recordedAtEpoch": now,
+                            "retryAfterSeconds": 60,
+                            "reason": "HTTP 429",
+                        },
+                        {
+                            "backend": "pi",
+                            "account": "default",
+                            "scope": "model",
+                            "target": "p/review-m",
+                            "untilEpoch": now + 95,
+                            "recordedAtEpoch": now,
+                            "retryAfterSeconds": 95,
+                            "reason": "HTTP 429",
+                        },
+                    ],
+                }
+            )
+        )
+        exp_all = self.cli(
+            "route",
+            "explain",
+            "--state-dir",
+            str(isolated_state),
+            "--role",
+            "deep-cheapest",
+            "--json",
+            human=True,
+        )
+        self.assertEqual(exp_all.returncode, 1, exp_all.stdout + exp_all.stderr)
+        all_data = json.loads(exp_all.stdout)
+        self.assertFalse(all_data["ok"])
+        self.assertEqual(all_data["error"]["code"], "all_candidates_in_cooldown")
+        self.assertGreater(all_data["error"]["earliestRecoverySeconds"], 0)
+        self.assertLessEqual(all_data["error"]["earliestRecoverySeconds"], 60)
+
+        # 3. Expired cooldown -> automatically recovers and picks `text-cheap` again
+        cd_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "entries": [
+                        {
+                            "backend": "pi",
+                            "account": "default",
+                            "scope": "model",
+                            "target": "p/scout-m",
+                            "untilEpoch": now - 5,
+                            "recordedAtEpoch": now - 95,
+                            "retryAfterSeconds": 90,
+                            "reason": "HTTP 429 expired",
+                        }
+                    ],
+                }
+            )
+        )
+        exp_rec = self.cli(
+            "route",
+            "explain",
+            "--state-dir",
+            str(isolated_state),
+            "--role",
+            "deep-cheapest",
+            "--json",
+            human=True,
+        )
+        self.assertEqual(exp_rec.returncode, 0, exp_rec.stdout + exp_rec.stderr)
+        self.assertEqual(json.loads(exp_rec.stdout)["alias"], "text-cheap")
+
+        # 4. Cross-backend / cross-account cooldowns never collateral-damage healthy `pi` candidates
+        cd_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "entries": [
+                        {
+                            "backend": "codex",
+                            "account": "default",
+                            "scope": "model",
+                            "target": "p/scout-m",
+                            "untilEpoch": now + 180,
+                            "recordedAtEpoch": now,
+                            "retryAfterSeconds": 180,
+                            "reason": "wrong backend",
+                        },
+                        {
+                            "backend": "pi",
+                            "account": "other-acct",
+                            "scope": "model",
+                            "target": "p/scout-m",
+                            "untilEpoch": now + 180,
+                            "recordedAtEpoch": now,
+                            "retryAfterSeconds": 180,
+                            "reason": "wrong account",
+                        },
+                    ],
+                }
+            )
+        )
+        exp_iso = self.cli(
+            "route",
+            "explain",
+            "--state-dir",
+            str(isolated_state),
+            "--role",
+            "deep-cheapest",
+            "--json",
+            human=True,
+        )
+        self.assertEqual(exp_iso.returncode, 0, exp_iso.stdout + exp_iso.stderr)
+        self.assertEqual(json.loads(exp_iso.stdout)["alias"], "text-cheap")
+
+    def test_supervise_records_429_cooldown_and_ignores_500(self):
+        self._write_user_config(self._promote_config())
+        self.env["DELEGATE_RESUME_BACKOFF"] = "0"
+        state_dir = Path(self.env["XDG_STATE_HOME"]) / "delegate"
+        cd_path = state_dir / "model-cooldowns.json"
+
+        # 1. HTTP 500 failure must NEVER write a model cooldown
+        self.fake_pi(
+            [],
+            pre='printf "HTTP 500 Internal Server Error\\n" >&2; exit 1',
+        )
+        res_500 = self.cli("run", "--read-only", "--class", "hard", "--name", "err-500", "task 500")
+        self.assertNotEqual(res_500.returncode, 0)
+        self.assertFalse(cd_path.exists(), "500 error must not create model-cooldowns.json")
+
+        # 2. HTTP 429 + Retry-After: 90 failure MUST record scoped cooldown for `p/scout-m`
+        self.fake_pi(
+            [],
+            pre='printf "HTTP 429 Too Many Requests\\nRetry-After: 90\\n" >&2; exit 1',
+        )
+        res_429 = self.cli("run", "--read-only", "--class", "hard", "--name", "err-429", "task 429")
+        self.assertNotEqual(res_429.returncode, 0)
+        self.assertTrue(cd_path.exists(), "429 error must persist model-cooldowns.json")
+        cd_doc = json.loads(cd_path.read_text())
+        self.assertEqual(len(cd_doc["entries"]), 1)
+        entry = cd_doc["entries"][0]
+        self.assertEqual(entry["backend"], "pi")
+        self.assertEqual(entry["account"], "default")
+        self.assertEqual(entry["scope"], "model")
+        self.assertEqual(entry["target"], "p/scout-m")
+        self.assertEqual(entry["retryAfterSeconds"], 90)
+
+        # 3. Next launch on the same role automatically skips cooled `m-primary` and runs `m-next`
+        self.fake_pi([fixtures.answer("recovered on fallback"), fixtures.SETTLED])
+        state_next = self.outcome(
+            self.cli("run", "--read-only", "--class", "hard", "--name", "after-429", "task ok")
+        )
+        meta_next = json.loads((Path(state_next["dir"]) / "meta.json").read_text())
+        self.assertEqual(meta_next["modelName"], "m-next")
+        self.assertEqual(meta_next["model"], "p/write-m")
+        self.assertEqual(meta_next["routeDecision"]["alias"], "m-next")
 
 
 if __name__ == "__main__":
