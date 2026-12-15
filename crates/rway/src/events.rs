@@ -2223,21 +2223,22 @@ pub fn command(args: &[String]) -> Res<i32> {
     let state = state_dir();
     let mut cursor = since;
     let initial = read_since(cursor);
-    let public_ctx = if redact {
-        crate::redact::PublicWorkContext::from_state(&state)
-    } else {
-        crate::redact::PublicWorkContext::default()
-    };
+    let mut public_ctx_cache = crate::redact::CachedPublicWorkContext::new();
     let mut last_printed_seq: Option<u64> = None;
     let mut write_ok = true;
     {
+        let initial_ctx = if redact {
+            Some(public_ctx_cache.get(&state)?)
+        } else {
+            None
+        };
         let mut out = io::stdout().lock();
         for ev in &initial {
             if let Some(seq) = ev["seq"].as_u64() {
                 cursor = cursor.max(seq);
             }
-            let effective = if redact {
-                match redact_event(ev, &public_ctx) {
+            let effective = if let Some(ctx) = initial_ctx {
+                match redact_event(ev, ctx) {
                     Some(v) => std::borrow::Cow::Owned(v),
                     None => continue,
                 }
@@ -2285,7 +2286,6 @@ pub fn command(args: &[String]) -> Res<i32> {
     // Initialize `last_sig` to `None` so we always perform one post-watch read and never miss
     // events written between the initial dump and `StateWatcher::watch`.
     crate::lane::install_signals();
-    let state = state_dir();
     let ev_path = state.join("events.jsonl");
     let watcher = crate::inotify::StateWatcher::watch(&state);
     let stdout = io::stdout();
@@ -2303,17 +2303,17 @@ pub fn command(args: &[String]) -> Res<i32> {
         if !fresh.is_empty() {
             idle_poll_ms = if watcher.is_some() { 1000 } else { 500 };
             let batch_ctx = if redact {
-                crate::redact::PublicWorkContext::from_state(&state)
+                Some(public_ctx_cache.get(&state)?)
             } else {
-                crate::redact::PublicWorkContext::default()
+                None
             };
             let mut out = stdout.lock();
             for ev in &fresh {
                 if let Some(seq) = ev["seq"].as_u64() {
                     cursor = cursor.max(seq);
                 }
-                let effective = if redact {
-                    match redact_event(ev, &batch_ctx) {
+                let effective = if let Some(ctx) = batch_ctx {
+                    match redact_event(ev, ctx) {
                         Some(v) => std::borrow::Cow::Owned(v),
                         None => continue,
                     }
@@ -3397,5 +3397,122 @@ mod tests {
                 "payload": { "workId": "W947", "state": "stopped" }
             })
         );
+    }
+
+    #[test]
+    fn follow_redact_batches_cache_invalidate_and_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "rway-events-follow-redact-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let work_path = dir.join("work.jsonl");
+        let index_path = dir.join("index.json");
+
+        let write_work = |items: &[Value]| {
+            let tmp = dir.join("work.jsonl.tmp");
+            let body = items
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            fs::write(&tmp, body).unwrap();
+            fs::rename(&tmp, &work_path).unwrap();
+        };
+        let write_index = |runs: Value| {
+            let tmp = dir.join("index.json.tmp");
+            fs::write(
+                &tmp,
+                json!({
+                    "schemaVersion": crate::index::SCHEMA_VERSION,
+                    "runs": runs,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::rename(&tmp, &index_path).unwrap();
+        };
+
+        write_work(&[json!({
+            "id": "W10",
+            "title": "Public item",
+            "state": "active",
+            "private": false,
+            "runs": ["run-10"]
+        })]);
+        write_index(json!({}));
+
+        let mut cache = crate::redact::CachedPublicWorkContext::new();
+        let ev_w10 = json!({
+            "seq": 1,
+            "at": "2026-12-15T14:00:00Z",
+            "run": "run-10",
+            "kind": "work_updated",
+            "payload": { "workId": "W10", "state": "active", "title": "SECRET-TITLE" }
+        });
+
+        // Batch 1 & Batch 2: files unchanged -> parsed only once.
+        let ctx1 = cache.get(&dir).expect("batch 1 load");
+        assert!(redact_event(&ev_w10, ctx1).is_some());
+        assert_eq!(cache.load_count(), 1);
+
+        let ctx2 = cache.get(&dir).expect("batch 2 cache hit");
+        assert!(redact_event(&ev_w10, ctx2).is_some());
+        assert_eq!(cache.load_count(), 1);
+
+        // Batch 3: W10 flipped to private & W12 added -> immediate invalidation, W10 suppressed.
+        write_work(&[
+            json!({
+                "id": "W10",
+                "title": "Now private",
+                "state": "active",
+                "private": true,
+                "runs": ["run-10"]
+            }),
+            json!({
+                "id": "W12",
+                "title": "Public W12",
+                "state": "active",
+                "private": false,
+                "runs": []
+            }),
+        ]);
+        let ctx3 = cache.get(&dir).expect("batch 3 reload");
+        assert!(
+            redact_event(&ev_w10, ctx3).is_none(),
+            "newly private W10 must be suppressed immediately"
+        );
+
+        // Batch 4: index.json updated with run-12 -> W12 mapping -> immediately reflected.
+        let ev_run12 = json!({
+            "seq": 2,
+            "at": "2026-12-15T14:00:01Z",
+            "run": "run-12",
+            "kind": "started",
+            "payload": { "tier": "write" }
+        });
+        assert!(redact_event(&ev_run12, ctx3).is_none());
+        assert_eq!(cache.load_count(), 2);
+
+        write_index(json!({
+            "/tmp/r12": { "status": { "run": "run-12", "workId": "W12" }, "meta": {} }
+        }));
+        let ctx4 = cache.get(&dir).expect("batch 4 reload after index.json");
+        let redacted_run12 = redact_event(&ev_run12, ctx4).expect("run-12 resolved via index.json");
+        assert_eq!(redacted_run12["payload"]["workId"], "W12");
+        assert_eq!(cache.load_count(), 3);
+
+        // Batch 5: work.jsonl corrupted -> fail-closed error, cache cleared, no stale reuse.
+        fs::write(&work_path, "{broken\n").unwrap();
+        assert!(cache.get(&dir).is_err());
+        assert!(!cache.is_cached());
+        assert!(cache.get(&dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

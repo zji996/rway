@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `rway`：`work add` / `work wait` 新增首选价值分类参数 `--kind feat|unblock|infra|docs` 以消除与 `start --class build|hard|review|design` 的语义冲突；保留 `--class` 为 100% 向后兼容别名（两者同时传入且值不同时报错拒绝），并保持 `work ask --kind nod|act|card|direction` 与存储/JSON 字段零变化。
+- `rway`：`events --follow --redact` 新增按文件元数据签名（存在性、`len`、纳秒 `mtime` 及 Unix `dev`/`ino`/`ctime`/`mode`）缓存的 `CachedPublicWorkContext`，文件未变时复用缓存避免重复读取解析 `work.jsonl`/`index.json`，任一文件变更立即失效，IO/权限/JSON 损坏时严格 fail-closed 清空缓存并向上传播错误。
 
 ## rway 7.5.0 - 2026-12-15
 

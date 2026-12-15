@@ -7,6 +7,7 @@
 use crate::common::*;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 /// Shared positive predicate for public work items.
@@ -59,54 +60,73 @@ impl PublicWorkContext {
         ctx
     }
 
-    /// Build the positive public work context from `<state>/work.jsonl` and `<state>/index.json`.
-    pub(crate) fn from_state(state: &Path) -> Self {
-        let work_items = crate::work::load_readonly_in(state);
-        let mut non_public_runs: HashSet<String> = HashSet::new();
-        for w in &work_items {
-            if !is_public_work_item(w) {
-                for rid in &w.runs {
-                    let rid = rid.trim();
-                    if !rid.is_empty() {
-                        non_public_runs.insert(rid.to_string());
+    /// Strictly load the positive public work context from `<state>/work.jsonl` and
+    /// `<state>/index.json`, returning both the opened-file signatures and the context.
+    ///
+    /// Fail-closed (P7): any IO error (other than `NotFound`), permission error, or
+    /// malformed JSON/schema error propagates as `Err` instead of silently skipping lines
+    /// or falling back to stale data.
+    fn try_from_state_with_sig(state: &Path) -> Res<(PublicWorkStateSig, Self)> {
+        let work_path = state.join("work.jsonl");
+        let index_path = state.join("index.json");
+        let (work_sig, mut ctx, non_public_runs) = read_work_jsonl_strict(&work_path)?;
+        let (index_sig, idx_opt) = read_index_json_strict(&index_path)?;
+
+        if let Some(idx) = idx_opt {
+            if idx.get("schemaVersion").and_then(Value::as_u64) == Some(crate::index::SCHEMA_VERSION)
+            {
+                if let Some(runs) = idx.get("runs").and_then(Value::as_object) {
+                    for entry in runs.values() {
+                        let wid = [
+                            s(&entry["status"], "workId").trim(),
+                            s(&entry["meta"], "workId").trim(),
+                            s(entry, "workId").trim(),
+                        ]
+                        .into_iter()
+                        .find(|v| !v.is_empty())
+                        .unwrap_or("");
+                        let rid = [
+                            s(&entry["status"], "run").trim(),
+                            s(&entry["status"], "id").trim(),
+                            s(&entry["meta"], "run").trim(),
+                            s(entry, "id").trim(),
+                            s(entry, "run").trim(),
+                        ]
+                        .into_iter()
+                        .find(|v| !v.is_empty())
+                        .unwrap_or("");
+                        if !rid.is_empty()
+                            && !non_public_runs.contains(rid)
+                            && ctx.is_public_work(wid)
+                        {
+                            ctx.run_to_public_work
+                                .entry(rid.to_string())
+                                .or_insert_with(|| wid.to_string());
+                        }
                     }
                 }
             }
         }
 
-        let mut ctx = Self::from_work_items(&work_items);
-        let idx = crate::index::load_index(state);
-        if let Some(runs) = idx.get("runs").and_then(Value::as_object) {
-            for entry in runs.values() {
-                let wid = [
-                    s(&entry["status"], "workId").trim(),
-                    s(&entry["meta"], "workId").trim(),
-                    s(entry, "workId").trim(),
-                ]
-                .into_iter()
-                .find(|v| !v.is_empty())
-                .unwrap_or("");
-                let rid = [
-                    s(&entry["status"], "run").trim(),
-                    s(&entry["status"], "id").trim(),
-                    s(&entry["meta"], "run").trim(),
-                    s(entry, "id").trim(),
-                    s(entry, "run").trim(),
-                ]
-                .into_iter()
-                .find(|v| !v.is_empty())
-                .unwrap_or("");
-                if !rid.is_empty()
-                    && !non_public_runs.contains(rid)
-                    && ctx.is_public_work(wid)
-                {
-                    ctx.run_to_public_work
-                        .entry(rid.to_string())
-                        .or_insert_with(|| wid.to_string());
-                }
-            }
-        }
-        ctx
+        let sig = PublicWorkStateSig {
+            work_jsonl: work_sig,
+            index_json: index_sig,
+        };
+        Ok((sig, ctx))
+    }
+
+    /// Strictly build the positive public work context from `<state>/work.jsonl` and
+    /// `<state>/index.json`. Propagates IO, permission, and JSON parse errors (P7 fail-closed).
+    #[cfg(test)]
+    pub(crate) fn try_from_state(state: &Path) -> Res<Self> {
+        Self::try_from_state_with_sig(state).map(|(_, ctx)| ctx)
+    }
+
+    /// Build the positive public work context from `<state>/work.jsonl` and `<state>/index.json`.
+    /// On error, fails closed to an empty context (rejecting all work/run events).
+    #[cfg(test)]
+    pub(crate) fn from_state(state: &Path) -> Self {
+        Self::try_from_state(state).unwrap_or_default()
     }
 
     pub(crate) fn is_public_work(&self, work_id: &str) -> bool {
@@ -126,6 +146,269 @@ impl PublicWorkContext {
             .get(rid)
             .map(String::as_str)
             .filter(|wid| self.is_public_work(wid))
+    }
+}
+
+/// Metadata fingerprint for a single state file backing `PublicWorkContext`.
+/// Tracks existence, byte length, nanosecond `mtime`, and (on Unix) `dev`/`ino`/`ctime`/`mode`
+/// so same-second overwrites, atomic inode replacements, and permission changes (`chmod 000`)
+/// all invalidate the cache immediately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FileSig {
+    Missing,
+    #[cfg(unix)]
+    Present {
+        dev: u64,
+        ino: u64,
+        len: u64,
+        mtime: i64,
+        mtime_nsec: i64,
+        ctime: i64,
+        ctime_nsec: i64,
+        mode: u32,
+    },
+    #[cfg(not(unix))]
+    Present {
+        len: u64,
+        modified_secs: u64,
+        modified_nanos: u32,
+    },
+}
+
+impl FileSig {
+    fn from_metadata(m: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self::Present {
+                dev: m.dev(),
+                ino: m.ino(),
+                len: m.len(),
+                mtime: m.mtime(),
+                mtime_nsec: m.mtime_nsec(),
+                ctime: m.ctime(),
+                ctime_nsec: m.ctime_nsec(),
+                mode: m.mode(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let (modified_secs, modified_nanos) = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            Self::Present {
+                len: m.len(),
+                modified_secs,
+                modified_nanos,
+            }
+        }
+    }
+
+    fn capture(path: &Path) -> Res<Self> {
+        match std::fs::metadata(path) {
+            Ok(m) => Ok(Self::from_metadata(&m)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::Missing),
+            Err(e) => Err(format!("redact: failed to stat {}: {e}", path.display())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublicWorkStateSig {
+    work_jsonl: FileSig,
+    index_json: FileSig,
+}
+
+impl PublicWorkStateSig {
+    fn capture(state: &Path) -> Res<Self> {
+        Ok(Self {
+            work_jsonl: FileSig::capture(&state.join("work.jsonl"))?,
+            index_json: FileSig::capture(&state.join("index.json"))?,
+        })
+    }
+}
+
+fn read_work_jsonl_strict(path: &Path) -> Res<(FileSig, PublicWorkContext, HashSet<String>)> {
+    let f = match std::fs::OpenOptions::new().read(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((
+                FileSig::Missing,
+                PublicWorkContext::default(),
+                HashSet::new(),
+            ));
+        }
+        Err(e) => return Err(format!("redact: failed to open {}: {e}", path.display())),
+    };
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("redact: failed to stat opened {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("redact: {} is not a regular file", path.display()));
+    }
+    let sig = FileSig::from_metadata(&meta);
+    let mut reader = BufReader::new(f);
+    let mut ctx = PublicWorkContext::default();
+    let mut non_public_runs: HashSet<String> = HashSet::new();
+    let mut line = String::new();
+    let mut line_no = 0usize;
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("redact: failed to read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(trimmed).map_err(|e| {
+            format!(
+                "redact: invalid JSON in {} line {line_no}: {e}",
+                path.display()
+            )
+        })?;
+        if !v.is_object() {
+            return Err(format!(
+                "redact: expected JSON object in {} line {line_no}",
+                path.display()
+            ));
+        }
+        let id = s(&v, "id").trim();
+        if id.is_empty() {
+            return Err(format!(
+                "redact: missing work id in {} line {line_no}",
+                path.display()
+            ));
+        }
+        let is_private = match v.get("private") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => true,
+        };
+        let has_owner = v.get("owner").is_some_and(|o| !o.is_null());
+        let is_public =
+            !is_private && !has_owner && !id.starts_with('Q') && !id.starts_with('D');
+        let runs = strings(&v["runs"]);
+        if is_public {
+            ctx.public_work_ids.insert(id.to_string());
+            for rid in &runs {
+                let rid = rid.trim();
+                if !rid.is_empty() {
+                    ctx.run_to_public_work
+                        .insert(rid.to_string(), id.to_string());
+                }
+            }
+        } else {
+            for rid in &runs {
+                let rid = rid.trim();
+                if !rid.is_empty() {
+                    non_public_runs.insert(rid.to_string());
+                }
+            }
+        }
+    }
+    for rid in &non_public_runs {
+        ctx.run_to_public_work.remove(rid);
+    }
+    Ok((sig, ctx, non_public_runs))
+}
+
+fn read_index_json_strict(path: &Path) -> Res<(FileSig, Option<Value>)> {
+    let mut f = match std::fs::OpenOptions::new().read(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((FileSig::Missing, None));
+        }
+        Err(e) => return Err(format!("redact: failed to open {}: {e}", path.display())),
+    };
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("redact: failed to stat opened {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("redact: {} is not a regular file", path.display()));
+    }
+    let sig = FileSig::from_metadata(&meta);
+    let mut raw = String::new();
+    f.read_to_string(&mut raw)
+        .map_err(|e| format!("redact: failed to read {}: {e}", path.display()))?;
+    let v: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("redact: invalid JSON in {}: {e}", path.display()))?;
+    if !v.is_object() {
+        return Err(format!(
+            "redact: expected JSON object in {}",
+            path.display()
+        ));
+    }
+    if v.get("schemaVersion").and_then(Value::as_u64) == Some(crate::index::SCHEMA_VERSION) {
+        if let Some(runs_val) = v.get("runs") {
+            if !runs_val.is_object() && !runs_val.is_null() {
+                return Err(format!(
+                    "redact: expected 'runs' object in {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok((sig, Some(v)))
+}
+
+/// File-signature-backed cache for `PublicWorkContext` (used by `events --follow --redact`).
+///
+/// - When neither `<state>/work.jsonl` nor `<state>/index.json` changed metadata signature,
+///   reuses the cached `PublicWorkContext` with zero file opens/reads/JSON parses.
+/// - When any tracked file is created, modified, truncated, deleted, replaced (inode change),
+///   or changes permissions, invalidates immediately and reloads.
+/// - Fail-closed (P7): on any stat/IO/permission/JSON error, clears any cached context and
+///   propagates `Err` without falling back to stale data.
+#[derive(Debug, Default)]
+pub(crate) struct CachedPublicWorkContext {
+    cached: Option<(PublicWorkStateSig, PublicWorkContext)>,
+    load_count: usize,
+}
+
+impl CachedPublicWorkContext {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get(&mut self, state: &Path) -> Res<&PublicWorkContext> {
+        let current_sig = match PublicWorkStateSig::capture(state) {
+            Ok(sig) => sig,
+            Err(e) => {
+                self.cached = None;
+                return Err(e);
+            }
+        };
+        let hit = self
+            .cached
+            .as_ref()
+            .is_some_and(|(sig, _)| *sig == current_sig);
+        if !hit {
+            // Fail-closed: clear stale cache before attempting reload so an error
+            // can never leave a stale context behind.
+            self.cached = None;
+            self.load_count += 1;
+            let (loaded_sig, ctx) = PublicWorkContext::try_from_state_with_sig(state)?;
+            self.cached = Some((loaded_sig, ctx));
+        }
+        Ok(&self.cached.as_ref().unwrap().1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_count(&self) -> usize {
+        self.load_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cached(&self) -> bool {
+        self.cached.is_some()
     }
 }
 
@@ -725,6 +1008,229 @@ mod tests {
         assert_eq!(ctx.resolve_public_work_for_run("run-unknown-index"), None);
         assert_eq!(ctx.resolve_public_work_for_run("run-priv"), None);
         assert_eq!(ctx.resolve_public_work_for_run("run-owner"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_state_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rway-redact-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cached_public_work_context_reuses_unchanged_and_invalidates_on_mutations() {
+        let dir = temp_state_dir("cache-hit-inv");
+        let work_path = dir.join("work.jsonl");
+        let index_path = dir.join("index.json");
+
+        let w10_pub = json!({
+            "id": "W10",
+            "title": "Public",
+            "state": "active",
+            "private": false,
+            "runs": ["run-10"]
+        })
+        .to_string();
+        std::fs::write(&work_path, format!("{w10_pub}\n")).unwrap();
+        std::fs::write(
+            &index_path,
+            json!({
+                "schemaVersion": crate::index::SCHEMA_VERSION,
+                "runs": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut cache = CachedPublicWorkContext::new();
+
+        // First call loads from disk.
+        {
+            let ctx = cache.get(&dir).expect("initial load");
+            assert!(ctx.is_public_work("W10"));
+            assert_eq!(ctx.resolve_public_work_for_run("run-10"), Some("W10"));
+        }
+        assert_eq!(cache.load_count(), 1);
+        assert!(cache.is_cached());
+
+        // Consecutive calls with unchanged files hit cache (zero re-parse).
+        for _ in 0..4 {
+            let ctx = cache.get(&dir).expect("cache hit");
+            assert!(ctx.is_public_work("W10"));
+        }
+        assert_eq!(cache.load_count(), 1);
+
+        // Atomic inode replacement of work.jsonl flipping W10 to private and adding W12.
+        let w10_priv = json!({
+            "id": "W10",
+            "title": "Now Secret",
+            "state": "active",
+            "private": true,
+            "runs": ["run-10"]
+        })
+        .to_string();
+        let w12_pub = json!({
+            "id": "W12",
+            "title": "New Public",
+            "state": "ready",
+            "private": false,
+            "runs": []
+        })
+        .to_string();
+        let tmp_work = dir.join("work.jsonl.tmp");
+        std::fs::write(&tmp_work, format!("{w10_priv}\n{w12_pub}\n")).unwrap();
+        std::fs::rename(&tmp_work, &work_path).unwrap();
+
+        {
+            let ctx = cache.get(&dir).expect("reload after work.jsonl change");
+            assert!(!ctx.is_public_work("W10"), "W10 must immediately become private");
+            assert_eq!(ctx.resolve_public_work_for_run("run-10"), None);
+            assert!(ctx.is_public_work("W12"));
+        }
+        assert_eq!(cache.load_count(), 2);
+
+        // Update index.json to map a run to W12 (and another to private W10).
+        let tmp_idx = dir.join("index.json.tmp");
+        std::fs::write(
+            &tmp_idx,
+            json!({
+                "schemaVersion": crate::index::SCHEMA_VERSION,
+                "runs": {
+                    "/tmp/r12": { "status": { "run": "run-from-idx-12", "workId": "W12" }, "meta": {} },
+                    "/tmp/r10": { "status": { "run": "run-from-idx-10", "workId": "W10" }, "meta": {} }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::rename(&tmp_idx, &index_path).unwrap();
+
+        {
+            let ctx = cache.get(&dir).expect("reload after index.json change");
+            assert_eq!(
+                ctx.resolve_public_work_for_run("run-from-idx-12"),
+                Some("W12")
+            );
+            assert_eq!(ctx.resolve_public_work_for_run("run-from-idx-10"), None);
+        }
+        assert_eq!(cache.load_count(), 3);
+
+        // Deleting index.json immediately invalidates.
+        std::fs::remove_file(&index_path).unwrap();
+        {
+            let ctx = cache.get(&dir).expect("reload after index.json removal");
+            assert_eq!(ctx.resolve_public_work_for_run("run-from-idx-12"), None);
+            assert!(ctx.is_public_work("W12"));
+        }
+        assert_eq!(cache.load_count(), 4);
+
+        // Truncating work.jsonl immediately invalidates.
+        std::fs::write(&work_path, "").unwrap();
+        {
+            let ctx = cache.get(&dir).expect("reload after work.jsonl truncation");
+            assert!(!ctx.is_public_work("W12"));
+        }
+        assert_eq!(cache.load_count(), 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_public_work_context_fail_closed_on_corrupt_and_unreadable_files() {
+        let dir = temp_state_dir("cache-fail-closed");
+        let work_path = dir.join("work.jsonl");
+        let index_path = dir.join("index.json");
+
+        let valid_work = format!(
+            "{}\n",
+            json!({
+                "id": "W10",
+                "title": "Public",
+                "state": "active",
+                "private": false,
+                "runs": ["run-10"]
+            })
+        );
+        let valid_index = json!({
+            "schemaVersion": crate::index::SCHEMA_VERSION,
+            "runs": {
+                "/tmp/a": { "status": { "run": "run-idx", "workId": "W10" }, "meta": {} }
+            }
+        })
+        .to_string();
+
+        std::fs::write(&work_path, &valid_work).unwrap();
+        std::fs::write(&index_path, &valid_index).unwrap();
+
+        let mut cache = CachedPublicWorkContext::new();
+        assert!(cache.get(&dir).unwrap().is_public_work("W10"));
+        assert_eq!(cache.load_count(), 1);
+        assert!(cache.is_cached());
+
+        // 1. Corrupt work.jsonl: must return Err, clear cache, and never reuse stale cache.
+        std::fs::write(&work_path, "{corrupt json\n").unwrap();
+        let err = cache.get(&dir).expect_err("corrupt work.jsonl must fail closed");
+        assert!(err.contains("invalid JSON"), "unexpected err: {err}");
+        assert!(!cache.is_cached(), "stale cache must be cleared on error");
+        assert!(
+            cache.get(&dir).is_err(),
+            "subsequent call while still corrupt must continue to fail closed"
+        );
+
+        // Restore valid work.jsonl and warm cache again.
+        std::fs::write(&work_path, &valid_work).unwrap();
+        assert!(cache.get(&dir).unwrap().is_public_work("W10"));
+        assert!(cache.is_cached());
+
+        // 2. Corrupt index.json: must return Err, clear cache, and never reuse stale cache.
+        std::fs::write(&index_path, "not-valid-json").unwrap();
+        let err = cache.get(&dir).expect_err("corrupt index.json must fail closed");
+        assert!(err.contains("invalid JSON"), "unexpected err: {err}");
+        assert!(!cache.is_cached(), "stale cache must be cleared on error");
+        assert!(cache.get(&dir).is_err());
+
+        // Restore valid index.json and warm cache again.
+        std::fs::write(&index_path, &valid_index).unwrap();
+        assert!(cache.get(&dir).unwrap().is_public_work("W10"));
+        assert!(cache.is_cached());
+
+        // 3. Unreadable files (chmod 000 on Unix, skipped only if running as root where chmod 000 is still readable).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&work_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let actually_unreadable = std::fs::File::open(&work_path).is_err();
+            if actually_unreadable {
+                assert!(
+                    cache.get(&dir).is_err(),
+                    "unreadable work.jsonl must fail closed instead of hitting stale cache"
+                );
+                assert!(!cache.is_cached());
+            }
+            std::fs::set_permissions(&work_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            assert!(cache.get(&dir).unwrap().is_public_work("W10"));
+            assert!(cache.is_cached());
+
+            std::fs::set_permissions(&index_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let index_unreadable = std::fs::File::open(&index_path).is_err();
+            if index_unreadable {
+                assert!(
+                    cache.get(&dir).is_err(),
+                    "unreadable index.json must fail closed instead of hitting stale cache"
+                );
+                assert!(!cache.is_cached());
+            }
+            std::fs::set_permissions(&index_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
