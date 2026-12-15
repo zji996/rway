@@ -138,6 +138,80 @@ pub fn read_file(path: &Path) -> Res<Option<Value>> {
 }
 
 pub fn validate(value: &Value, path: &Path, repo: bool) -> Res<()> {
+    validate_layer(value, path, repo)?;
+    validate_role_references(value).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Validate cross-references between `roles`, `models`, `classModels`, and `review`.
+/// Called on standalone configs by `validate()` and on the merged user+repo config by `load()`.
+pub fn validate_role_references(value: &Value) -> Res<()> {
+    let models_map = value.get("models").and_then(Value::as_object);
+    let roles_map = value.get("roles").and_then(Value::as_object);
+
+    if let Some(roles) = roles_map {
+        for (role_name, spec) in roles {
+            let candidates = spec
+                .get("candidates")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    format!(
+                        "roles.{role_name}.candidates must be a non-empty array of model aliases"
+                    )
+                })?;
+            for (i, item) in candidates.iter().enumerate() {
+                let Some(cand) = item.as_str() else {
+                    continue;
+                };
+                let in_models = models_map.is_some_and(|m| m.contains_key(cand));
+                if !in_models {
+                    if roles.contains_key(cand) {
+                        return Err(format!(
+                            "roles.{role_name}.candidates[{i}]: '{cand}' is a role, not a model alias (role nesting/inheritance is not allowed)"
+                        ));
+                    }
+                    return Err(format!(
+                        "roles.{role_name}.candidates[{i}]: unknown model alias '{cand}' (not registered in models)"
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(class_models) = value.get("classModels").and_then(Value::as_object) {
+        for (class, val) in class_models {
+            if let Ok(crate::models::ModelOrRoleRef::Role(role)) =
+                crate::models::ModelOrRoleRef::from_value(val, &format!("classModels.{class}"))
+            {
+                if !roles_map.is_some_and(|r| r.contains_key(&role)) {
+                    return Err(format!(
+                        "classModels.{class}: unknown role '{role}' (not defined in roles)"
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(review_map) = value.get("review").and_then(Value::as_object) {
+        for field in ["highRiskModel", "reworkModel"] {
+            if let Some(val) = review_map.get(field) {
+                if let Ok(crate::models::ModelOrRoleRef::Role(role)) =
+                    crate::models::ModelOrRoleRef::from_value(val, &format!("review.{field}"))
+                {
+                    if !roles_map.is_some_and(|r| r.contains_key(&role)) {
+                        return Err(format!(
+                            "review.{field}: unknown role '{role}' (not defined in roles)"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_layer(value: &Value, path: &Path, repo: bool) -> Res<()> {
     let check = || -> Res<()> {
         crate::remote::validate(value.get("remote"), repo)?;
         crate::gpu::config::validate_gpus(value.get("gpus"), repo)?;
@@ -341,36 +415,16 @@ pub fn validate(value: &Value, path: &Path, repo: bool) -> Res<()> {
                 if name.is_empty() || name.contains(['/', ':', ' ', '\0']) {
                     return Err(format!("invalid model alias {name}"));
                 }
-                if id.is_object() {
-                    if id
-                        .as_object()
-                        .unwrap()
-                        .keys()
-                        .any(|k| !["model", "thinking", "cost"].contains(&k.as_str()))
-                    {
-                        return Err(format!("models.{name}: unknown alias field"));
-                    }
-                    if let Some(level) = id.get("thinking") {
-                        crate::models::validate_thinking(
-                            level.as_str().ok_or("alias thinking must be a string")?,
-                        )?;
-                    }
-                    if let Some(cost) = id.get("cost") {
-                        let cost_str = cost.as_str().ok_or_else(|| {
-                            format!(
-                                "models.{name}.cost must be a string ({})",
-                                crate::models::COSTS.join("|")
-                            )
-                        })?;
-                        crate::models::validate_cost(cost_str)
-                            .map_err(|e| format!("models.{name}.cost: {e}"))?;
-                    }
-                }
-                let id = crate::models::alias_model(id)
-                    .ok_or("models aliases must map to provider/id strings or {model, thinking?, cost?}")?;
-                crate::models::validate_model(id)?;
-                if !id.contains('/') {
-                    return Err(format!("models.{name}: expected provider/id"));
+                crate::models::ModelProfile::from_value(name, id)?;
+            }
+        }
+        if let Some(roles) = value.get("roles") {
+            if !roles.is_null() {
+                let map = roles
+                    .as_object()
+                    .ok_or("roles must be an object mapping role names to role specs")?;
+                for (role_name, spec) in map {
+                    crate::models::RoleSpec::from_value(role_name, spec)?;
                 }
             }
         }
@@ -388,16 +442,15 @@ pub fn validate(value: &Value, path: &Path, repo: bool) -> Res<()> {
         if let Some(class_models) = value.get("classModels") {
             if !class_models.is_null() {
                 let map = class_models.as_object().ok_or(
-                    "classModels must be an object mapping class names to model aliases",
+                    "classModels must be an object mapping class names to model aliases or role refs",
                 )?;
                 for (class, model) in map {
                     crate::fit::validate_class(class)
                         .map_err(|e| format!("classModels.{class}: {e}"))?;
-                    let model = model
-                        .as_str()
-                        .ok_or_else(|| format!("classModels.{class}: model must be a string"))?;
-                    crate::models::validate_model(model)
-                        .map_err(|e| format!("classModels.{class}: {e}"))?;
+                    crate::models::ModelOrRoleRef::from_value(
+                        model,
+                        &format!("classModels.{class}"),
+                    )?;
                 }
             }
         }
@@ -981,13 +1034,13 @@ pub fn load(top: Option<&Path>) -> Res<Config> {
         }
     }
     if let Some(repo) = &repo {
-        validate(repo, repo_file.as_deref().unwrap(), true)?;
+        validate_layer(repo, repo_file.as_deref().unwrap(), true)?;
         crate::source_build::validate(repo, repo_file.as_deref().unwrap(), top)?;
         sources.push("repo");
     }
     let mut value = repo.clone().unwrap_or(json!({}));
     // Independent maps merge per key, repository overrides user.
-    for key in ["tiers", "models", "classModels"] {
+    for key in ["tiers", "models", "roles", "classModels"] {
         let mut merged = user
             .as_ref()
             .and_then(|u| u[key].as_object().cloned())
@@ -1189,6 +1242,10 @@ pub fn load(top: Option<&Path>) -> Res<Config> {
     value["defaults"] = defaults;
     value["standing"] = standing;
     value["cleanupKeepExecutables"] = json!(keep);
+    if repo.is_some() {
+        let err_path = repo_file.as_deref().unwrap_or(&user_file);
+        validate_role_references(&value).map_err(|e| format!("{}: {e}", err_path.display()))?;
+    }
     Ok(Config {
         value,
         sources,
@@ -1672,5 +1729,115 @@ mod tests {
         fs::write(dir.join(".rway.json"), "{}").unwrap();
         assert_eq!(repo_config_path(&dir), dir.join(".rway.json"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_merges_user_and_repo_models_roles_class_models_and_review_refs() {
+        let base = std::env::temp_dir().join(format!("rway-cfg-merge-roles-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let user_dir = base.join("user-cfg");
+        let repo_dir = base.join("repo");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        let _guard = crate::common::override_test_config_dir(user_dir.clone());
+
+        // User defines models + base role `implement`.
+        fs::write(
+            user_dir.join("config.json"),
+            serde_json::to_string_pretty(&json!({
+                "models": {
+                    "neon-med": {
+                        "model": "agy/gemini-4-neon",
+                        "thinking": "medium",
+                        "cost": "main",
+                        "capabilities": ["tool-stable"],
+                        "price": {"input": 1.25, "output": 10.0}
+                    },
+                    "astra": {
+                        "model": "codex/gpt-6.3-astra",
+                        "thinking": "high",
+                        "cost": "high",
+                        "autoEscalate": false
+                    }
+                },
+                "roles": {
+                    "implement": {
+                        "candidates": ["neon-med", "astra"],
+                        "prefer": "ordered"
+                    }
+                },
+                "classModels": {
+                    "build": {"role": "implement"},
+                    "hard": "astra"
+                },
+                "review": {
+                    "enabled": true,
+                    "highRiskModel": "astra"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Repo adds a custom role referencing user's model `astra`, overrides classModels.hard
+        // to use that role, and sets review.reworkModel to user's `implement` role.
+        fs::write(
+            repo_dir.join(".delegate.json"),
+            serde_json::to_string_pretty(&json!({
+                "roles": {
+                    "deep": {
+                        "candidates": ["astra"],
+                        "prefer": "cheapest"
+                    }
+                },
+                "classModels": {
+                    "hard": {"role": "deep"}
+                },
+                "review": {
+                    "highRiskModel": {"role": "deep"},
+                    "reworkModel": {"role": "implement"}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cfg = load(Some(&repo_dir)).expect("merged user+repo config with roles should load");
+        assert!(cfg.value["roles"].get("implement").is_some());
+        assert!(cfg.value["roles"].get("deep").is_some());
+        assert_eq!(cfg.value["classModels"]["build"], json!({"role": "implement"}));
+        assert_eq!(cfg.value["classModels"]["hard"], json!({"role": "deep"}));
+        assert_eq!(cfg.value["review"]["highRiskModel"], json!({"role": "deep"}));
+        assert_eq!(cfg.value["review"]["reworkModel"], json!({"role": "implement"}));
+
+        // Repo referencing a non-existent role in classModels must fail merged validation.
+        fs::write(
+            repo_dir.join(".delegate.json"),
+            serde_json::to_string_pretty(&json!({
+                "classModels": {
+                    "design": {"role": "nonexistent"}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = load(Some(&repo_dir)).err().expect("unknown role in repo must fail");
+        assert!(err.contains("nonexistent"), "unexpected error: {err}");
+
+        // Repo role attempting to nest a user role must fail merged validation.
+        fs::write(
+            repo_dir.join(".delegate.json"),
+            serde_json::to_string_pretty(&json!({
+                "roles": {
+                    "nested": {"candidates": ["implement"]}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = load(Some(&repo_dir)).err().expect("nested role in repo must fail");
+        assert!(err.contains("nesting"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

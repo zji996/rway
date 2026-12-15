@@ -637,8 +637,7 @@ fn apply_tier_model(o: &mut Options, config: &Value) -> Res<Value> {
         config
             .get("classModels")
             .and_then(|m| m.get(class))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .and_then(|v| models::resolve_ref_first_alias(v, config))
             .map(|m| (class, m))
     }) {
         let model = models::resolve_model(configured, config, &listed)

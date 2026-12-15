@@ -6,6 +6,714 @@ use serde_json::{json, Value};
 pub const TIERS: [&str; 3] = ["scout", "review", "write"];
 pub const THINKING: [&str; 6] = ["off", "minimal", "low", "medium", "high", "xhigh"];
 pub const COSTS: [&str; 3] = ["low", "main", "high"];
+pub const MODALITIES: [&str; 2] = ["text", "image"];
+pub const ROLE_PREFERS: [&str; 2] = ["ordered", "cheapest"];
+pub const MODEL_ALIAS_FIELDS: [&str; 9] = [
+    "model",
+    "thinking",
+    "cost",
+    "capabilities",
+    "modalities",
+    "contextTokens",
+    "price",
+    "autoEscalate",
+    "quotaPool",
+];
+pub const ROLE_FIELDS: [&str; 7] = [
+    "candidates",
+    "require",
+    "modalities",
+    "minContextTokens",
+    "maxCost",
+    "maxPrice",
+    "prefer",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CostTier {
+    Low,
+    Main,
+    High,
+}
+
+#[allow(dead_code)]
+impl CostTier {
+    pub fn parse(cost: &str) -> Res<Self> {
+        match cost {
+            "low" => Ok(Self::Low),
+            "main" => Ok(Self::Main),
+            "high" => Ok(Self::High),
+            _ => Err(format!("invalid cost {cost}: use {}", COSTS.join("|"))),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Main => "main",
+            Self::High => "high",
+        }
+    }
+
+    pub fn rank(&self) -> usize {
+        match self {
+            Self::Low => 0,
+            Self::Main => 1,
+            Self::High => 2,
+        }
+    }
+}
+
+/// Linear token pricing in USD per 1M tokens. Orthogonal to `cost` (`low|main|high`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelPrice {
+    pub input: f64,
+    pub output: f64,
+    pub cached_input: Option<f64>,
+    pub as_of: Option<String>,
+}
+
+impl ModelPrice {
+    pub fn validate(&self, field: &str) -> Res<()> {
+        if !self.input.is_finite() || self.input < 0.0 {
+            return Err(format!("{field}.input must be a finite non-negative number"));
+        }
+        if !self.output.is_finite() || self.output < 0.0 {
+            return Err(format!("{field}.output must be a finite non-negative number"));
+        }
+        if let Some(cached) = self.cached_input {
+            if !cached.is_finite() || cached < 0.0 {
+                return Err(format!(
+                    "{field}.cachedInput must be a finite non-negative number"
+                ));
+            }
+        }
+        if let Some(as_of) = &self.as_of {
+            if as_of.trim().is_empty() || as_of.contains(['\0', '\n', '\r']) {
+                return Err(format!("{field}.asOf must be a non-empty string"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn from_value(value: &Value, field: &str) -> Res<Self> {
+        let map = value.as_object().ok_or_else(|| {
+            format!("{field} must be an object {{input, output, cachedInput?, asOf?}}")
+        })?;
+        for k in map.keys() {
+            if !["input", "output", "cachedInput", "asOf"].contains(&k.as_str()) {
+                return Err(format!("{field}: unknown field '{k}'"));
+            }
+        }
+        let parse_rate = |key: &str| -> Res<f64> {
+            let v = map
+                .get(key)
+                .ok_or_else(|| format!("{field}.{key} is required"))?;
+            let n = v
+                .as_f64()
+                .ok_or_else(|| format!("{field}.{key} must be a finite non-negative number"))?;
+            if !n.is_finite() || n < 0.0 {
+                return Err(format!(
+                    "{field}.{key} must be a finite non-negative number"
+                ));
+            }
+            Ok(n)
+        };
+        let input = parse_rate("input")?;
+        let output = parse_rate("output")?;
+        let cached_input = if let Some(v) = map.get("cachedInput") {
+            let n = v.as_f64().ok_or_else(|| {
+                format!("{field}.cachedInput must be a finite non-negative number")
+            })?;
+            if !n.is_finite() || n < 0.0 {
+                return Err(format!(
+                    "{field}.cachedInput must be a finite non-negative number"
+                ));
+            }
+            Some(n)
+        } else {
+            None
+        };
+        let as_of = if let Some(v) = map.get("asOf") {
+            let s = v
+                .as_str()
+                .ok_or_else(|| format!("{field}.asOf must be a non-empty string"))?;
+            if s.trim().is_empty() || s.contains(['\0', '\n', '\r']) {
+                return Err(format!("{field}.asOf must be a non-empty string"));
+            }
+            Some(s.to_string())
+        } else {
+            None
+        };
+        let price = Self {
+            input,
+            output,
+            cached_input,
+            as_of,
+        };
+        price.validate(field)?;
+        Ok(price)
+    }
+}
+
+/// Parsed model registry entry (`models.<alias>`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelProfile {
+    pub alias: String,
+    pub model: String,
+    pub thinking: Option<String>,
+    pub cost: Option<CostTier>,
+    pub capabilities: Vec<String>,
+    pub modalities: Vec<String>,
+    pub context_tokens: Option<u64>,
+    pub price: Option<ModelPrice>,
+    pub auto_escalate: Option<bool>,
+    pub quota_pool: Option<String>,
+}
+
+#[allow(dead_code)]
+impl ModelProfile {
+    pub fn from_value(alias: &str, value: &Value) -> Res<Self> {
+        if let Some(id) = value.as_str() {
+            validate_model(id)?;
+            if !id.contains('/') {
+                return Err(format!("models.{alias}: expected provider/id"));
+            }
+            return Ok(Self {
+                alias: alias.to_string(),
+                model: id.to_string(),
+                thinking: None,
+                cost: None,
+                capabilities: Vec::new(),
+                modalities: vec!["text".to_string()],
+                context_tokens: None,
+                price: None,
+                auto_escalate: None,
+                quota_pool: None,
+            });
+        }
+        let Some(map) = value.as_object() else {
+            return Err("models aliases must map to provider/id strings or {model, thinking?, cost?, capabilities?, modalities?, contextTokens?, price?, autoEscalate?, quotaPool?}".into());
+        };
+        for k in map.keys() {
+            if !MODEL_ALIAS_FIELDS.contains(&k.as_str()) {
+                return Err(format!("models.{alias}: unknown alias field '{k}'"));
+            }
+        }
+        let id = map
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or("models aliases must map to provider/id strings or {model, thinking?, cost?, capabilities?, modalities?, contextTokens?, price?, autoEscalate?, quotaPool?}")?;
+        validate_model(id)?;
+        if !id.contains('/') {
+            return Err(format!("models.{alias}: expected provider/id"));
+        }
+        let thinking = if let Some(level) = map.get("thinking") {
+            let s = level.as_str().ok_or("alias thinking must be a string")?;
+            validate_thinking(s)?;
+            Some(s.to_string())
+        } else {
+            None
+        };
+        let cost = if let Some(cost_val) = map.get("cost") {
+            let cost_str = cost_val.as_str().ok_or_else(|| {
+                format!("models.{alias}.cost must be a string ({})", COSTS.join("|"))
+            })?;
+            Some(CostTier::parse(cost_str).map_err(|e| format!("models.{alias}.cost: {e}"))?)
+        } else {
+            None
+        };
+        let capabilities = if let Some(caps) = map.get("capabilities") {
+            parse_capabilities(caps, &format!("models.{alias}.capabilities"))?
+        } else {
+            Vec::new()
+        };
+        let modalities = if let Some(mods) = map.get("modalities") {
+            parse_modalities(mods, &format!("models.{alias}.modalities"), true)?
+        } else {
+            vec!["text".to_string()]
+        };
+        let context_tokens = if let Some(ctx) = map.get("contextTokens") {
+            Some(parse_positive_tokens(
+                ctx,
+                &format!("models.{alias}.contextTokens"),
+            )?)
+        } else {
+            None
+        };
+        let price = if let Some(p) = map.get("price") {
+            Some(ModelPrice::from_value(p, &format!("models.{alias}.price"))?)
+        } else {
+            None
+        };
+        let auto_escalate = if let Some(ae) = map.get("autoEscalate") {
+            Some(
+                ae.as_bool()
+                    .ok_or_else(|| format!("models.{alias}.autoEscalate must be a boolean"))?,
+            )
+        } else {
+            None
+        };
+        let quota_pool = if let Some(qp) = map.get("quotaPool") {
+            let s = qp
+                .as_str()
+                .ok_or_else(|| format!("models.{alias}.quotaPool must be a non-empty string"))?;
+            if s.trim().is_empty() || s.contains(['\0', '\n', '\r']) {
+                return Err(format!(
+                    "models.{alias}.quotaPool must be a non-empty string"
+                ));
+            }
+            Some(s.to_string())
+        } else {
+            None
+        };
+        Ok(Self {
+            alias: alias.to_string(),
+            model: id.to_string(),
+            thinking,
+            cost,
+            capabilities,
+            modalities,
+            context_tokens,
+            price,
+            auto_escalate,
+            quota_pool,
+        })
+    }
+
+    pub fn has_capability(&self, cap: &str) -> bool {
+        self.capabilities.iter().any(|c| c == cap)
+    }
+
+    pub fn supports_modality(&self, modality: &str) -> bool {
+        self.modalities.iter().any(|m| m == modality)
+    }
+
+    pub fn allows_auto_escalate(&self) -> bool {
+        self.auto_escalate.unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoleMaxPrice {
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+}
+
+impl RoleMaxPrice {
+    pub fn validate(&self, field: &str) -> Res<()> {
+        if self.input.is_none() && self.output.is_none() {
+            return Err(format!(
+                "{field} must specify at least one of input or output"
+            ));
+        }
+        if let Some(v) = self.input {
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!(
+                    "{field}.input must be a finite non-negative number"
+                ));
+            }
+        }
+        if let Some(v) = self.output {
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!(
+                    "{field}.output must be a finite non-negative number"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn from_value(value: &Value, field: &str) -> Res<Self> {
+        let map = value
+            .as_object()
+            .ok_or_else(|| format!("{field} must be an object {{input?, output?}}"))?;
+        for k in map.keys() {
+            if !["input", "output"].contains(&k.as_str()) {
+                return Err(format!("{field}: unknown field '{k}'"));
+            }
+        }
+        let parse_opt = |key: &str| -> Res<Option<f64>> {
+            let Some(v) = map.get(key) else {
+                return Ok(None);
+            };
+            let n = v
+                .as_f64()
+                .ok_or_else(|| format!("{field}.{key} must be a finite non-negative number"))?;
+            if !n.is_finite() || n < 0.0 {
+                return Err(format!(
+                    "{field}.{key} must be a finite non-negative number"
+                ));
+            }
+            Ok(Some(n))
+        };
+        let spec = Self {
+            input: parse_opt("input")?,
+            output: parse_opt("output")?,
+        };
+        spec.validate(field)?;
+        Ok(spec)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RolePrefer {
+    #[default]
+    Ordered,
+    Cheapest,
+}
+
+#[allow(dead_code)]
+impl RolePrefer {
+    pub fn parse(s: &str) -> Res<Self> {
+        match s {
+            "ordered" => Ok(Self::Ordered),
+            "cheapest" => Ok(Self::Cheapest),
+            _ => Err(format!(
+                "invalid prefer {s:?}: use {}",
+                ROLE_PREFERS.join("|")
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ordered => "ordered",
+            Self::Cheapest => "cheapest",
+        }
+    }
+}
+
+/// Declarative role specification (`roles.<role_name>`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoleSpec {
+    pub name: String,
+    pub candidates: Vec<String>,
+    pub require: Vec<String>,
+    pub modalities: Vec<String>,
+    pub min_context_tokens: Option<u64>,
+    pub max_cost: Option<CostTier>,
+    pub max_price: Option<RoleMaxPrice>,
+    pub prefer: RolePrefer,
+}
+
+impl RoleSpec {
+    pub fn from_value(name: &str, value: &Value) -> Res<Self> {
+        validate_role_name(name)?;
+        let map = value.as_object().ok_or_else(|| {
+            format!("roles.{name} must be an object with required non-empty candidates")
+        })?;
+        for k in map.keys() {
+            if !ROLE_FIELDS.contains(&k.as_str()) {
+                return Err(format!("roles.{name}: unknown field '{k}'"));
+            }
+        }
+        let raw_candidates = map
+            .get("candidates")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                format!("roles.{name}.candidates must be a non-empty array of model aliases")
+            })?;
+        if raw_candidates.is_empty() {
+            return Err(format!(
+                "roles.{name}.candidates must be a non-empty array of model aliases"
+            ));
+        }
+        let mut candidates = Vec::new();
+        for (i, item) in raw_candidates.iter().enumerate() {
+            let alias = item.as_str().ok_or_else(|| {
+                format!("roles.{name}.candidates[{i}] must be a model alias string")
+            })?;
+            if alias.is_empty() || alias.contains(['/', ':', ' ', '\0', '\n', '\r']) {
+                return Err(format!(
+                    "roles.{name}.candidates[{i}]: invalid model alias {alias:?}"
+                ));
+            }
+            if !candidates.iter().any(|existing| existing == alias) {
+                candidates.push(alias.to_string());
+            }
+        }
+        let require = if let Some(req) = map.get("require") {
+            parse_capabilities(req, &format!("roles.{name}.require"))?
+        } else {
+            Vec::new()
+        };
+        let modalities = if let Some(mods) = map.get("modalities") {
+            parse_modalities(mods, &format!("roles.{name}.modalities"), false)?
+        } else {
+            Vec::new()
+        };
+        let min_context_tokens = if let Some(ctx) = map.get("minContextTokens") {
+            Some(parse_positive_tokens(
+                ctx,
+                &format!("roles.{name}.minContextTokens"),
+            )?)
+        } else {
+            None
+        };
+        let max_cost = if let Some(cost_val) = map.get("maxCost") {
+            let cost_str = cost_val.as_str().ok_or_else(|| {
+                format!(
+                    "roles.{name}.maxCost must be a string ({})",
+                    COSTS.join("|")
+                )
+            })?;
+            Some(CostTier::parse(cost_str).map_err(|e| format!("roles.{name}.maxCost: {e}"))?)
+        } else {
+            None
+        };
+        let max_price = if let Some(mp) = map.get("maxPrice") {
+            Some(RoleMaxPrice::from_value(
+                mp,
+                &format!("roles.{name}.maxPrice"),
+            )?)
+        } else {
+            None
+        };
+        let prefer = if let Some(p) = map.get("prefer") {
+            let p_str = p.as_str().ok_or_else(|| {
+                format!(
+                    "roles.{name}.prefer must be a string ({})",
+                    ROLE_PREFERS.join("|")
+                )
+            })?;
+            RolePrefer::parse(p_str).map_err(|e| format!("roles.{name}.prefer: {e}"))?
+        } else {
+            RolePrefer::Ordered
+        };
+        Ok(Self {
+            name: name.to_string(),
+            candidates,
+            require,
+            modalities,
+            min_context_tokens,
+            max_cost,
+            max_price,
+            prefer,
+        })
+    }
+}
+
+/// Unified reference used by policy entries (`classModels.*`, `review.highRiskModel`, `review.reworkModel`):
+/// either a direct model alias/id string (`"neon-med"`) or an explicit role object (`{"role": "implement"}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelOrRoleRef {
+    Alias(String),
+    Role(String),
+}
+
+#[allow(dead_code)]
+impl ModelOrRoleRef {
+    pub fn from_value(value: &Value, field: &str) -> Res<Self> {
+        if let Some(s) = value.as_str() {
+            validate_model(s).map_err(|e| format!("{field}: {e}"))?;
+            return Ok(Self::Alias(s.to_string()));
+        }
+        if let Some(map) = value.as_object() {
+            if map.len() != 1 || !map.contains_key("role") {
+                return Err(format!(
+                    "{field}: role reference must be a single-key object {{\"role\": \"<name>\"}}"
+                ));
+            }
+            let role = map
+                .get("role")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{field}.role must be a non-empty string"))?;
+            validate_role_name(role).map_err(|e| format!("{field}.role: {e}"))?;
+            return Ok(Self::Role(role.to_string()));
+        }
+        Err(format!(
+            "{field} must be a model alias string or {{\"role\": \"<name>\"}}"
+        ))
+    }
+
+    pub fn to_value(&self) -> Value {
+        match self {
+            Self::Alias(s) => json!(s),
+            Self::Role(r) => json!({ "role": r }),
+        }
+    }
+
+    pub fn alias_name(&self) -> Option<&str> {
+        match self {
+            Self::Alias(s) => Some(s.as_str()),
+            Self::Role(_) => None,
+        }
+    }
+
+    pub fn role_name(&self) -> Option<&str> {
+        match self {
+            Self::Role(r) => Some(r.as_str()),
+            Self::Alias(_) => None,
+        }
+    }
+
+    /// Safe M1 transition helper: returns the alias directly, or the first candidate alias
+    /// from `config["roles"][role]["candidates"]`. Full role resolution lands in M2/M3/M4.
+    pub fn resolve_first_candidate_alias<'a>(&'a self, config: &'a Value) -> Option<&'a str> {
+        match self {
+            Self::Alias(s) => (!s.is_empty()).then_some(s.as_str()),
+            Self::Role(role) => config
+                .get("roles")
+                .and_then(|r| r.get(role))
+                .and_then(|spec| spec.get("candidates"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+/// Safe M1 transition helper on raw JSON config fields (`classModels.*`, `review.highRiskModel`, etc.).
+pub fn resolve_ref_first_alias<'a>(value: &'a Value, config: &'a Value) -> Option<&'a str> {
+    if let Some(s) = value.as_str() {
+        return (!s.is_empty()).then_some(s);
+    }
+    let role = value
+        .as_object()
+        .filter(|m| m.len() == 1)
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    config
+        .get("roles")
+        .and_then(|r| r.get(role))
+        .and_then(|spec| spec.get("candidates"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn validate_modality(modality: &str) -> Res<()> {
+    if MODALITIES.contains(&modality) {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid modality {modality:?}: use {}",
+            MODALITIES.join("|")
+        ))
+    }
+}
+
+pub fn validate_role_name(name: &str) -> Res<()> {
+    if name.is_empty()
+        || name.contains(['/', ':', '\0'])
+        || name.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("invalid role name {name:?}"));
+    }
+    Ok(())
+}
+
+pub fn validate_capability_tag(tag: &str, field: &str) -> Res<()> {
+    if tag.is_empty() || tag.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "{field}: capability tag must be a non-empty short token without whitespace"
+        ));
+    }
+    Ok(())
+}
+
+pub fn parse_capabilities(value: &Value, field: &str) -> Res<Vec<String>> {
+    let arr = value
+        .as_array()
+        .ok_or_else(|| format!("{field} must be an array of non-empty capability strings"))?;
+    let mut out = Vec::new();
+    for item in arr {
+        let tag = item
+            .as_str()
+            .ok_or_else(|| format!("{field} must contain only non-empty strings"))?;
+        validate_capability_tag(tag, field)?;
+        if !out.iter().any(|existing| existing == tag) {
+            out.push(tag.to_string());
+        }
+    }
+    Ok(out)
+}
+
+pub fn parse_modalities(value: &Value, field: &str, require_non_empty: bool) -> Res<Vec<String>> {
+    let arr = value.as_array().ok_or_else(|| {
+        format!(
+            "{field} must be an array of modalities ({})",
+            MODALITIES.join("|")
+        )
+    })?;
+    if require_non_empty && arr.is_empty() {
+        return Err(format!(
+            "{field} must be a non-empty array of modalities ({})",
+            MODALITIES.join("|")
+        ));
+    }
+    let mut out = Vec::new();
+    for item in arr {
+        let m = item.as_str().ok_or_else(|| {
+            format!(
+                "{field} must contain only modality strings ({})",
+                MODALITIES.join("|")
+            )
+        })?;
+        validate_modality(m).map_err(|e| format!("{field}: {e}"))?;
+        if !out.iter().any(|existing| existing == m) {
+            out.push(m.to_string());
+        }
+    }
+    Ok(out)
+}
+
+pub fn parse_positive_tokens(value: &Value, field: &str) -> Res<u64> {
+    value
+        .as_u64()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("{field} must be a positive integer (> 0)"))
+}
+
+#[allow(dead_code)]
+pub fn model_profile(alias: &str, config: &Value) -> Res<Option<ModelProfile>> {
+    let Some(val) = config
+        .get("models")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(alias))
+    else {
+        return Ok(None);
+    };
+    ModelProfile::from_value(alias, val).map(Some)
+}
+
+#[allow(dead_code)]
+pub fn model_profiles(config: &Value) -> Res<std::collections::BTreeMap<String, ModelProfile>> {
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(map) = config.get("models").and_then(Value::as_object) {
+        for (alias, val) in map {
+            out.insert(alias.clone(), ModelProfile::from_value(alias, val)?);
+        }
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn role_spec(name: &str, config: &Value) -> Res<Option<RoleSpec>> {
+    let Some(val) = config
+        .get("roles")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(name))
+    else {
+        return Ok(None);
+    };
+    RoleSpec::from_value(name, val).map(Some)
+}
+
+#[allow(dead_code)]
+pub fn role_specs(config: &Value) -> Res<std::collections::BTreeMap<String, RoleSpec>> {
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(map) = config.get("roles").and_then(Value::as_object) {
+        for (name, val) in map {
+            out.insert(name.clone(), RoleSpec::from_value(name, val)?);
+        }
+    }
+    Ok(out)
+}
 
 #[derive(Debug, Clone)]
 pub struct PiModel {
@@ -60,12 +768,9 @@ pub fn validate_thinking(level: &str) -> Res<()> {
     }
 }
 
+#[allow(dead_code)]
 pub fn validate_cost(cost: &str) -> Res<()> {
-    if COSTS.contains(&cost) {
-        Ok(())
-    } else {
-        Err(format!("invalid cost {cost}: use {}", COSTS.join("|")))
-    }
+    CostTier::parse(cost).map(|_| ())
 }
 
 pub fn cost_rank(cost: &str) -> Option<usize> {
@@ -757,5 +1462,260 @@ mod tests {
         assert!(guard_images("codex/foo", &pi_with_non_pi).is_ok());
         assert!(guard_images("agy/bar", &pi_with_non_pi).is_ok());
         assert!(guard_images("provider/deepseek", &pi_with_non_pi).is_err());
+    }
+
+    #[test]
+    fn model_profile_extended_fields_defaults_and_orthogonality() {
+        let cfg = json!({
+            "models": {
+                "plain": "provider/deepseek",
+                "full": {
+                    "model": "agy/gemini-4-neon",
+                    "thinking": "medium",
+                    "cost": "main",
+                    "capabilities": ["frontend", "tool-stable", "frontend"],
+                    "modalities": ["text", "image", "text"],
+                    "contextTokens": 1000000,
+                    "price": {
+                        "input": 1.25,
+                        "output": 10.0,
+                        "cachedInput": 0.31,
+                        "asOf": "2026-12-01"
+                    },
+                    "autoEscalate": true,
+                    "quotaPool": "gemini"
+                },
+                "priced-no-cost": {
+                    "model": "codex/gpt-6.3-astra",
+                    "price": {"input": 5.0, "output": 15.0}
+                }
+            }
+        });
+        crate::config::validate(&cfg, std::path::Path::new("config.json"), false).unwrap();
+
+        let plain = model_profile("plain", &cfg).unwrap().unwrap();
+        assert_eq!(plain.alias, "plain");
+        assert_eq!(plain.model, "provider/deepseek");
+        assert_eq!(plain.thinking, None);
+        assert_eq!(plain.cost, None);
+        assert!(plain.capabilities.is_empty());
+        assert_eq!(plain.modalities, vec!["text".to_string()]);
+        assert_eq!(plain.context_tokens, None);
+        assert_eq!(plain.price, None);
+        assert_eq!(plain.auto_escalate, None);
+        assert!(!plain.allows_auto_escalate());
+        assert_eq!(plain.quota_pool, None);
+        assert!(plain.supports_modality("text"));
+        assert!(!plain.supports_modality("image"));
+
+        let full = model_profile("full", &cfg).unwrap().unwrap();
+        assert_eq!(full.cost, Some(CostTier::Main));
+        assert_eq!(full.cost.unwrap().as_str(), "main");
+        assert_eq!(full.cost.unwrap().rank(), 1);
+        assert_eq!(full.capabilities, vec!["frontend", "tool-stable"]);
+        assert!(full.has_capability("frontend"));
+        assert!(!full.has_capability("math"));
+        assert_eq!(full.modalities, vec!["text", "image"]);
+        assert!(full.supports_modality("image"));
+        assert_eq!(full.context_tokens, Some(1_000_000));
+        let price = full.price.as_ref().unwrap();
+        assert_eq!(price.input, 1.25);
+        assert_eq!(price.output, 10.0);
+        assert_eq!(price.cached_input, Some(0.31));
+        assert_eq!(price.as_of.as_deref(), Some("2026-12-01"));
+        assert_eq!(full.auto_escalate, Some(true));
+        assert!(full.allows_auto_escalate());
+        assert_eq!(full.quota_pool.as_deref(), Some("gemini"));
+
+        // `price` and `cost` are orthogonal and never derived from each other.
+        let priced_no_cost = model_profile("priced-no-cost", &cfg).unwrap().unwrap();
+        assert_eq!(priced_no_cost.cost, None);
+        assert!(priced_no_cost.price.is_some());
+
+        let all = model_profiles(&cfg).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(model_profile("missing", &cfg).unwrap().is_none());
+    }
+
+    #[test]
+    fn model_profile_rejects_invalid_new_fields_and_non_finite_rates() {
+        let p = std::path::Path::new("config.json");
+        for bad in [
+            json!({"models": {"a": {"model": "agy/x", "unknownField": 1}}}),
+            json!({"models": {"a": {"model": "agy/x", "capabilities": "frontend"}}}),
+            json!({"models": {"a": {"model": "agy/x", "capabilities": [""]}}}),
+            json!({"models": {"a": {"model": "agy/x", "capabilities": ["bad cap"]}}}),
+            json!({"models": {"a": {"model": "agy/x", "capabilities": [123]}}}),
+            json!({"models": {"a": {"model": "agy/x", "modalities": "text"}}}),
+            json!({"models": {"a": {"model": "agy/x", "modalities": []}}}),
+            json!({"models": {"a": {"model": "agy/x", "modalities": ["video"]}}}),
+            json!({"models": {"a": {"model": "agy/x", "modalities": [1]}}}),
+            json!({"models": {"a": {"model": "agy/x", "contextTokens": 0}}}),
+            json!({"models": {"a": {"model": "agy/x", "contextTokens": -100}}}),
+            json!({"models": {"a": {"model": "agy/x", "contextTokens": 128000.5}}}),
+            json!({"models": {"a": {"model": "agy/x", "contextTokens": "128k"}}}),
+            json!({"models": {"a": {"model": "agy/x", "price": "cheap"}}}),
+            json!({"models": {"a": {"model": "agy/x", "price": {"input": 1.0}}}}),
+            json!({"models": {"a": {"model": "agy/x", "price": {"output": 2.0}}}}),
+            json!({"models": {"a": {"model": "agy/x", "price": {"input": -0.1, "output": 2.0}}}}),
+            json!({"models": {"a": {"model": "agy/x", "price": {"input": 1.0, "output": -2.0}}}}),
+            json!({"models": {"a": {"model": "agy/x", "price": {"input": 1.0, "output": 2.0, "cachedInput": -0.5}}}}),
+            json!({"models": {"a": {"model": "agy/x", "price": {"input": "NaN", "output": 2.0}}}}),
+            json!({"models": {"a": {"model": "agy/x", "price": {"input": 1.0, "output": 2.0, "asOf": ""}}}}),
+            json!({"models": {"a": {"model": "agy/x", "price": {"input": 1.0, "output": 2.0, "extra": 3}}}}),
+            json!({"models": {"a": {"model": "agy/x", "autoEscalate": "yes"}}}),
+            json!({"models": {"a": {"model": "agy/x", "quotaPool": ""}}}),
+            json!({"models": {"a": {"model": "agy/x", "quotaPool": "   "}}}),
+            json!({"models": {"a": {"model": "agy/x", "quotaPool": 42}}}),
+        ] {
+            let err = crate::config::validate(&bad, p, false).unwrap_err();
+            assert!(err.contains("models.a"), "expected models.a error for {bad}, got {err}");
+        }
+
+        // Direct Rust-level NaN / Inf / negative checks on ModelPrice and RoleMaxPrice.
+        for bad_price in [
+            ModelPrice { input: f64::NAN, output: 1.0, cached_input: None, as_of: None },
+            ModelPrice { input: f64::INFINITY, output: 1.0, cached_input: None, as_of: None },
+            ModelPrice { input: 1.0, output: f64::NEG_INFINITY, cached_input: None, as_of: None },
+            ModelPrice { input: 1.0, output: 2.0, cached_input: Some(f64::NAN), as_of: None },
+            ModelPrice { input: -1.0, output: 2.0, cached_input: None, as_of: None },
+        ] {
+            assert!(bad_price.validate("models.a.price").is_err());
+        }
+        for bad_max in [
+            RoleMaxPrice { input: None, output: None },
+            RoleMaxPrice { input: Some(f64::NAN), output: None },
+            RoleMaxPrice { input: Some(f64::INFINITY), output: None },
+            RoleMaxPrice { input: None, output: Some(-0.01) },
+        ] {
+            assert!(bad_max.validate("roles.r.maxPrice").is_err());
+        }
+    }
+
+    #[test]
+    fn roles_and_model_or_role_ref_parsing_validation_and_transition_helpers() {
+        let p = std::path::Path::new("config.json");
+        let cfg = json!({
+            "models": {
+                "neon-med": {"model": "agy/gemini-4-neon", "thinking": "medium", "cost": "main"},
+                "astra": {"model": "codex/gpt-6.3-astra", "thinking": "high", "cost": "high"}
+            },
+            "roles": {
+                "implement": {
+                    "candidates": ["neon-med", "astra"],
+                    "require": ["tool-stable"],
+                    "modalities": ["text", "image"],
+                    "minContextTokens": 128000,
+                    "maxCost": "main",
+                    "maxPrice": {"input": 5.0, "output": 20.0},
+                    "prefer": "cheapest"
+                },
+                "minimal": {
+                    "candidates": ["astra"]
+                }
+            },
+            "classModels": {
+                "build": {"role": "implement"},
+                "hard": "astra",
+                "review": "neon-med",
+                "design": {"role": "minimal"}
+            },
+            "review": {
+                "enabled": true,
+                "highRiskModel": {"role": "minimal"},
+                "reworkModel": {"role": "implement"}
+            }
+        });
+        crate::config::validate(&cfg, p, false).unwrap();
+
+        let impl_role = role_spec("implement", &cfg).unwrap().unwrap();
+        assert_eq!(impl_role.candidates, vec!["neon-med", "astra"]);
+        assert_eq!(impl_role.require, vec!["tool-stable"]);
+        assert_eq!(impl_role.modalities, vec!["text", "image"]);
+        assert_eq!(impl_role.min_context_tokens, Some(128_000));
+        assert_eq!(impl_role.max_cost, Some(CostTier::Main));
+        assert_eq!(
+            impl_role.max_price,
+            Some(RoleMaxPrice {
+                input: Some(5.0),
+                output: Some(20.0)
+            })
+        );
+        assert_eq!(impl_role.prefer, RolePrefer::Cheapest);
+        assert_eq!(impl_role.prefer.as_str(), "cheapest");
+
+        let min_role = role_spec("minimal", &cfg).unwrap().unwrap();
+        assert_eq!(min_role.prefer, RolePrefer::Ordered);
+        assert_eq!(min_role.prefer.as_str(), "ordered");
+        assert!(min_role.require.is_empty());
+        assert!(min_role.modalities.is_empty());
+        assert_eq!(min_role.min_context_tokens, None);
+        assert_eq!(min_role.max_cost, None);
+        assert_eq!(min_role.max_price, None);
+        assert_eq!(role_specs(&cfg).unwrap().len(), 2);
+
+        // ModelOrRoleRef round-trip and transition helpers
+        let r_role = ModelOrRoleRef::from_value(&cfg["classModels"]["build"], "classModels.build").unwrap();
+        assert_eq!(r_role, ModelOrRoleRef::Role("implement".into()));
+        assert_eq!(r_role.role_name(), Some("implement"));
+        assert_eq!(r_role.alias_name(), None);
+        assert_eq!(r_role.to_value(), json!({"role": "implement"}));
+        assert_eq!(r_role.resolve_first_candidate_alias(&cfg), Some("neon-med"));
+        assert_eq!(
+            resolve_ref_first_alias(&cfg["classModels"]["build"], &cfg),
+            Some("neon-med")
+        );
+
+        let r_alias = ModelOrRoleRef::from_value(&cfg["classModels"]["hard"], "classModels.hard").unwrap();
+        assert_eq!(r_alias, ModelOrRoleRef::Alias("astra".into()));
+        assert_eq!(r_alias.alias_name(), Some("astra"));
+        assert_eq!(r_alias.role_name(), None);
+        assert_eq!(r_alias.to_value(), json!("astra"));
+        assert_eq!(r_alias.resolve_first_candidate_alias(&cfg), Some("astra"));
+        assert_eq!(
+            resolve_ref_first_alias(&cfg["classModels"]["hard"], &cfg),
+            Some("astra")
+        );
+    }
+
+    #[test]
+    fn roles_and_policy_refs_reject_invalid_configs() {
+        let p = std::path::Path::new("config.json");
+        let base_models = json!({"a": "agy/a", "b": "codex/b"});
+
+        for (label, bad) in [
+            ("empty candidates", json!({"models": base_models, "roles": {"r": {"candidates": []}}})),
+            ("missing candidates", json!({"models": base_models, "roles": {"r": {}}})),
+            ("unknown alias in candidates", json!({"models": base_models, "roles": {"r": {"candidates": ["nope"]}}})),
+            (
+                "nested role reference",
+                json!({
+                    "models": base_models,
+                    "roles": {
+                        "base": {"candidates": ["a"]},
+                        "child": {"candidates": ["base"]}
+                    }
+                }),
+            ),
+            ("empty role name", json!({"models": base_models, "roles": {"": {"candidates": ["a"]}}})),
+            ("unknown role field", json!({"models": base_models, "roles": {"r": {"candidates": ["a"], "extra": 1}}})),
+            ("empty maxPrice", json!({"models": base_models, "roles": {"r": {"candidates": ["a"], "maxPrice": {}}}})),
+            ("negative maxPrice", json!({"models": base_models, "roles": {"r": {"candidates": ["a"], "maxPrice": {"input": -1}}}})),
+            ("unknown maxPrice field", json!({"models": base_models, "roles": {"r": {"candidates": ["a"], "maxPrice": {"input": 1, "extra": 2}}}})),
+            ("invalid prefer", json!({"models": base_models, "roles": {"r": {"candidates": ["a"], "prefer": "fastest"}}})),
+            ("zero minContextTokens", json!({"models": base_models, "roles": {"r": {"candidates": ["a"], "minContextTokens": 0}}})),
+            ("invalid maxCost", json!({"models": base_models, "roles": {"r": {"candidates": ["a"], "maxCost": "ultra"}}})),
+            ("invalid role modality", json!({"models": base_models, "roles": {"r": {"candidates": ["a"], "modalities": ["audio"]}}})),
+            ("invalid role require", json!({"models": base_models, "roles": {"r": {"candidates": ["a"], "require": [""]}}})),
+            ("classModels unknown role", json!({"models": base_models, "roles": {"r": {"candidates": ["a"]}}, "classModels": {"build": {"role": "missing"}}})),
+            ("classModels extra key in role ref", json!({"models": base_models, "roles": {"r": {"candidates": ["a"]}}, "classModels": {"build": {"role": "r", "extra": 1}}})),
+            ("classModels empty role ref", json!({"models": base_models, "roles": {"r": {"candidates": ["a"]}}, "classModels": {"build": {"role": ""}}})),
+            ("review.highRiskModel unknown role", json!({"models": base_models, "roles": {"r": {"candidates": ["a"]}}, "review": {"highRiskModel": {"role": "missing"}}})),
+            ("review.reworkModel unknown role", json!({"models": base_models, "roles": {"r": {"candidates": ["a"]}}, "review": {"reworkModel": {"role": "missing"}}})),
+            ("review.reworkModel bad object", json!({"models": base_models, "review": {"reworkModel": {"model": "a"}}})),
+        ] {
+            let res = crate::config::validate(&bad, p, false);
+            assert!(res.is_err(), "expected error for case '{label}', got Ok");
+        }
     }
 }

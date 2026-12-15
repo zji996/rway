@@ -382,10 +382,10 @@ pub fn validate_review_config(value: Option<&Value>) -> Res<()> {
                         }
                     }
                     "highRiskModel" => {
-                        let m = val
-                            .as_str()
-                            .ok_or("review.highRiskModel must be a string")?;
-                        models::validate_model(m)?;
+                        models::ModelOrRoleRef::from_value(val, "review.highRiskModel")?;
+                    }
+                    "reworkModel" => {
+                        models::ModelOrRoleRef::from_value(val, "review.reworkModel")?;
                     }
                     "highRiskThinking" => {
                         let t = val
@@ -395,7 +395,7 @@ pub fn validate_review_config(value: Option<&Value>) -> Res<()> {
                     }
                     other => {
                         return Err(format!(
-                            "review has unknown field {other:?} (allowed: enabled, tier, model, thinking, rubric, extra, skipSmallZeroRisk, smallDiffMaxLines, highRiskModel, highRiskThinking)"
+                            "review has unknown field {other:?} (allowed: enabled, tier, model, thinking, rubric, extra, skipSmallZeroRisk, smallDiffMaxLines, highRiskModel, reworkModel, highRiskThinking)"
                         ));
                     }
                 }
@@ -403,7 +403,7 @@ pub fn validate_review_config(value: Option<&Value>) -> Res<()> {
             Ok(())
         }
         _ => Err(
-            "review must be a boolean or {enabled?, tier?, model?, thinking?, rubric?, extra?, skipSmallZeroRisk?, smallDiffMaxLines?, highRiskModel?, highRiskThinking?}"
+            "review must be a boolean or {enabled?, tier?, model?, thinking?, rubric?, extra?, skipSmallZeroRisk?, smallDiffMaxLines?, highRiskModel?, reworkModel?, highRiskThinking?}"
                 .into(),
         ),
     }

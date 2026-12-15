@@ -2004,8 +2004,7 @@ pub(crate) fn resolve_rework_escalation_spec(
     if let Some(hard_alias) = config
         .get("classModels")
         .and_then(|c| c.get("hard"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .and_then(|v| crate::models::resolve_ref_first_alias(v, config))
     {
         if let Some(spec) = try_alias(hard_alias) {
             return Some(spec);
