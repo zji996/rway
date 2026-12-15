@@ -62,7 +62,7 @@ impl UsageCostEstimate {
 /// - `tokens.cache_read`: cached input tokens.
 /// - `tokens.output`: output tokens.
 ///
-/// Fail-closed rules (Astra §1.1 & §3):
+/// Fail-closed rules:
 /// - `price == None` -> `cost_status = "unknown"`, `estimated_cost_usd = None` (never `0.0`).
 /// - `tokens.cache_read > 0` with `price.cached_input == None` -> `"unknown"` / `None`
 ///   (never treat cached reads as free or guess a discount).
@@ -95,7 +95,7 @@ pub fn estimate_usage_cost(
     UsageCostEstimate::known(total_usd)
 }
 
-/// Cross-generation grouping key for ledger analytics and fit tracking (Astra §3).
+/// Cross-generation grouping key for ledger analytics and fit tracking.
 /// Groups strictly by `(alias, model, thinking)` so swapping the underlying model ID or
 /// thinking level behind an alias accumulates independently and never inherits prior-generation stats.
 #[allow(dead_code)]
@@ -1990,13 +1990,15 @@ fn collect_cmd_out_run_info(state: &Path) -> HashMap<String, CmdOutRunInfo> {
     map
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct RawScoutRun {
     parent: String,
     mode: String,
     scout_for_write: bool,
+    scout_run: String,
     reused_map: bool,
     self_scout: bool,
+    context_source: String,
     is_rework: bool,
     rework_recorded: bool,
     has_accept: bool,
@@ -2010,6 +2012,7 @@ struct ScoutRunInfo {
     group: String,
     root_run: String,
     is_write_chain: bool,
+    is_scout_child: bool,
     has_rework: bool,
     has_accept: bool,
     accept_first_pass: bool,
@@ -2027,27 +2030,18 @@ struct ScoutGroupMetrics {
     pre_edit_steps_sum: u64,
     pre_edit_steps_count: u64,
     total_tokens: i64,
+    known_cost_runs: u64,
+    unknown_cost_runs: u64,
+    total_cost_usd: f64,
 }
 
 impl ScoutGroupMetrics {
     fn label(group: &str) -> &'static str {
-        match group {
-            "reused-map" => "复用地图",
-            "self-scout" => "自带侦察",
-            "no-scout" => "无侦察",
-            "read-only" => "只读",
-            _ => "其他",
-        }
+        crate::history::context_source_label(group)
     }
 
     fn sort_rank(group: &str) -> u8 {
-        match group {
-            "reused-map" => 0,
-            "self-scout" => 1,
-            "no-scout" => 2,
-            "read-only" => 3,
-            _ => 4,
-        }
+        crate::history::context_source_sort_rank(group)
     }
 
     fn to_json(&self, group: &str) -> Value {
@@ -2073,6 +2067,14 @@ impl ScoutGroupMetrics {
         } else {
             None
         };
+        let (avg_cost_usd, total_cost_usd) = if self.known_cost_runs > 0 {
+            (
+                Some(self.total_cost_usd / (self.known_cost_runs as f64)),
+                Some(self.total_cost_usd),
+            )
+        } else {
+            (None, None)
+        };
         json!({
             "label": Self::label(group),
             "runs": self.runs,
@@ -2085,6 +2087,10 @@ impl ScoutGroupMetrics {
             "totalTokens": self.total_tokens,
             "avgTotalTokens": avg_tokens,
             "avgPreEditSteps": avg_pre_edit,
+            "knownCostRuns": self.known_cost_runs,
+            "unknownCostRuns": self.unknown_cost_runs,
+            "avgCostUsd": avg_cost_usd,
+            "totalCostUsd": total_cost_usd,
         })
     }
 }
@@ -2122,16 +2128,25 @@ fn inspect_scout_run(rdir: &Path) -> Option<(String, RawScoutRun)> {
     let parent = s(&meta, "parent").to_string();
     let mode = s(&meta, "mode").to_string();
     let scout_for_write = b(&meta, "scoutForWrite");
-    let reused_map = !s(&meta, "mapSource").is_empty()
-        || !s(&sum, "mapSource").is_empty()
-        || b(&meta["scout"], "reused")
-        || b(&sum["scout"], "reused");
-    let self_scout = !reused_map
-        && (b(&meta, "scoutFirst")
-            || !s(&meta, "scoutRun").is_empty()
-            || !s(&sum, "scoutRun").is_empty()
-            || (meta["scout"].is_object() && !b(&meta["scout"], "reused"))
-            || (sum["scout"].is_object() && !b(&sum["scout"], "reused")));
+    let sig = crate::history::extract_context_signals(Some(rdir), &meta, &sum);
+    let reused_map = sig.reused_map_delivered;
+    let self_scout = sig.self_scout_delivered;
+    let context_source = crate::history::classify_context_source(&sig).to_string();
+    let scout_run = if !reused_map && !b(&meta["scout"], "reused") && !b(&sum["scout"], "reused") {
+        let sr = s(&sum, "scoutRun");
+        if !sr.is_empty() {
+            sr.to_string()
+        } else {
+            let sr2 = s(&meta, "scoutRun");
+            if !sr2.is_empty() {
+                sr2.to_string()
+            } else {
+                s(&meta["scout"], "run").to_string()
+            }
+        }
+    } else {
+        String::new()
+    };
     let is_rework = s(&meta["rework"], "kind") == "rework";
     let rework_recorded = meta["rework"]["used"].as_u64().unwrap_or(0) > 0
         || sum["review"]["reworkRounds"].as_u64().unwrap_or(0) > 0;
@@ -2157,8 +2172,10 @@ fn inspect_scout_run(rdir: &Path) -> Option<(String, RawScoutRun)> {
             parent,
             mode,
             scout_for_write,
+            scout_run,
             reused_map,
             self_scout,
+            context_source,
             is_rework,
             rework_recorded,
             has_accept,
@@ -2169,10 +2186,37 @@ fn inspect_scout_run(rdir: &Path) -> Option<(String, RawScoutRun)> {
     ))
 }
 
+fn resolve_root_scout_group(root: &RawScoutRun) -> String {
+    if !root.context_source.is_empty() {
+        return root.context_source.clone();
+    }
+    if root.mode == "read-only" {
+        if root.reused_map {
+            crate::history::CTX_RO_REUSED_MAP.to_string()
+        } else if root.self_scout {
+            crate::history::CTX_RO_SELF_SCOUT.to_string()
+        } else {
+            crate::history::CTX_RO_LEGACY.to_string()
+        }
+    } else if root.reused_map {
+        crate::history::CTX_REUSED_MAP.to_string()
+    } else if root.self_scout {
+        crate::history::CTX_SELF_SCOUT.to_string()
+    } else {
+        crate::history::CTX_NO_SCOUT.to_string()
+    }
+}
+
 fn resolve_scout_run_map(raw_map: HashMap<String, RawScoutRun>) -> HashMap<String, ScoutRunInfo> {
     let mut root_of: HashMap<String, String> = HashMap::new();
     let mut root_rework: HashSet<String> = HashSet::new();
+    let mut scout_owner: HashMap<String, String> = HashMap::new();
     for (id, raw) in &raw_map {
+        if !raw.scout_for_write && !raw.scout_run.is_empty() {
+            scout_owner
+                .entry(raw.scout_run.clone())
+                .or_insert_with(|| id.clone());
+        }
         let mut cur = id.as_str();
         for _ in 0..32 {
             let Some(item) = raw_map.get(cur) else {
@@ -2193,12 +2237,28 @@ fn resolve_scout_run_map(raw_map: HashMap<String, RawScoutRun>) -> HashMap<Strin
     let mut out = HashMap::new();
     for (id, raw) in &raw_map {
         if raw.scout_for_write {
+            let (group, root_run) = if let Some(owner_id) = scout_owner.get(id) {
+                let owner_root_id = root_of
+                    .get(owner_id)
+                    .cloned()
+                    .unwrap_or_else(|| owner_id.clone());
+                let owner_root = raw_map
+                    .get(&owner_root_id)
+                    .or_else(|| raw_map.get(owner_id));
+                let g = owner_root
+                    .map(resolve_root_scout_group)
+                    .unwrap_or_else(|| crate::history::CTX_SELF_SCOUT.to_string());
+                (g, owner_root_id)
+            } else {
+                (crate::history::CTX_SELF_SCOUT.to_string(), String::new())
+            };
             out.insert(
                 id.clone(),
                 ScoutRunInfo {
-                    group: "self-scout".to_string(),
-                    root_run: String::new(),
+                    group,
+                    root_run,
                     is_write_chain: false,
+                    is_scout_child: true,
                     has_rework: false,
                     has_accept: false,
                     accept_first_pass: false,
@@ -2210,22 +2270,16 @@ fn resolve_scout_run_map(raw_map: HashMap<String, RawScoutRun>) -> HashMap<Strin
         }
         let root_id = root_of.get(id).cloned().unwrap_or_else(|| id.clone());
         let root = raw_map.get(&root_id).unwrap_or(raw);
-        let group = if root.reused_map {
-            "reused-map"
-        } else if root.self_scout {
-            "self-scout"
-        } else if root.mode == "read-only" {
-            "read-only"
-        } else {
-            "no-scout"
-        };
-        let is_write_chain = group != "read-only";
+        let group = resolve_root_scout_group(root);
+        let is_write_chain =
+            root.mode != "read-only" && !crate::history::is_read_only_context_source(&group);
         out.insert(
             id.clone(),
             ScoutRunInfo {
-                group: group.to_string(),
+                group,
                 root_run: root_id.clone(),
                 is_write_chain,
+                is_scout_child: false,
                 has_rework: root_rework.contains(&root_id),
                 has_accept: root.has_accept,
                 accept_first_pass: root.accept_first_pass,
@@ -2263,7 +2317,145 @@ fn collect_scout_run_info(state: &Path) -> HashMap<String, ScoutRunInfo> {
             }
         }
     }
+    // Fallback to history.jsonl for cleaned/archived runs whose record directory is unavailable.
+    let history_root = state.join("history");
+    for entry in crate::fit_stats::load_history_entries_from_dir(&history_root) {
+        if entry.run.is_empty() || raw_map.contains_key(&entry.run) {
+            continue;
+        }
+        let ctx = entry.effective_context_source();
+        let reused_map = ctx == crate::history::CTX_REUSED_MAP
+            || ctx == crate::history::CTX_RO_REUSED_MAP;
+        let self_scout = ctx == crate::history::CTX_SELF_SCOUT
+            || ctx == crate::history::CTX_RO_SELF_SCOUT;
+        let scout_run = if !reused_map {
+            entry.scout_run.clone()
+        } else {
+            String::new()
+        };
+        raw_map.insert(
+            entry.run.clone(),
+            RawScoutRun {
+                parent: entry.parent.clone(),
+                mode: entry.mode.clone(),
+                scout_for_write: entry.scout_for_write,
+                scout_run,
+                reused_map,
+                self_scout,
+                context_source: ctx,
+                is_rework: entry.rework_count > 0 && !entry.parent.is_empty(),
+                rework_recorded: entry.rework_count > 0,
+                has_accept: false,
+                accept_first_pass: false,
+                pre_edit_steps: None,
+                drifted: !entry.map_drifted_files.is_empty(),
+            },
+        );
+    }
     resolve_scout_run_map(raw_map)
+}
+
+fn aggregate_scout_comparison(
+    entries: &[UsageEntry],
+    scout_info: &HashMap<String, ScoutRunInfo>,
+) -> BTreeMap<String, ScoutGroupMetrics> {
+    let mut scout_comparison: BTreeMap<String, ScoutGroupMetrics> = BTreeMap::new();
+    let mut seen_roots: HashSet<String> = HashSet::new();
+    // Per-(group, root_run) fail-closed cost accumulator so pre-scout child + parent
+    // are combined once per chain and any unknown component marks the whole chain unknown.
+    let mut chain_costs: HashMap<(String, String), (bool, f64)> = HashMap::new();
+    let mut registered_roots: Vec<(String, String)> = Vec::new();
+
+    for e in entries {
+        let info = scout_info.get(&e.run);
+        let group = info
+            .map(|i| i.group.clone())
+            .unwrap_or_else(|| {
+                if e.mode == "read-only" {
+                    crate::history::CTX_RO_LEGACY.to_string()
+                } else {
+                    crate::history::CTX_NO_SCOUT.to_string()
+                }
+            });
+        if crate::history::is_read_only_context_source(&group) {
+            continue;
+        }
+        if let Some(i) = info {
+            if !i.is_write_chain && !i.is_scout_child {
+                continue;
+            }
+        } else if e.mode == "read-only" {
+            continue;
+        }
+        let m = scout_comparison.entry(group.clone()).or_default();
+        m.total_tokens = m.total_tokens.saturating_add(e.tokens.total());
+
+        let chain_root = info
+            .filter(|i| !i.root_run.is_empty())
+            .map(|i| i.root_run.clone())
+            .unwrap_or_else(|| e.run.clone());
+        let cc = chain_costs
+            .entry((group.clone(), chain_root.clone()))
+            .or_insert((true, 0.0));
+        let entry_cost = (e.cost_status == COST_STATUS_KNOWN)
+            .then_some(e.estimated_cost_usd)
+            .flatten()
+            .filter(|c| c.is_finite() && *c >= 0.0);
+        if let Some(c) = entry_cost {
+            cc.1 += c;
+        } else {
+            cc.0 = false;
+        }
+
+        if let Some(info) = info {
+            if info.is_write_chain
+                && !info.root_run.is_empty()
+                && seen_roots.insert(info.root_run.clone())
+            {
+                registered_roots.push((group, info.root_run.clone()));
+                m.runs += 1;
+                if info.has_rework || e.rework {
+                    m.rework_runs += 1;
+                }
+                if info.has_accept {
+                    m.accept_total += 1;
+                    if info.accept_first_pass {
+                        m.accept_first_pass += 1;
+                    }
+                }
+                if info.drifted {
+                    m.drifted_runs += 1;
+                }
+                if let Some(steps) = info.pre_edit_steps {
+                    m.pre_edit_steps_sum = m.pre_edit_steps_sum.saturating_add(steps);
+                    m.pre_edit_steps_count += 1;
+                }
+            }
+        } else if e.mode != "read-only" && seen_roots.insert(e.run.clone()) {
+            registered_roots.push((group, e.run.clone()));
+            m.runs += 1;
+            if e.rework {
+                m.rework_runs += 1;
+            }
+        }
+    }
+
+    for (group, root_id) in registered_roots {
+        if let Some(m) = scout_comparison.get_mut(&group) {
+            if let Some(&(all_known, sum_usd)) = chain_costs.get(&(group.clone(), root_id)) {
+                if all_known && sum_usd.is_finite() && sum_usd >= 0.0 {
+                    m.known_cost_runs += 1;
+                    m.total_cost_usd += sum_usd;
+                } else {
+                    m.unknown_cost_runs += 1;
+                }
+            } else {
+                m.unknown_cost_runs += 1;
+            }
+        }
+    }
+
+    scout_comparison
 }
 
 fn format_scout_comparison_human(groups: &BTreeMap<String, ScoutGroupMetrics>) -> String {
@@ -2455,56 +2647,11 @@ pub fn command(args: &[String]) -> Res<i32> {
         buckets.entry(key).or_default().add_entry(e);
     }
 
-    let mut scout_comparison: BTreeMap<String, ScoutGroupMetrics> = BTreeMap::new();
-    if by == "scout" {
-        let mut seen_roots: HashSet<String> = HashSet::new();
-        for e in &entries {
-            let group = scout_info
-                .get(&e.run)
-                .map(|i| i.group.clone())
-                .unwrap_or_else(|| {
-                    if e.mode == "read-only" {
-                        "read-only".to_string()
-                    } else {
-                        "no-scout".to_string()
-                    }
-                });
-            if group == "read-only" {
-                continue;
-            }
-            let m = scout_comparison.entry(group).or_default();
-            m.total_tokens = m.total_tokens.saturating_add(e.tokens.total());
-            if let Some(info) = scout_info.get(&e.run) {
-                if info.is_write_chain
-                    && !info.root_run.is_empty()
-                    && seen_roots.insert(info.root_run.clone())
-                {
-                    m.runs += 1;
-                    if info.has_rework || e.rework {
-                        m.rework_runs += 1;
-                    }
-                    if info.has_accept {
-                        m.accept_total += 1;
-                        if info.accept_first_pass {
-                            m.accept_first_pass += 1;
-                        }
-                    }
-                    if info.drifted {
-                        m.drifted_runs += 1;
-                    }
-                    if let Some(steps) = info.pre_edit_steps {
-                        m.pre_edit_steps_sum = m.pre_edit_steps_sum.saturating_add(steps);
-                        m.pre_edit_steps_count += 1;
-                    }
-                }
-            } else if e.mode != "read-only" && seen_roots.insert(e.run.clone()) {
-                m.runs += 1;
-                if e.rework {
-                    m.rework_runs += 1;
-                }
-            }
-        }
-    }
+    let scout_comparison = if by == "scout" {
+        aggregate_scout_comparison(&entries, &scout_info)
+    } else {
+        BTreeMap::new()
+    };
 
     let mut cmd_out_ab: BTreeMap<String, crate::cmd_out::CmdOutGroupMetrics> = BTreeMap::new();
     if by == "cmd-out" {
@@ -3756,49 +3903,32 @@ mod tests {
         raw.insert(
             "scout-sub".to_string(),
             RawScoutRun {
-                parent: String::new(),
                 mode: "read-only".to_string(),
                 scout_for_write: true,
-                reused_map: false,
-                self_scout: false,
-                is_rework: false,
-                rework_recorded: false,
-                has_accept: false,
-                accept_first_pass: false,
-                pre_edit_steps: None,
-                drifted: false,
+                ..Default::default()
             },
         );
         raw.insert(
             "writer-self".to_string(),
             RawScoutRun {
-                parent: String::new(),
                 mode: "write".to_string(),
-                scout_for_write: false,
-                reused_map: false,
                 self_scout: true,
-                is_rework: false,
-                rework_recorded: false,
                 has_accept: true,
                 accept_first_pass: true,
                 pre_edit_steps: Some(4),
-                drifted: false,
+                ..Default::default()
             },
         );
         raw.insert(
             "writer-map".to_string(),
             RawScoutRun {
-                parent: String::new(),
                 mode: "write".to_string(),
-                scout_for_write: false,
                 reused_map: true,
-                self_scout: false,
-                is_rework: false,
-                rework_recorded: false,
                 has_accept: true,
                 accept_first_pass: false,
                 pre_edit_steps: Some(2),
                 drifted: true,
+                ..Default::default()
             },
         );
         raw.insert(
@@ -3806,15 +3936,9 @@ mod tests {
             RawScoutRun {
                 parent: "writer-map".to_string(),
                 mode: "write".to_string(),
-                scout_for_write: false,
-                reused_map: false,
-                self_scout: false,
                 is_rework: true,
                 rework_recorded: true,
-                has_accept: false,
-                accept_first_pass: false,
-                pre_edit_steps: None,
-                drifted: false,
+                ..Default::default()
             },
         );
         let resolved = resolve_scout_run_map(raw);
@@ -3841,6 +3965,7 @@ mod tests {
                 pre_edit_steps_sum: 4,
                 pre_edit_steps_count: 2,
                 total_tokens: 12000,
+                ..Default::default()
             },
         );
         cmp.insert(
@@ -3854,6 +3979,7 @@ mod tests {
                 pre_edit_steps_sum: 5,
                 pre_edit_steps_count: 1,
                 total_tokens: 20000,
+                ..Default::default()
             },
         );
         let human = format_scout_comparison_human(&cmp);
@@ -4301,6 +4427,193 @@ mod tests {
         assert_eq!(buckets[&gen1.identity_key()], 1);
         assert_eq!(buckets[&gen2_med.identity_key()], 2); // gen2_med + new_entry
         assert_eq!(buckets[&gen2_high.identity_key()], 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_only_map_and_self_scout_never_classified_as_write_chain_and_prescout_cost_not_double_counted() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-usage-ro-context-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. Read-only --map run
+        let ro_map_dir = base.join("ro-map");
+        fs::create_dir_all(&ro_map_dir).unwrap();
+        write_json(
+            ro_map_dir.join("meta.json"),
+            &json!({
+                "run": "ro-map",
+                "mode": "read-only",
+                "mapSource": "prior-scout",
+                "images": [],
+                "scout": {"status": "accepted", "reused": true}
+            }),
+        )
+        .unwrap();
+        write_json(ro_map_dir.join("summary.json"), &json!({"state": "answered"})).unwrap();
+
+        // 2. Read-only self-scout run + its pre-scout child
+        let ro_scout_sub = base.join("ro-scout-sub");
+        fs::create_dir_all(&ro_scout_sub).unwrap();
+        write_json(
+            ro_scout_sub.join("meta.json"),
+            &json!({"run": "ro-scout-sub", "mode": "read-only", "scoutForWrite": true, "images": []}),
+        )
+        .unwrap();
+        write_json(ro_scout_sub.join("summary.json"), &json!({"state": "answered"})).unwrap();
+
+        let ro_self_dir = base.join("ro-self");
+        fs::create_dir_all(&ro_self_dir).unwrap();
+        write_json(
+            ro_self_dir.join("meta.json"),
+            &json!({
+                "run": "ro-self",
+                "mode": "read-only",
+                "scoutFirst": true,
+                "scoutRun": "ro-scout-sub",
+                "images": [],
+                "scout": {"run": "ro-scout-sub", "status": "accepted"}
+            }),
+        )
+        .unwrap();
+        write_json(
+            ro_self_dir.join("summary.json"),
+            &json!({"state": "answered", "scoutMapStatus": "accepted"}),
+        )
+        .unwrap();
+
+        // 3. Read-only with dropped scout -> read-only/no-context (NOT read-only/self-scout)
+        let ro_drop_dir = base.join("ro-dropped");
+        fs::create_dir_all(&ro_drop_dir).unwrap();
+        write_json(
+            ro_drop_dir.join("meta.json"),
+            &json!({
+                "run": "ro-dropped",
+                "mode": "read-only",
+                "scoutFirst": true,
+                "scoutRun": "ro-scout-bad",
+                "images": [],
+                "scout": {"run": "ro-scout-bad", "status": "dropped", "dropCode": "scout_failed"}
+            }),
+        )
+        .unwrap();
+        write_json(
+            ro_drop_dir.join("summary.json"),
+            &json!({"state": "answered", "scoutMapStatus": "dropped"}),
+        )
+        .unwrap();
+
+        // 4. Write self-scout + its pre-scout child
+        let w_scout_sub = base.join("w-scout-sub");
+        fs::create_dir_all(&w_scout_sub).unwrap();
+        write_json(
+            w_scout_sub.join("meta.json"),
+            &json!({"run": "w-scout-sub", "mode": "read-only", "scoutForWrite": true, "images": []}),
+        )
+        .unwrap();
+        write_json(w_scout_sub.join("summary.json"), &json!({"state": "answered"})).unwrap();
+
+        let w_self_dir = base.join("w-self");
+        fs::create_dir_all(&w_self_dir).unwrap();
+        write_json(
+            w_self_dir.join("meta.json"),
+            &json!({
+                "run": "w-self",
+                "mode": "write",
+                "scoutFirst": true,
+                "scoutRun": "w-scout-sub",
+                "images": [],
+                "scout": {"run": "w-scout-sub", "status": "accepted"}
+            }),
+        )
+        .unwrap();
+        write_json(
+            w_self_dir.join("summary.json"),
+            &json!({"state": "delivered", "scoutMapStatus": "accepted", "accept": {"ok": true}}),
+        )
+        .unwrap();
+
+        let mut raw = HashMap::new();
+        for dir in [&ro_map_dir, &ro_scout_sub, &ro_self_dir, &ro_drop_dir, &w_scout_sub, &w_self_dir] {
+            let (id, r) = inspect_scout_run(dir).unwrap();
+            raw.insert(id, r);
+        }
+        let resolved = resolve_scout_run_map(raw);
+
+        // Read-only --map & read-only self-scout MUST NOT be write chains
+        assert_eq!(resolved["ro-map"].group, crate::history::CTX_RO_REUSED_MAP);
+        assert!(!resolved["ro-map"].is_write_chain);
+        assert_eq!(resolved["ro-self"].group, crate::history::CTX_RO_SELF_SCOUT);
+        assert!(!resolved["ro-self"].is_write_chain);
+        assert_eq!(resolved["ro-scout-sub"].group, crate::history::CTX_RO_SELF_SCOUT);
+        assert!(!resolved["ro-scout-sub"].is_write_chain);
+        assert_eq!(resolved["ro-dropped"].group, crate::history::CTX_RO_NO_CONTEXT);
+        assert!(!resolved["ro-dropped"].is_write_chain);
+
+        // Write self-scout stays in write chain
+        assert_eq!(resolved["w-self"].group, crate::history::CTX_SELF_SCOUT);
+        assert!(resolved["w-self"].is_write_chain);
+        assert_eq!(resolved["w-scout-sub"].group, crate::history::CTX_SELF_SCOUT);
+        assert!(!resolved["w-scout-sub"].is_write_chain);
+        assert_eq!(resolved["w-scout-sub"].root_run, "w-self");
+
+        // Aggregate comparison: read-only groups excluded, write pre-scout counted ONCE in tokens & cost
+        let entries = vec![
+            UsageEntry {
+                run: "ro-map".into(),
+                mode: "read-only".into(),
+                tokens: TokenCounts::new(5000, 500, 0),
+                estimated_cost_usd: Some(0.50),
+                cost_status: COST_STATUS_KNOWN.into(),
+                ..UsageEntry::default()
+            },
+            UsageEntry {
+                run: "ro-scout-sub".into(),
+                mode: "read-only".into(),
+                tokens: TokenCounts::new(1000, 200, 0),
+                estimated_cost_usd: Some(0.02),
+                cost_status: COST_STATUS_KNOWN.into(),
+                ..UsageEntry::default()
+            },
+            UsageEntry {
+                run: "ro-self".into(),
+                mode: "read-only".into(),
+                tokens: TokenCounts::new(4000, 400, 0),
+                estimated_cost_usd: Some(0.40),
+                cost_status: COST_STATUS_KNOWN.into(),
+                ..UsageEntry::default()
+            },
+            UsageEntry {
+                run: "w-scout-sub".into(),
+                mode: "read-only".into(),
+                tokens: TokenCounts::new(1500, 300, 0),
+                estimated_cost_usd: Some(0.03),
+                cost_status: COST_STATUS_KNOWN.into(),
+                ..UsageEntry::default()
+            },
+            UsageEntry {
+                run: "w-self".into(),
+                mode: "write".into(),
+                tokens: TokenCounts::new(8000, 1000, 0),
+                estimated_cost_usd: Some(0.12),
+                cost_status: COST_STATUS_KNOWN.into(),
+                ..UsageEntry::default()
+            },
+        ];
+        let cmp = aggregate_scout_comparison(&entries, &resolved);
+        assert_eq!(cmp.len(), 1, "only write-chain self-scout should appear in write comparison");
+        assert!(!cmp.contains_key(crate::history::CTX_RO_REUSED_MAP));
+        assert!(!cmp.contains_key(crate::history::CTX_RO_SELF_SCOUT));
+        let ws = &cmp[crate::history::CTX_SELF_SCOUT];
+        assert_eq!(ws.runs, 1);
+        assert_eq!(ws.total_tokens, 1500 + 300 + 8000 + 1000);
+        assert_eq!(ws.known_cost_runs, 1);
+        assert_eq!(ws.unknown_cost_runs, 0);
+        assert!((ws.total_cost_usd - 0.15).abs() < 1e-9);
 
         let _ = fs::remove_dir_all(&base);
     }

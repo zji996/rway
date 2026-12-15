@@ -356,6 +356,9 @@ rust_targets = [
     "crates/rway/src/review.rs",
     "crates/rway/src/supervise.rs",
     "crates/rway/src/models.rs",
+    "crates/rway/src/history.rs",
+    "crates/rway/src/usage.rs",
+    "crates/rway/src/fit_stats.rs",
     "crates/rway/src/agy_accounts/pool_eval.rs",
 ]
 

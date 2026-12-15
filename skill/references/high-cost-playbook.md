@@ -49,3 +49,8 @@
   2. 增量改动导致原结论的证据链断裂（例如整块重写后原行号与假设全部失效）；
   3. 复审中暴露出新的架构级风险或方向分歧。
   遇到以上任一情况，改为先跑一次新的 `--tier scout` 更新地图，再起一轮全新的只读深审。
+
+## 5. 用 `fit stats --by context` 与 `usage --by scout` 量化上下文收益
+
+- `history.jsonl` 自动记录每次实际交付的 `contextSource`、`verifyFixesFrom`、去重后的 `imageCount` 与最终执行模型的 `modelCost`（旧记录缺字段保持 `None`/`unknown`，绝不补成 `0` 或 `"low"`；已清理/归档 run 仍保留归因）。
+- 定期用 `$D fit stats --by context --days 30`（或 `--json`）和 `$D usage --since 7d --by scout` 对照只读各来源（`read-only/verify-fixes`、`read-only/reused-map`、`read-only/self-scout`、`read-only/image`、`read-only/in`、`read-only/no-context`）与写入各来源（`reused-map`、`self-scout`、`no-scout`）的输入/缓存读/输出 token、耗时 P50/P90 与已知/未知费用样本数；前置自动探路仅计一次，只读分组独立于写入首过率，便于客观评估地图复用与增量复审的真实省流效果。

@@ -13,10 +13,10 @@
 
 use crate::common::*;
 use crate::history::{self, HistoryEntry};
-use crate::usage::{ModelIdentityKey, COST_STATUS_KNOWN};
+use crate::usage::{ModelIdentityKey, TokenCounts, COST_STATUS_KNOWN};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -24,8 +24,16 @@ pub const DEFAULT_WINDOW_DAYS: u64 = 30;
 pub const MIN_SUFFICIENT_SAMPLES: usize = 10;
 pub const UNCLASSIFIED_CLASS: &str = "(unclassified)";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FitStatsBy {
+    #[default]
+    Identity,
+    Context,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FitStatsArgs {
+    pub by: FitStatsBy,
     pub class_filter: Option<String>,
     pub days: u64,
     pub json_out: bool,
@@ -91,14 +99,57 @@ pub struct FitStatsReport {
     pub groups: Vec<FitStatsGroup>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct FitContextStatsGroup {
+    pub context_source: String,
+    pub is_read_only: bool,
+    pub samples: usize,
+    pub sample_sufficient: bool,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub output_tokens: i64,
+    pub total_tokens: i64,
+    pub elapsed_p50_secs: Option<i64>,
+    pub elapsed_p90_secs: Option<i64>,
+    pub known_cost_samples: usize,
+    pub unknown_cost_samples: usize,
+    pub avg_cost_usd: Option<f64>,
+    pub total_cost_usd: Option<f64>,
+    /// Populated for write chains only; always `None` for read-only groups.
+    pub first_pass_count: Option<usize>,
+    pub first_pass_rate: Option<f64>,
+    pub rework_count: Option<usize>,
+    pub rework_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FitContextStatsReport {
+    pub window_days: u64,
+    pub class_filter: Option<String>,
+    pub min_sufficient_samples: usize,
+    pub generated_at: String,
+    pub groups: Vec<FitContextStatsGroup>,
+}
+
 fn stats_usage() -> String {
     format!(
-        "use {} fit stats [--class build|hard|review|design] [--days 30] [--json]",
+        "use {} fit stats [--by context] [--class build|hard|review|design] [--days 30] [--json]",
         crate::common::cli_name()
     )
 }
 
+fn parse_by_value(raw: &str) -> Res<FitStatsBy> {
+    match raw.trim() {
+        "context" => Ok(FitStatsBy::Context),
+        other => Err(format!(
+            "invalid --by value '{other}': expected 'context'; {}",
+            stats_usage()
+        )),
+    }
+}
+
 pub fn parse_args(args: &[String]) -> Res<FitStatsArgs> {
+    let mut by: Option<FitStatsBy> = None;
     let mut class_filter: Option<String> = None;
     let mut days: Option<u64> = None;
     let mut json_out = false;
@@ -108,6 +159,21 @@ pub fn parse_args(args: &[String]) -> Res<FitStatsArgs> {
         let arg = args[i].as_str();
         if arg == "--json" {
             json_out = true;
+            i += 1;
+        } else if arg == "--by" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("--by requires a value (context); {}", stats_usage()))?;
+            if by.is_some() {
+                return Err(format!("duplicate --by flag; {}", stats_usage()));
+            }
+            by = Some(parse_by_value(val)?);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--by=") {
+            if by.is_some() {
+                return Err(format!("duplicate --by flag; {}", stats_usage()));
+            }
+            by = Some(parse_by_value(val)?);
             i += 1;
         } else if arg == "--class" {
             let val = args
@@ -150,6 +216,7 @@ pub fn parse_args(args: &[String]) -> Res<FitStatsArgs> {
     }
 
     Ok(FitStatsArgs {
+        by: by.unwrap_or_default(),
         class_filter,
         days: days.unwrap_or(DEFAULT_WINDOW_DAYS),
         json_out,
@@ -686,6 +753,394 @@ fn build_report_from_paths(
     ))
 }
 
+#[derive(Default)]
+struct ContextGroupAcc {
+    is_read_only: bool,
+    samples: usize,
+    input_tokens: i64,
+    cache_read_tokens: i64,
+    output_tokens: i64,
+    elapsed_samples: Vec<i64>,
+    known_cost_samples: usize,
+    unknown_cost_samples: usize,
+    total_cost_usd: f64,
+    first_pass_count: usize,
+    rework_count: usize,
+}
+
+fn resolve_entry_cost(
+    entry: &HistoryEntry,
+    usage_costs: &HashMap<String, UsageRunCost>,
+) -> Option<f64> {
+    let resolved = if entry.effective_cost_status() == COST_STATUS_KNOWN {
+        entry.estimated_cost_usd
+    } else {
+        usage_costs
+            .get(entry.run.trim())
+            .and_then(UsageRunCost::resolved_cost)
+    };
+    resolved.filter(|c| c.is_finite() && *c >= 0.0)
+}
+
+fn format_compact_tokens(n: i64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Pure aggregation of finished history entries grouped by `contextSource` (`fit stats --by context`).
+///
+/// Deduplicates automatic pre-scout child runs (`scoutForWrite` / owned `scoutRun`) so pre-scout
+/// tokens and USD costs are counted exactly once per chain and never double-counted with `scoutUsage`.
+/// Read-only groups never report write first-pass rate or rework rate.
+pub fn aggregate_context_stats(
+    entries: &[HistoryEntry],
+    usage_costs: &HashMap<String, UsageRunCost>,
+    class_filter: Option<&str>,
+    days: u64,
+    now_epoch: i64,
+    generated_at: String,
+) -> FitContextStatsReport {
+    let window_secs = i64::try_from(days.saturating_mul(86400)).unwrap_or(i64::MAX);
+    let cutoff = now_epoch.saturating_sub(window_secs);
+
+    let mut all_by_run: HashMap<&str, &HistoryEntry> = HashMap::new();
+    let mut owned_scouts: HashSet<&str> = HashSet::new();
+    for entry in entries {
+        let rid = entry.run.trim();
+        if !rid.is_empty() && is_finished_entry(entry) {
+            all_by_run.insert(rid, entry);
+            if entry.scout_for_write {
+                owned_scouts.insert(rid);
+            }
+            if entry.map_source.trim().is_empty() && !entry.scout_run.trim().is_empty() {
+                owned_scouts.insert(entry.scout_run.trim());
+            }
+        }
+    }
+
+    let mut buckets: BTreeMap<String, ContextGroupAcc> = BTreeMap::new();
+
+    for entry in entries {
+        if !is_finished_entry(entry) {
+            continue;
+        }
+        let rid = entry.run.trim();
+        if owned_scouts.contains(rid) {
+            // Automatic pre-scout child runs are accounted once inside their owning chain.
+            continue;
+        }
+        let Some(ts) = entry_epoch(entry) else {
+            continue;
+        };
+        if ts < cutoff {
+            continue;
+        }
+        let class_bucket = normalize_class_bucket(entry.class.as_deref());
+        if let Some(cf) = class_filter {
+            if class_bucket != cf {
+                continue;
+            }
+        }
+
+        let ctx = entry.effective_context_source();
+        let is_ro = history::is_read_only_context_source(&ctx);
+        let mut tokens = TokenCounts::from_json(entry.effective_tokens());
+        let own_cost = resolve_entry_cost(entry, usage_costs);
+
+        let owns_pre_scout = entry.map_source.trim().is_empty()
+            && (!entry.scout_run.trim().is_empty()
+                || (entry.scout_usage.is_object()
+                    && !entry.scout_usage.as_object().unwrap().is_empty()));
+        let chain_cost = if owns_pre_scout {
+            let sr = entry.scout_run.trim();
+            if !sr.is_empty() {
+                if let Some(scout_entry) = all_by_run.get(sr) {
+                    tokens.add(TokenCounts::from_json(scout_entry.effective_tokens()));
+                    let scout_cost = resolve_entry_cost(scout_entry, usage_costs);
+                    match (own_cost, scout_cost) {
+                        (Some(a), Some(b)) => Some(a + b),
+                        _ => None,
+                    }
+                } else {
+                    let scout_tok = TokenCounts::from_json(&entry.scout_usage);
+                    tokens.add(scout_tok);
+                    if !scout_tok.is_zero() {
+                        let scout_cost = usage_costs.get(sr).and_then(UsageRunCost::resolved_cost);
+                        match (own_cost, scout_cost) {
+                            (Some(a), Some(b)) => Some(a + b),
+                            _ => None,
+                        }
+                    } else {
+                        own_cost
+                    }
+                }
+            } else {
+                let scout_tok = TokenCounts::from_json(&entry.scout_usage);
+                tokens.add(scout_tok);
+                if !scout_tok.is_zero() {
+                    // Pre-scout tokens exist without a traceable run cost: fail-closed.
+                    None
+                } else {
+                    own_cost
+                }
+            }
+        } else {
+            own_cost
+        };
+
+        let acc = buckets.entry(ctx).or_insert_with(|| ContextGroupAcc {
+            is_read_only: is_ro,
+            ..Default::default()
+        });
+        acc.samples += 1;
+        acc.input_tokens = acc.input_tokens.saturating_add(tokens.input);
+        acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(tokens.cache_read);
+        acc.output_tokens = acc.output_tokens.saturating_add(tokens.output);
+        if entry.elapsed_seconds > 0 {
+            acc.elapsed_samples.push(entry.elapsed_seconds);
+        }
+        if let Some(cost) = chain_cost.filter(|c| c.is_finite() && *c >= 0.0) {
+            acc.known_cost_samples += 1;
+            acc.total_cost_usd += cost;
+        } else {
+            acc.unknown_cost_samples += 1;
+        }
+        if !is_ro {
+            if is_successful_terminal(entry) && entry.rework_count == 0 {
+                acc.first_pass_count += 1;
+            }
+            if entry.rework_count > 0 {
+                acc.rework_count += 1;
+            }
+        }
+    }
+
+    let mut groups: Vec<FitContextStatsGroup> = buckets
+        .into_iter()
+        .map(|(context_source, mut acc)| {
+            acc.elapsed_samples.sort_unstable();
+            let elapsed_p50_secs = percentile_nearest_rank(&acc.elapsed_samples, 50);
+            let elapsed_p90_secs = percentile_nearest_rank(&acc.elapsed_samples, 90);
+            let (avg_cost_usd, total_cost_usd) = if acc.known_cost_samples > 0 {
+                (
+                    Some(acc.total_cost_usd / acc.known_cost_samples as f64),
+                    Some(acc.total_cost_usd),
+                )
+            } else {
+                (None, None)
+            };
+            let total_tokens = acc
+                .input_tokens
+                .saturating_add(acc.cache_read_tokens)
+                .saturating_add(acc.output_tokens);
+            let (first_pass_count, first_pass_rate, rework_count, rework_rate) = if acc.is_read_only
+            {
+                (None, None, None, None)
+            } else {
+                (
+                    Some(acc.first_pass_count),
+                    Some(acc.first_pass_count as f64 / acc.samples as f64),
+                    Some(acc.rework_count),
+                    Some(acc.rework_count as f64 / acc.samples as f64),
+                )
+            };
+            FitContextStatsGroup {
+                context_source,
+                is_read_only: acc.is_read_only,
+                samples: acc.samples,
+                sample_sufficient: acc.samples >= MIN_SUFFICIENT_SAMPLES,
+                input_tokens: acc.input_tokens,
+                cache_read_tokens: acc.cache_read_tokens,
+                output_tokens: acc.output_tokens,
+                total_tokens,
+                elapsed_p50_secs,
+                elapsed_p90_secs,
+                known_cost_samples: acc.known_cost_samples,
+                unknown_cost_samples: acc.unknown_cost_samples,
+                avg_cost_usd,
+                total_cost_usd,
+                first_pass_count,
+                first_pass_rate,
+                rework_count,
+                rework_rate,
+            }
+        })
+        .collect();
+
+    groups.sort_by(|a, b| {
+        (
+            history::context_source_sort_rank(&a.context_source),
+            a.context_source.as_str(),
+        )
+            .cmp(&(
+                history::context_source_sort_rank(&b.context_source),
+                b.context_source.as_str(),
+            ))
+    });
+
+    FitContextStatsReport {
+        window_days: days,
+        class_filter: class_filter.map(str::to_string),
+        min_sufficient_samples: MIN_SUFFICIENT_SAMPLES,
+        generated_at,
+        groups,
+    }
+}
+
+impl FitContextStatsReport {
+    pub fn to_json(&self) -> Value {
+        let groups: Vec<Value> = self
+            .groups
+            .iter()
+            .map(|g| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("contextSource".into(), json!(g.context_source));
+                obj.insert(
+                    "label".into(),
+                    json!(history::context_source_label(&g.context_source)),
+                );
+                obj.insert("isReadOnly".into(), json!(g.is_read_only));
+                obj.insert("samples".into(), json!(g.samples));
+                obj.insert("sampleSufficient".into(), json!(g.sample_sufficient));
+                obj.insert(
+                    "tokens".into(),
+                    json!({
+                        "input": g.input_tokens,
+                        "cacheRead": g.cache_read_tokens,
+                        "output": g.output_tokens,
+                        "total": g.total_tokens,
+                    }),
+                );
+                obj.insert("elapsedP50Secs".into(), json!(g.elapsed_p50_secs));
+                obj.insert("elapsedP90Secs".into(), json!(g.elapsed_p90_secs));
+                obj.insert("knownCostSamples".into(), json!(g.known_cost_samples));
+                obj.insert("unknownCostSamples".into(), json!(g.unknown_cost_samples));
+                obj.insert("avgCostUsd".into(), json!(g.avg_cost_usd));
+                obj.insert("totalCostUsd".into(), json!(g.total_cost_usd));
+                // Read-only groups must never emit write first-pass/rework rates.
+                if !g.is_read_only {
+                    obj.insert("firstPassCount".into(), json!(g.first_pass_count));
+                    obj.insert("firstPassRate".into(), json!(g.first_pass_rate));
+                    obj.insert("reworkCount".into(), json!(g.rework_count));
+                    obj.insert("reworkRate".into(), json!(g.rework_rate));
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        json!({
+            "by": "context",
+            "windowDays": self.window_days,
+            "classFilter": self.class_filter,
+            "minSufficientSamples": self.min_sufficient_samples,
+            "generatedAt": self.generated_at,
+            "groups": groups,
+        })
+    }
+
+    pub fn render_human(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        let scope = match self.class_filter.as_deref() {
+            Some(c) => format!("近 {} 天上下文来源统计 · 类别 {c}", self.window_days),
+            None => format!("近 {} 天上下文来源统计", self.window_days),
+        };
+        if self.groups.is_empty() {
+            lines.push(format!("{scope}：暂无已结束的运行记录。"));
+            return lines.join("\n");
+        }
+        lines.push(format!(
+            "{scope}（只读，按上下文来源分桶，前置自动探路已合并去重，样本阈值 ≥ {}）",
+            self.min_sufficient_samples
+        ));
+
+        let write_groups: Vec<&FitContextStatsGroup> =
+            self.groups.iter().filter(|g| !g.is_read_only).collect();
+        let ro_groups: Vec<&FitContextStatsGroup> =
+            self.groups.iter().filter(|g| g.is_read_only).collect();
+
+        let format_common = |g: &FitContextStatsGroup| -> (String, String, String, String) {
+            let samples_col = if g.sample_sufficient {
+                format!("{}", g.samples)
+            } else {
+                format!("{} · 样本不足 (<{})", g.samples, self.min_sufficient_samples)
+            };
+            let tokens_col = format!(
+                "{} / {} / {}",
+                format_compact_tokens(g.input_tokens),
+                format_compact_tokens(g.cache_read_tokens),
+                format_compact_tokens(g.output_tokens),
+            );
+            let elapsed_col = match (g.elapsed_p50_secs, g.elapsed_p90_secs) {
+                (Some(p50), Some(p90)) => format!("{p50}s / {p90}s"),
+                _ => "—".to_string(),
+            };
+            let cost_col = match g.avg_cost_usd {
+                None => format!("unknown (0 known / {} unknown)", g.unknown_cost_samples),
+                Some(avg) if g.unknown_cost_samples > 0 => format!(
+                    "${avg:.4} ({} known / {} unknown)",
+                    g.known_cost_samples, g.unknown_cost_samples
+                ),
+                Some(avg) => format!("${avg:.4} ({} known)", g.known_cost_samples),
+            };
+            (samples_col, tokens_col, elapsed_col, cost_col)
+        };
+
+        if !write_groups.is_empty() {
+            lines.push("\n[写入链]".to_string());
+            lines.push(
+                "上下文来源 | 样本 | 输入 / 缓存读 / 输出 | 耗时 P50/P90 | 均价(USD) / 费用样本 | 写入首过率 | 返工率"
+                    .to_string(),
+            );
+            for g in write_groups {
+                let (samples_col, tokens_col, elapsed_col, cost_col) = format_common(g);
+                let fp_col = match (g.first_pass_rate, g.first_pass_count) {
+                    (Some(rate), Some(cnt)) => {
+                        format!("{:.1}% ({}/{})", rate * 100.0, cnt, g.samples)
+                    }
+                    _ => "—".to_string(),
+                };
+                let rw_col = match (g.rework_rate, g.rework_count) {
+                    (Some(rate), Some(cnt)) => {
+                        format!("{:.1}% ({}/{})", rate * 100.0, cnt, g.samples)
+                    }
+                    _ => "—".to_string(),
+                };
+                lines.push(format!(
+                    "{} | {} | {} | {} | {} | {} | {}",
+                    g.context_source,
+                    samples_col,
+                    tokens_col,
+                    elapsed_col,
+                    cost_col,
+                    fp_col,
+                    rw_col,
+                ));
+            }
+        }
+
+        if !ro_groups.is_empty() {
+            lines.push("\n[只读链]".to_string());
+            lines.push(
+                "上下文来源 | 样本 | 输入 / 缓存读 / 输出 | 耗时 P50/P90 | 均价(USD) / 费用样本"
+                    .to_string(),
+            );
+            for g in ro_groups {
+                let (samples_col, tokens_col, elapsed_col, cost_col) = format_common(g);
+                lines.push(format!(
+                    "{} | {} | {} | {} | {}",
+                    g.context_source, samples_col, tokens_col, elapsed_col, cost_col,
+                ));
+            }
+        }
+
+        lines.join("\n")
+    }
+}
+
 pub fn command(args: &[String], _config: &Value) -> Res<i32> {
     let parsed = parse_args(args)?;
     let entries = load_all_history_entries_readonly();
@@ -695,21 +1150,40 @@ pub fn command(args: &[String], _config: &Value) -> Res<i32> {
     } else {
         HashMap::new()
     };
-    let fit_card = crate::fit::load()?;
     let now_epoch = epoch() as i64;
-    let report = aggregate_stats(
-        &entries,
-        &usage_costs,
-        &fit_card,
-        parsed.class_filter.as_deref(),
-        parsed.days,
-        now_epoch,
-        iso(),
-    );
-    if parsed.json_out {
-        println!("{}", report.to_json());
-    } else {
-        println!("{}", report.render_human());
+    match parsed.by {
+        FitStatsBy::Identity => {
+            let fit_card = crate::fit::load()?;
+            let report = aggregate_stats(
+                &entries,
+                &usage_costs,
+                &fit_card,
+                parsed.class_filter.as_deref(),
+                parsed.days,
+                now_epoch,
+                iso(),
+            );
+            if parsed.json_out {
+                println!("{}", report.to_json());
+            } else {
+                println!("{}", report.render_human());
+            }
+        }
+        FitStatsBy::Context => {
+            let report = aggregate_context_stats(
+                &entries,
+                &usage_costs,
+                parsed.class_filter.as_deref(),
+                parsed.days,
+                now_epoch,
+                iso(),
+            );
+            if parsed.json_out {
+                println!("{}", report.to_json());
+            } else {
+                println!("{}", report.render_human());
+            }
+        }
     }
     Ok(0)
 }
@@ -1212,5 +1686,199 @@ mod tests {
         assert_eq!(fs::read(&fit_path).unwrap(), fit_bytes);
         assert_eq!(fs::read(&config_path).unwrap(), config_bytes);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_args_supports_by_context_and_preserves_default() {
+        let def = parse_args(&[]).unwrap();
+        assert_eq!(def.by, FitStatsBy::Identity);
+
+        let ctx1 = parse_args(&["--by".into(), "context".into(), "--json".into()]).unwrap();
+        assert_eq!(ctx1.by, FitStatsBy::Context);
+        assert!(ctx1.json_out);
+
+        let ctx2 = parse_args(&["--by=context".into(), "--days=7".into()]).unwrap();
+        assert_eq!(ctx2.by, FitStatsBy::Context);
+        assert_eq!(ctx2.days, 7);
+
+        assert!(parse_args(&["--by".into(), "invalid".into()]).is_err());
+        assert!(parse_args(&["--by=context".into(), "--by=context".into()]).is_err());
+    }
+
+    #[test]
+    fn context_stats_separates_readonly_and_write_dedups_prescout_and_omits_readonly_first_pass() {
+        // 1. Write self-scout + its pre-scout child (must count pre-scout ONCE, NOT double-count scoutUsage)
+        let mut w_scout = mk_entry(
+            "w-scout-1",
+            Some("build"),
+            "scout",
+            "provider/scout-v1",
+            "medium",
+            "answered",
+            0,
+            15,
+            Some(0.02),
+            NOW_ISO,
+        );
+        w_scout.mode = "read-only".into();
+        w_scout.scout_for_write = true;
+        w_scout.tokens = json!({"input": 1000, "cacheRead": 500, "output": 200});
+        w_scout.context_source = Some(history::CTX_RO_NO_CONTEXT.into());
+
+        let mut w_self = mk_entry(
+            "w-self-1",
+            Some("build"),
+            "builder",
+            "provider/main-v1",
+            "medium",
+            "delivered",
+            0,
+            60,
+            Some(0.10),
+            NOW_ISO,
+        );
+        w_self.mode = "write".into();
+        w_self.scout_run = "w-scout-1".into();
+        w_self.scout_usage = json!({"input": 1000, "cacheRead": 500, "output": 200});
+        w_self.tokens = json!({"input": 4000, "cacheRead": 2000, "output": 800});
+        w_self.context_source = Some(history::CTX_SELF_SCOUT.into());
+
+        // 2. Read-only verify-fixes (known cost)
+        let mut ro_vf = mk_entry(
+            "ro-vf-1",
+            Some("review"),
+            "advisor",
+            "provider/high-v1",
+            "high",
+            "answered",
+            0,
+            40,
+            Some(0.25),
+            NOW_ISO,
+        );
+        ro_vf.mode = "read-only".into();
+        ro_vf.verify_fixes_from = Some("prev-rev-0".into());
+        ro_vf.image_count = Some(2);
+        ro_vf.tokens = json!({"input": 3000, "cacheRead": 1000, "output": 400});
+        ro_vf.context_source = Some(history::CTX_RO_VERIFY_FIXES.into());
+
+        // 3. Read-only verify-fixes (unknown cost — must NOT be treated as 0.0)
+        let mut ro_vf_unknown = mk_entry(
+            "ro-vf-2",
+            Some("review"),
+            "advisor",
+            "provider/high-v1",
+            "high",
+            "answered",
+            0,
+            80,
+            None,
+            NOW_ISO,
+        );
+        ro_vf_unknown.mode = "read-only".into();
+        ro_vf_unknown.verify_fixes_from = Some("prev-rev-1".into());
+        ro_vf_unknown.tokens = json!({"input": 2000, "cacheRead": 500, "output": 300});
+        ro_vf_unknown.context_source = Some(history::CTX_RO_VERIFY_FIXES.into());
+
+        // 4. Legacy read-only entry (missing contextSource, imageCount, modelCost)
+        let mut ro_legacy = mk_entry(
+            "ro-legacy-1",
+            Some("review"),
+            "advisor",
+            "provider/high-v1",
+            "high",
+            "answered",
+            0,
+            50,
+            None,
+            NOW_ISO,
+        );
+        ro_legacy.mode = "read-only".into();
+        ro_legacy.tokens = json!({"input": 1200, "cacheRead": 0, "output": 100});
+
+        let entries = vec![w_scout, w_self, ro_vf, ro_vf_unknown, ro_legacy];
+        let report = aggregate_context_stats(
+            &entries,
+            &HashMap::new(),
+            None,
+            30,
+            NOW_EPOCH,
+            NOW_ISO.to_string(),
+        );
+
+        // w-scout-1 must NOT appear as an independent read-only/no-context sample
+        assert_eq!(report.groups.len(), 3);
+
+        let g_write = report
+            .groups
+            .iter()
+            .find(|g| g.context_source == history::CTX_SELF_SCOUT)
+            .expect("write self-scout group");
+        assert!(!g_write.is_read_only);
+        assert_eq!(g_write.samples, 1);
+        // Tokens = w_self + w_scout ONCE (NOT + w_self.scout_usage again)
+        assert_eq!(g_write.input_tokens, 5000);
+        assert_eq!(g_write.cache_read_tokens, 2500);
+        assert_eq!(g_write.output_tokens, 1000);
+        assert_eq!(g_write.known_cost_samples, 1);
+        assert_eq!(g_write.unknown_cost_samples, 0);
+        assert!((g_write.total_cost_usd.unwrap() - 0.12).abs() < 1e-9);
+        assert_eq!(g_write.first_pass_count, Some(1));
+        assert_eq!(g_write.first_pass_rate, Some(1.0));
+
+        let g_ro_vf = report
+            .groups
+            .iter()
+            .find(|g| g.context_source == history::CTX_RO_VERIFY_FIXES)
+            .expect("read-only/verify-fixes group");
+        assert!(g_ro_vf.is_read_only);
+        assert_eq!(g_ro_vf.samples, 2);
+        assert_eq!(g_ro_vf.input_tokens, 5000);
+        assert_eq!(g_ro_vf.cache_read_tokens, 1500);
+        assert_eq!(g_ro_vf.output_tokens, 700);
+        assert_eq!(g_ro_vf.elapsed_p50_secs, Some(40));
+        assert_eq!(g_ro_vf.elapsed_p90_secs, Some(80));
+        assert_eq!(g_ro_vf.known_cost_samples, 1);
+        assert_eq!(g_ro_vf.unknown_cost_samples, 1);
+        assert!((g_ro_vf.avg_cost_usd.unwrap() - 0.25).abs() < 1e-9);
+        // Read-only group MUST NOT have write first-pass rate
+        assert_eq!(g_ro_vf.first_pass_count, None);
+        assert_eq!(g_ro_vf.first_pass_rate, None);
+        assert_eq!(g_ro_vf.rework_count, None);
+        assert_eq!(g_ro_vf.rework_rate, None);
+
+        let g_ro_leg = report
+            .groups
+            .iter()
+            .find(|g| g.context_source == history::CTX_RO_LEGACY)
+            .expect("legacy read-only group");
+        assert!(g_ro_leg.is_read_only);
+        assert_eq!(g_ro_leg.first_pass_rate, None);
+
+        // JSON check: read-only groups omit firstPassRate/reworkRate completely
+        let j = report.to_json();
+        assert_eq!(j["by"], "context");
+        let j_groups = j["groups"].as_array().unwrap();
+        let j_ro = j_groups
+            .iter()
+            .find(|g| g["contextSource"] == history::CTX_RO_VERIFY_FIXES)
+            .unwrap();
+        assert!(j_ro.get("firstPassRate").is_none());
+        assert!(j_ro.get("firstPassCount").is_none());
+        assert!(j_ro.get("reworkRate").is_none());
+        let j_w = j_groups
+            .iter()
+            .find(|g| g["contextSource"] == history::CTX_SELF_SCOUT)
+            .unwrap();
+        assert_eq!(j_w["firstPassCount"], 1);
+
+        // Human output check: read-only section has no 首过率 column
+        let human = report.render_human();
+        assert!(human.contains("[写入链]"));
+        assert!(human.contains("[只读链]"));
+        let ro_section = human.split("[只读链]").nth(1).unwrap();
+        assert!(!ro_section.contains("首过率"), "read-only section must not show write first-pass rate: {ro_section}");
+        assert!(ro_section.contains("read-only/verify-fixes"));
+        assert!(ro_section.contains("1 known / 1 unknown"));
     }
 }

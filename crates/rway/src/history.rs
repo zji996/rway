@@ -20,6 +20,289 @@ pub const DEDUP_NAME_THRESHOLD: f64 = 0.50;
 pub const DEDUP_MIN_SHARED: usize = 2;
 pub const DEDUP_MAX_HINTS: usize = 3;
 
+pub const CTX_REUSED_MAP: &str = "reused-map";
+pub const CTX_SELF_SCOUT: &str = "self-scout";
+pub const CTX_NO_SCOUT: &str = "no-scout";
+pub const CTX_RO_VERIFY_FIXES: &str = "read-only/verify-fixes";
+pub const CTX_RO_REUSED_MAP: &str = "read-only/reused-map";
+pub const CTX_RO_SELF_SCOUT: &str = "read-only/self-scout";
+pub const CTX_RO_IMAGE: &str = "read-only/image";
+pub const CTX_RO_IN: &str = "read-only/in";
+pub const CTX_RO_NO_CONTEXT: &str = "read-only/no-context";
+pub const CTX_RO_LEGACY: &str = "read-only";
+
+/// Returns true iff `ctx` belongs to any read-only context group.
+pub fn is_read_only_context_source(ctx: &str) -> bool {
+    ctx == CTX_RO_LEGACY || ctx.starts_with("read-only/")
+}
+
+pub fn context_source_sort_rank(ctx: &str) -> u8 {
+    match ctx {
+        CTX_REUSED_MAP => 0,
+        CTX_SELF_SCOUT => 1,
+        CTX_NO_SCOUT => 2,
+        CTX_RO_VERIFY_FIXES => 3,
+        CTX_RO_REUSED_MAP => 4,
+        CTX_RO_SELF_SCOUT => 5,
+        CTX_RO_IMAGE => 6,
+        CTX_RO_IN => 7,
+        CTX_RO_NO_CONTEXT => 8,
+        CTX_RO_LEGACY => 9,
+        _ => 10,
+    }
+}
+
+pub fn context_source_label(ctx: &str) -> &'static str {
+    match ctx {
+        CTX_REUSED_MAP => "复用地图",
+        CTX_SELF_SCOUT => "自带侦察",
+        CTX_NO_SCOUT => "无侦察",
+        CTX_RO_VERIFY_FIXES => "只读·增量复审",
+        CTX_RO_REUSED_MAP => "只读·复用地图",
+        CTX_RO_SELF_SCOUT => "只读·自带侦察",
+        CTX_RO_IMAGE => "只读·附带图片",
+        CTX_RO_IN => "只读·指定上下文",
+        CTX_RO_NO_CONTEXT => "只读·无前置材料",
+        CTX_RO_LEGACY => "只读",
+        _ => "其他",
+    }
+}
+
+/// Signals extracted from a run's final `meta.json` / `summary.json` for deterministic
+/// context-source classification.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextSignals {
+    pub is_read_only: bool,
+    pub has_verify_fixes: bool,
+    pub reused_map_delivered: bool,
+    pub self_scout_delivered: bool,
+    pub image_count: Option<usize>,
+    pub has_in_run: bool,
+    pub has_context_evidence: bool,
+}
+
+/// Classify the mutually-exclusive primary context source from final execution signals.
+///
+/// Write chains preserve legacy names (`reused-map`, `self-scout`, `no-scout`).
+/// Read-only chains follow strict priority:
+/// `verify-fixes > reused-map > delivered self-scout > image > in > no-context`
+/// (falling back to `read-only` when legacy records lack sufficient evidence).
+pub fn classify_context_source(sig: &ContextSignals) -> &'static str {
+    if !sig.is_read_only {
+        if sig.reused_map_delivered {
+            CTX_REUSED_MAP
+        } else if sig.self_scout_delivered {
+            CTX_SELF_SCOUT
+        } else {
+            CTX_NO_SCOUT
+        }
+    } else if sig.has_verify_fixes {
+        CTX_RO_VERIFY_FIXES
+    } else if sig.reused_map_delivered {
+        CTX_RO_REUSED_MAP
+    } else if sig.self_scout_delivered {
+        CTX_RO_SELF_SCOUT
+    } else if sig.image_count.is_some_and(|c| c > 0) {
+        CTX_RO_IMAGE
+    } else if sig.has_in_run {
+        CTX_RO_IN
+    } else if sig.has_context_evidence {
+        CTX_RO_NO_CONTEXT
+    } else {
+        CTX_RO_LEGACY
+    }
+}
+
+/// Extract deduplicated count of attached images from `meta["images"]` plus any delivered
+/// in-run follow-up appends. Returns `None` when the run metadata lacks image information
+/// so unknown legacy records are never confused with a known `0`.
+pub fn dedup_image_count(run: Option<&Path>, meta: &Value) -> Option<usize> {
+    let mut imgs: BTreeSet<String> = BTreeSet::new();
+    let mut has_evidence = false;
+    if let Some(arr) = meta.get("images").and_then(Value::as_array) {
+        has_evidence = true;
+        for item in arr {
+            if let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                imgs.insert(p.to_string());
+            }
+        }
+    }
+    if let Some(rdir) = run {
+        if rdir.join("appends.json").is_file() {
+            let delivered = crate::pending_reply::delivered_in_run_items(rdir);
+            for item in crate::pending_reply::merged_images(&delivered) {
+                if let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    has_evidence = true;
+                    imgs.insert(p.to_string());
+                }
+            }
+        }
+    }
+    has_evidence.then_some(imgs.len())
+}
+
+pub fn extract_verify_fixes_from(meta: &Value, sum: &Value) -> Option<String> {
+    let vf = s(&meta["verifyFixes"], "prevRun").trim();
+    if !vf.is_empty() {
+        return Some(vf.to_string());
+    }
+    let vf2 = s(&sum["verifyFixes"], "prevRun").trim();
+    if !vf2.is_empty() {
+        return Some(vf2.to_string());
+    }
+    let vf3 = s(sum, "verifyFixesFrom").trim();
+    if !vf3.is_empty() {
+        return Some(vf3.to_string());
+    }
+    None
+}
+
+pub fn extract_context_signals(run: Option<&Path>, meta: &Value, sum: &Value) -> ContextSignals {
+    let is_read_only = s(meta, "mode") == "read-only";
+    let has_verify_fixes = meta["verifyFixes"].is_object()
+        || sum["verifyFixes"].is_object()
+        || !s(sum, "verifyFixesFrom").trim().is_empty();
+
+    let scout_status = {
+        let st = s(sum, "scoutMapStatus");
+        if !st.is_empty() {
+            st
+        } else {
+            let st2 = s(&sum["scout"], "status");
+            if !st2.is_empty() {
+                st2
+            } else {
+                s(&meta["scout"], "status")
+            }
+        }
+    };
+    let scout_failed_or_dropped = matches!(scout_status, "dropped" | "failed" | "waiting")
+        || !s(sum, "scoutMapDropReason").is_empty()
+        || !s(&meta["scout"], "dropReason").is_empty()
+        || !s(&sum["scout"], "dropReason").is_empty()
+        || !s(&meta["scout"], "dropCode").is_empty()
+        || !s(&sum["scout"], "dropCode").is_empty()
+        || !s(meta, "scoutLaunchError").is_empty();
+
+    let reused_map_signal = !s(meta, "mapSource").is_empty()
+        || !s(sum, "mapSource").is_empty()
+        || b(&meta["scout"], "reused")
+        || b(&sum["scout"], "reused");
+    let reused_map_delivered = reused_map_signal && !scout_failed_or_dropped;
+
+    let self_scout_signal = !reused_map_signal
+        && (b(meta, "scoutFirst")
+            || !s(meta, "scoutRun").is_empty()
+            || !s(sum, "scoutRun").is_empty()
+            || (meta["scout"].is_object() && !b(&meta["scout"], "reused"))
+            || (sum["scout"].is_object() && !b(&sum["scout"], "reused")));
+    let scouting_incomplete = scout_status.is_empty()
+        && s(meta, "phase") == "scouting"
+        && !meta["scout"].is_object()
+        && !sum["scout"].is_object();
+    let self_scout_delivered =
+        self_scout_signal && !scout_failed_or_dropped && !scouting_incomplete;
+
+    let image_count = dedup_image_count(run, meta);
+    let has_in_run = !s(&meta["worktree"], "in").trim().is_empty();
+    let has_context_evidence = image_count.is_some()
+        || meta.get("worktree").is_some()
+        || meta.get("verifyFixes").is_some()
+        || meta.get("scout").is_some()
+        || meta.get("scoutFirst").is_some()
+        || meta.get("scoutLaunchError").is_some();
+
+    ContextSignals {
+        is_read_only,
+        has_verify_fixes,
+        reused_map_delivered,
+        self_scout_delivered,
+        image_count,
+        has_in_run,
+        has_context_evidence,
+    }
+}
+
+/// Resolve the final executed model's cost tier (`low|main|high`, etc.) via `meta.modelCosts`
+/// and `models::model_cost`. Returns `None` when unknown (never defaults to `"low"`).
+pub fn resolve_final_model_cost(meta: &Value, sum: &Value) -> Option<String> {
+    let normalize_cost = |raw: &str| -> Option<String> {
+        let t = raw.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("unknown") {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    };
+    let sum_model = s(sum, "model").trim();
+    let sum_model_name = s(sum, "modelName").trim();
+    let meta_model = s(meta, "model").trim();
+    let meta_model_name = s(meta, "modelName").trim();
+    let rd_alias = s(&meta["routeDecision"], "alias").trim();
+
+    let switched = !sum_model.is_empty() && !meta_model.is_empty() && sum_model != meta_model;
+    let mut keys: Vec<&str> = Vec::new();
+    if switched {
+        if !sum_model_name.is_empty() {
+            keys.push(sum_model_name);
+        }
+        keys.push(sum_model);
+    } else {
+        for k in [sum_model_name, rd_alias, meta_model_name, sum_model, meta_model] {
+            if !k.is_empty() && !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    if keys.is_empty() {
+        return None;
+    }
+
+    if let Some(costs) = meta["modelCosts"].as_object() {
+        for k in &keys {
+            if let Some(cost) = costs
+                .get(*k)
+                .and_then(Value::as_str)
+                .and_then(normalize_cost)
+            {
+                return Some(cost);
+            }
+        }
+    }
+
+    let lookup_cfg = |cfg: &Value| -> Option<String> {
+        for k in &keys {
+            if let Some(cost) = crate::models::model_cost(k, cfg).and_then(normalize_cost) {
+                return Some(cost);
+            }
+        }
+        None
+    };
+
+    if meta["tierConfig"].is_object() {
+        if let Some(cost) = lookup_cfg(&meta["tierConfig"]) {
+            return Some(cost);
+        }
+    }
+
+    if !meta["modelCosts"].is_object() || switched {
+        let top = if !s(&meta["worktree"], "source").is_empty() {
+            Some(PathBuf::from(s(&meta["worktree"], "source")))
+        } else if !s(meta, "top").is_empty() {
+            Some(PathBuf::from(s(meta, "top")))
+        } else {
+            None
+        };
+        if let Ok(cfg) = crate::config::load(top.as_deref()) {
+            if let Some(cost) = lookup_cfg(&cfg.value) {
+                return Some(cost);
+            }
+        }
+    }
+
+    None
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HistoryEntry {
     pub run: String,
@@ -73,6 +356,12 @@ pub struct HistoryEntry {
     pub map_base_commit: String,
     pub map_drifted_files: Vec<String>,
     pub workdir_fallback: String,
+    pub scout_run: String,
+    pub scout_for_write: bool,
+    pub verify_fixes_from: Option<String>,
+    pub image_count: Option<usize>,
+    pub model_cost: Option<String>,
+    pub context_source: Option<String>,
 }
 
 impl HistoryEntry {
@@ -108,6 +397,41 @@ impl HistoryEntry {
             (!self.model.is_empty()).then_some(self.model.as_str()),
             (!self.thinking.is_empty()).then_some(self.thinking.as_str()),
         )
+    }
+
+    /// Canonical context source classification with backwards-compatible fallback for
+    /// legacy `history.jsonl` entries lacking `contextSource`.
+    pub fn effective_context_source(&self) -> String {
+        if let Some(ref cs) = self.context_source {
+            let trimmed = cs.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if self.mode == "read-only" {
+            if self
+                .verify_fixes_from
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                CTX_RO_VERIFY_FIXES.to_string()
+            } else if !self.map_source.trim().is_empty() {
+                CTX_RO_REUSED_MAP.to_string()
+            } else if self.image_count.is_some_and(|c| c > 0) {
+                CTX_RO_IMAGE.to_string()
+            } else {
+                CTX_RO_LEGACY.to_string()
+            }
+        } else if !self.map_source.trim().is_empty() {
+            CTX_REUSED_MAP.to_string()
+        } else if !self.scout_run.trim().is_empty()
+            || (self.scout_usage.is_object()
+                && !self.scout_usage.as_object().unwrap().is_empty())
+        {
+            CTX_SELF_SCOUT.to_string()
+        } else {
+            CTX_NO_SCOUT.to_string()
+        }
     }
 
     fn sort_ts(&self) -> i64 {
@@ -270,6 +594,30 @@ impl HistoryEntry {
         }
         if !self.workdir_fallback.is_empty() {
             obj.insert("workdirFallback".into(), json!(self.workdir_fallback));
+        }
+        if !self.scout_run.is_empty() {
+            obj.insert("scoutRun".into(), json!(self.scout_run));
+        }
+        if self.scout_for_write {
+            obj.insert("scoutForWrite".into(), json!(true));
+        }
+        if let Some(ref vf) = self.verify_fixes_from {
+            if !vf.trim().is_empty() {
+                obj.insert("verifyFixesFrom".into(), json!(vf));
+            }
+        }
+        if let Some(cnt) = self.image_count {
+            obj.insert("imageCount".into(), json!(cnt));
+        }
+        if let Some(ref mc) = self.model_cost {
+            if !mc.trim().is_empty() {
+                obj.insert("modelCost".into(), json!(mc));
+            }
+        }
+        if let Some(ref cs) = self.context_source {
+            if !cs.trim().is_empty() {
+                obj.insert("contextSource".into(), json!(cs));
+            }
         }
         Value::Object(obj)
     }
@@ -926,6 +1274,21 @@ fn build_finish_record(run: &Path) -> Option<(String, Value)> {
     if !workdir_fallback.is_empty() {
         rec.insert("workdirFallback".into(), json!(workdir_fallback));
     }
+    if b(&meta, "scoutForWrite") {
+        rec.insert("scoutForWrite".into(), json!(true));
+    }
+    if let Some(vf) = extract_verify_fixes_from(&meta, &sum) {
+        rec.insert("verifyFixesFrom".into(), json!(vf));
+    }
+    let ctx_signals = extract_context_signals(Some(run), &meta, &sum);
+    if let Some(img_cnt) = ctx_signals.image_count {
+        rec.insert("imageCount".into(), json!(img_cnt));
+    }
+    if let Some(mc) = resolve_final_model_cost(&meta, &sum) {
+        rec.insert("modelCost".into(), json!(mc));
+    }
+    let ctx_source = classify_context_source(&ctx_signals);
+    rec.insert("contextSource".into(), json!(ctx_source));
     if !first_line.is_empty() {
         rec.insert("promptFirstLine".into(), json!(first_line));
     }
@@ -1311,6 +1674,27 @@ pub(crate) fn load_entries_from_text(content: &str) -> Vec<HistoryEntry> {
                 }
                 if !s(&v, "workdirFallback").is_empty() {
                     entry.workdir_fallback = s(&v, "workdirFallback").to_string();
+                }
+                if !s(&v, "scoutRun").is_empty() {
+                    entry.scout_run = s(&v, "scoutRun").to_string();
+                }
+                if b(&v, "scoutForWrite") {
+                    entry.scout_for_write = true;
+                }
+                let vf = s(&v, "verifyFixesFrom").trim();
+                if !vf.is_empty() {
+                    entry.verify_fixes_from = Some(vf.to_string());
+                }
+                if let Some(cnt) = v.get("imageCount").and_then(Value::as_u64) {
+                    entry.image_count = Some(cnt as usize);
+                }
+                let mc = s(&v, "modelCost").trim();
+                if !mc.is_empty() && !mc.eq_ignore_ascii_case("unknown") {
+                    entry.model_cost = Some(mc.to_string());
+                }
+                let cs = s(&v, "contextSource").trim();
+                if !cs.is_empty() {
+                    entry.context_source = Some(cs.to_string());
                 }
             }
             "apply" => {
@@ -4198,5 +4582,206 @@ mod tests {
         assert_ne!(h2.identity_key(), h3.identity_key());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn context_telemetry_records_priority_image_count_model_cost_and_dropped_scout() {
+        let tmp = env::temp_dir().join(format!(
+            "rway-history-ctx-telemetry-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 1. Mixed verify-fixes + images -> priority verify-fixes, preserves deduped imageCount=2, modelCost=high
+        let run_vf_img = tmp.join("20261215-170000-ro-vf-img");
+        fs::create_dir_all(&run_vf_img).unwrap();
+        write_json(
+            run_vf_img.join("meta.json"),
+            &json!({
+                "run": "20261215-170000-ro-vf-img",
+                "mode": "read-only",
+                "model": "provider/high-v1",
+                "modelName": "advisor",
+                "modelCosts": {"advisor": "high", "provider/high-v1": "high"},
+                "images": ["/tmp/a.png", "/tmp/b.png", "/tmp/a.png"],
+                "verifyFixes": {"prevRun": "20261215-160000-prev-rev"},
+                "startedAt": "2026-12-15T17:00:00Z"
+            }),
+        )
+        .unwrap();
+        write_json(
+            run_vf_img.join("summary.json"),
+            &json!({"state": "answered", "finishedAt": "2026-12-15T17:01:00Z"}),
+        )
+        .unwrap();
+        let (_, rec_vf) = build_finish_record(&run_vf_img).expect("vf+img record");
+        assert_eq!(rec_vf["verifyFixesFrom"], "20261215-160000-prev-rev");
+        assert_eq!(rec_vf["imageCount"], 2);
+        assert_eq!(rec_vf["modelCost"], "high");
+        assert_eq!(rec_vf["contextSource"], CTX_RO_VERIFY_FIXES);
+
+        // 2. Mixed reused-map + images -> priority read-only/reused-map, preserves imageCount=1
+        let run_map_img = tmp.join("20261215-170200-ro-map-img");
+        fs::create_dir_all(&run_map_img).unwrap();
+        write_json(
+            run_map_img.join("meta.json"),
+            &json!({
+                "run": "20261215-170200-ro-map-img",
+                "mode": "read-only",
+                "model": "provider/unknown-m",
+                "modelName": "mystery",
+                "modelCosts": {},
+                "mapSource": "20261215-150000-scout-map",
+                "images": ["/tmp/screen.png"],
+                "scout": {"status": "accepted", "reused": true},
+                "startedAt": "2026-12-15T17:02:00Z"
+            }),
+        )
+        .unwrap();
+        write_json(
+            run_map_img.join("summary.json"),
+            &json!({"state": "answered", "finishedAt": "2026-12-15T17:03:00Z"}),
+        )
+        .unwrap();
+        let (_, rec_map) = build_finish_record(&run_map_img).expect("map+img record");
+        assert_eq!(rec_map["contextSource"], CTX_RO_REUSED_MAP);
+        assert_eq!(rec_map["imageCount"], 1);
+        assert!(rec_map.get("modelCost").is_none(), "unknown modelCost must stay None");
+
+        // 3. Dropped pre-scout on read-only with no other materials -> read-only/no-context (NOT self-scout)
+        let run_dropped = tmp.join("20261215-170400-ro-dropped-scout");
+        fs::create_dir_all(&run_dropped).unwrap();
+        write_json(
+            run_dropped.join("meta.json"),
+            &json!({
+                "run": "20261215-170400-ro-dropped-scout",
+                "mode": "read-only",
+                "scoutFirst": true,
+                "scoutRun": "20261215-170350-scout-fail",
+                "images": [],
+                "scout": {"run": "20261215-170350-scout-fail", "status": "dropped", "dropCode": "scout_failed"},
+                "startedAt": "2026-12-15T17:04:00Z"
+            }),
+        )
+        .unwrap();
+        write_json(
+            run_dropped.join("summary.json"),
+            &json!({"state": "answered", "scoutMapStatus": "dropped", "finishedAt": "2026-12-15T17:05:00Z"}),
+        )
+        .unwrap();
+        let (_, rec_dropped) = build_finish_record(&run_dropped).expect("dropped scout record");
+        assert_eq!(rec_dropped["contextSource"], CTX_RO_NO_CONTEXT);
+        assert_eq!(rec_dropped["imageCount"], 0);
+
+        // 4. Dropped pre-scout with --in fallback -> read-only/in
+        let run_dropped_in = tmp.join("20261215-170600-ro-dropped-in");
+        fs::create_dir_all(&run_dropped_in).unwrap();
+        write_json(
+            run_dropped_in.join("meta.json"),
+            &json!({
+                "run": "20261215-170600-ro-dropped-in",
+                "mode": "read-only",
+                "scoutFirst": true,
+                "scout": {"status": "dropped", "dropCode": "hallucinated_paths"},
+                "images": [],
+                "worktree": {"in": "/tmp/writer-run"},
+                "startedAt": "2026-12-15T17:06:00Z"
+            }),
+        )
+        .unwrap();
+        write_json(
+            run_dropped_in.join("summary.json"),
+            &json!({"state": "answered", "finishedAt": "2026-12-15T17:07:00Z"}),
+        )
+        .unwrap();
+        let (_, rec_in) = build_finish_record(&run_dropped_in).expect("dropped+in record");
+        assert_eq!(rec_in["contextSource"], CTX_RO_IN);
+
+        // 5. Round-trip serialization + clean event preserves context telemetry
+        let clean_ev = json!({
+            "event": "clean",
+            "at": "2026-12-15T17:10:00Z",
+            "run": "20261215-170000-ro-vf-img",
+            "cleaned": true,
+            "archive": "/tmp/archive/20261215-170000-ro-vf-img"
+        });
+        let text = format!("{rec_vf}\n{rec_map}\n{rec_dropped}\n{rec_in}\n{clean_ev}\n");
+        let loaded = load_entries_from_text(&text);
+        assert_eq!(loaded.len(), 4);
+        let vf_entry = loaded.iter().find(|e| e.run == "20261215-170000-ro-vf-img").unwrap();
+        assert!(vf_entry.cleaned);
+        assert_eq!(vf_entry.verify_fixes_from.as_deref(), Some("20261215-160000-prev-rev"));
+        assert_eq!(vf_entry.image_count, Some(2));
+        assert_eq!(vf_entry.model_cost.as_deref(), Some("high"));
+        assert_eq!(vf_entry.context_source.as_deref(), Some(CTX_RO_VERIFY_FIXES));
+        let re_json = vf_entry.to_json();
+        assert_eq!(re_json["verifyFixesFrom"], "20261215-160000-prev-rev");
+        assert_eq!(re_json["imageCount"], 2);
+        assert_eq!(re_json["modelCost"], "high");
+        assert_eq!(re_json["contextSource"], CTX_RO_VERIFY_FIXES);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legacy_history_missing_fields_stay_none_and_fallback_classify_cleanly() {
+        let legacy_lines = [
+            // Legacy read-only with no contextSource / imageCount / modelCost
+            json!({
+                "event": "finish",
+                "run": "20261201-010000-ro-legacy",
+                "mode": "read-only",
+                "state": "answered",
+                "finishedAt": "2026-12-01T01:05:00Z"
+            })
+            .to_string(),
+            // Legacy read-only with mapSource only (cleaned + archived)
+            json!({
+                "event": "finish",
+                "run": "20261201-011000-ro-map-legacy",
+                "mode": "read-only",
+                "mapSource": "20261201-005000-scout",
+                "cleaned": true,
+                "archive": "/tmp/archive/20261201-011000-ro-map-legacy",
+                "state": "answered",
+                "finishedAt": "2026-12-01T01:15:00Z"
+            })
+            .to_string(),
+            // Legacy write with scoutUsage only
+            json!({
+                "event": "finish",
+                "run": "20261201-012000-w-self-legacy",
+                "mode": "write",
+                "scoutUsage": {"input": 500, "output": 100},
+                "state": "delivered",
+                "finishedAt": "2026-12-01T01:25:00Z"
+            })
+            .to_string(),
+        ]
+        .join("\n");
+
+        let entries = load_entries_from_text(&legacy_lines);
+        assert_eq!(entries.len(), 3);
+
+        let ro_leg = &entries[0];
+        assert_eq!(ro_leg.verify_fixes_from, None);
+        assert_eq!(ro_leg.image_count, None);
+        assert_eq!(ro_leg.model_cost, None);
+        assert_eq!(ro_leg.context_source, None);
+        assert_eq!(ro_leg.effective_context_source(), CTX_RO_LEGACY);
+        let ro_json = ro_leg.to_json();
+        assert!(ro_json.get("imageCount").is_none());
+        assert!(ro_json.get("modelCost").is_none());
+        assert!(ro_json.get("contextSource").is_none());
+
+        let ro_map = &entries[1];
+        assert!(ro_map.cleaned);
+        assert_eq!(ro_map.image_count, None);
+        assert_eq!(ro_map.model_cost, None);
+        assert_eq!(ro_map.effective_context_source(), CTX_RO_REUSED_MAP);
+
+        let w_self = &entries[2];
+        assert_eq!(w_self.effective_context_source(), CTX_SELF_SCOUT);
     }
 }

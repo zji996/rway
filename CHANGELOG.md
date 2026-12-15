@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rway`：新增上下文来源归因与收益统计——`history.jsonl` 增补可选字段 `verifyFixesFrom`/`imageCount`/`modelCost`/`contextSource`（及 `scoutForWrite`，旧记录缺字段保持 `None`/`unknown`，已清理/归档 run 支持回退分类）；修复 `usage --by scout` 将只读 `--map`/`self-scout` 误归写链并混入写链对比的缺陷，先按根 run `mode` 区分写入链（`reused-map`/`self-scout`/`no-scout`）与只读链（`read-only/{verify-fixes,reused-map,self-scout,image,in,no-context}` 及旧记录回退 `read-only`，失败/丢弃探路地图不误记 `self-scout`，前置自动探路不重复计费）；新增 `rway fit stats --by context [--json]` 按上下文来源汇总样本数、输入/缓存读/输出 token、耗时 P50/P90 与已知/未知费用样本数（只读组严禁展示写入首过率，默认 `fit stats` 完全兼容），并将 `history.rs`/`usage.rs`/`fit_stats.rs` 纳入 `scripts/check.sh` 模型无关静态守卫。
+
 - `rway`：新增高价（`cost: "high"`）只读动态尾部短附言与裸扫成本预警——按最终路由落地模型（含容量溢出换模后）经 `models::model_cost` 判价，在 supervisor 最终拼装 `prompt.md` 时于尾部追加极短中英文防泛扫护栏（前缀字节级不变、区分地图/截图/图文/`--verify-fixes` 与探路失败缺失提示、避让 brief 显式全仓/测试授权、普通/未知价位与写任务/scout/已有会话续谈零注入）；高价只读无定位材料跳过探路（`--no-scout` 或 `scoutFirst: false`）时在 `stderr` 输出一次性成本预警与下一步建议；新增模型无关的高价顾问协作剧本 `skill/references/high-cost-playbook.md` 并扩展 `scripts/check.sh` 静态模型无关守卫覆盖范围。
 
 - `rway`：新增 `--read-only --verify-fixes <prev-run>` 独立增量复审，核对实际快照来源、校验两树引用，同树时跳过模型调用，归档保留上轮与根审查结论。大 diff 索引含复制提示最多 8 KiB，长地图首屏含章节目录、原文路径和脚注最多 6 KiB。

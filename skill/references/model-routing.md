@@ -18,6 +18,7 @@
 - 首次遇到同类任务可把同份规格各派一路对比 → `rway fit set <类别> <别名> first|ok|avoid "一句话" [--sample <规格文件>]` 记结论（每格仅留最新一句，上限 80 字符；设 `first` 时同类别原 `first` 自动降为 `ok`）。记录存放在用户配置目录的 `fit.json`（旧 `scout` 记录读取时忽略，下次写回时丢弃）。
 - `rway fit` 以表格展示四类质量与每个别名的价位（`alias〔cost〕`，未设显示 `—`）及未评项；`rway fit --json` 输出完整 note、sample 与 `cost` 映射。配置新增别名会列为未评，用各类别记录的 sample 重跑即可。
 - 评估候选审查模型用 `rway fit bench review <别名> [--since 30d] [-n 10] [--estimate] [--yes] [--json]`：从本机 `history` 挑选最多 n 条有确定结论的写入任务（漏检与检出尽量各半，优先近期、不同仓库），按 `--in <run>` 同口径从归档重建只读快照与 diff 重审，统计命中率、漏检数、误报数与总用量，并把结论写入 `fit.json`（沿用 80 字符上限与 `sample` 字段）；`--estimate` 仅按原审查用量估算 token 与时长且不起模型调用，正式派发需显式加 `--yes`，不可重建的 run 跳过并计数不中断。
+- 复盘路由与上下文来源收益用 `rway fit stats [--by context] [--class build|hard|review|design] [--days 30] [--json]`（严格只读）：默认按 `(class, alias, model, thinking)` 跨代分桶统计样本数、首过率、返工率、耗时 P50/P90 与 fail-closed 均价；加 `--by context` 时按实际交付的上下文来源（写入链 `reused-map`/`self-scout`/`no-scout` 与只读链 `read-only/{verify-fixes,reused-map,self-scout,image,in,no-context}` 及旧记录回退 `read-only`）汇总输入/缓存读/输出 token、耗时与已知/未知费用样本数，前置自动探路仅计一次不重复累计，且只读分组严禁展示写入首过率。
 - `start`/`reply` 启动回显在模型旁显示已配价位（如 `main〔main〕`），仅提示，不自动换模型、不拦截。
 
 ## 换模型
