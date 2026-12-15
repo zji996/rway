@@ -6,10 +6,12 @@
 //! [`AvailabilityView`] / [`RouteAvailability`].
 
 use crate::agents::{self, BackendKind};
+use crate::common::{self, Res};
 use crate::models::{self, validate_thinking};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 
 pub use crate::models::{
     CostTier, ModelOrRoleRef, ModelPrice, ModelProfile, RoleMaxPrice, RolePrefer, RoleSpec,
@@ -445,6 +447,21 @@ impl RouteDecision {
             "pricingBasis": self.pricing_basis,
             "configDigest": self.config_digest,
             "evaluations": self.evaluations.iter().map(CandidateEvaluation::to_value).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Compact summary recorded into `meta.json["routeDecision"]` for downstream ledgers (M8).
+    pub fn summary_value(&self) -> Value {
+        json!({
+            "alias": self.alias,
+            "modelId": self.model_id,
+            "backend": self.backend,
+            "thinking": self.thinking,
+            "matchedRole": self.matched_role,
+            "matchedPolicy": self.matched_policy,
+            "estimatedCostUsd": self.estimated_cost_usd,
+            "pricingBasis": self.pricing_basis,
+            "configDigest": self.config_digest,
         })
     }
 }
@@ -1284,6 +1301,595 @@ fn format_failure_summary(policy: &str, evaluations: &[CandidateEvaluation]) -> 
     )
 }
 
+/// Apply `DELEGATE_{SCOUT|REVIEW|WRITE}_MODEL` (or `RWAY_*`) overrides onto a cloned config
+/// so both `launch` and `route explain` evaluate the exact same effective policy.
+pub fn effective_config(config: &Value) -> Value {
+    let mut eff = config.clone();
+    for tier in models::TIERS {
+        let env_val = common::setting(&format!("{}_MODEL", tier.to_uppercase()), "");
+        if !env_val.is_empty() {
+            if !eff["tiers"].is_object() {
+                eff["tiers"] = json!({});
+            }
+            eff["tiers"][tier] = json!(env_val);
+        }
+    }
+    eff
+}
+
+/// Build a [`RouteAvailability`] snapshot from an already-collected list of active model IDs
+/// and a single pre-fetched clock (avoids duplicate `meta.json` reads and clock skew under lock).
+pub fn availability_from_models(
+    active_models: &[String],
+    clock: agents::Clock,
+) -> RouteAvailability {
+    let mut avail = RouteAvailability::default().with_clock(clock.into());
+    for model in active_models {
+        if !model.is_empty() {
+            *avail.active_by_model.entry(model.clone()).or_insert(0) += 1;
+        }
+    }
+    avail
+}
+
+/// Build a pure-data [`RouteAvailability`] snapshot from live active runs and the local clock.
+pub fn live_availability(active_runs: &[PathBuf]) -> RouteAvailability {
+    let active_models: Vec<String> = active_runs
+        .iter()
+        .map(|run| common::s(&common::json(run.join("meta.json")), "model").to_string())
+        .collect();
+    availability_from_models(&active_models, agents::local_clock())
+}
+
+/// Format a [`NoEligibleModel`] failure into a structured, human-readable Chinese error message
+/// listing every candidate's rejection code and detail (fail-closed, zero silent fallback).
+pub fn format_no_eligible_error(err: &NoEligibleModel) -> String {
+    let mut lines = vec![format!("路由选型失败 [{}]：{}", err.code, err.summary)];
+    if !err.evaluations.is_empty() {
+        lines.push("候选淘汰明细：".to_string());
+        for eval in &err.evaluations {
+            if eval.rejections.is_empty() {
+                lines.push(format!(
+                    "  - {} [{}]：{}",
+                    eval.alias,
+                    eval.outcome.as_str(),
+                    eval.reason
+                ));
+            } else {
+                let codes = eval
+                    .rejections
+                    .iter()
+                    .map(|r| format!("[{}] {}", r.code.as_str(), r.detail))
+                    .collect::<Vec<_>>()
+                    .join("；");
+                lines.push(format!("  - {} [rejected]：{codes}", eval.alias));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+#[derive(Debug, Clone, Default)]
+struct ExplainArgs {
+    class: Option<String>,
+    tier: Option<String>,
+    model: Option<String>,
+    role: Option<String>,
+    purpose: Option<String>,
+    thinking: Option<String>,
+    image: bool,
+    candidate: Option<String>,
+    json: bool,
+}
+
+fn parse_purpose(raw: &str) -> Res<RoutePurpose> {
+    match raw {
+        "launch" => Ok(RoutePurpose::Launch),
+        "review" => Ok(RoutePurpose::Review),
+        "high-risk-review" | "high_risk_review" => Ok(RoutePurpose::HighRiskReview),
+        "rework" | "rework-escalation" | "rework_escalation" => Ok(RoutePurpose::ReworkEscalation),
+        _ => Err(format!(
+            "invalid --purpose {raw:?}: use launch|review|high-risk-review|rework"
+        )),
+    }
+}
+
+fn parse_explain_args(args: &[String]) -> Res<ExplainArgs> {
+    let mut out = ExplainArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next_val = |idx: &mut usize, name: &str| -> Res<String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("{name} requires a value"))
+        };
+        match flag {
+            "--class" => {
+                let v = next_val(&mut i, "--class")?;
+                crate::fit::validate_class(&v)?;
+                out.class = Some(v);
+            }
+            "--tier" => {
+                let v = next_val(&mut i, "--tier")?;
+                if !models::TIERS.contains(&v.as_str()) {
+                    return Err(format!(
+                        "invalid --tier {v:?}: use {}",
+                        models::TIERS.join("|")
+                    ));
+                }
+                out.tier = Some(v);
+            }
+            "--model" => {
+                let v = next_val(&mut i, "--model")?;
+                models::validate_model(&v)?;
+                out.model = Some(v);
+            }
+            "--role" => {
+                let v = next_val(&mut i, "--role")?;
+                models::validate_role_name(&v)?;
+                out.role = Some(v);
+            }
+            "--purpose" => {
+                let v = next_val(&mut i, "--purpose")?;
+                parse_purpose(&v)?;
+                out.purpose = Some(v);
+            }
+            "--thinking" => {
+                let v = next_val(&mut i, "--thinking")?;
+                validate_thinking(&v)?;
+                out.thinking = Some(v);
+            }
+            "--candidate" => {
+                let v = next_val(&mut i, "--candidate")?;
+                models::validate_model(&v)?;
+                out.candidate = Some(v);
+            }
+            "--image" => out.image = true,
+            "--json" => out.json = true,
+            _ => {
+                return Err(common::unrecognized_arg(
+                    flag,
+                    &[
+                        "--class",
+                        "--tier",
+                        "--model",
+                        "--role",
+                        "--purpose",
+                        "--thinking",
+                        "--image",
+                        "--candidate",
+                        "--json",
+                    ],
+                    "route explain",
+                ));
+            }
+        }
+        i += 1;
+    }
+    if out.role.is_some() && (out.model.is_some() || out.class.is_some() || out.tier.is_some()) {
+        return Err("--role cannot be combined with --model, --class, or --tier".into());
+    }
+    Ok(out)
+}
+
+fn build_explain_request(args: &ExplainArgs, config: &Value) -> Res<RouteRequest> {
+    let purpose = match args.purpose.as_deref() {
+        Some(raw) => parse_purpose(raw)?,
+        None => RoutePurpose::Launch,
+    };
+    let env_thinking = common::setting("THINKING", "");
+    let explicit_thinking = (!env_thinking.is_empty())
+        .then_some(env_thinking.as_str())
+        .or(args.thinking.as_deref());
+
+    let (target, thinking) = if let Some(model) = &args.model {
+        let th = explicit_thinking
+            .or_else(|| args.class.as_deref().and_then(crate::fit::default_thinking))
+            .map(str::to_string);
+        (RouteTarget::ExplicitModel(model.clone()), th)
+    } else if let Some(role) = &args.role {
+        (
+            RouteTarget::ModelOrRole(ModelOrRoleRef::Role(role.clone())),
+            explicit_thinking.map(str::to_string),
+        )
+    } else if let Some(class) = &args.class {
+        let has_class_policy = config
+            .get("classModels")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key(class));
+        if has_class_policy || args.tier.is_none() {
+            // Let `route::resolve()` apply `class_default_thinking` after `explicit_thinking`
+            // (identical to `launch.rs`: DELEGATE_THINKING > --thinking > --class default > alias > config).
+            (
+                RouteTarget::Class(class.clone()),
+                explicit_thinking.map(str::to_string),
+            )
+        } else {
+            let tier = args.tier.clone().unwrap_or_else(|| "write".to_string());
+            let th = explicit_thinking
+                .or_else(|| crate::fit::default_thinking(class))
+                .map(str::to_string);
+            (RouteTarget::Tier(tier), th)
+        }
+    } else if let Some(tier) = &args.tier {
+        (
+            RouteTarget::Tier(tier.clone()),
+            explicit_thinking.map(str::to_string),
+        )
+    } else {
+        let default_tier = match purpose {
+            RoutePurpose::Review | RoutePurpose::HighRiskReview => "review",
+            RoutePurpose::Launch | RoutePurpose::ReworkEscalation => "write",
+        };
+        (
+            RouteTarget::Tier(default_tier.to_string()),
+            explicit_thinking.map(str::to_string),
+        )
+    };
+
+    let mut req = RouteRequest::new(purpose, target);
+    req.thinking = thinking;
+    if args.image {
+        req.required_modalities.push("image".to_string());
+    }
+    Ok(req)
+}
+
+fn format_cost_usd(usd: Option<f64>) -> String {
+    match usd {
+        Some(v) => format!("${v:.4}"),
+        None => "unknown".to_string(),
+    }
+}
+
+fn format_cost_with_basis(usd: Option<f64>) -> String {
+    match usd {
+        Some(v) => format!("${v:.4}（基准：{PRICING_BASIS}）"),
+        None => format!("unknown（未声明 price；基准：{PRICING_BASIS}）"),
+    }
+}
+
+fn format_eval_line(eval: &CandidateEvaluation) -> String {
+    let meta = match (&eval.model_id, &eval.backend) {
+        (Some(mid), Some(be)) => {
+            format!(" ({mid}, {be}, {})", format_cost_usd(eval.estimated_cost_usd))
+        }
+        _ => String::new(),
+    };
+    let detail = if eval.rejections.is_empty() {
+        eval.reason.clone()
+    } else {
+        eval.rejections
+            .iter()
+            .map(|r| format!("[{}] {}", r.code.as_str(), r.detail))
+            .collect::<Vec<_>>()
+            .join("；")
+    };
+    format!("  [{:<21}] {}{} — {}", eval.outcome.as_str(), eval.alias, meta, detail)
+}
+
+fn build_explain_json(
+    req: &RouteRequest,
+    digest: &str,
+    production: &Result<RouteDecision, NoEligibleModel>,
+    candidate: Option<(&str, &Result<RouteDecision, NoEligibleModel>)>,
+) -> Value {
+    let mut root = match production {
+        Ok(dec) => {
+            let mut v = dec.to_value();
+            v["ok"] = json!(true);
+            v["purpose"] = json!(req.purpose.as_str());
+            v
+        }
+        Err(err) => json!({
+            "ok": false,
+            "purpose": req.purpose.as_str(),
+            "pricingBasis": PRICING_BASIS,
+            "configDigest": digest,
+            "error": err.to_value(),
+            "evaluations": err.evaluations.iter().map(CandidateEvaluation::to_value).collect::<Vec<_>>(),
+        }),
+    };
+
+    if let Some((cand_name, cand_res)) = candidate {
+        let prod_obj = match production {
+            Ok(dec) => json!({
+                "eligible": true,
+                "decision": dec.to_value(),
+                "error": Value::Null,
+            }),
+            Err(err) => json!({
+                "eligible": false,
+                "decision": Value::Null,
+                "error": err.to_value(),
+            }),
+        };
+        let cand_obj = match cand_res {
+            Ok(dec) => json!({
+                "requested": cand_name,
+                "eligible": true,
+                "decision": dec.to_value(),
+                "error": Value::Null,
+                "evaluations": dec.evaluations.iter().map(CandidateEvaluation::to_value).collect::<Vec<_>>(),
+            }),
+            Err(err) => json!({
+                "requested": cand_name,
+                "eligible": false,
+                "decision": Value::Null,
+                "error": err.to_value(),
+                "evaluations": err.evaluations.iter().map(CandidateEvaluation::to_value).collect::<Vec<_>>(),
+            }),
+        };
+        let prod_cost = production.as_ref().ok().and_then(|d| d.estimated_cost_usd);
+        let cand_cost = cand_res
+            .as_ref()
+            .ok()
+            .and_then(|d| d.estimated_cost_usd)
+            .or_else(|| {
+                cand_res
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.evaluations.first())
+                    .and_then(|ev| ev.estimated_cost_usd)
+            });
+        let cost_delta = match (prod_cost, cand_cost) {
+            (Some(p), Some(c)) => Some(((c - p) * 1_000_000.0).round() / 1_000_000.0),
+            _ => None,
+        };
+        let cost_ratio = match (prod_cost, cand_cost) {
+            (Some(p), Some(c)) if p > 0.0 => Some(((c / p) * 10_000.0).round() / 10_000.0),
+            _ => None,
+        };
+        let cand_alias = cand_res
+            .as_ref()
+            .ok()
+            .map(|d| d.alias.as_str())
+            .or_else(|| {
+                cand_res
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.evaluations.first())
+                    .map(|ev| ev.alias.as_str())
+            })
+            .unwrap_or(cand_name);
+
+        root["production"] = prod_obj;
+        root["candidate"] = cand_obj;
+        root["comparison"] = json!({
+            "productionAlias": production.as_ref().ok().map(|d| d.alias.as_str()),
+            "candidateAlias": cand_alias,
+            "candidateEligible": cand_res.is_ok(),
+            "productionEstimatedCostUsd": prod_cost,
+            "candidateEstimatedCostUsd": cand_cost,
+            "costDeltaUsd": cost_delta,
+            "costRatio": cost_ratio,
+            "pricingBasis": PRICING_BASIS,
+        });
+    }
+    root
+}
+
+fn render_explain_text(
+    req: &RouteRequest,
+    digest: &str,
+    production: &Result<RouteDecision, NoEligibleModel>,
+    candidate: Option<(&str, &Result<RouteDecision, NoEligibleModel>)>,
+) -> String {
+    let mut lines = Vec::new();
+    match production {
+        Ok(dec) => {
+            lines.push(format!("路由决策（purpose={}）", req.purpose.as_str()));
+            lines.push(format!(
+                "  选中模型：  {} → {} [{}]",
+                dec.alias, dec.model_id, dec.backend
+            ));
+            lines.push(format!(
+                "  Thinking：  {}",
+                dec.thinking.as_deref().unwrap_or("后端默认")
+            ));
+            let policy_line = match &dec.matched_role {
+                Some(role) => format!("{}（角色：{role}）", dec.matched_policy),
+                None => dec.matched_policy.clone(),
+            };
+            lines.push(format!("  命中策略：  {policy_line}"));
+            lines.push(format!(
+                "  参考估价：  {}",
+                format_cost_with_basis(dec.estimated_cost_usd)
+            ));
+            lines.push(format!("  配置摘要：  {}", dec.config_digest));
+            if !dec.evaluations.is_empty() {
+                lines.push(String::new());
+                lines.push("候选审计：".to_string());
+                for eval in &dec.evaluations {
+                    lines.push(format_eval_line(eval));
+                }
+            }
+        }
+        Err(err) => {
+            lines.push(format!("路由决策失败（purpose={}）", req.purpose.as_str()));
+            lines.push(format!("  错误代码：  {}", err.code));
+            lines.push(format!("  失败原因：  {}", err.summary));
+            lines.push(format!("  参考基准：  {PRICING_BASIS}"));
+            lines.push(format!("  配置摘要：  {digest}"));
+            if !err.evaluations.is_empty() {
+                lines.push(String::new());
+                lines.push("候选审计：".to_string());
+                for eval in &err.evaluations {
+                    lines.push(format_eval_line(eval));
+                }
+            }
+        }
+    }
+
+    if let Some((cand_name, cand_res)) = candidate {
+        lines.push(String::new());
+        lines.push(format!("候选对比（--candidate {cand_name}）："));
+        let prod_status = if production.is_ok() {
+            "eligible"
+        } else {
+            "rejected"
+        };
+        let cand_status = if cand_res.is_ok() {
+            "eligible"
+        } else {
+            "rejected"
+        };
+        let prod_model = match production {
+            Ok(d) => format!("{} ({})", d.alias, d.model_id),
+            Err(e) => format!("无（{}）", e.code),
+        };
+        let cand_model = match cand_res {
+            Ok(d) => format!("{} ({})", d.alias, d.model_id),
+            Err(e) => match e.evaluations.first() {
+                Some(ev) => match &ev.model_id {
+                    Some(mid) => format!("{} ({mid})", ev.alias),
+                    None => ev.alias.clone(),
+                },
+                None => cand_name.to_string(),
+            },
+        };
+        let prod_backend = production
+            .as_ref()
+            .ok()
+            .map(|d| d.backend.as_str())
+            .unwrap_or("-");
+        let cand_backend = cand_res
+            .as_ref()
+            .ok()
+            .map(|d| d.backend.as_str())
+            .or_else(|| {
+                cand_res
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.evaluations.first())
+                    .and_then(|ev| ev.backend.as_deref())
+            })
+            .unwrap_or("-");
+        let prod_cost = production.as_ref().ok().and_then(|d| d.estimated_cost_usd);
+        let cand_cost = cand_res
+            .as_ref()
+            .ok()
+            .and_then(|d| d.estimated_cost_usd)
+            .or_else(|| {
+                cand_res
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.evaluations.first())
+                    .and_then(|ev| ev.estimated_cost_usd)
+            });
+        let cost_cmp = match (prod_cost, cand_cost) {
+            (Some(p), Some(c)) => {
+                let delta = c - p;
+                let sign = if delta >= 0.0 { "+" } else { "-" };
+                if p > 0.0 {
+                    format!(
+                        "{}（差额 {sign}${:.4}，{:.2}x；基准：{PRICING_BASIS}）",
+                        format_cost_usd(Some(c)),
+                        delta.abs(),
+                        c / p
+                    )
+                } else {
+                    format!(
+                        "{}（差额 {sign}${:.4}；基准：{PRICING_BASIS}）",
+                        format_cost_usd(Some(c)),
+                        delta.abs()
+                    )
+                }
+            }
+            _ => format_cost_with_basis(cand_cost),
+        };
+        lines.push(format!(
+            "  资格：      生产={prod_status}  |  候选={cand_status}"
+        ));
+        lines.push(format!(
+            "  模型：      生产={prod_model}  |  候选={cand_model}"
+        ));
+        lines.push(format!(
+            "  后端：      生产={prod_backend}  |  候选={cand_backend}"
+        ));
+        lines.push(format!(
+            "  参考估价：  生产={}  |  候选={cost_cmp}",
+            format_cost_usd(prod_cost)
+        ));
+        match cand_res {
+            Ok(dec) => {
+                lines.push(format!(
+                    "  候选详情：  通过全部约束（thinking={}，策略={}）",
+                    dec.thinking.as_deref().unwrap_or("后端默认"),
+                    dec.matched_policy
+                ));
+            }
+            Err(err) => {
+                if let Some(ev) = err.evaluations.first() {
+                    lines.push(format!("  候选详情：  {}", format_eval_line(ev).trim()));
+                } else {
+                    lines.push(format!("  候选详情：  [{}] {}", err.code, err.summary));
+                }
+            }
+        }
+    }
+
+    lines.join("\n")
+}
+
+/// CLI entrypoint for `rway route ...`.
+pub fn command(args: &[String]) -> Res<i32> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        crate::help::print(Some("route"));
+        return Ok(0);
+    };
+    if matches!(sub, "-h" | "--help" | "help") {
+        crate::help::print(Some("route"));
+        return Ok(0);
+    }
+    if sub != "explain" {
+        return Err(format!(
+            "unknown route subcommand {sub:?}: expected `explain`"
+        ));
+    }
+    let rest = &args[1..];
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        crate::help::print(Some("route"));
+        return Ok(0);
+    }
+    let parsed = parse_explain_args(rest)?;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let repo = common::git_top_fast(&cwd);
+    let loaded = crate::config::load(repo.as_deref())?;
+    let eff_cfg = effective_config(&loaded.value);
+    let slots = common::state_dir();
+    let active_runs = crate::launch::active_machine_readonly(&slots);
+    let avail = live_availability(&active_runs);
+    let req = build_explain_request(&parsed, &eff_cfg)?;
+    let digest = config_digest(&eff_cfg);
+    let production = resolve(&req, &eff_cfg, &avail);
+    let candidate_res = parsed.candidate.as_deref().map(|cand_alias| {
+        let mut cand_req = req.clone();
+        cand_req.candidate_override = Some(cand_alias.to_string());
+        (cand_alias, resolve(&cand_req, &eff_cfg, &avail))
+    });
+
+    if parsed.json || crate::output::json_enabled() {
+        let cand_ref = candidate_res.as_ref().map(|(name, res)| (*name, res));
+        let payload = build_explain_json(&req, &digest, &production, cand_ref);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+        );
+    } else {
+        let cand_ref = candidate_res.as_ref().map(|(name, res)| (*name, res));
+        println!("{}", render_explain_text(&req, &digest, &production, cand_ref));
+    }
+
+    if candidate_res.is_some() || production.is_ok() {
+        Ok(0)
+    } else {
+        Ok(1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1974,5 +2580,77 @@ mod tests {
         bad_think.thinking = Some("turbo".into());
         let err_think = resolve(&bad_think, &cfg, &avail).unwrap_err();
         assert_eq!(err_think.code, "invalid_thinking");
+    }
+
+    #[test]
+    fn explain_args_json_text_and_candidate_comparison() {
+        let cfg = sample_config();
+        let avail = RouteAvailability::default();
+        let digest = config_digest(&cfg);
+
+        // Parse & reject conflicting --role + --class
+        let err = parse_explain_args(&[
+            "--role".into(),
+            "implement".into(),
+            "--class".into(),
+            "hard".into(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("--role cannot be combined"), "{err}");
+
+        // Valid explain for --class hard --purpose review --candidate fast
+        let args = parse_explain_args(&[
+            "--class".into(),
+            "hard".into(),
+            "--purpose".into(),
+            "review".into(),
+            "--candidate".into(),
+            "fast".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        let req = build_explain_request(&args, &cfg).unwrap();
+        let prod = resolve(&req, &cfg, &avail);
+        assert!(prod.is_ok());
+        let mut cand_req = req.clone();
+        cand_req.candidate_override = Some("fast".into());
+        let cand = resolve(&cand_req, &cfg, &avail);
+        assert!(cand.is_err());
+
+        let payload = build_explain_json(&req, &digest, &prod, Some(("fast", &cand)));
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["purpose"], "review");
+        assert_eq!(payload["pricingBasis"], PRICING_BASIS);
+        assert_eq!(payload["configDigest"], digest);
+        assert_eq!(payload["production"]["eligible"], true);
+        assert_eq!(payload["candidate"]["requested"], "fast");
+        assert_eq!(payload["candidate"]["eligible"], false);
+        assert_eq!(payload["comparison"]["candidateEligible"], false);
+        assert!(payload["comparison"]["productionEstimatedCostUsd"].is_f64());
+        assert!(payload["comparison"]["candidateEstimatedCostUsd"].is_f64());
+        assert!(payload["comparison"]["costDeltaUsd"].is_f64());
+
+        let text = render_explain_text(&req, &digest, &prod, Some(("fast", &cand)));
+        assert!(text.contains("路由决策"), "{text}");
+        assert!(text.contains("候选审计"), "{text}");
+        assert!(text.contains("候选对比（--candidate fast）"), "{text}");
+        assert!(text.contains(PRICING_BASIS), "{text}");
+        assert!(text.contains("missing_capability"), "{text}");
+
+        // Eligible candidate comparison (heavy vs production)
+        let mut heavy_req = req.clone();
+        heavy_req.candidate_override = Some("heavy".into());
+        let heavy = resolve(&heavy_req, &cfg, &avail);
+        assert!(heavy.is_ok());
+        let payload_heavy = build_explain_json(&req, &digest, &prod, Some(("heavy", &heavy)));
+        assert_eq!(payload_heavy["candidate"]["eligible"], true);
+        assert_eq!(payload_heavy["comparison"]["candidateAlias"], "heavy");
+        assert!(payload_heavy["comparison"]["costRatio"].is_f64());
+
+        // Structured fail-closed error formatter lists candidate codes and details
+        let formatted = format_no_eligible_error(cand.as_ref().unwrap_err());
+        assert!(formatted.contains("路由选型失败"), "{formatted}");
+        assert!(formatted.contains("missing_capability"), "{formatted}");
+        assert!(formatted.contains("insufficient_context_tokens"), "{formatted}");
     }
 }

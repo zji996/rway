@@ -5213,6 +5213,7 @@ fn main_inner(args: &[String]) -> Res<i32> {
         "init" => init::command(rest),
         "tiers" => tiers(rest),
         "fit" => fit::command(rest),
+        "route" => route::command(rest),
         "handoff" => handoff::command(rest),
         "note" => notes::command(rest),
         "probe" => probe::command(rest),

@@ -1,5 +1,6 @@
 use crate::agents::{self, agent_identity, missing_tools, nesting_error, session_file};
 use crate::common::*;
+use crate::route;
 use crate::runs::{self, active, agent_alive, all_runs, state};
 use crate::{models, worktree};
 use serde_json::{json, Value};
@@ -27,6 +28,8 @@ pub struct Options {
     pub class_inferred_paths: Option<(usize, usize)>,
     pub class_model_picked: bool,
     pub class_model_fallback: Option<String>,
+    pub route_decision: Option<Value>,
+    pub route_config_digest: Option<String>,
     pub agent_pinned: bool,
     /// The model came from a tier rather than `--model` or the run being continued,
     /// so `launch` may pick again once it counts the machine's runs (`maxActive`).
@@ -624,30 +627,102 @@ fn apply_tier_model(o: &mut Options, config: &Value) -> Res<Value> {
     let listed = agents::pi_models();
     let models = require_models(config, &listed)?;
     let thinking_override = effective_thinking_override(o).map(str::to_string);
+    let env_thinking = setting("THINKING", "");
+    let explicit_thinking = (!env_thinking.is_empty())
+        .then_some(env_thinking.as_str())
+        .or(o.thinking_cli.as_deref());
+    let effective_thinking_with_env = (!env_thinking.is_empty())
+        .then_some(env_thinking.as_str())
+        .or(thinking_override.as_deref());
+    let eff_cfg = route::effective_config(config);
+    let avail = route::RouteAvailability::default().with_clock(agents::local_clock().into());
     o.class_model_picked = false;
     o.class_model_fallback = None;
+    o.route_decision = None;
+    o.route_config_digest = Some(route::config_digest(&eff_cfg));
     if o.agent_pinned {
-        let name = o.model.as_deref().unwrap_or("");
-        let model = models::resolve_model(name, config, &listed)?;
-        let normalized = models::normalize_model_name(name, config);
-        o.model_name = Some(normalized.into());
+        let name = o.model.as_deref().unwrap_or("").to_string();
+        let model = models::resolve_model(&name, config, &listed)?;
+        let normalized = models::normalize_model_name(&name, config).to_string();
+        o.model_name = Some(normalized.clone());
         o.thinking = models::thinking(thinking_override.as_deref(), &json!(normalized), config)?;
         o.model = Some(model);
-    } else if let Some((class_name, configured)) = o.class.as_deref().and_then(|class| {
+        let mut req = route::RouteRequest::new(
+            route::RoutePurpose::Launch,
+            route::RouteTarget::ExplicitModel(normalized.clone()),
+        );
+        req.thinking = effective_thinking_with_env.map(str::to_string);
+        let dec = route::resolve(&req, &eff_cfg, &avail).ok().or_else(|| {
+            let alias = models::selected_alias(&normalized, config);
+            let mut alias_req = route::RouteRequest::new(
+                route::RoutePurpose::Launch,
+                route::RouteTarget::ExplicitModel(alias.into()),
+            );
+            alias_req.thinking = effective_thinking_with_env.map(str::to_string);
+            route::resolve(&alias_req, &eff_cfg, &avail).ok()
+        });
+        o.route_decision = dec.map(|d| d.summary_value());
+    } else if let Some((class_name, raw_val)) = o.class.as_deref().and_then(|class| {
         config
             .get("classModels")
             .and_then(|m| m.get(class))
-            .and_then(|v| models::resolve_ref_first_alias(v, config))
-            .map(|m| (class, m))
+            .map(|v| (class, v))
     }) {
-        let model = models::resolve_model(configured, config, &listed)
-            .map_err(|e| format!("classModels.{class_name}: {e}"))?;
-        let normalized = models::normalize_model_name(configured, config);
-        o.model_name = Some(normalized.into());
-        o.thinking = models::thinking(thinking_override.as_deref(), &json!(normalized), config)?;
-        o.model = Some(model);
-        o.class_model_picked = true;
-        o.tier_picked = false;
+        let parsed_ref =
+            models::ModelOrRoleRef::from_value(raw_val, &format!("classModels.{class_name}"))
+                .map_err(|e| format!("classModels.{class_name}: {e}"))?;
+        let mut req = route::RouteRequest::new(
+            route::RoutePurpose::Launch,
+            route::RouteTarget::Class(class_name.into()),
+        );
+        req.thinking = explicit_thinking.map(str::to_string);
+        match parsed_ref {
+            models::ModelOrRoleRef::Role(_) => {
+                if !o.images.is_empty() {
+                    req.required_modalities.push("image".to_string());
+                }
+                let dec = route::resolve(&req, &eff_cfg, &avail)
+                    .map_err(|err| route::format_no_eligible_error(&err))?;
+                let model = models::resolve_model(&dec.model_id, config, &listed)
+                    .map_err(|e| format!("classModels.{class_name}: {e}"))?;
+                o.model_name = Some(dec.alias.clone());
+                o.thinking = dec.thinking.clone();
+                o.model = Some(model);
+                o.class_model_picked = true;
+                o.tier_picked = false;
+                o.route_decision = Some(dec.summary_value());
+            }
+            models::ModelOrRoleRef::Alias(configured) => {
+                match route::resolve(&req, &eff_cfg, &avail) {
+                    Ok(dec) => {
+                        let model = models::resolve_model(&dec.model_id, config, &listed)
+                            .map_err(|e| format!("classModels.{class_name}: {e}"))?;
+                        let normalized = models::normalize_model_name(&configured, config);
+                        o.model_name = Some(normalized.into());
+                        o.thinking = dec.thinking.clone();
+                        o.model = Some(model);
+                        o.class_model_picked = true;
+                        o.tier_picked = false;
+                        o.route_decision = Some(dec.summary_value());
+                    }
+                    Err(_) => {
+                        // Legacy compatibility fallback for non-exact substring alias references.
+                        let model = models::resolve_model(&configured, config, &listed)
+                            .map_err(|e| format!("classModels.{class_name}: {e}"))?;
+                        let normalized = models::normalize_model_name(&configured, config);
+                        o.model_name = Some(normalized.into());
+                        o.thinking = models::thinking(
+                            thinking_override.as_deref(),
+                            &json!(normalized),
+                            config,
+                        )?;
+                        o.model = Some(model);
+                        o.class_model_picked = true;
+                        o.tier_picked = false;
+                    }
+                }
+            }
+        }
     } else {
         let tier = o.tier.as_deref().unwrap_or("review");
         let pick = models::pick(
@@ -662,6 +737,14 @@ fn apply_tier_model(o: &mut Options, config: &Value) -> Res<Value> {
         o.model = Some(pick.model);
         o.thinking = pick.thinking;
         o.tier_picked = true;
+        let mut req = route::RouteRequest::new(
+            route::RoutePurpose::Launch,
+            route::RouteTarget::Tier(tier.into()),
+        );
+        req.thinking = effective_thinking_with_env.map(str::to_string);
+        if let Ok(dec) = route::resolve(&req, &eff_cfg, &avail) {
+            o.route_decision = Some(dec.summary_value());
+        }
         if o.class.as_deref() == Some("design") {
             let inferred_tag = if o.class_inferred { "（推断）" } else { "" };
             o.class_model_fallback = Some(format!(
@@ -688,12 +771,13 @@ fn pick_tier_under_cap(
     let config = &extra["tierConfig"];
     let tier = o.tier.as_deref().unwrap_or("review");
     let thinking_override = effective_thinking_override(o).map(str::to_string);
+    let clock = agents::local_clock();
     let pick = models::pick(
         config,
         tier,
         thinking_override.as_deref(),
         listed,
-        agents::local_clock(),
+        clock,
         &running,
     )?;
     if o.model.as_deref() != Some(&pick.model) {
@@ -705,10 +789,33 @@ fn pick_tier_under_cap(
     o.model_name = Some(pick.name);
     o.model = Some(pick.model.clone());
     o.thinking = pick.thinking;
+    let env_thinking = setting("THINKING", "");
+    let eff_cfg = route::effective_config(config);
+    let avail = route::availability_from_models(&busy, clock);
+    let mut route_req = route::RouteRequest::new(
+        route::RoutePurpose::Launch,
+        route::RouteTarget::Tier(tier.into()),
+    );
+    route_req.thinking = (!env_thinking.is_empty())
+        .then_some(env_thinking)
+        .or(thinking_override.clone());
+    match route::resolve(&route_req, &eff_cfg, &avail) {
+        Ok(mut dec) if dec.model_id == pick.model => {
+            if o.overflow.is_none() {
+                if let Some(full_digest) = &o.route_config_digest {
+                    dec.config_digest = full_digest.clone();
+                }
+            }
+            o.route_decision = Some(dec.summary_value());
+        }
+        _ => {
+            o.route_decision = None;
+        }
+    }
     extra["tierModels"] = agents::ALL_TIERS
         .iter()
         .map(|t| {
-            let model = models::pick(config, t, None, listed, agents::local_clock(), &running)
+            let model = models::pick(config, t, None, listed, clock, &running)
                 .map(|p| p.model)
                 .unwrap_or_default();
             (t.to_string(), json!(model))
@@ -4071,6 +4178,28 @@ pub fn active_machine(slots: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+/// Read-only mirror of [`active_machine`]: scans machine-wide `.slot` files in `slots`,
+/// excludes `.waiting` and `.scouting` runs, and never deletes stale `.slot` files or locks.
+pub fn active_machine_readonly(slots: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    if let Ok(entries) = fs::read_dir(slots) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|x| x == "slot") {
+                let run = PathBuf::from(read(&p).trim());
+                if run.join("meta.json").is_file()
+                    && (active(&state(&run)) || agent_alive(&run))
+                    && !run.join(".waiting").exists()
+                    && !run.join(".scouting").exists()
+                {
+                    out.push(run);
+                }
+            }
+        }
+    }
+    out
+}
 /// Read-only listing of machine-active runs from `.slot` files.
 /// Never blocks on `.start.lock` so read-only callers (`status`, `work`, TUI) cannot deadlock
 /// with concurrent `start` calls.
@@ -5096,8 +5225,15 @@ pub fn launch(
         } else {
             o.class.as_deref().unwrap_or("").to_string()
         };
+        let role_tag = o
+            .route_decision
+            .as_ref()
+            .and_then(|d| d["matchedRole"].as_str())
+            .filter(|r| !r.is_empty())
+            .map(|r| format!(" → role:{r}"))
+            .unwrap_or_default();
         eprintln!(
-            "{cli}: 类别 {class_tag}（classModels），模型 {model_display}，thinking {level}", cli = crate::common::cli_name()
+            "{cli}: 类别 {class_tag}（classModels{role_tag}），模型 {model_display}，thinking {level}", cli = crate::common::cli_name()
         );
     } else {
         eprintln!(
@@ -5340,6 +5476,9 @@ pub fn launch(
     meta["tierCandidateIndex"] = extra["tierCandidateIndex"].clone();
     meta["tierInferred"] = json!(o.tier_inferred);
     meta["modelName"] = json!(o.model_name);
+    if let Some(decision) = &o.route_decision {
+        meta["routeDecision"] = decision.clone();
+    }
     for key in [
         "standing",
         "standingSources",
@@ -6705,6 +6844,214 @@ mod purpose_tests {
         let prompt = read_prompt(&mut o).unwrap();
         assert_eq!(prompt, "check");
         assert_eq!(o.images, vec![fs::canonicalize(&img).unwrap().to_string_lossy().into_owned()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_tier_model_resolves_class_role_modality_cheapest_and_fail_closed() {
+        let cfg = json!({
+            "thinking": "medium",
+            "models": {
+                "text-cheap": {
+                    "model": "codex/gpt-5.4-mini",
+                    "cost": "low",
+                    "capabilities": ["code", "deep"],
+                    "modalities": ["text"],
+                    "price": { "input": 1.0, "output": 4.0 }
+                },
+                "vision-expensive": {
+                    "model": "agy/gemini-4-neon",
+                    "cost": "main",
+                    "capabilities": ["code", "deep"],
+                    "modalities": ["text", "image"],
+                    "price": { "input": 5.0, "output": 20.0 }
+                },
+                "vision-cheap": {
+                    "model": "agy/gemini-4-hydrogen",
+                    "cost": "low",
+                    "capabilities": ["code", "deep"],
+                    "modalities": ["text", "image"],
+                    "price": { "input": 2.0, "output": 8.0 }
+                },
+                "legacy-plain": "agy/gemini-4-neon"
+            },
+            "roles": {
+                "deep-cheapest": {
+                    "candidates": ["text-cheap", "vision-expensive", "vision-cheap"],
+                    "require": ["deep"],
+                    "prefer": "cheapest"
+                },
+                "impossible": {
+                    "candidates": ["text-cheap"],
+                    "require": ["nonexistent-cap"]
+                }
+            },
+            "tiers": {
+                "scout": "vision-cheap",
+                "review": "vision-cheap",
+                "write": "vision-expensive"
+            },
+            "classModels": {
+                "hard": { "role": "deep-cheapest" },
+                "build": "legacy-plain",
+                "design": { "role": "impossible" }
+            }
+        });
+
+        // 1. `--class hard` without images picks cheapest eligible (`text-cheap`) with `high` default thinking.
+        let mut o = Options::new();
+        o.class = Some("hard".into());
+        o.tier = Some("write".into());
+        apply_tier_model(&mut o, &cfg).unwrap();
+        assert_eq!(o.model_name.as_deref(), Some("text-cheap"));
+        assert_eq!(o.model.as_deref(), Some("codex/gpt-5.4-mini"));
+        assert_eq!(o.thinking.as_deref(), Some("high"));
+        assert!(o.class_model_picked);
+        assert!(!o.tier_picked);
+        let summary = o.route_decision.as_ref().expect("route_decision recorded");
+        assert_eq!(summary["alias"], "text-cheap");
+        assert_eq!(summary["matchedRole"], "deep-cheapest");
+        assert_eq!(summary["matchedPolicy"], "class:hard -> role:deep-cheapest");
+        assert_eq!(summary["pricingBasis"], route::PRICING_BASIS);
+        assert!(summary["estimatedCostUsd"].as_f64().is_some());
+
+        // 2. `--class hard` with `--image` filters out text-only `text-cheap` and picks cheapest image model (`vision-cheap`).
+        let mut o_img = Options::new();
+        o_img.class = Some("hard".into());
+        o_img.tier = Some("write".into());
+        o_img.images = vec!["/tmp/fake.png".into()];
+        apply_tier_model(&mut o_img, &cfg).unwrap();
+        assert_eq!(o_img.model_name.as_deref(), Some("vision-cheap"));
+        assert_eq!(o_img.model.as_deref(), Some("agy/gemini-4-hydrogen"));
+        assert_eq!(o_img.thinking.as_deref(), Some("high"));
+
+        // 3. String alias `classModels.build` preserves legacy behavior even with `--image` attached.
+        let mut o_legacy = Options::new();
+        o_legacy.class = Some("build".into());
+        o_legacy.tier = Some("write".into());
+        o_legacy.images = vec!["/tmp/fake.png".into()];
+        apply_tier_model(&mut o_legacy, &cfg).unwrap();
+        assert_eq!(o_legacy.model_name.as_deref(), Some("legacy-plain"));
+        assert_eq!(o_legacy.model.as_deref(), Some("agy/gemini-4-neon"));
+        assert_eq!(o_legacy.thinking.as_deref(), Some("medium"));
+        assert_eq!(
+            o_legacy.route_decision.as_ref().unwrap()["matchedPolicy"],
+            "class:build -> alias:legacy-plain"
+        );
+
+        // 4. Explicit `--model` takes precedence over `--class` and never silently reroutes.
+        let mut o_pin = Options::new();
+        o_pin.agent_pinned = true;
+        o_pin.model = Some("agy/vision-expensive".into());
+        o_pin.class = Some("hard".into());
+        apply_tier_model(&mut o_pin, &cfg).unwrap();
+        assert_eq!(o_pin.model_name.as_deref(), Some("vision-expensive"));
+        assert_eq!(o_pin.model.as_deref(), Some("agy/gemini-4-neon"));
+        assert_eq!(
+            o_pin.route_decision.as_ref().unwrap()["matchedPolicy"],
+            "explicit-model"
+        );
+
+        // 5. Role with no eligible candidate fails closed with structured Chinese diagnostics.
+        let mut o_fail = Options::new();
+        o_fail.class = Some("design".into());
+        o_fail.tier = Some("write".into());
+        let err = apply_tier_model(&mut o_fail, &cfg).unwrap_err();
+        assert!(err.contains("路由选型失败"), "{err}");
+        assert!(err.contains("missing_capability"), "{err}");
+        assert!(err.contains("text-cheap"), "{err}");
+    }
+
+    #[test]
+    fn pick_tier_under_cap_preserves_full_config_digest_and_clears_stale_decision() {
+        let dir = env::temp_dir().join(format!(
+            "delegate-tier-digest-clear-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let active_run = dir.join("active-primary");
+        fs::create_dir_all(&active_run).unwrap();
+        write_json(
+            active_run.join("meta.json"),
+            &json!({ "model": "agy/gemini-4-neon" }),
+        )
+        .unwrap();
+
+        let full_cfg = json!({
+            "thinking": "medium",
+            "models": {
+                "primary": { "model": "agy/gemini-4-neon", "cost": "main" },
+                "backup": { "model": "agy/gemini-4-hydrogen", "cost": "low" }
+            },
+            "roles": {
+                "implement": { "candidates": ["primary", "backup"] }
+            },
+            "classModels": {
+                "build": { "role": "implement" }
+            },
+            "tiers": {
+                "scout": "backup",
+                "review": [
+                    { "model": "primary", "maxActive": 1, "overflow": "next" },
+                    "backup"
+                ],
+                "write": "primary"
+            }
+        });
+        let expected_digest = route::config_digest(&route::effective_config(&full_cfg));
+
+        let mut o = Options::new();
+        o.tier = Some("review".into());
+        apply_tier_model(&mut o, &full_cfg).unwrap();
+        assert_eq!(o.model.as_deref(), Some("agy/gemini-4-neon"));
+        assert_eq!(
+            o.route_decision.as_ref().unwrap()["configDigest"],
+            expected_digest
+        );
+
+        let mut extra = json!({
+            "tierConfig": {
+                "tiers": full_cfg["tiers"],
+                "models": full_cfg["models"],
+                "thinking": full_cfg["thinking"],
+            }
+        });
+        // Even though extra["tierConfig"] omits roles/classModels, pick_tier_under_cap
+        // preserves the full config digest on overflow to `backup`.
+        pick_tier_under_cap(&mut o, &mut extra, &[active_run.clone()], &[]).unwrap();
+        assert_eq!(o.model.as_deref(), Some("agy/gemini-4-hydrogen"));
+        let dec = o.route_decision.as_ref().expect("backup decision recorded");
+        assert_eq!(dec["alias"], "backup");
+        assert_eq!(dec["modelId"], "agy/gemini-4-hydrogen");
+        assert_eq!(dec["configDigest"], expected_digest);
+
+        // If overflow lands on a legacy non-exact substring alias that `route::resolve`
+        // cannot resolve, `o.route_decision` must be cleared instead of keeping stale `primary`.
+        let mut o_stale = Options::new();
+        o_stale.tier = Some("review".into());
+        apply_tier_model(&mut o_stale, &full_cfg).unwrap();
+        assert!(o_stale.route_decision.is_some());
+        let mut extra_sub = json!({
+            "tierConfig": {
+                "tiers": {
+                    "scout": "backup",
+                    "review": [
+                        { "model": "primary", "maxActive": 1, "overflow": "next" },
+                        "hydro"
+                    ],
+                    "write": "primary"
+                },
+                "models": full_cfg["models"],
+                "thinking": full_cfg["thinking"],
+            }
+        });
+        pick_tier_under_cap(&mut o_stale, &mut extra_sub, &[active_run], &[]).unwrap();
+        assert_eq!(o_stale.model.as_deref(), Some("agy/gemini-4-hydrogen"));
+        assert!(
+            o_stale.route_decision.is_none(),
+            "stale route_decision must be cleared when route::resolve cannot match picked model"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
