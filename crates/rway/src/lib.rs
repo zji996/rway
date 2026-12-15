@@ -62,6 +62,7 @@ mod remote;
 mod repo_scope;
 mod resources;
 mod review;
+pub mod route;
 mod runs;
 mod scout_first;
 mod source_build;
