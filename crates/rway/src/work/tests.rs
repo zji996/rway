@@ -4552,3 +4552,75 @@ fn work_add_default_product_amend_meta_and_work_updated_event() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn work_kind_and_class_flag_resolution_and_parsing() {
+    // 1. Direct flag resolution
+    assert_eq!(
+        resolve_work_class_flags(Some("feat"), None).unwrap(),
+        Some("feat".to_string())
+    );
+    assert_eq!(
+        resolve_work_class_flags(None, Some("infra")).unwrap(),
+        Some("infra".to_string())
+    );
+    assert_eq!(
+        resolve_work_class_flags(Some("docs"), Some("docs")).unwrap(),
+        Some("docs".to_string())
+    );
+    assert_eq!(resolve_work_class_flags(None, None).unwrap(), None);
+
+    let conflict = resolve_work_class_flags(Some("feat"), Some("infra")).unwrap_err();
+    assert!(conflict.contains("--kind"), "conflict err: {conflict}");
+    assert!(conflict.contains("--class"), "conflict err: {conflict}");
+
+    let bad_kind = resolve_work_class_flags(Some("build"), None).unwrap_err();
+    assert!(bad_kind.contains("--kind"), "bad kind err: {bad_kind}");
+
+    let bad_class = resolve_work_class_flags(None, Some("build")).unwrap_err();
+    assert!(bad_class.contains("--class"), "bad class err: {bad_class}");
+
+    // 2. CLI parser accepts --kind and --class for both `work add` and `work wait`
+    let add_args: Vec<String> = vec![
+        "New feature".into(),
+        "--kind".into(),
+        "feat".into(),
+    ];
+    let parsed_add = cli::parse_wait_conditions(&add_args, false).unwrap();
+    assert_eq!(
+        parsed_add.extra.get("--kind").and_then(|v| v.last()).map(String::as_str),
+        Some("feat")
+    );
+
+    let wait_args: Vec<String> = vec![
+        "W001".into(),
+        "--kind=infra".into(),
+        "--class".into(),
+        "infra".into(),
+    ];
+    let parsed_wait = cli::parse_wait_conditions(&wait_args, true).unwrap();
+    assert_eq!(
+        resolve_work_class_flags(
+            parsed_wait.extra.get("--kind").and_then(|v| v.last()).map(String::as_str),
+            parsed_wait.extra.get("--class").and_then(|v| v.last()).map(String::as_str),
+        )
+        .unwrap(),
+        Some("infra".to_string())
+    );
+
+    // 3. Missing-class card hint recommends --kind
+    let item = WorkItem {
+        id: "W777".into(),
+        title: "No kind yet".into(),
+        repo: "/tmp/repo".into(),
+        state: "ready".into(),
+        ..Default::default()
+    };
+    let dir = temp_dir("work-kind-hint");
+    let card = render_card_with_eta(&item, std::slice::from_ref(&item), &dir, 1_765_000_000, None);
+    assert!(
+        card.contains("work wait <ID> --kind feat|unblock|infra|docs"),
+        "missing class hint should recommend --kind: {card}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

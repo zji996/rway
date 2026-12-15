@@ -86,6 +86,77 @@ class DelegateFillAndDagTests(unittest.TestCase):
         w1_line2 = next(l for l in tbl2.stdout.splitlines() if f"[{w1['id']}]" in l)
         self.assertNotIn("缺类别", w1_line2)
 
+    def test_work_kind_flag_alias_conflict_and_ask_regression(self):
+        repo = self.repo({"README.md": "hello\n"})
+
+        # 1. `work add --kind feat` and `work wait Wxx --kind infra` work and store `class`
+        a1 = self.cli(
+            "work", "add", "首选 kind 建卡", "--repo", repo, "--kind", "feat", "--json", cwd=repo, human=True
+        )
+        self.assertEqual(a1.returncode, 0, a1.stdout + a1.stderr)
+        w1 = json.loads(a1.stdout)
+        self.assertEqual(w1["class"], "feat")
+
+        u1 = self.cli(
+            "work", "wait", w1["id"], "--kind", "infra", "--json", cwd=repo, human=True
+        )
+        self.assertEqual(u1.returncode, 0, u1.stdout + u1.stderr)
+        w1_after = json.loads(u1.stdout)
+        self.assertEqual(w1_after["class"], "infra")
+
+        # 2. `--class` remains 100% backwards-compatible; passing matching `--kind` + `--class` succeeds
+        a2 = self.cli(
+            "work", "add", "旧 class 建卡", "--repo", repo, "--class", "feat", "--json", cwd=repo, human=True
+        )
+        self.assertEqual(a2.returncode, 0, a2.stdout + a2.stderr)
+        w2 = json.loads(a2.stdout)
+        self.assertEqual(w2["class"], "feat")
+
+        a3 = self.cli(
+            "work", "add", "同名双传", "--repo", repo, "--kind", "docs", "--class", "docs", "--json", cwd=repo, human=True
+        )
+        self.assertEqual(a3.returncode, 0, a3.stdout + a3.stderr)
+        self.assertEqual(json.loads(a3.stdout)["class"], "docs")
+
+        # 3. Conflicting `--kind` and `--class` are rejected on both `work add` and `work wait`
+        c_add = self.cli(
+            "work", "add", "冲突双传", "--repo", repo, "--kind", "feat", "--class", "infra", cwd=repo, human=True
+        )
+        self.assertNotEqual(c_add.returncode, 0)
+        self.assertIn("--kind", c_add.stderr)
+        self.assertIn("--class", c_add.stderr)
+
+        c_wait = self.cli(
+            "work", "wait", w1["id"], "--kind", "feat", "--class", "infra", cwd=repo, human=True
+        )
+        self.assertNotEqual(c_wait.returncode, 0)
+        self.assertIn("--kind", c_wait.stderr)
+        self.assertIn("--class", c_wait.stderr)
+
+        # Invalid `--kind` reports `--kind`
+        bad_kind = self.cli(
+            "work", "add", "非法 kind", "--repo", repo, "--kind", "build", cwd=repo, human=True
+        )
+        self.assertNotEqual(bad_kind.returncode, 0)
+        self.assertIn("--kind", bad_kind.stderr)
+
+        # 4. `work ask --kind nod` owner item behavior has zero regression
+        ask = self.cli(
+            "work", "ask", "--kind", "nod", "是否允许继续推进？",
+            "--rec", "允许", "--if-undecided", "暂停", "--cost", "无",
+            "--repo", repo, "--json", cwd=repo, human=True,
+        )
+        self.assertEqual(ask.returncode, 0, ask.stdout + ask.stderr)
+        q = json.loads(ask.stdout)
+        self.assertTrue(q["id"].startswith("Q"), q)
+        self.assertEqual(q["owner"]["kind"], "nod")
+
+        # 5. `work --help` recommends `--kind` and documents `--class` as compatible alias
+        hlp = self.cli("work", "--help", cwd=repo, human=True)
+        self.assertEqual(hlp.returncode, 0, hlp.stdout + hlp.stderr)
+        self.assertIn("--kind feat|unblock|infra|docs", hlp.stdout)
+        self.assertIn("--class", hlp.stdout)
+
     def test_import_dag_rejections_dry_run_and_edges(self):
         repo = self.repo({"README.md": "hello\n"})
         brief_a = repo / "brief-a.md"

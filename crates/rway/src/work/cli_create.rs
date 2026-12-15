@@ -234,10 +234,11 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
         .and_then(|v| v.last())
         .cloned()
         .unwrap_or_default();
-    let work_class = match extra.get("--class").and_then(|v| v.last()) {
-        Some(raw) => validate_work_class(raw)?,
-        None => String::new(),
-    };
+    let work_class = resolve_work_class_flags(
+        extra.get("--kind").and_then(|v| v.last()).map(String::as_str),
+        extra.get("--class").and_then(|v| v.last()).map(String::as_str),
+    )?
+    .unwrap_or_default();
     let product = match wf.product {
         Some(p) => p,
         None => crate::config::repo_default_product(Path::new(&repo)).unwrap_or_default(),
@@ -980,10 +981,10 @@ pub(super) fn wait_cmd(args: &[String]) -> Res<i32> {
         Some(raw) => Some(crate::config::validate_relative_drop_path(raw, "--drop-path")?),
         None => None,
     };
-    let class_update = match extra.get("--class").and_then(|v| v.last()) {
-        Some(raw) => Some(validate_work_class(raw)?),
-        None => None,
-    };
+    let class_update = resolve_work_class_flags(
+        extra.get("--kind").and_then(|v| v.last()).map(String::as_str),
+        extra.get("--class").and_then(|v| v.last()).map(String::as_str),
+    )?;
     let files_update: Option<Vec<String>> = extra.get("--files").map(|raw_files| {
         let mut out = Vec::new();
         for raw in raw_files {
@@ -1021,7 +1022,7 @@ pub(super) fn wait_cmd(args: &[String]) -> Res<i32> {
         && wf.private.is_none()
         && !has_owner_field_updates
     {
-        return Err("work wait requires at least one condition (--title / --repo / --class / --product / --ref / --clear-refs / --private / --no-private / --files / --after-applied / --after-delivered / --after-work / --wait-owner / --needs-owner / --after-time / --needs-verify / --verify-on / --brief / --ask / --recommendation / --if-undecided / --cost / --drop-path / --no-auto / --clear)".into());
+        return Err("work wait requires at least one condition (--title / --repo / --kind / --class / --product / --ref / --clear-refs / --private / --no-private / --files / --after-applied / --after-delivered / --after-work / --wait-owner / --needs-owner / --after-time / --needs-verify / --verify-on / --brief / --ask / --recommendation / --if-undecided / --cost / --drop-path / --no-auto / --clear)".into());
     }
 
     let recorded_wait_on = !wf.wait_on.is_empty() || needs_owner_kind.is_some();

@@ -41,14 +41,40 @@ pub fn work_class_priority(cls: &str) -> u8 {
 }
 
 pub fn validate_work_class(raw: &str) -> Res<String> {
+    validate_work_class_flag("--class", raw)
+}
+
+pub fn validate_work_class_flag(flag: &str, raw: &str) -> Res<String> {
     let k = raw.trim();
     if WORK_CLASSES.contains(&k) {
         Ok(k.to_string())
     } else {
         Err(format!(
-            "invalid --class '{k}' (expected: {})",
+            "invalid {flag} '{k}' (expected: {})",
             WORK_CLASSES.join("|")
         ))
+    }
+}
+
+pub fn resolve_work_class_flags(
+    kind_raw: Option<&str>,
+    class_raw: Option<&str>,
+) -> Res<Option<String>> {
+    let from_kind = match kind_raw {
+        Some(raw) => Some(validate_work_class_flag("--kind", raw)?),
+        None => None,
+    };
+    let from_class = match class_raw {
+        Some(raw) => Some(validate_work_class_flag("--class", raw)?),
+        None => None,
+    };
+    match (from_kind, from_class) {
+        (Some(k), Some(c)) if k != c => Err(format!(
+            "conflicting value class: --kind '{k}' and --class '{c}' do not match (prefer --kind; --class is a compatible alias)"
+        )),
+        (Some(k), _) => Ok(Some(k)),
+        (None, Some(c)) => Ok(Some(c)),
+        (None, None) => Ok(None),
     }
 }
 

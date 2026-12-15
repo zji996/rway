@@ -848,6 +848,7 @@ pub(super) fn parse_wait_conditions(args: &[String], allow_clear: bool) -> Res<P
                 extra.entry(key.to_string()).or_default().push(raw);
             }
             "--needs-owner"
+            | "--kind"
             | "--class"
             | "--files"
             | "--done-when"
@@ -885,6 +886,7 @@ pub(super) fn parse_wait_conditions(args: &[String], allow_clear: bool) -> Res<P
                     "--after-time",
                     "--verify-on",
                     "--needs-owner",
+                    "--kind",
                     "--class",
                     "--files",
                     "--done-when",
@@ -919,9 +921,9 @@ pub(super) fn parse_wait_conditions(args: &[String], allow_clear: bool) -> Res<P
                         "--clear",
                         "--clear-refs",
                     ]);
-                    "delegate work wait <Wxx|Qxx|Dxxx> [--title TEXT] [--repo DIR] [--class C] [--product TAG] [--ref REF] [--clear-refs] [--private|--no-private] [--files P] [--after-applied X] [--after-work W] [--wait-owner Q] [--needs-owner K] [--drop-path P] [--brief FILE] [--no-auto] [--clear] [--json]"
+                    "delegate work wait <Wxx|Qxx|Dxxx> [--title TEXT] [--repo DIR] [--kind K] [--product TAG] [--ref REF] [--clear-refs] [--private|--no-private] [--files P] [--after-applied X] [--after-work W] [--wait-owner Q] [--needs-owner K] [--drop-path P] [--brief FILE] [--no-auto] [--clear] [--json]"
                 } else {
-                    "delegate work add \"<title>\" [--repo DIR] [--class C] [--product TAG] [--ref REF] [--private|--no-private] [--files P] [--done-when TEXT] [--brief FILE] [--after-applied X] [--needs-owner K] [--drop-path P] [--json]"
+                    "delegate work add \"<title>\" [--repo DIR] [--kind K] [--product TAG] [--ref REF] [--private|--no-private] [--files P] [--done-when TEXT] [--brief FILE] [--after-applied X] [--needs-owner K] [--drop-path P] [--json]"
                 };
                 return Err(unrecognized_arg(a, &valid, usage));
             }

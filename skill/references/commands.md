@@ -17,7 +17,7 @@
 | `reaccept [--json] <run> ["<新验收命令>"]` | 对 `rejected`（`acceptFailed` 且 worktree 仍在）的写任务原地重跑验收：传入新命令时覆盖 `meta.accept`（并清旧 `acceptRules`/`acceptAlso`），省略则复用原验收配置；通过后将状态恢复为 `delivered`、按正常审查漏斗补跑自动审查、重生 `card.json` 并同步刷新工作项/看板/索引；worktree 已清理或非 `acceptFailed` 状态时清晰报错退出 |
 | `busy <资源名>` | 有实际运行的匹配命令时逐行列 run、命令和持续秒数，退出 0；空闲无输出、退出 1 |
 | `wait [<run>...\|--all] [--since <SEQ>] [--max <时长>] [--ignore-stall] [--no-result] [--full] [--progress]` | 无参和带名字的 `wait <run>...` 默认同 `--any`：返回上次 wait 之后所有进入终态或提问态的 run（首个给全文，其余给一行摘要加 `result` 命令）；`--since <SEQ>` 仅返回 `seq > SEQ` 的事件并输出新游标，同时更新 `cursors.json`；`--ignore-stall` 忽略 `stall_warning` 事件不提前打断等待（继续等到 run 结束、提问或超时）；`--all` / `--until-all` 等全部（单次最多 50 分钟）。人读末行给本会话剩余数和原样重跑命令 |
-| `work [list\|show\|add\|ask\|wait\|close\|drop\|defer\|import-md\|import-dag] ...` | 统一工作表（7 态/6 列/卡片、`work ask` 一等所有者案头登记与 `--blocks` 原子阻塞、`--class`、`import-dag`、`--after-applied`、`owner:Qxx`、`--auto`、`defer` 误用护栏），见 [工作表](worktable.md) |
+| `work [list\|show\|add\|ask\|wait\|close\|drop\|defer\|import-md\|import-dag] ...` | 统一工作表（7 态/6 列/卡片、`work ask` 一等所有者案头登记与 `--blocks` 原子阻塞、`--kind`（兼容 `--class`）、`import-dag`、`--after-applied`、`owner:Qxx`、`--auto`、`defer` 误用护栏），见 [工作表](worktable.md) |
 | `table [<id> [<row_id>]\|refresh\|snooze] ...` | 仓库级只读外挂表 L0/L1/L2 查表、显式 `refreshCmd` 刷新与时间有界 `snooze`，见 [外挂表](tables.md) |
 | `fill stats [--since 24h] [--repo <路径>] [--all] [--json]` | 按当前 `fill.target` 统计 premerge 冲突率、返工率、未合入峰值、lane 排队占比、每 10 次交付 agy 周额度、只读 run 数与 agy 占比，并提示停止线（仅提醒不自动降档） |
 | `hook check [--format claude\|agy\|codex\|json] [--cwd <目录>]` | 零锁零 git Stop 钩子内核：默认严格按当前仓隔离（linked worktree 归主仓，同仓卡链 30m 穿透，跨仓穿透默认关闭、需设 `DELEGATE_STOP_HOOK_CROSS_REPO_PENETRATE=1` 开启）、单件渐进披露、Claude/`agy`/Codex 适配（损坏输入降级放行） |

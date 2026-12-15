@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rway`：`work add` / `work wait` 新增首选价值分类参数 `--kind feat|unblock|infra|docs` 以消除与 `start --class build|hard|review|design` 的语义冲突；保留 `--class` 为 100% 向后兼容别名（两者同时传入且值不同时报错拒绝），并保持 `work ask --kind nod|act|card|direction` 与存储/JSON 字段零变化。
+
 ## rway 7.5.0 - 2026-12-15
 
 - `rway` 7.5.0：TUI 事件时间线补齐 `work_updated` / `work_ready` 等工作事件中文语义、未知 `kind` 回退显示具体种类名（消除空白行与泛化 `事件 [仓]`），采用固定列宽并折叠同秒重复启动与连续同态更新（详情保留完整原始序号）；额度告警按 `pulse.rs` 真实状态分为缓存陈旧（灰 `额度·旧`）、低余量/耗尽预警（黄 `额度(!)`）与认证/身份失效（红 `额度(!)`）三层。

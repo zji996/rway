@@ -1165,7 +1165,7 @@ pub(super) fn render_card_with_eta(
     if !item.class.is_empty() {
         lines.push(format!("价值类别：{}", item.class));
     } else if item.is_missing_class() {
-        lines.push(format!("价值类别：缺类别（不参与补位，用 {} work wait <ID> --class feat|unblock|infra|docs 补齐）", crate::common::cli_name()));
+        lines.push(format!("价值类别：缺类别（不参与补位，用 {} work wait <ID> --kind feat|unblock|infra|docs 补齐）", crate::common::cli_name()));
     }
     if !item.product.is_empty() {
         lines.push(format!("产品归属：{}", item.product));
