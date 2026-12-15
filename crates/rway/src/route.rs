@@ -1844,10 +1844,15 @@ pub fn command(args: &[String]) -> Res<i32> {
         crate::help::print(Some("route"));
         return Ok(0);
     }
-    if sub != "explain" {
-        return Err(format!(
-            "unknown route subcommand {sub:?}: expected `explain`"
-        ));
+    match sub {
+        "explain" => {}
+        "promote" => return crate::route_ops::cmd_promote(&args[1..]),
+        "rollback" => return crate::route_ops::cmd_rollback(&args[1..]),
+        _ => {
+            return Err(format!(
+                "unknown route subcommand {sub:?}: expected `explain`, `promote`, or `rollback`"
+            ));
+        }
     }
     let rest = &args[1..];
     if rest.iter().any(|a| a == "-h" || a == "--help") {

@@ -64,6 +64,7 @@ mod repo_scope;
 mod resources;
 mod review;
 pub mod route;
+pub mod route_ops;
 mod runs;
 mod scout_first;
 mod source_build;

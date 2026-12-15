@@ -237,7 +237,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("fit", "Show or update the four-class model suitability & cost card (fit set; fit bench review; fit --json)."),
     (
         "route",
-        "Explain and audit unified model routing decisions (`route explain [--class ...] [--tier ...] [--model ...] [--role ...] [--purpose ...] [--image] [--candidate <alias>] [--json]`).",
+        "Explain, promote, and rollback unified model routing (`route explain ...`, `route promote <role> <alias>`, `route rollback`).",
     ),
     (
         "tiers",
@@ -865,15 +865,20 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("--json", "Print structured JSON output."),
         ]),
         "protocol" => ("", "Print one JSON line for harness adapters: protocol version, {cli} version, the caller session and its source variable, and each agent's tier, resolved binary, version and PATH entries it shadows.", &[]),
-        "route" => ("explain [--class build|hard|review|design] [--tier scout|review|write] [--model ALIAS] [--role NAME] [--purpose launch|review|high-risk-review|rework] [--thinking LEVEL] [--image] [--candidate ALIAS] [--json]", "Explain and audit unified model routing decisions using the exact same pure resolver (`route::resolve`) and live availability snapshot as real launches. Lists every candidate's eligibility or rejection codes, reference cost (`100k_in_10k_out_0_cache`), and `configDigest`; pass `--candidate <alias>` to compare a candidate side-by-side against the current production decision under identical policy constraints.", &[
-            ("--class build|hard|review|design", "Evaluate routing for a task class via `classModels.<class>` (string alias or `{\"role\": \"...\"}`)."),
-            ("--tier scout|review|write", "Evaluate routing for a purpose tier (`tiers.<tier>`), including schedule windows and live `maxActive` / `overflow: next`."),
-            ("--model ALIAS", "Evaluate an explicitly pinned model alias, `<backend>/<alias>`, or full `provider/id`."),
-            ("--role NAME", "Evaluate a declarative role (`roles.<NAME>`) directly (mutually exclusive with --model/--class/--tier)."),
-            ("--purpose PURPOSE", "Routing purpose: `launch` (default), `review`, `high-risk-review`, or `rework` (the latter two enforce `autoEscalate=true`)."),
-            ("--thinking LEVEL", "Override thinking level (`off|minimal|low|medium|high|xhigh`)."),
-            ("--image", "Require the `image` modality during candidate filtering."),
-            ("--candidate ALIAS", "Evaluate ALIAS under the exact same policy constraints and compare eligibility and reference cost side-by-side with the production decision."),
+        "route" => ("<explain|promote|rollback> [options]", "Explain, audit, atomically promote, and rollback unified model routing decisions.\n  - `{cli} route explain [--class ...] [--tier ...] [--model ...] [--role ...] [--purpose ...] [--thinking ...] [--image] [--candidate ALIAS] [--json]`\n  - `{cli} route promote <role> <alias> [--config PATH] [--dry-run] [--json]`\n  - `{cli} route rollback [--config PATH] [--dry-run] [--json]`", &[
+            ("explain", "Evaluate routing with the exact same pure resolver (`route::resolve`) and live availability snapshot as real launches; lists candidate evaluations, reference cost (`100k_in_10k_out_0_cache`), and `configDigest`."),
+            ("promote <role> <alias>", "Preflight `<alias>` against all static constraints of `<role>` (including `autoEscalate=true` if referenced by `review.highRiskModel`/`reworkModel`), save a single rollback snapshot (`route-rollback.json`), and atomically move `<alias>` to `roles.<role>.candidates[0]`."),
+            ("rollback", "Verify current `config.json` `configDigest` matches the rollback snapshot's `afterDigest` (refusing to overwrite concurrent edits), atomically restore `previousConfig`, and consume the snapshot."),
+            ("--class build|hard|review|design", "[explain] Evaluate routing for a task class via `classModels.<class>` (string alias or `{\"role\": \"...\"}`)."),
+            ("--tier scout|review|write", "[explain] Evaluate routing for a purpose tier (`tiers.<tier>`), including schedule windows and live `maxActive` / `overflow: next`."),
+            ("--model ALIAS", "[explain] Evaluate an explicitly pinned model alias, `<backend>/<alias>`, or full `provider/id`."),
+            ("--role NAME", "[explain] Evaluate a declarative role (`roles.<NAME>`) directly (mutually exclusive with --model/--class/--tier)."),
+            ("--purpose PURPOSE", "[explain] Routing purpose: `launch` (default), `review`, `high-risk-review`, or `rework` (the latter two enforce `autoEscalate=true`)."),
+            ("--thinking LEVEL", "[explain] Override thinking level (`off|minimal|low|medium|high|xhigh`)."),
+            ("--image", "[explain] Require the `image` modality during candidate filtering."),
+            ("--candidate ALIAS", "[explain] Evaluate ALIAS under the exact same policy constraints and compare eligibility and reference cost side-by-side with the production decision."),
+            ("--config PATH", "[promote|rollback] Target user `config.json` path (defaults to `~/.config/delegate/config.json`)."),
+            ("--dry-run", "[promote|rollback] Run full preflight/digest checks and preview the change without writing `config.json` or snapshot files."),
             ("--json", "Print structured camelCase JSON output."),
         ]),
         "help" => ("[--all | <command>]", "Show compact core help (12 core commands), full command list (`help --all`), or help for a specific subcommand (`help <command>`).", &[

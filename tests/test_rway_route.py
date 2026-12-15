@@ -94,11 +94,15 @@ class RwayRouteTests(unittest.TestCase):
         for args in (
             ("route", "--help"),
             ("route", "explain", "--help"),
+            ("route", "promote", "--help"),
+            ("route", "rollback", "--help"),
             ("help", "route"),
         ):
             res = self.cli(*args, human=True)
             self.assertEqual(res.returncode, 0, f"{args}: {res.stderr}")
             self.assertIn("explain", res.stdout)
+            self.assertIn("promote", res.stdout)
+            self.assertIn("rollback", res.stdout)
             self.assertIn("--candidate", res.stdout)
 
     def test_route_explain_matches_real_launch_for_class_role_and_image(self):
@@ -342,6 +346,297 @@ class RwayRouteTests(unittest.TestCase):
         data_scout = json.loads(exp_scout.stdout)
         self.assertEqual(data_scout["alias"], "vision-expensive")
         self.assertEqual(data_scout["modelId"], "p/write-m")
+
+    def _promote_config(self) -> dict:
+        return {
+            "thinking": "medium",
+            "models": {
+                "m-primary": {
+                    "model": "p/scout-m",
+                    "cost": "main",
+                    "capabilities": ["code", "deep"],
+                    "modalities": ["text", "image"],
+                    "contextTokens": 200000,
+                    "price": {"input": 3.0, "output": 12.0},
+                    "autoEscalate": True,
+                },
+                "m-next": {
+                    "model": "p/write-m",
+                    "cost": "main",
+                    "capabilities": ["code", "deep"],
+                    "modalities": ["text", "image"],
+                    "contextTokens": 256000,
+                    "price": {"input": 2.5, "output": 10.0},
+                    "autoEscalate": True,
+                },
+                "m-new": {
+                    "model": "p/review-m",
+                    "cost": "low",
+                    "capabilities": ["code", "deep"],
+                    "modalities": ["text", "image"],
+                    "contextTokens": 256000,
+                    "price": {"input": 1.5, "output": 6.0},
+                    "autoEscalate": True,
+                },
+                "m-no-deep": {
+                    "model": "p/m-nodeep",
+                    "cost": "low",
+                    "capabilities": ["code"],
+                    "modalities": ["text", "image"],
+                    "contextTokens": 200000,
+                    "price": {"input": 1.0, "output": 4.0},
+                    "autoEscalate": True,
+                },
+                "m-expensive": {
+                    "model": "p/m-exp",
+                    "cost": "high",
+                    "capabilities": ["code", "deep"],
+                    "modalities": ["text", "image"],
+                    "contextTokens": 200000,
+                    "price": {"input": 25.0, "output": 100.0},
+                    "autoEscalate": True,
+                },
+                "m-no-escalate": {
+                    "model": "p/m-noesc",
+                    "cost": "main",
+                    "capabilities": ["code", "deep"],
+                    "modalities": ["text", "image"],
+                    "contextTokens": 200000,
+                    "price": {"input": 2.0, "output": 8.0},
+                    "autoEscalate": False,
+                },
+            },
+            "roles": {
+                "deep-work": {
+                    "candidates": ["m-primary", "m-next"],
+                    "require": ["deep"],
+                    "modalities": ["image"],
+                    "minContextTokens": 128000,
+                    "maxCost": "main",
+                    "prefer": "ordered",
+                },
+                "high-risk-audit": {
+                    "candidates": ["m-primary"],
+                    "require": ["deep"],
+                    "maxCost": "main",
+                    "prefer": "ordered",
+                },
+                "rework-role": {
+                    "candidates": ["m-primary"],
+                    "require": ["deep"],
+                    "maxCost": "main",
+                    "prefer": "ordered",
+                },
+            },
+            "tiers": {
+                "scout": "m-primary",
+                "review": "m-primary",
+                "write": "m-primary",
+            },
+            "classModels": {
+                "hard": {"role": "deep-work"},
+            },
+            "review": {
+                "enabled": True,
+                "highRiskModel": {"role": "high-risk-audit"},
+                "reworkModel": {"role": "rework-role"},
+            },
+        }
+
+    def test_route_promote_dry_run_idempotent_and_rollback(self):
+        cfg_path = self.work / "isolated-config" / "config.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_before = json.dumps(self._promote_config(), indent=2) + "\n"
+        cfg_path.write_text(raw_before)
+        snap_path = cfg_path.parent / "route-rollback.json"
+
+        # 1. `--dry-run` is strictly read-only and creates no snapshot.
+        dry = self.cli(
+            "route", "promote", "deep-work", "m-new",
+            "--config", str(cfg_path), "--dry-run", "--json",
+            human=True,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        dry_data = json.loads(dry.stdout)
+        self.assertTrue(dry_data["ok"])
+        self.assertEqual(dry_data["mode"], "dry-run")
+        self.assertFalse(dry_data["changed"])
+        self.assertFalse(dry_data["snapshotWritten"])
+        self.assertEqual(dry_data["afterCandidates"], ["m-new", "m-primary", "m-next"])
+        self.assertEqual(cfg_path.read_text(), raw_before)
+        self.assertFalse(snap_path.exists())
+
+        # 2. Real promote inserts `m-new` at index 0 and writes single rollback snapshot.
+        prom = self.cli(
+            "route", "promote", "deep-work", "m-new",
+            "--config", str(cfg_path), "--json",
+            human=True,
+        )
+        self.assertEqual(prom.returncode, 0, prom.stderr)
+        prom_data = json.loads(prom.stdout)
+        self.assertTrue(prom_data["ok"])
+        self.assertTrue(prom_data["changed"])
+        self.assertTrue(prom_data["snapshotWritten"])
+        self.assertFalse(prom_data["alreadyPrimary"])
+        self.assertEqual(prom_data["beforeCandidates"], ["m-primary", "m-next"])
+        self.assertEqual(prom_data["afterCandidates"], ["m-new", "m-primary", "m-next"])
+        self.assertNotEqual(prom_data["beforeDigest"], prom_data["afterDigest"])
+
+        after_cfg = json.loads(cfg_path.read_text())
+        self.assertEqual(after_cfg["roles"]["deep-work"]["candidates"], ["m-new", "m-primary", "m-next"])
+        self.assertTrue(snap_path.exists())
+        snap_raw_first = snap_path.read_text()
+
+        # 3. Re-promoting `m-new` is idempotent: reports alreadyPrimary and does NOT overwrite snapshot.
+        idem = self.cli(
+            "route", "promote", "deep-work", "m-new",
+            "--config", str(cfg_path), "--json",
+            human=True,
+        )
+        self.assertEqual(idem.returncode, 0, idem.stderr)
+        idem_data = json.loads(idem.stdout)
+        self.assertTrue(idem_data["ok"])
+        self.assertTrue(idem_data["alreadyPrimary"])
+        self.assertFalse(idem_data["changed"])
+        self.assertFalse(idem_data["snapshotWritten"])
+        self.assertEqual(snap_path.read_text(), snap_raw_first)
+
+        # 4. Rollback `--dry-run` validates digest without mutating config or snapshot.
+        rb_dry = self.cli(
+            "route", "rollback", "--config", str(cfg_path), "--dry-run", "--json", human=True
+        )
+        self.assertEqual(rb_dry.returncode, 0, rb_dry.stderr)
+        rb_dry_data = json.loads(rb_dry.stdout)
+        self.assertTrue(rb_dry_data["ok"])
+        self.assertEqual(rb_dry_data["mode"], "dry-run")
+        self.assertFalse(rb_dry_data["restored"])
+        self.assertTrue(snap_path.exists())
+
+        # 5. Real rollback restores exact original bytes and consumes snapshot.
+        rb = self.cli("route", "rollback", "--config", str(cfg_path), "--json", human=True)
+        self.assertEqual(rb.returncode, 0, rb.stderr)
+        rb_data = json.loads(rb.stdout)
+        self.assertTrue(rb_data["ok"])
+        self.assertTrue(rb_data["restored"])
+        self.assertTrue(rb_data["snapshotConsumed"])
+        self.assertEqual(rb_data["restoredDigest"], prom_data["beforeDigest"])
+        self.assertEqual(cfg_path.read_text(), raw_before)
+        self.assertFalse(snap_path.exists())
+
+        # 6. Second rollback fails closed (snapshot already consumed).
+        rb2 = self.cli("route", "rollback", "--config", str(cfg_path), "--json", human=True)
+        self.assertEqual(rb2.returncode, 1, rb2.stdout + rb2.stderr)
+        rb2_data = json.loads(rb2.stdout)
+        self.assertFalse(rb2_data["ok"])
+        self.assertEqual(rb2_data["code"], "snapshot_missing")
+
+    def test_route_promote_fail_closed_on_ineligible_candidates(self):
+        cfg_path = self.work / "fail-closed-config" / "config.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_before = json.dumps(self._promote_config(), indent=2) + "\n"
+        cfg_path.write_text(raw_before)
+        snap_path = cfg_path.parent / "route-rollback.json"
+
+        cases = [
+            ("deep-work", "m-no-deep", "no_eligible_candidate", "missing_capability"),
+            ("deep-work", "m-expensive", "no_eligible_candidate", "exceeds_max_cost"),
+            ("high-risk-audit", "m-no-escalate", "auto_escalate_denied", "auto_escalate_not_allowed"),
+            ("rework-role", "m-no-escalate", "auto_escalate_denied", "auto_escalate_not_allowed"),
+        ]
+        for role, alias, expected_code, expected_rej in cases:
+            res = self.cli(
+                "route", "promote", role, alias,
+                "--config", str(cfg_path), "--json",
+                human=True,
+            )
+            self.assertEqual(res.returncode, 1, f"{role}/{alias}: {res.stdout} {res.stderr}")
+            data = json.loads(res.stdout)
+            self.assertFalse(data["ok"])
+            self.assertEqual(data["code"], expected_code)
+            self.assertEqual(data["evaluations"][0]["rejections"][0]["code"], expected_rej)
+            # Config bytes untouched and no snapshot written
+            self.assertEqual(cfg_path.read_text(), raw_before)
+            self.assertFalse(snap_path.exists())
+
+    def test_route_rollback_refuses_overwrite_on_concurrent_edit(self):
+        cfg_path = self.work / "concurrent-config" / "config.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(self._promote_config(), indent=2) + "\n")
+
+        prom = self.cli(
+            "route", "promote", "deep-work", "m-next",
+            "--config", str(cfg_path), "--json",
+            human=True,
+        )
+        self.assertEqual(prom.returncode, 0, prom.stderr)
+
+        # External manual edit after promote
+        edited = json.loads(cfg_path.read_text())
+        edited["thinking"] = "high"
+        edited_raw = json.dumps(edited, indent=2) + "\n"
+        cfg_path.write_text(edited_raw)
+
+        # Rollback MUST refuse to overwrite and report digest drift
+        rb = self.cli("route", "rollback", "--config", str(cfg_path), "--json", human=True)
+        self.assertEqual(rb.returncode, 1, rb.stdout + rb.stderr)
+        rb_data = json.loads(rb.stdout)
+        self.assertFalse(rb_data["ok"])
+        self.assertEqual(rb_data["code"], "config_digest_mismatch")
+        self.assertNotEqual(rb_data["expectedDigest"], rb_data["currentDigest"])
+        # External edit preserved intact
+        self.assertEqual(cfg_path.read_text(), edited_raw)
+        self.assertTrue((cfg_path.parent / "route-rollback.json").exists())
+
+    def test_route_promote_and_rollback_isolate_inflight_runs(self):
+        self._write_user_config(self._promote_config())
+        self.fake_pi([fixtures.answer("first run"), fixtures.SETTLED])
+
+        # 1. Launch run #1 before promote -> selects `m-primary` (p/scout-m)
+        state1 = self.outcome(
+            self.cli("run", "--read-only", "--class", "hard", "--name", "inflight-1", "task 1")
+        )
+        meta1_path = Path(state1["dir"]) / "meta.json"
+        meta1_before = meta1_path.read_text()
+        meta1_json = json.loads(meta1_before)
+        self.assertEqual(meta1_json["modelName"], "m-primary")
+        self.assertEqual(meta1_json["model"], "p/scout-m")
+        digest_before = meta1_json["routeDecision"]["configDigest"]
+
+        # 2. Promote `m-next` (p/write-m) on user default config
+        prom = self.cli("route", "promote", "deep-work", "m-next", "--json", human=True)
+        self.assertEqual(prom.returncode, 0, prom.stderr)
+        self.assertTrue(json.loads(prom.stdout)["changed"])
+
+        # Run #1's persisted meta.json is completely unchanged
+        self.assertEqual(meta1_path.read_text(), meta1_before)
+
+        # 3. New run #2 immediately uses promoted `m-next` (p/write-m)
+        self.fake_pi([fixtures.answer("second run"), fixtures.SETTLED])
+        state2 = self.outcome(
+            self.cli("run", "--read-only", "--class", "hard", "--name", "after-promote", "task 2")
+        )
+        meta2_path = Path(state2["dir"]) / "meta.json"
+        meta2_before = meta2_path.read_text()
+        meta2_json = json.loads(meta2_before)
+        self.assertEqual(meta2_json["modelName"], "m-next")
+        self.assertEqual(meta2_json["model"], "p/write-m")
+        self.assertNotEqual(meta2_json["routeDecision"]["configDigest"], digest_before)
+
+        # 4. Rollback -> run #1 and run #2 meta.json both remain untouched; new run #3 reverts to `m-primary`
+        rb = self.cli("route", "rollback", "--json", human=True)
+        self.assertEqual(rb.returncode, 0, rb.stderr)
+        self.assertTrue(json.loads(rb.stdout)["restored"])
+        self.assertEqual(meta1_path.read_text(), meta1_before)
+        self.assertEqual(meta2_path.read_text(), meta2_before)
+
+        self.fake_pi([fixtures.answer("third run"), fixtures.SETTLED])
+        state3 = self.outcome(
+            self.cli("run", "--read-only", "--class", "hard", "--name", "after-rollback", "task 3")
+        )
+        meta3_json = json.loads((Path(state3["dir"]) / "meta.json").read_text())
+        self.assertEqual(meta3_json["modelName"], "m-primary")
+        self.assertEqual(meta3_json["model"], "p/scout-m")
+        self.assertEqual(meta3_json["routeDecision"]["configDigest"], digest_before)
 
 
 if __name__ == "__main__":
