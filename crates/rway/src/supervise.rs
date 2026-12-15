@@ -1930,18 +1930,21 @@ pub(crate) struct ReworkEscalationSpec {
     pub agent: &'static str,
 }
 
-/// True when `target` is a valid non-carbon escalation strictly above `(current_model, current_thinking)`.
-/// Never escalates out of (or downgrades from) a `carbon` model.
+/// Structured reason why rework escalation was skipped or paused (fail-closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReworkEscalationSkip {
+    pub code: String,
+    pub reason: String,
+}
+
+/// True when `target` is strictly above `(current_model, current_thinking)`.
 pub(crate) fn is_strictly_higher_target(
     current_model: &str,
     current_thinking: &str,
     target_model: &str,
     target_thinking: &str,
 ) -> bool {
-    if target_model.is_empty()
-        || crate::review::is_carbon_model(current_model)
-        || crate::review::is_carbon_model(target_model)
-    {
+    if target_model.is_empty() {
         return false;
     }
     if target_model == current_model {
@@ -1951,95 +1954,247 @@ pub(crate) fn is_strictly_higher_target(
     }
 }
 
-/// Pure configuration-level resolution of the higher-tier rework escalation target (no external
-/// binary I/O), without hardcoding private model names.
+fn format_rework_no_eligible_reason(err: &crate::route::NoEligibleModel) -> String {
+    let has_high_cost_guard = err.evaluations.iter().any(|e| {
+        e.rejections
+            .iter()
+            .any(|r| r.code == crate::route::RejectionCode::HighCostEscalateRequiresBudget)
+    });
+    let has_auto_escalate_denied = err.evaluations.iter().any(|e| {
+        e.rejections
+            .iter()
+            .any(|r| r.code == crate::route::RejectionCode::AutoEscalateNotAllowed)
+    });
+    let hint = if err.code == "auto_escalate_denied" && has_high_cost_guard && !has_auto_escalate_denied {
+        "；迁移提示：cost=high 模型用于自动返工升档须经带 \"maxCost\": \"high\" 预算上限的 role 显式授权"
+    } else if err.code == "auto_escalate_denied" {
+        "；迁移提示：请在目标 models.<alias> 中显式声明 \"autoEscalate\": true（若 cost=high 须经带 \"maxCost\": \"high\" 的 role 授权），或改用含合格候选的 {\"role\": \"...\"}"
+    } else {
+        ""
+    };
+    format!("返工升档未触发（{}）：{}{}", err.code, err.summary, hint)
+}
+
+/// Collect aliases matching `(current_model, current_thinking)` (or same model at equal/lower
+/// thinking) so `route::resolve()` excludes them via `exclude_aliases` and never re-selects the
+/// just-failed target.
+fn current_rework_exclude_aliases(
+    config: &Value,
+    current_model: &str,
+    current_thinking: &str,
+    listed: &[crate::models::PiModel],
+) -> Vec<String> {
+    let mut excluded = Vec::new();
+    if !current_model.is_empty() {
+        excluded.push(current_model.to_string());
+    }
+    let cur_rank = thinking_rank(current_thinking);
+    if let Some(models_map) = config.get("models").and_then(Value::as_object) {
+        for (alias, val) in models_map {
+            let matches_model = crate::models::alias_model(val) == Some(current_model)
+                || crate::models::resolve_model(alias, config, listed)
+                    .ok()
+                    .as_deref()
+                    == Some(current_model);
+            if !matches_model {
+                continue;
+            }
+            let alias_think = crate::models::thinking(None, &json!(alias), config)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if thinking_rank(&alias_think) <= cur_rank && !excluded.iter().any(|x| x == alias) {
+                excluded.push(alias.clone());
+            }
+        }
+    }
+    excluded
+}
+
+/// Pure configuration-level resolution of the rework escalation target through `route::resolve()`.
 ///
 /// Priority:
-/// 1. `config.classModels.hard` (e.g. `recommended-agy.json`: `build: neon-med` -> `hard: neon`)
-/// 2. Any alias in `config.models` sharing the same resolved model ID as `current_model` with a
-///    strictly higher thinking rank.
+/// 1. `config.review.reworkModel` (string alias or `{"role": "..."}`) — fail-closed when configured.
+/// 2. `config.classModels.hard` (string alias or `{"role": "..."}`) — only when `review.reworkModel`
+///    is unset.
+/// 3. Deterministic scan of `config.models` for an alias on the same base model with strictly higher
+///    thinking and `autoEscalate: true`.
 ///
-/// Safety guards:
-/// - Never escalates when `current_model` is already a `carbon` model, and never selects `carbon`.
-/// - Cross-model candidates (`target_model != current_model`) are allowed ONLY when config `cost`
-///   proves the target is strictly higher than the current model (`low < main < high`), preventing
-///   silent downgrades (e.g. `opus`/`sonnet` `cost: "high"` -> `neon` `cost: "main"`).
+/// Safety guards (enforced by `route::resolve()` with `RoutePurpose::ReworkEscalation`):
+/// - `require_auto_escalate = true`: candidates MUST declare `autoEscalate: true` (`None` / `false`
+///   rejected); `cost == High` requires an explicit `maxCost: "high"` budget boundary.
+/// - `exclude_aliases`: prevents re-selecting the currently failing alias/model.
+/// - No cost downgrade: never downgrades cross-model to a lower `cost` tier.
+pub(crate) fn resolve_rework_escalation_decision(
+    config: &Value,
+    current_model: &str,
+    current_thinking: &str,
+    listed: &[crate::models::PiModel],
+) -> Result<ReworkEscalationSpec, ReworkEscalationSkip> {
+    if current_model.is_empty() {
+        return Err(ReworkEscalationSkip {
+            code: "empty_current_model".to_string(),
+            reason: "当前模型为空，跳过返工升档".to_string(),
+        });
+    }
+
+    let exclude_aliases =
+        current_rework_exclude_aliases(config, current_model, current_thinking, listed);
+    let current_cost = model_cost_rank(config, current_model, listed);
+    let avail = crate::route::RouteAvailability::default();
+
+    let validate_decision = |decision: crate::route::RouteDecision,
+                             allow_same_cost_cross_model: bool|
+     -> Result<ReworkEscalationSpec, ReworkEscalationSkip> {
+        let think = decision.thinking.clone().unwrap_or_default();
+        if !is_strictly_higher_target(current_model, current_thinking, &decision.model_id, &think) {
+            return Err(ReworkEscalationSkip {
+                code: "not_strictly_higher".to_string(),
+                reason: format!(
+                    "目标 '{}'（{}, thinking={}）不高于当前模型（{}, thinking={}），跳过返工升档",
+                    decision.alias, decision.model_id, think, current_model, current_thinking
+                ),
+            });
+        }
+        if decision.model_id != current_model {
+            let target_cost = alias_cost_rank(config, &decision.alias)
+                .or_else(|| model_cost_rank(config, &decision.model_id, listed));
+            if allow_same_cost_cross_model {
+                if matches!((current_cost, target_cost), (Some(cur), Some(tgt)) if tgt < cur) {
+                    return Err(ReworkEscalationSkip {
+                        code: "cost_downgrade_blocked".to_string(),
+                        reason: format!(
+                            "目标 '{}' 的成本档位低于当前模型，拒绝跨模型降级",
+                            decision.alias
+                        ),
+                    });
+                }
+            } else {
+                match (current_cost, target_cost) {
+                    (Some(cur), Some(tgt)) if tgt > cur => {}
+                    _ => {
+                        return Err(ReworkEscalationSkip {
+                            code: "unproven_cost_upgrade".to_string(),
+                            reason: format!(
+                                "目标 '{}' 无法证明高于当前模型成本档位，拒绝未经 review.reworkModel 显式配置的跨模型切换",
+                                decision.alias
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        let col = agents::colleague(&decision.model_id);
+        Ok(ReworkEscalationSpec {
+            model: decision.model_id,
+            model_name: decision.alias,
+            thinking: decision.thinking.filter(|t| !t.is_empty()),
+            agent: col,
+        })
+    };
+
+    // 1. Explicit `review.reworkModel` (alias or `{"role": "..."}`): strictly fail-closed.
+    let rw_val = &config["review"]["reworkModel"];
+    if !rw_val.is_null() && !rw_val.as_str().is_some_and(|s| s.trim().is_empty()) {
+        let rw_ref = crate::models::ModelOrRoleRef::from_value(rw_val, "review.reworkModel")
+            .map_err(|err| ReworkEscalationSkip {
+                code: "invalid_rework_model".to_string(),
+                reason: format!("review.reworkModel 配置非法：{err}"),
+            })?;
+        let mut req = crate::route::RouteRequest::new(
+            crate::route::RoutePurpose::ReworkEscalation,
+            crate::route::RouteTarget::ModelOrRole(rw_ref),
+        );
+        req.exclude_aliases = exclude_aliases;
+        let decision = crate::route::resolve(&req, config, &avail).map_err(|no_elig| {
+            ReworkEscalationSkip {
+                code: no_elig.code.clone(),
+                reason: format_rework_no_eligible_reason(&no_elig),
+            }
+        })?;
+        return validate_decision(decision, true);
+    }
+
+    let mut last_skip: Option<ReworkEscalationSkip> = None;
+
+    // 2. Legacy fallback: `classModels.hard` (still routed through `route::resolve()` with
+    //    `require_auto_escalate = true` and `exclude_aliases`).
+    if config
+        .get("classModels")
+        .and_then(|c| c.get("hard"))
+        .is_some_and(|v| !v.is_null())
+    {
+        let mut req = crate::route::RouteRequest::new(
+            crate::route::RoutePurpose::ReworkEscalation,
+            crate::route::RouteTarget::Class("hard".to_string()),
+        );
+        req.exclude_aliases = exclude_aliases.clone();
+        match crate::route::resolve(&req, config, &avail) {
+            Ok(decision) => match validate_decision(decision, false) {
+                Ok(spec) => return Ok(spec),
+                Err(skip) => last_skip = Some(skip),
+            },
+            Err(no_elig) => {
+                last_skip = Some(ReworkEscalationSkip {
+                    code: no_elig.code.clone(),
+                    reason: format_rework_no_eligible_reason(&no_elig),
+                });
+            }
+        }
+    }
+
+    // 3. Fallback: deterministic scan of `config.models` for an alias on the same base model with
+    //    strictly higher thinking and `autoEscalate: true` (validated by `route::resolve()`).
+    if let Some(aliases) = config.get("models").and_then(Value::as_object) {
+        let mut keys: Vec<&String> = aliases.keys().collect();
+        keys.sort();
+        let mut best: Option<(u8, ReworkEscalationSpec)> = None;
+        for key in keys {
+            let mut req = crate::route::RouteRequest::new(
+                crate::route::RoutePurpose::ReworkEscalation,
+                crate::route::RouteTarget::ModelOrRole(crate::models::ModelOrRoleRef::Alias(
+                    key.clone(),
+                )),
+            );
+            req.exclude_aliases = exclude_aliases.clone();
+            let Ok(decision) = crate::route::resolve(&req, config, &avail) else {
+                continue;
+            };
+            if decision.model_id != current_model {
+                continue;
+            }
+            let think = decision.thinking.as_deref().unwrap_or("");
+            let rank = thinking_rank(think);
+            if rank <= thinking_rank(current_thinking) {
+                continue;
+            }
+            let prefer = best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank);
+            if prefer {
+                if let Ok(spec) = validate_decision(decision, false) {
+                    best = Some((rank, spec));
+                }
+            }
+        }
+        if let Some((_, spec)) = best {
+            return Ok(spec);
+        }
+    }
+
+    Err(last_skip.unwrap_or_else(|| ReworkEscalationSkip {
+        code: "no_rework_escalation_target".to_string(),
+        reason: "未找到合格的返工升档目标（请配置 review.reworkModel 并确保候选模型声明 autoEscalate: true）".to_string(),
+    }))
+}
+
+/// Pure configuration-level resolution of the higher-tier rework escalation target (no external
+/// binary I/O), routed via `route::resolve()`.
 pub(crate) fn resolve_rework_escalation_spec(
     config: &Value,
     current_model: &str,
     current_thinking: &str,
     listed: &[crate::models::PiModel],
 ) -> Option<ReworkEscalationSpec> {
-    if current_model.is_empty() || crate::review::is_carbon_model(current_model) {
-        return None;
-    }
-    let current_cost = model_cost_rank(config, current_model, listed);
-    let try_alias = |raw_alias: &str| -> Option<ReworkEscalationSpec> {
-        let resolved = crate::models::resolve_model(raw_alias, config, listed).ok()?;
-        let think = crate::models::thinking(None, &json!(raw_alias), config)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        if !is_strictly_higher_target(current_model, current_thinking, &resolved, &think) {
-            return None;
-        }
-        if resolved != current_model {
-            let target_cost = alias_cost_rank(config, raw_alias)
-                .or_else(|| model_cost_rank(config, &resolved, listed));
-            match (current_cost, target_cost) {
-                (Some(cur), Some(tgt)) if tgt > cur => {}
-                _ => return None,
-            }
-        }
-        let col = agents::colleague(&resolved);
-        let alias = crate::models::selected_alias(raw_alias, config).to_string();
-        Some(ReworkEscalationSpec {
-            model: resolved,
-            model_name: alias,
-            thinking: (!think.is_empty()).then_some(think),
-            agent: col,
-        })
-    };
-
-    if let Some(hard_alias) = config
-        .get("classModels")
-        .and_then(|c| c.get("hard"))
-        .and_then(|v| crate::models::resolve_ref_first_alias(v, config))
-    {
-        if let Some(spec) = try_alias(hard_alias) {
-            return Some(spec);
-        }
-    }
-
-    // Fallback: deterministic scan of `config.models` for an alias on the same base model with
-    // strictly higher thinking (e.g. `<alias>-med` -> `<alias>` at `high`).
-    let aliases = config.get("models").and_then(Value::as_object)?;
-    let mut keys: Vec<&String> = aliases.keys().collect();
-    keys.sort();
-    let mut best: Option<(u8, ReworkEscalationSpec)> = None;
-    for key in keys {
-        let Ok(resolved) = crate::models::resolve_model(key, config, listed) else {
-            continue;
-        };
-        if resolved != current_model || crate::review::is_carbon_model(&resolved) {
-            continue;
-        }
-        let think = crate::models::thinking(None, &json!(key), config)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let rank = thinking_rank(&think);
-        if rank <= thinking_rank(current_thinking) {
-            continue;
-        }
-        let prefer = best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank);
-        if prefer {
-            if let Some(spec) = try_alias(key) {
-                best = Some((rank, spec));
-            }
-        }
-    }
-    best.map(|(_, v)| v)
+    resolve_rework_escalation_decision(config, current_model, current_thinking, listed).ok()
 }
 
 /// Resolve the higher-tier rework escalation target from config and attach colleague binary
@@ -2059,17 +2214,26 @@ pub(crate) fn resolve_rework_escalation_target(
         "agent": spec.agent,
         "agentBin": bin,
         "agentVersion": ver,
+        "autoEscalate": true,
     }))
 }
 
-/// Return the snapshotted `meta["reworkEscalation"]` target if it is still strictly higher than
-/// the author's current `(model, thinking)`.
+/// Return the snapshotted `meta["reworkEscalation"]` target if it is authorized (`autoEscalate != false`)
+/// and strictly higher than the author's current `(model, thinking)`.
 pub(crate) fn active_rework_escalation_target(meta: &Value) -> Option<Value> {
     let target = meta.get("reworkEscalation").filter(|v| v.is_object())?;
+    if target.get("autoEscalate").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
     let cur_model = s(meta, "model");
     let cur_thinking = s(meta, "thinking");
+    let cur_alias = s(meta, "modelName");
     let tgt_model = s(target, "model");
     let tgt_thinking = s(target, "thinking");
+    let tgt_alias = s(target, "modelName");
+    if !cur_alias.is_empty() && cur_alias == tgt_alias {
+        return None;
+    }
     if is_strictly_higher_target(cur_model, cur_thinking, tgt_model, tgt_thinking) {
         Some(target.clone())
     } else {
@@ -5785,7 +5949,7 @@ mod token_tests {
     }
 
     #[test]
-    fn resolve_rework_escalation_spec_covers_class_models_fallback_and_no_downgrade() {
+    fn resolve_rework_escalation_spec_covers_rework_model_roles_auto_escalate_and_no_downgrade() {
         let cfg = json!({
             "models": {
                 "worker-med": {
@@ -5796,12 +5960,14 @@ mod token_tests {
                 "worker-high": {
                     "model": "agy/demo-worker",
                     "thinking": "high",
-                    "cost": "main"
+                    "cost": "main",
+                    "autoEscalate": true
                 },
                 "worker-xhigh": {
                     "model": "agy/demo-worker",
                     "thinking": "xhigh",
-                    "cost": "main"
+                    "cost": "main",
+                    "autoEscalate": true
                 },
                 "lite": {
                     "model": "agy/demo-lite",
@@ -5813,24 +5979,112 @@ mod token_tests {
                     "thinking": "high",
                     "cost": "high"
                 },
-                "carbon": {
-                    "model": "agy/gemini-4-carbon",
-                    "thinking": "medium",
-                    "cost": "high"
+                "expensive-denied": {
+                    "model": "acme/zephyr-pro",
+                    "thinking": "high",
+                    "cost": "high",
+                    "autoEscalate": false
+                },
+                "expensive-unset": {
+                    "model": "acme/zephyr-pro",
+                    "thinking": "high",
+                    "cost": "main"
+                },
+                "zephyr-ok": {
+                    "model": "acme/zephyr-pro",
+                    "thinking": "high",
+                    "cost": "main",
+                    "autoEscalate": true
+                },
+                "zephyr-high-budget": {
+                    "model": "acme/zephyr-max",
+                    "thinking": "high",
+                    "cost": "high",
+                    "autoEscalate": true
                 },
                 "untagged": {
                     "model": "agy/demo-untagged",
                     "thinking": "medium"
                 }
             },
+            "roles": {
+                "rework-pool": {
+                    "candidates": ["worker-med", "expensive-denied", "expensive-unset", "zephyr-ok"],
+                    "maxCost": "main"
+                },
+                "rework-high-no-budget": {
+                    "candidates": ["zephyr-high-budget"]
+                },
+                "rework-high-budget": {
+                    "candidates": ["zephyr-high-budget"],
+                    "maxCost": "high"
+                }
+            },
             "classModels": {
                 "build": "worker-med",
                 "hard": "worker-high",
-                "design": "carbon"
+                "design": "expensive-denied"
             }
         });
 
-        // 1. `classModels.hard` hits directly (`medium -> high` on same base model).
+        // 1. Explicit `review.reworkModel: {"role": "rework-pool"}` excludes current alias
+        //    `worker-med`, skips `autoEscalate: false` / omitted `None`, and selects `zephyr-ok`.
+        let mut cfg_rework_role = cfg.clone();
+        cfg_rework_role["review"] = json!({"reworkModel": {"role": "rework-pool"}});
+        let role_spec =
+            resolve_rework_escalation_spec(&cfg_rework_role, "agy/demo-worker", "medium", &[])
+                .expect("role rework-pool should escalate to zephyr-ok");
+        assert_eq!(role_spec.model_name, "zephyr-ok");
+        assert_eq!(role_spec.model, "acme/zephyr-pro");
+        assert_eq!(role_spec.thinking.as_deref(), Some("high"));
+
+        // 2. Rework escalation NEVER selects back the currently failing model/alias (`exclude_aliases`).
+        let repeat_err = resolve_rework_escalation_decision(
+            &cfg_rework_role,
+            "acme/zephyr-pro",
+            "high",
+            &[],
+        )
+        .expect_err("must not re-select the same failing model acme/zephyr-pro");
+        assert_eq!(repeat_err.code, "no_eligible_candidate");
+
+        // 3. Explicit `review.reworkModel` with `autoEscalate: false` or omitted `None` fails
+        //    closed with a clear migration hint (never bypasses to `classModels.hard`).
+        let mut cfg_rework_denied = cfg.clone();
+        cfg_rework_denied["review"] = json!({"reworkModel": "expensive-unset"});
+        let denied_err = resolve_rework_escalation_decision(
+            &cfg_rework_denied,
+            "agy/demo-worker",
+            "medium",
+            &[],
+        )
+        .expect_err("autoEscalate=None must be rejected for rework escalation");
+        assert_eq!(denied_err.code, "auto_escalate_denied");
+        assert!(denied_err.reason.contains("autoEscalate"));
+
+        // 4. `cost: "high"` with `autoEscalate: true` requires explicit `maxCost: "high"` budget.
+        let mut cfg_high_no_budget = cfg.clone();
+        cfg_high_no_budget["review"] = json!({"reworkModel": {"role": "rework-high-no-budget"}});
+        let budget_err = resolve_rework_escalation_decision(
+            &cfg_high_no_budget,
+            "agy/demo-worker",
+            "medium",
+            &[],
+        )
+        .expect_err("cost=high without maxCost=high must be rejected");
+        assert_eq!(budget_err.code, "auto_escalate_denied");
+        assert!(budget_err.reason.contains("maxCost"));
+
+        let mut cfg_high_budget = cfg.clone();
+        cfg_high_budget["review"] = json!({"reworkModel": {"role": "rework-high-budget"}});
+        let budget_ok =
+            resolve_rework_escalation_spec(&cfg_high_budget, "agy/demo-worker", "medium", &[])
+                .expect("cost=high with autoEscalate=true and maxCost=high should pass");
+        assert_eq!(budget_ok.model_name, "zephyr-high-budget");
+        assert_eq!(budget_ok.model, "acme/zephyr-max");
+
+        // 5. Legacy `classModels.hard` (when `review.reworkModel` unset) hits directly when
+        //    authorized (`autoEscalate: true`, `medium -> high` on same base model).
         let spec = resolve_rework_escalation_spec(&cfg, "agy/demo-worker", "medium", &[])
             .expect("should escalate worker-med -> worker-high via classModels.hard");
         assert_eq!(spec.model, "agy/demo-worker");
@@ -5838,8 +6092,9 @@ mod token_tests {
         assert_eq!(spec.thinking.as_deref(), Some("high"));
         assert_eq!(spec.agent, "agy");
 
-        // 2. Without `classModels.hard`, falls back to scanning `config.models` for the smallest
-        //    strictly higher thinking alias on the same base model (`worker-high`, not `worker-xhigh`).
+        // 6. Without `review.reworkModel` or `classModels.hard`, falls back to scanning
+        //    `config.models` for the smallest strictly higher thinking alias with `autoEscalate: true`
+        //    on the same base model (`worker-high`, not `worker-xhigh`).
         let mut cfg_no_hard = cfg.clone();
         cfg_no_hard["classModels"] = json!({"build": "worker-med"});
         let fallback_spec =
@@ -5848,95 +6103,84 @@ mod token_tests {
         assert_eq!(fallback_spec.model_name, "worker-high");
         assert_eq!(fallback_spec.thinking.as_deref(), Some("high"));
 
-        // 3. When `classModels.hard` is set to `carbon`, reject `carbon` and fall back to
-        //    `config.models` same-base higher thinking.
-        let mut cfg_carbon_hard = cfg.clone();
-        cfg_carbon_hard["classModels"]["hard"] = json!("carbon");
-        let after_carbon =
-            resolve_rework_escalation_spec(&cfg_carbon_hard, "agy/demo-worker", "medium", &[])
-                .expect("should reject carbon hard and fall back to worker-high");
-        assert_eq!(after_carbon.model_name, "worker-high");
-        assert_eq!(after_carbon.model, "agy/demo-worker");
+        // 7. When `classModels.hard` points to an `autoEscalate: false` model, reject it and fall
+        //    back to `config.models` same-base higher thinking (`worker-high`).
+        let mut cfg_denied_hard = cfg.clone();
+        cfg_denied_hard["classModels"]["hard"] = json!("expensive-denied");
+        let after_denied =
+            resolve_rework_escalation_spec(&cfg_denied_hard, "agy/demo-worker", "medium", &[])
+                .expect("should reject autoEscalate=false hard and fall back to worker-high");
+        assert_eq!(after_denied.model_name, "worker-high");
+        assert_eq!(after_denied.model, "agy/demo-worker");
 
-        // 4. Current model is `carbon` (e.g. `--class design`): NEVER downgrade to `classModels.hard`.
-        assert!(
-            resolve_rework_escalation_spec(&cfg, "agy/gemini-4-carbon", "medium", &[]).is_none(),
-            "carbon writer must never be downgraded to classModels.hard"
-        );
-        assert!(!is_strictly_higher_target(
-            "agy/gemini-4-carbon",
-            "medium",
-            "agy/demo-worker",
-            "high"
-        ));
-
-        // 5. Current model has higher `cost` (`high`, e.g. opus/sonnet) than `classModels.hard`
-        //    (`main`): NEVER downgrade cross-model.
+        // 8. Current model has higher `cost` (`high`) than `classModels.hard` (`main`): NEVER downgrade.
         assert!(
             resolve_rework_escalation_spec(&cfg, "agy/demo-flagship", "high", &[]).is_none(),
             "high-cost model must never be downgraded to main-cost classModels.hard"
         );
+        // Same no-downgrade protection applies even with explicit `review.reworkModel`.
+        assert!(
+            resolve_rework_escalation_spec(&cfg_rework_role, "agy/demo-flagship", "high", &[])
+                .is_none(),
+            "high-cost model must never be downgraded to main-cost review.reworkModel"
+        );
 
-        // 6. Cross-model true escalation (`low` -> `main`): allowed.
+        // 9. Cross-model true escalation (`low` -> `main`): allowed.
         let low_to_main = resolve_rework_escalation_spec(&cfg, "agy/demo-lite", "high", &[])
             .expect("low-cost model should escalate to main-cost classModels.hard");
         assert_eq!(low_to_main.model_name, "worker-high");
         assert_eq!(low_to_main.model, "agy/demo-worker");
 
-        // 7. Current model has no `cost` metadata: refuse unproven cross-model switch.
+        // 10. Current model has no `cost` metadata: refuse unproven cross-model switch via legacy
+        //     `classModels.hard`.
         assert!(
             resolve_rework_escalation_spec(&cfg, "agy/demo-untagged", "medium", &[]).is_none(),
             "cross-model switch without provable cost upgrade must be rejected"
         );
 
-        // 8. `active_rework_escalation_target` filters already-escalated, carbon-source, and carbon-target.
+        // 11. `active_rework_escalation_target` filters already-escalated, same-alias, and
+        //     `autoEscalate: false` targets.
         let meta_med = json!({
             "model": "agy/demo-worker",
+            "modelName": "worker-med",
             "thinking": "medium",
             "reworkEscalation": {
                 "model": "agy/demo-worker",
                 "modelName": "worker-high",
                 "thinking": "high",
-                "agent": "agy"
+                "agent": "agy",
+                "autoEscalate": true
             }
         });
         assert!(active_rework_escalation_target(&meta_med).is_some());
 
         let meta_already_high = json!({
             "model": "agy/demo-worker",
+            "modelName": "worker-high",
             "thinking": "high",
             "reworkEscalation": {
                 "model": "agy/demo-worker",
                 "modelName": "worker-high",
                 "thinking": "high",
-                "agent": "agy"
+                "agent": "agy",
+                "autoEscalate": true
             }
         });
         assert!(active_rework_escalation_target(&meta_already_high).is_none());
 
-        let meta_carbon_cur = json!({
-            "model": "agy/gemini-4-carbon",
-            "thinking": "medium",
-            "reworkEscalation": {
-                "model": "agy/demo-worker",
-                "modelName": "worker-high",
-                "thinking": "high",
-                "agent": "agy"
-            }
-        });
-        assert!(active_rework_escalation_target(&meta_carbon_cur).is_none());
-
-        let meta_carbon_tgt = json!({
+        let meta_auto_escalate_false = json!({
             "model": "agy/demo-worker",
+            "modelName": "worker-med",
             "thinking": "medium",
             "reworkEscalation": {
-                "model": "agy/gemini-4-carbon",
-                "modelName": "carbon",
+                "model": "acme/zephyr-pro",
+                "modelName": "zephyr-denied",
                 "thinking": "high",
-                "agent": "agy"
+                "agent": "agy",
+                "autoEscalate": false
             }
         });
-        assert!(active_rework_escalation_target(&meta_carbon_tgt).is_none());
+        assert!(active_rework_escalation_target(&meta_auto_escalate_false).is_none());
     }
 
     #[test]

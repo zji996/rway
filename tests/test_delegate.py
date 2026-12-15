@@ -247,7 +247,7 @@ SETTLED = {"type": "agent_settled"}
 LEAKED = "Let's read `trainingStyles.ts` as well.call:default_api:read{limit:120,offset:1,path:src/trainingStyles.ts}"
 
 
-REGISTERED_MODELS = {"main": "p/m", "scout": "p/scout-m", "review": "p/review-m", "write": "p/write-m",
+REGISTERED_MODELS = {"main": {"model": "p/m", "autoEscalate": True}, "scout": "p/scout-m", "review": "p/review-m", "write": "p/write-m",
                      "ds": "p/ds-m", "gpt": "p/gpt-m", "named": "x/named", "env": "q/env-m"}
 
 

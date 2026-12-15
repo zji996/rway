@@ -381,7 +381,7 @@ class Delegate629Tests(unittest.TestCase):
             "src/code.rs": "fn f() -> i32 { 1 }\n",
             "prompts/system.md": "Hello model v1\n",
             ".delegate.json": json.dumps({
-                "review": {"enabled": True, "skipSmallZeroRisk": False},
+                "review": {"enabled": True, "skipSmallZeroRisk": False, "highRiskModel": "main"},
                 "controllerReviewPaths": ["prompts/**", "skills/*/SKILL.md"],
             }),
         })

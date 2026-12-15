@@ -93,9 +93,15 @@ class RwayReviewFunnelTests(unittest.TestCase):
         self.env["PATH"] = f"{agy.parent}:{self.env.get('PATH', '')}"
         cfg = {
             "models": {
-                "neon": {"model": "agy/gemini-4-neon", "thinking": "high", "cost": "main"},
+                "neon": {"model": "agy/gemini-4-neon", "thinking": "high", "cost": "main", "autoEscalate": True},
                 "neon-med": {"model": "agy/gemini-4-neon", "thinking": "medium", "cost": "main"},
-                "carbon": {"model": "agy/gemini-4-carbon", "thinking": "medium", "cost": "high"},
+                "carbon": {"model": "agy/gemini-4-carbon", "thinking": "medium", "cost": "high", "autoEscalate": False},
+            },
+            "roles": {
+                "critical-review": {
+                    "candidates": ["carbon", "neon"],
+                    "maxCost": "main",
+                },
             },
             "thinking": "medium",
             "tiers": {
@@ -105,7 +111,12 @@ class RwayReviewFunnelTests(unittest.TestCase):
             },
             "review": review_cfg
             if review_cfg is not None
-            else {"enabled": True, "model": "neon-med", "thinking": "medium"},
+            else {
+                "enabled": True,
+                "model": "neon-med",
+                "thinking": "medium",
+                "highRiskModel": {"role": "critical-review"},
+            },
         }
         self.write_user_config(cfg)
         return log_file
@@ -222,6 +233,47 @@ class RwayReviewFunnelTests(unittest.TestCase):
         self.assertEqual(fin[0].get("riskLevel"), "high")
         self.assertGreater(fin[0].get("diffLines", 0), 400)
         self.assertEqual(fin[0].get("reviewUsage", {}).get("input"), 3300)
+
+    def test_high_risk_fails_closed_without_high_risk_model_never_guesses_neon(self):
+        script = (
+            "if is_reviewer:\n"
+            "    emit_ok('PASS\\n不应该被调用\\n')\n"
+            "else:\n"
+            "    Path('src/critical.rs').parent.mkdir(parents=True, exist_ok=True)\n"
+            "    Path('src/critical.rs').write_text('pub fn critical() -> i32 { 2 }\\n')\n"
+            "    emit_ok('修改关键路径')\n"
+        )
+        # Explicitly omit `highRiskModel` even though `models.neon` exists in user config.
+        log_file = self.install_scripted_agy(
+            script,
+            review_cfg={"enabled": True, "model": "neon-med", "thinking": "medium"},
+        )
+        repo = self.repo(
+            {
+                "src/critical.rs": "pub fn critical() -> i32 { 1 }\n",
+                ".delegate.json": json.dumps(
+                    {
+                        "accept": "true",
+                        "review": True,
+                        "scoutFirst": False,
+                        "controllerReviewPaths": ["src/critical.rs"],
+                    }
+                ),
+            }
+        )
+        res = self.cli("run", "--name", "hr-fail-closed", "--workdir", str(repo), "--worktree", "修改关键路径")
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        rev_calls = [c for c in self.read_calls(log_file) if c["is_reviewer"]]
+        self.assertEqual(rev_calls, [], f"fail-closed high-risk pause must not invoke reviewer LLM: {rev_calls}")
+
+        run_dir = self.find_run_dir("hr-fail-closed")
+        rev_doc = json.loads((run_dir / "review.json").read_text(encoding="utf-8"))
+        self.assertEqual(rev_doc["verdict"], "NEEDS_CONTROLLER")
+        self.assertTrue(rev_doc["pausedHighRisk"])
+        self.assertEqual(rev_doc["upgradedBy"], "highRiskModelUnavailable")
+        self.assertEqual(rev_doc["highRiskErrorCode"], "high_risk_model_not_configured")
+        self.assertIn("review.highRiskModel", rev_doc["error"])
 
 
 if __name__ == "__main__":

@@ -124,7 +124,7 @@ class Delegate635Tests(unittest.TestCase):
         )
         pi.chmod(0o755)
         self.write_user_config({
-            "models": {"w": "p/write-m", "r": "p/review-m"},
+            "models": {"w": "p/write-m", "r": {"model": "p/review-m", "autoEscalate": True}},
             "tiers": {"scout": "r", "review": "r", "write": "w"},
         })
         return log_file
@@ -231,7 +231,7 @@ class Delegate635Tests(unittest.TestCase):
                         "command": f"echo rust-slow >> {layer_log}",
                     },
                 ],
-                "review": True,
+                "review": {"enabled": True, "highRiskModel": "r"},
                 "controllerReviewPaths": ["apps/web/policy.ts"],
             }),
             "apps/web/policy.ts": "export const P = 1;\n",

@@ -79,7 +79,7 @@ class Delegate634Tests(unittest.TestCase):
         )
         pi.chmod(0o755)
         self.write_user_config({
-            "models": {"w": "p/write-m", "r": "p/review-m"},
+            "models": {"w": "p/write-m", "r": {"model": "p/review-m", "autoEscalate": True}},
             "tiers": {"scout": "r", "review": "r", "write": "w"},
         })
         return log_file
@@ -126,7 +126,7 @@ class Delegate634Tests(unittest.TestCase):
                         "command": "true",
                     },
                 ],
-                "review": {"enabled": True, "skipSmallZeroRisk": False},
+                "review": {"enabled": True, "skipSmallZeroRisk": False, "highRiskModel": "r"},
                 "controllerReviewPaths": ["skills/*/SKILL.md"],
             }),
             "skills/chat/SKILL.md": "---\nname: chat\n---\n# Chat v1\nUse concise replies.\n",

@@ -447,6 +447,96 @@ pub struct ReviewModelSelection {
 
 /// Pure model selection for automatic review, respecting four-layer precedence:
 /// `start --review-model` (`cli`) > repo `.delegate.json` (`repo`) > user config (`user`) > `review` tier (`tier`).
+/// Pure high-risk review target resolved via `route::resolve()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighRiskTargetResolution {
+    pub alias: String,
+    pub model_id: String,
+    pub backend: String,
+    pub thinking: Option<String>,
+    pub matched_role: Option<String>,
+    pub matched_policy: String,
+}
+
+/// Fail-closed diagnostic returned when `review.highRiskModel` is missing or ineligible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighRiskTargetError {
+    pub code: String,
+    pub detail: String,
+}
+
+fn format_high_risk_no_eligible_detail(err: &crate::route::NoEligibleModel) -> String {
+    let has_high_cost_guard = err.evaluations.iter().any(|e| {
+        e.rejections
+            .iter()
+            .any(|r| r.code == crate::route::RejectionCode::HighCostEscalateRequiresBudget)
+    });
+    let has_auto_escalate_denied = err.evaluations.iter().any(|e| {
+        e.rejections
+            .iter()
+            .any(|r| r.code == crate::route::RejectionCode::AutoEscalateNotAllowed)
+    });
+    let hint = if err.code == "auto_escalate_denied" && has_high_cost_guard && !has_auto_escalate_denied {
+        "；迁移提示：cost=high 模型用于高危升审须经带 \"maxCost\": \"high\" 预算上限的 role 显式授权"
+    } else if err.code == "auto_escalate_denied" {
+        "；迁移提示：请在目标 models.<alias> 中显式声明 \"autoEscalate\": true（若 cost=high 须经带 \"maxCost\": \"high\" 的 role 授权），或将 review.highRiskModel 指向含合格候选的 {\"role\": \"...\"}"
+    } else if err.code == "role_not_found" {
+        "；迁移提示：请在顶层 roles.<name> 定义该角色，或将 review.highRiskModel 指向已注册且 autoEscalate=true 的模型别名"
+    } else {
+        ""
+    };
+    format!("高危审查目标解析失败（{}）：{}{}", err.code, err.summary, hint)
+}
+
+/// Resolve `review.highRiskModel` (string alias or `{"role": "..."}`) through `route::resolve()`.
+///
+/// Strictly fail-closed: never falls back to hardcoded `"neon"` and enforces
+/// `require_auto_escalate = true` + `cost == High` budget guardrails.
+pub fn resolve_high_risk_target(
+    config_val: &Value,
+    availability: &dyn crate::route::AvailabilityView,
+) -> Result<HighRiskTargetResolution, HighRiskTargetError> {
+    let review_val = &config_val["review"];
+    let hr_val = &review_val["highRiskModel"];
+    if hr_val.is_null() || hr_val.as_str().is_some_and(|m| m.trim().is_empty()) {
+        return Err(HighRiskTargetError {
+            code: "high_risk_model_not_configured".to_string(),
+            detail: "未配置 review.highRiskModel（已移除旧版隐式 \"neon\" 兜底）；请在配置中显式设置 review.highRiskModel（模型别名或 {\"role\": \"...\"}），并确保目标模型声明 autoEscalate: true".to_string(),
+        });
+    }
+    let hr_ref = models::ModelOrRoleRef::from_value(hr_val, "review.highRiskModel").map_err(
+        |err| HighRiskTargetError {
+            code: "invalid_high_risk_model".to_string(),
+            detail: format!("review.highRiskModel 配置非法：{err}"),
+        },
+    )?;
+    let mut req = crate::route::RouteRequest::new(
+        crate::route::RoutePurpose::HighRiskReview,
+        crate::route::RouteTarget::ModelOrRole(hr_ref),
+    );
+    req.thinking = review_val["highRiskThinking"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+    match crate::route::resolve(&req, config_val, availability) {
+        Ok(decision) => {
+            let thinking = decision.thinking.or_else(|| Some("high".to_string()));
+            Ok(HighRiskTargetResolution {
+                alias: decision.alias,
+                model_id: decision.model_id,
+                backend: decision.backend,
+                thinking,
+                matched_role: decision.matched_role,
+                matched_policy: decision.matched_policy,
+            })
+        }
+        Err(no_elig) => Err(HighRiskTargetError {
+            code: no_elig.code.clone(),
+            detail: format_high_risk_no_eligible_detail(&no_elig),
+        }),
+    }
+}
+
 /// If the explicitly selected model cannot be resolved in the alias/model registry, falls back to
 /// the `review` tier with a non-silent reason.
 pub fn resolve_review_selection(
@@ -472,24 +562,39 @@ pub fn resolve_review_selection(
         .unwrap_or("review")
         .to_string();
     let explicit_thinking = review_val["thinking"].as_str().filter(|t| !t.is_empty());
+    let env_thinking = setting_opt("THINKING");
+    let effective_thinking = env_thinking.as_deref().or(explicit_thinking);
+    let clock = agents::local_clock();
+    let avail = crate::route::RouteAvailability::default().with_clock(clock.into());
+    let tier_env_override = setting_opt(&format!("{}_MODEL", tier.to_uppercase())).is_some();
 
-    let tier_pick = models::pick(
-        config_val,
-        &tier,
-        None,
-        listed,
-        agents::local_clock(),
-        &|_| 0,
-    );
+    let resolve_tier = |thinking_override: Option<&str>| -> Res<models::Pick> {
+        if !tier_env_override {
+            let mut req = crate::route::RouteRequest::new(
+                crate::route::RoutePurpose::Review,
+                crate::route::RouteTarget::Tier(tier.clone()),
+            );
+            req.thinking = thinking_override.map(str::to_string);
+            if let Ok(dec) = crate::route::resolve(&req, config_val, &avail) {
+                let index = dec
+                    .evaluations
+                    .iter()
+                    .position(|e| e.outcome == crate::route::CandidateOutcome::Selected)
+                    .unwrap_or(0);
+                return Ok(models::Pick {
+                    index,
+                    model: dec.model_id,
+                    name: dec.alias,
+                    thinking: dec.thinking,
+                });
+            }
+        }
+        models::pick(config_val, &tier, thinking_override, listed, clock, &|_| 0)
+    };
+
+    let tier_pick = resolve_tier(env_thinking.as_deref());
     let tier_pick_with_thinking = if explicit_thinking.is_some() {
-        models::pick(
-            config_val,
-            &tier,
-            explicit_thinking,
-            listed,
-            agents::local_clock(),
-            &|_| 0,
-        )
+        resolve_tier(effective_thinking)
     } else {
         tier_pick.clone()
     };
@@ -503,13 +608,30 @@ pub fn resolve_review_selection(
     };
 
     if let Some(name) = explicit_model {
-        match models::resolve_model(name, config_val, listed)
-            .and_then(|resolved| {
-                let think = models::thinking(explicit_thinking, &json!(name), config_val)?;
-                Ok((resolved, think))
-            }) {
-            Ok((resolved, think)) => {
-                let alias = models::selected_alias(name, config_val).to_string();
+        let mut req = crate::route::RouteRequest::new(
+            crate::route::RoutePurpose::Review,
+            crate::route::RouteTarget::ExplicitModel(name.to_string()),
+        );
+        req.thinking = effective_thinking.map(str::to_string);
+        let resolved_pair = match crate::route::resolve(&req, config_val, &avail) {
+            Ok(dec) => Ok((dec.model_id, dec.alias, dec.thinking)),
+            Err(no_elig)
+                if no_elig.evaluations.iter().any(|e| {
+                    e.rejections
+                        .iter()
+                        .any(|r| r.code == crate::route::RejectionCode::ModelNotFound)
+                }) =>
+            {
+                models::resolve_model(name, config_val, listed).and_then(|resolved| {
+                    let think = models::thinking(explicit_thinking, &json!(name), config_val)?;
+                    let alias = models::selected_alias(name, config_val).to_string();
+                    Ok((resolved, alias, think))
+                })
+            }
+            Err(no_elig) => Err(no_elig.summary),
+        };
+        match resolved_pair {
+            Ok((resolved, alias, think)) => {
                 let (fb_model, fb_name, fb_thinking) = match tier_pick {
                     Ok(fb) if fb.model != resolved => {
                         let fb_alias = models::selected_alias(&fb.name, config_val).to_string();
@@ -533,7 +655,7 @@ pub fn resolve_review_selection(
             Err(err) => {
                 let fb = tier_pick.map_err(|_| err.clone())?;
                 let fb_alias = models::selected_alias(&fb.name, config_val).to_string();
-                let reason = if err.contains("not registered") {
+                let reason = if err.contains("not registered") || err.contains("未在 models 中注册") {
                     format!("模型 {name} 未登记")
                 } else {
                     format!("模型 {name} 不可用")
@@ -689,46 +811,45 @@ pub fn resolve_launch_config(
         out["launchFallback"] = lfb;
     }
 
-    // Resolve optional high-risk escalation target (`review.highRiskModel`, or auto-selected
-    // `neon` with `thinking: "high"`). Auto-escalation NEVER selects `carbon` models.
-    let explicit_hr_model = review_val["highRiskModel"]
-        .as_str()
-        .filter(|m| !m.is_empty());
-    let explicit_hr_thinking = review_val["highRiskThinking"]
-        .as_str()
-        .filter(|t| !t.is_empty())
-        .unwrap_or("high");
-    let hr_candidate: Option<(&str, bool)> = if let Some(m) = explicit_hr_model {
-        Some((m, true))
-    } else if config_val["models"].get("neon").is_some() {
-        Some(("neon", false))
-    } else {
-        None
-    };
-    if let Some((hr_raw, is_explicit)) = hr_candidate {
-        if let Ok(hr_resolved) = models::resolve_model(hr_raw, config_val, &listed) {
-            if is_explicit || !is_carbon_model(&hr_resolved) {
-                let hr_think = models::thinking(
-                    Some(explicit_hr_thinking),
-                    &json!(hr_raw),
-                    config_val,
-                )
-                .ok()
-                .flatten()
-                .or_else(|| Some(explicit_hr_thinking.to_string()));
-                let hr_col = agents::colleague(&hr_resolved);
-                if let Ok((hr_bin, hr_ver)) = agents::agent_identity(hr_col) {
-                    let hr_alias = models::selected_alias(hr_raw, config_val).to_string();
-                    out["highRisk"] = json!({
-                        "model": hr_resolved,
-                        "modelName": hr_alias,
-                        "thinking": hr_think,
+    // Resolve high-risk escalation target (`review.highRiskModel`: alias or `{"role": "..."}`)
+    // strictly through `route::resolve()` with `require_auto_escalate = true`.
+    // Never falls back to hardcoded `"neon"` or substring heuristics; missing/ineligible targets
+    // are recorded so high-risk review fails closed (P7) into controller handoff.
+    let hr_avail = crate::route::RouteAvailability::default();
+    match resolve_high_risk_target(config_val, &hr_avail) {
+        Ok(hr) => {
+            let hr_col = agents::colleague(&hr.model_id);
+            match agents::agent_identity(hr_col) {
+                Ok((hr_bin, hr_ver)) => {
+                    let mut hr_doc = json!({
+                        "model": hr.model_id,
+                        "modelName": hr.alias,
+                        "thinking": hr.thinking,
                         "agent": hr_col,
                         "agentBin": hr_bin,
                         "agentVersion": hr_ver,
+                        "autoEscalate": true,
+                        "matchedPolicy": hr.matched_policy,
                     });
+                    if let Some(role) = hr.matched_role {
+                        hr_doc["matchedRole"] = json!(role);
+                    }
+                    out["highRisk"] = hr_doc;
+                }
+                Err(err) => {
+                    out["highRiskErrorCode"] = json!("high_risk_agent_unavailable");
+                    out["highRiskError"] = json!(format!(
+                        "高危审查目标 '{}'（{}）对应后端不可用：{}",
+                        hr.alias,
+                        hr.model_id,
+                        clip(&err, 160)
+                    ));
                 }
             }
+        }
+        Err(hr_err) => {
+            out["highRiskErrorCode"] = json!(hr_err.code);
+            out["highRiskError"] = json!(hr_err.detail);
         }
     }
 
@@ -2333,11 +2454,6 @@ pub fn count_diff_net_lines(diff_text: &str) -> usize {
         .count()
 }
 
-/// Returns true if a model identifier or alias refers to a high-leverage `carbon` model.
-pub fn is_carbon_model(model: &str) -> bool {
-    model.to_ascii_lowercase().contains("carbon")
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewRouteDecision {
     /// Zero-LLM deterministic PASS: `<50` net lines, 0 high & 0 medium rule risks, acceptance passed.
@@ -2347,9 +2463,9 @@ pub enum ReviewRouteDecision {
         risk_level: String,
         reason: String,
     },
-    /// Standard LLM review using configured default model (`neon-med`).
+    /// Standard LLM review using configured default reviewer model.
     Standard { risk_level: String },
-    /// Escalated LLM review to `neon` (`high`) due to high/critical risks (never auto-escalated to `carbon`).
+    /// Escalated LLM review to the configured & authorized `review.highRiskModel`.
     EscalateHighRisk {
         target_model: String,
         target_alias: String,
@@ -2357,12 +2473,22 @@ pub enum ReviewRouteDecision {
         risk_level: String,
         reasons: Vec<String>,
     },
+    /// High-risk review triggered, but no eligible `review.highRiskModel` is available:
+    /// fail-closed (P7), pause high-risk review and hand off to controller (`NEEDS_CONTROLLER`).
+    PauseHighRisk {
+        risk_level: String,
+        reasons: Vec<String>,
+        code: String,
+        detail: String,
+    },
 }
 
 /// Tiered automatic review funnel:
 /// 1. Small (<50 net lines), 0 high & 0 medium risk, acceptance-passed diffs skip LLM -> direct PASS.
-/// 2. High/critical rule risks, `controllerReviewPaths`, or explicit high-risk markers escalate to `neon` (`high`).
-/// 3. Pure line count NEVER triggers escalation to `carbon` (or `neon(high)`); `carbon` is only for explicit use.
+/// 2. High/critical rule risks, `controllerReviewPaths`, or explicit high-risk markers escalate to
+///    the `route::resolve()`-validated `review.highRiskModel` (`autoEscalate: true` + budget guard).
+/// 3. If high-risk review triggers without an eligible target, fail closed (`PauseHighRisk`) into
+///    controller handoff instead of silently downgrading to standard review or guessing `"neon"`.
 #[allow(clippy::too_many_arguments)]
 pub fn decide_review_route(
     review_cfg: &Value,
@@ -2468,29 +2594,53 @@ pub fn decide_review_route(
                 .filter(|t| !t.is_empty())
                 .map(str::to_string)
                 .or_else(|| Some("high".to_string()));
-            if !hr_model.is_empty()
-                && !is_carbon_model(hr_model)
-                && (hr_model != cur_model || hr_thinking.as_deref() != Some(cur_thinking))
-            {
-                return ReviewRouteDecision::EscalateHighRisk {
-                    target_model: hr_model.to_string(),
-                    target_alias: hr_alias.to_string(),
-                    target_thinking: hr_thinking,
+            let hr_auto_escalate = hr.get("autoEscalate").and_then(Value::as_bool);
+            if hr_auto_escalate == Some(false) {
+                return ReviewRouteDecision::PauseHighRisk {
                     risk_level,
                     reasons,
+                    code: "auto_escalate_not_allowed".to_string(),
+                    detail: format!(
+                        "高危审查已暂停（fail-closed）：目标 '{hr_alias}' 未授权自动升审（autoEscalate=false）；请在 models.{hr_alias} 中显式设置 \"autoEscalate\": true 或更换 review.highRiskModel"
+                    ),
                 };
             }
-        } else if cur_model.to_ascii_lowercase().contains("gemini-4-neon")
-            && cur_thinking != "high"
-        {
-            return ReviewRouteDecision::EscalateHighRisk {
-                target_model: cur_model.to_string(),
-                target_alias: "neon".to_string(),
-                target_thinking: Some("high".to_string()),
-                risk_level,
-                reasons,
-            };
+            if !hr_model.is_empty() {
+                if hr_model != cur_model || hr_thinking.as_deref() != Some(cur_thinking) {
+                    return ReviewRouteDecision::EscalateHighRisk {
+                        target_model: hr_model.to_string(),
+                        target_alias: hr_alias.to_string(),
+                        target_thinking: hr_thinking,
+                        risk_level,
+                        reasons,
+                    };
+                }
+                return ReviewRouteDecision::Standard { risk_level };
+            }
         }
+
+        let code = {
+            let c = s(review_cfg, "highRiskErrorCode");
+            if c.is_empty() {
+                "high_risk_model_not_configured".to_string()
+            } else {
+                c.to_string()
+            }
+        };
+        let detail = {
+            let d = s(review_cfg, "highRiskError");
+            if d.is_empty() {
+                "高危审查已暂停（fail-closed）：命中高危审查条件，但未配置合格的 review.highRiskModel（已移除旧版隐式 \"neon\" 兜底）；请在配置中显式设置 review.highRiskModel（模型别名或 {\"role\": \"...\"}）并确保候选模型声明 autoEscalate: true".to_string()
+            } else {
+                format!("高危审查已暂停（fail-closed）：{d}")
+            }
+        };
+        return ReviewRouteDecision::PauseHighRisk {
+            risk_level,
+            reasons,
+            code,
+            detail,
+        };
     }
 
     ReviewRouteDecision::Standard { risk_level }
@@ -3353,6 +3503,8 @@ pub fn compact_review_summary(doc: &Value) -> Value {
         "skipReason",
         "riskLevel",
         "escalatedBy",
+        "pausedHighRisk",
+        "highRiskErrorCode",
         "round",
         "reworkRounds",
         "model",
@@ -5119,6 +5271,125 @@ pub fn run_accept_and_review(
                 }
                 active_review_cfg["escalatedBy"] = json!(reasons);
                 reviewer_kind = agents::BackendKind::from_model(s(&active_review_cfg, "model"));
+            }
+            ReviewRouteDecision::PauseHighRisk {
+                risk_level,
+                reasons,
+                code,
+                detail,
+            } => {
+                let slow_outcome = if !plan.slow.is_empty() {
+                    Some(crate::accept::run_phase(
+                        meta,
+                        run,
+                        &plan.slow,
+                        fast_outcome.is_some(),
+                        holder.as_ref(),
+                        None,
+                        None,
+                    ))
+                } else {
+                    None
+                };
+                let (_, accept_after_snap) = crate::accept::snapshot_for_accept(meta, run);
+                let mut accept_doc = crate::accept::build_accept_summary(
+                    meta,
+                    run,
+                    &plan,
+                    fast_outcome.as_ref(),
+                    slow_outcome.as_ref(),
+                    false,
+                    excluded,
+                    accept_before_snap.as_ref(),
+                    accept_after_snap.as_ref(),
+                );
+                let accept_ok = b(&accept_doc, "ok");
+                if b(&accept_doc, "infrastructureFailure") {
+                    sum["infrastructureFailure"] = json!(true);
+                    sum["error"] = json!(
+                        "remote infrastructure failure; retry does not spend a rework round"
+                    );
+                }
+                if !accept_ok {
+                    apply_accept_failure_state(run, meta, &mut accept_doc, state, sum);
+                    emit_accept_event(run, meta, &accept_doc);
+                    sum["accept"] = accept_doc;
+                    break;
+                }
+                emit_accept_event(run, meta, &accept_doc);
+                sum["accept"] = accept_doc;
+
+                active_review_cfg["riskLevel"] = json!(risk_level);
+                active_review_cfg["escalatedBy"] = json!(reasons);
+                let now = iso();
+                let mut final_doc = json!({
+                    "status": "done",
+                    "verdict": "NEEDS_CONTROLLER",
+                    "scope": review_scope,
+                    "scopeFiles": scope_files,
+                    "riskLevel": risk_level,
+                    "escalatedBy": reasons,
+                    "pausedHighRisk": true,
+                    "upgradedBy": "highRiskModelUnavailable",
+                    "highRiskErrorCode": code,
+                    "error": detail,
+                    "conclusion": detail,
+                    "round": round,
+                    "reworkRounds": rework_rounds,
+                    "rubric": rubric_source,
+                    "needsAttention": true,
+                    "rounds": rounds_history,
+                    "startedAt": review_started_at,
+                    "updatedAt": now,
+                    "finishedAt": now,
+                });
+                if let Some(tree) = &last_valid_reviewed_tree {
+                    final_doc["reviewedTree"] = json!(tree);
+                }
+                if let Some(base) = &prev_reviewed_base {
+                    final_doc["reviewedBaseTree"] = json!(base);
+                }
+                attach_review_model_fields(
+                    &mut final_doc,
+                    &active_review_cfg,
+                    active_fallback.as_ref(),
+                );
+                write_json(run.join("review.json"), &final_doc)?;
+                sum["review"] = compact_review_summary(&final_doc);
+                events::emit(
+                    &run_id,
+                    &repo,
+                    "review_verdict",
+                    json!({
+                        "name": run_name,
+                        "round": round,
+                        "verdict": "NEEDS_CONTROLLER",
+                        "upgradedBy": "highRiskModelUnavailable",
+                        "pausedHighRisk": true,
+                        "highRiskErrorCode": code,
+                        "riskLevel": risk_level,
+                        "escalatedBy": reasons,
+                        "error": detail,
+                        "reworkRounds": rework_rounds,
+                    }),
+                );
+                events::emit(
+                    &run_id,
+                    &repo,
+                    "needs_attention",
+                    json!({
+                        "name": run_name,
+                        "round": round,
+                        "reworkRounds": rework_rounds,
+                        "reason": "highRiskModelUnavailable",
+                        "code": code,
+                        "verdict": "NEEDS_CONTROLLER",
+                        "detail": detail,
+                    }),
+                );
+                *state = "delivered".into();
+                sum["state"] = json!("delivered");
+                break;
             }
             ReviewRouteDecision::Standard { risk_level } => {
                 active_review_cfg["riskLevel"] = json!(risk_level);
@@ -8520,18 +8791,19 @@ mod tests {
     }
 
     #[test]
-    fn review_funnel_escalates_high_risk_to_neon_high_never_carbon() {
+    fn review_funnel_escalates_high_risk_and_fails_closed_without_eligible_target() {
         let cfg = json!({
             "enabled": true,
-            "model": "agy/gemini-4-neon",
-            "modelName": "neon-med",
+            "model": "acme/worker-std",
+            "modelName": "worker-std",
             "thinking": "medium",
             "modelSource": "user",
             "skipSmallZeroRisk": true,
             "highRisk": {
-                "model": "agy/gemini-4-neon",
-                "modelName": "neon",
-                "thinking": "high"
+                "model": "acme/zephyr-pro",
+                "modelName": "zephyr-pro",
+                "thinking": "high",
+                "autoEscalate": true
             }
         });
         let meta = json!({"run": "r2"});
@@ -8548,7 +8820,16 @@ mod tests {
             verdict_file: None,
         };
 
-        let d = decide_review_route(&cfg, &meta, 1, false, true, 8, std::slice::from_ref(&high_risk), false);
+        let d = decide_review_route(
+            &cfg,
+            &meta,
+            1,
+            false,
+            true,
+            8,
+            std::slice::from_ref(&high_risk),
+            false,
+        );
         match d {
             ReviewRouteDecision::EscalateHighRisk {
                 target_model,
@@ -8557,8 +8838,8 @@ mod tests {
                 risk_level,
                 reasons,
             } => {
-                assert_eq!(target_model, "agy/gemini-4-neon");
-                assert_eq!(target_alias, "neon");
+                assert_eq!(target_model, "acme/zephyr-pro");
+                assert_eq!(target_alias, "zephyr-pro");
                 assert_eq!(target_thinking.as_deref(), Some("high"));
                 assert_eq!(risk_level, "high");
                 assert!(reasons.iter().any(|r| r.contains("concurrency_unsafe")));
@@ -8566,15 +8847,216 @@ mod tests {
             other => panic!("expected EscalateHighRisk, got {other:?}"),
         }
 
-        // Even if highRisk accidentally points to carbon, auto-escalation refuses carbon.
-        let mut cfg_carbon = cfg.clone();
-        cfg_carbon["highRisk"] = json!({
-            "model": "agy/gemini-4-carbon",
-            "modelName": "carbon",
-            "thinking": "medium"
+        // Explicit author `--model` pinning in meta MUST NOT bypass high-risk review guardrails.
+        let meta_pinned = json!({"run": "r2-pinned", "agentPinned": true, "modelSource": "cli"});
+        let d_pinned = decide_review_route(
+            &cfg,
+            &meta_pinned,
+            1,
+            false,
+            true,
+            8,
+            std::slice::from_ref(&high_risk),
+            false,
+        );
+        assert!(
+            matches!(d_pinned, ReviewRouteDecision::EscalateHighRisk { .. }),
+            "explicit --model must not bypass high-risk review, got {d_pinned:?}"
+        );
+
+        // If `highRisk` has `autoEscalate: false`, fail closed into PauseHighRisk (never Standard).
+        let mut cfg_denied = cfg.clone();
+        cfg_denied["highRisk"] = json!({
+            "model": "acme/zephyr-pro",
+            "modelName": "zephyr-pro",
+            "thinking": "high",
+            "autoEscalate": false
         });
-        let d_no_carbon = decide_review_route(&cfg_carbon, &meta, 1, false, true, 800, &[high_risk], false);
-        assert_eq!(d_no_carbon, ReviewRouteDecision::Standard { risk_level: "high".into() });
+        let d_denied = decide_review_route(
+            &cfg_denied,
+            &meta,
+            1,
+            false,
+            true,
+            800,
+            std::slice::from_ref(&high_risk),
+            false,
+        );
+        match d_denied {
+            ReviewRouteDecision::PauseHighRisk {
+                risk_level,
+                code,
+                detail,
+                ..
+            } => {
+                assert_eq!(risk_level, "high");
+                assert_eq!(code, "auto_escalate_not_allowed");
+                assert!(detail.contains("autoEscalate"));
+            }
+            other => panic!("expected PauseHighRisk for autoEscalate=false, got {other:?}"),
+        }
+
+        // Missing `highRisk` (even if current model happens to contain "gemini-4-neon") MUST fail
+        // closed into PauseHighRisk — never silently downgrade to Standard or guess `"neon"`.
+        let cfg_missing = json!({
+            "enabled": true,
+            "model": "agy/gemini-4-neon",
+            "modelName": "neon-med",
+            "thinking": "medium",
+            "modelSource": "user",
+            "skipSmallZeroRisk": true
+        });
+        let d_missing = decide_review_route(
+            &cfg_missing,
+            &meta,
+            1,
+            false,
+            true,
+            8,
+            std::slice::from_ref(&high_risk),
+            false,
+        );
+        match d_missing {
+            ReviewRouteDecision::PauseHighRisk {
+                risk_level,
+                code,
+                detail,
+                ..
+            } => {
+                assert_eq!(risk_level, "high");
+                assert_eq!(code, "high_risk_model_not_configured");
+                assert!(detail.contains("review.highRiskModel"));
+            }
+            other => panic!("expected PauseHighRisk when highRisk missing, got {other:?}"),
+        }
+
+        // controllerReviewPaths without configured highRisk also fails closed.
+        let d_ctrl = decide_review_route(&cfg_missing, &meta, 1, false, true, 5, &[], true);
+        match d_ctrl {
+            ReviewRouteDecision::PauseHighRisk { reasons, code, .. } => {
+                assert_eq!(code, "high_risk_model_not_configured");
+                assert!(reasons.iter().any(|r| r == "controllerReviewPaths"));
+            }
+            other => panic!("expected PauseHighRisk on controllerReviewPaths, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_high_risk_target_uses_route_roles_auto_escalate_and_never_guesses_neon() {
+        let avail = crate::route::RouteAvailability::default();
+
+        // 1. Unconfigured `review.highRiskModel` fails closed even when `models.neon` exists.
+        let cfg_only_neon = json!({
+            "models": {
+                "neon": {
+                    "model": "agy/gemini-4-neon",
+                    "thinking": "high",
+                    "cost": "main",
+                    "autoEscalate": true
+                }
+            },
+            "review": {"enabled": true}
+        });
+        let err_missing = resolve_high_risk_target(&cfg_only_neon, &avail)
+            .expect_err("must not guess models.neon when review.highRiskModel is unset");
+        assert_eq!(err_missing.code, "high_risk_model_not_configured");
+        assert!(err_missing.detail.contains("review.highRiskModel"));
+
+        // 2. Role expansion (`{"role": "critical-review"}`): skips candidates with
+        //    `autoEscalate: false` or omitted (`None`) and selects `acme/zephyr-pro` with
+        //    `autoEscalate: true` within budget.
+        let cfg_role = json!({
+            "models": {
+                "zephyr-off": {
+                    "model": "acme/zephyr-pro",
+                    "thinking": "high",
+                    "cost": "main",
+                    "autoEscalate": false
+                },
+                "zephyr-none": {
+                    "model": "acme/zephyr-pro",
+                    "thinking": "high",
+                    "cost": "main"
+                },
+                "zephyr-ok": {
+                    "model": "acme/zephyr-pro",
+                    "thinking": "high",
+                    "cost": "main",
+                    "autoEscalate": true
+                }
+            },
+            "roles": {
+                "critical-review": {
+                    "candidates": ["zephyr-off", "zephyr-none", "zephyr-ok"],
+                    "maxCost": "main"
+                }
+            },
+            "review": {
+                "enabled": true,
+                "highRiskModel": {"role": "critical-review"}
+            }
+        });
+        let resolved = resolve_high_risk_target(&cfg_role, &avail)
+            .expect("role critical-review should select zephyr-ok");
+        assert_eq!(resolved.alias, "zephyr-ok");
+        assert_eq!(resolved.model_id, "acme/zephyr-pro");
+        assert_eq!(resolved.thinking.as_deref(), Some("high"));
+        assert_eq!(resolved.matched_role.as_deref(), Some("critical-review"));
+
+        // 3. `cost: "high"` with `autoEscalate: true` requires explicit `maxCost: "high"` budget.
+        let cfg_high_no_budget = json!({
+            "models": {
+                "zephyr-max": {
+                    "model": "acme/zephyr-pro",
+                    "thinking": "high",
+                    "cost": "high",
+                    "autoEscalate": true
+                }
+            },
+            "roles": {
+                "critical-no-budget": {
+                    "candidates": ["zephyr-max"]
+                },
+                "critical-with-budget": {
+                    "candidates": ["zephyr-max"],
+                    "maxCost": "high"
+                }
+            },
+            "review": {
+                "enabled": true,
+                "highRiskModel": {"role": "critical-no-budget"}
+            }
+        });
+        let err_budget = resolve_high_risk_target(&cfg_high_no_budget, &avail)
+            .expect_err("cost=high without maxCost=high must be rejected");
+        assert_eq!(err_budget.code, "auto_escalate_denied");
+        assert!(err_budget.detail.contains("maxCost"));
+
+        let mut cfg_high_budget = cfg_high_no_budget.clone();
+        cfg_high_budget["review"]["highRiskModel"] = json!({"role": "critical-with-budget"});
+        let ok_budget = resolve_high_risk_target(&cfg_high_budget, &avail)
+            .expect("cost=high with autoEscalate=true and maxCost=high should pass");
+        assert_eq!(ok_budget.alias, "zephyr-max");
+        assert_eq!(ok_budget.model_id, "acme/zephyr-pro");
+
+        // 4. Direct alias without `autoEscalate: true` (None or false) is rejected with migration hint.
+        let cfg_alias_denied = json!({
+            "models": {
+                "zephyr-pro": {
+                    "model": "acme/zephyr-pro",
+                    "thinking": "high",
+                    "cost": "main"
+                }
+            },
+            "review": {
+                "enabled": true,
+                "highRiskModel": "zephyr-pro"
+            }
+        });
+        let err_denied = resolve_high_risk_target(&cfg_alias_denied, &avail)
+            .expect_err("omitted autoEscalate must be rejected for high-risk review");
+        assert_eq!(err_denied.code, "auto_escalate_denied");
+        assert!(err_denied.detail.contains("autoEscalate"));
     }
 
     #[test]

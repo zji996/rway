@@ -463,7 +463,7 @@ class DelegateReviewModelTests(unittest.TestCase):
         )
         models = {
             "neon": "agy/gemini-4-neon",
-            "hydrogen": "agy/gemini-4-hydrogen",
+            "hydrogen": {"model": "agy/gemini-4-hydrogen", "thinking": "high", "autoEscalate": True},
             "sonnet": "agy/claude-sonnet-4",
         }
         tiers = {"scout": "neon", "review": "neon", "write": "neon"}
@@ -478,6 +478,7 @@ class DelegateReviewModelTests(unittest.TestCase):
                             "enabled": True,
                             "model": "hydrogen",
                             "thinking": "high",
+                            "highRiskModel": "hydrogen",
                             "extra": {
                                 "model": "sonnet",
                                 "on": ["controllerReviewPaths", "risk:high"],

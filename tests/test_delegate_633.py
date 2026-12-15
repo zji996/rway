@@ -106,7 +106,7 @@ class Delegate633Tests(unittest.TestCase):
             {
                 "models": {
                     "strong": "test/fake-strong",
-                    "rev": "test/fake-review",
+                    "rev": {"model": "test/fake-review", "autoEscalate": True},
                 },
                 "tiers": {
                     "scout": "strong",
@@ -172,7 +172,7 @@ class Delegate633Tests(unittest.TestCase):
                 "prompts/p.md": "p0\n",
                 ".delegate.json": json.dumps(
                     {
-                        "review": {"enabled": True, "skipSmallZeroRisk": False},
+                        "review": {"enabled": True, "skipSmallZeroRisk": False, "highRiskModel": "rev"},
                         "controllerReviewPaths": ["prompts/**"],
                     }
                 ),

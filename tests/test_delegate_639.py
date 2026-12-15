@@ -120,7 +120,7 @@ class Delegate639Tests(unittest.TestCase):
                 "prompts/system.md": "v0\n",
                 ".delegate.json": json.dumps(
                     {
-                        "review": {"tier": "review"},
+                        "review": {"tier": "review", "highRiskModel": "main"},
                         "controllerReviewPaths": ["prompts/**"],
                     }
                 ),

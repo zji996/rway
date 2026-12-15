@@ -374,7 +374,7 @@ emit_answer('done')
                     {
                         "remote": False,
                         "accept": "true",
-                        "review": True,
+                        "review": {"enabled": True, "highRiskModel": "main"},
                         "controllerReviewPaths": ["prompts/**"],
                         "autoMerge": [
                             "docs/**",
