@@ -1204,6 +1204,14 @@ fn setup_two_test_slots() -> (TempHome, PathBuf, PathBuf, PathBuf, Value) {
         }
     });
     save_state(&root, &state).unwrap();
+    // Seed an isolated config.json alongside the test accounts root so explicit `quotaPool`
+    // lookups work deterministically without reading host `~/.config/delegate/config.json`.
+    let test_cfg = crate::init::recommended_agy_preset();
+    atomic_write(
+        real_cfg.join("delegate/config.json"),
+        format!("{}\n", serde_json::to_string_pretty(&test_cfg).unwrap()),
+    )
+    .unwrap();
     (base, root, real_home, real_cfg, state)
 }
 
@@ -1405,6 +1413,14 @@ fn setup_three_test_slots() -> (TempHome, PathBuf, PathBuf, PathBuf, Value) {
         }
     });
     save_state(&root, &state).unwrap();
+    // Seed an isolated config.json alongside the test accounts root so explicit `quotaPool`
+    // lookups work deterministically without reading host `~/.config/delegate/config.json`.
+    let test_cfg = crate::init::recommended_agy_preset();
+    atomic_write(
+        real_cfg.join("delegate/config.json"),
+        format!("{}\n", serde_json::to_string_pretty(&test_cfg).unwrap()),
+    )
+    .unwrap();
     (base, root, real_home, real_cfg, state)
 }
 
@@ -1808,7 +1824,7 @@ fn load_balance_sticky_pinned_and_fixed_mode_unaffected() {
 }
 
 #[test]
-fn load_balance_unknown_model_pool_prefers_lower_concurrency_without_mutating_pointer() {
+fn load_balance_unknown_model_pool_disables_auto_switch_fail_closed() {
     let (_base, root, _, _, state) = setup_three_test_slots();
     let now_ep = iso_epoch("2026-11-27T10:00:00Z").unwrap();
     let cfg = enabled_cfg();
@@ -1836,15 +1852,15 @@ fn load_balance_unknown_model_pool_prefers_lower_concurrency_without_mutating_po
         &cfg,
         now_ep,
     );
-    // Must skip 0% acct-b and load-balance to lower-running non-0% acct-c without changing poolCurrent.
-    assert_eq!(dec.selected_id.as_deref(), Some("acct-c"));
+    // P7 fail-closed: unknown model pool disables autoSwitch, keeps active_id (`acct-a`),
+    // never mutates poolCurrent, and surfaces a migration hint.
+    assert_eq!(dec.selected_id.as_deref(), Some("acct-a"));
     assert!(!dec.pointer_changed);
     assert_eq!(dec.pool, None);
-    assert!(dec.switched.is_some());
-    assert!(dec.reason.contains("未知模型池并发负载均衡"), "reason={}", dec.reason);
+    assert!(dec.switched.is_none());
     assert!(
-        !dec.reason.contains("不改池指针"),
-        "unknown-pool reason should avoid pointer jargon: {}",
+        dec.reason.contains("config migrate-models --dry-run"),
+        "reason={}",
         dec.reason
     );
 }
@@ -1959,7 +1975,7 @@ fn carbon_counterexample_passive_exhausted_excludes_429_and_synthesizes_15m_rese
     )
     .unwrap();
 
-    mark_slot_quota_exhausted_passive_in(&state_root, "acct-a", "agy/gemini-4-neon", now_ep).unwrap();
+    mark_slot_quota_exhausted_passive_for_pool_in(&state_root, "acct-a", QuotaPool::Gemini, now_ep).unwrap();
     let cache = load_quota_cache_in(&state_root);
     let acct = &cache["accounts"]["acct-a"];
     // Preserves original account fetchedEpoch, weekly, and history.
@@ -2101,50 +2117,152 @@ fn carbon_counterexample_prepare_active_never_triggers_auto_switch() {
 }
 
 #[test]
-fn carbon_counterexample_unified_pool_matching_and_unknown_model_safety() {
+fn explicit_quota_pool_and_unknown_model_fail_closed_auto_switch() {
+    let preset_cfg = crate::init::recommended_agy_preset();
     for m in [
         "agy/gemini-4-neon",
         "neon",
+        "neon-med",
         "carbon",
         "agy/gemini-4-carbon",
         "hydrogen",
         "agy/gemini-4-hydrogen",
-        "gemini-2.5-flash",
-        "gemini-2.5-pro",
     ] {
-        assert_eq!(classify_model_pool(m), Some(QuotaPool::Gemini), "model={m}");
-        assert!(model_matches_pool(m, "Gemini Models"));
-        assert!(!model_matches_pool(m, "Claude and GPT models"));
+        assert_eq!(
+            classify_model_pool_in_config(m, &preset_cfg),
+            Some(QuotaPool::Gemini),
+            "model={m}"
+        );
+        assert!(model_matches_pool_in_config(m, "Gemini Models", &preset_cfg));
+        assert!(!model_matches_pool_in_config(m, "Claude and GPT models", &preset_cfg));
     }
     for m in [
-        "agy/claude-opus-4-6-thinking",
-        "claude-sonnet-4",
-        "haiku",
-        "openai/gpt-5.4-pro",
-        "codex",
+        "agy/claude-sonnet-5-5",
+        "sonnet",
+        "agy/claude-opus-5-5",
+        "opus",
     ] {
-        assert_eq!(classify_model_pool(m), Some(QuotaPool::ClaudeGpt), "model={m}");
-        assert!(model_matches_pool(m, "Claude and GPT models"));
-        assert!(!model_matches_pool(m, "Gemini Models"));
+        assert_eq!(
+            classify_model_pool_in_config(m, &preset_cfg),
+            Some(QuotaPool::ClaudeGpt),
+            "model={m}"
+        );
+        assert!(model_matches_pool_in_config(m, "Claude and GPT models", &preset_cfg));
+        assert!(!model_matches_pool_in_config(m, "Gemini Models", &preset_cfg));
     }
-    assert_eq!(classify_model_pool("provider/mystery-v1"), None);
-    assert_eq!(classify_model_pool(""), None);
 
-    // Unknown model reads active_id (avoids 0%) and NEVER mutates poolCurrent!
+    // Novel/fictional codename models with explicit `quotaPool` work seamlessly with autoSwitch.
+    let custom_cfg = json!({
+        "models": {
+            "zephyr": {
+                "model": "acme/zephyr-9",
+                "quotaPool": "gemini"
+            },
+            "zenith": {
+                "model": "acme/zenith-x",
+                "quotaPool": "claude"
+            },
+            "legacy-no-pool": {
+                "model": "agy/gemini-9-no-pool"
+            },
+            "claude-no-pool": {
+                "model": "agy/claude-9-no-pool"
+            }
+        }
+    });
+    assert_eq!(
+        classify_model_pool_in_config("acme/zephyr-9", &custom_cfg),
+        Some(QuotaPool::Gemini)
+    );
+    assert_eq!(
+        classify_model_pool_in_config("zephyr", &custom_cfg),
+        Some(QuotaPool::Gemini)
+    );
+    assert_eq!(
+        classify_model_pool_in_config("acme/zenith-x", &custom_cfg),
+        Some(QuotaPool::ClaudeGpt)
+    );
+    assert_eq!(
+        resolve_model_quota_pool_in_config("acme/zephyr-9", &custom_cfg).as_deref(),
+        Some("gemini")
+    );
+
+    // Models WITHOUT explicit `quotaPool` MUST return None (no keyword guessing even if name
+    // contains "gemini" or "claude"!).
+    assert_eq!(classify_model_pool_in_config("agy/gemini-9-no-pool", &custom_cfg), None);
+    assert_eq!(classify_model_pool_in_config("legacy-no-pool", &custom_cfg), None);
+    assert_eq!(classify_model_pool_in_config("agy/claude-9-no-pool", &custom_cfg), None);
+    assert_eq!(classify_model_pool_in_config("agy/gemini-4-neon", &json!({})), None);
+    assert_eq!(classify_model_pool_in_config("provider/mystery-v1", &preset_cfg), None);
+    assert_eq!(classify_model_pool_in_config("", &preset_cfg), None);
+
+    // Test autoSwitch with fictional codename `acme/zephyr-9` + explicit `quotaPool: "gemini"`.
     let (_base, root, _, _, state) = setup_two_test_slots();
     let now_ep = iso_epoch("2026-11-27T10:00:00Z").unwrap();
     let cfg = enabled_cfg();
     let mut pc = BTreeMap::new();
-    pc.insert(QuotaPool::Gemini, "acct-b".to_string());
-    let q_ok = mk_pool_quota(now_ep, (60.0, 60.0), (90.0, 90.0), "2026-11-27T15:00:00Z");
-    let d1 = select_account_for_new_session(&root, &state, &q_ok, &pc, &BTreeMap::new(), "agy/mystery-v1", &cfg, now_ep);
-    assert_eq!(d1.selected_id.as_deref(), Some("acct-a")); // active_id, not poolCurrent
-    assert!(!d1.pointer_changed);
-
+    pc.insert(QuotaPool::Gemini, "acct-a".to_string());
     let q_zero = mk_pool_quota(now_ep, (0.0, 60.0), (90.0, 90.0), "2026-11-27T15:00:00Z");
-    let d2 = select_account_for_new_session(&root, &state, &q_zero, &pc, &BTreeMap::new(), "agy/mystery-v1", &cfg, now_ep);
-    assert_eq!(d2.selected_id.as_deref(), Some("acct-b")); // avoids 0% slot
-    assert!(!d2.pointer_changed); // NEVER overwrites poolCurrent
+
+    let d_zephyr = select_account_for_new_session_with_config_in(
+        &root,
+        &state,
+        &q_zero,
+        &pc,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        "acme/zephyr-9",
+        "",
+        &custom_cfg,
+        false,
+        &cfg,
+        now_ep,
+    );
+    assert_eq!(d_zephyr.pool, Some(QuotaPool::Gemini));
+    assert_eq!(d_zephyr.selected_id.as_deref(), Some("acct-b"));
+    assert!(d_zephyr.switched.is_some());
+    assert!(d_zephyr.pointer_changed);
+
+    // P7 fail-closed: unconfigured `quotaPool` disables autoSwitch completely (even when acct-a is 0%!),
+    // stays on active_id, NEVER mutates poolCurrent, and outputs migration hint.
+    let d_no_pool = select_account_for_new_session_with_config_in(
+        &root,
+        &state,
+        &q_zero,
+        &pc,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        "agy/gemini-9-no-pool",
+        "",
+        &custom_cfg,
+        false,
+        &cfg,
+        now_ep,
+    );
+    assert_eq!(d_no_pool.pool, None);
+    assert_eq!(d_no_pool.selected_id.as_deref(), Some("acct-a"));
+    assert!(d_no_pool.switched.is_none());
+    assert!(!d_no_pool.pointer_changed);
+    assert!(
+        d_no_pool.reason.contains("config migrate-models --dry-run"),
+        "expected migration hint in reason, got: {}",
+        d_no_pool.reason
+    );
+
+    // Handoff is also fail-closed when quotaPool is missing.
+    let handoff_none = select_handoff_target_with_thinking_in(
+        &root,
+        &state,
+        &q_zero,
+        &BTreeMap::new(),
+        "acct-a",
+        "agy/mystery-v1",
+        "",
+        &cfg,
+        now_ep,
+        false,
+    );
+    assert_eq!(handoff_none, None);
 }
 
 #[test]
@@ -5224,10 +5342,10 @@ fn concurrent_three_file_split_preserves_quota_models_health_and_reads_legacy_qu
     let t_health = thread::spawn(move || {
         b_h.wait();
         for i in 0..8 {
-            mark_slot_quota_exhausted_passive_in(
+            mark_slot_quota_exhausted_passive_for_pool_in(
                 &state_h,
                 "beta",
-                "agy/claude-opus-4-6",
+                QuotaPool::ClaudeGpt,
                 now_ep + 200 + i,
             )
             .unwrap();

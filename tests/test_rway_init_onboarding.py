@@ -790,14 +790,14 @@ class RwayInitOnboardingTests(unittest.TestCase):
         self.assertTrue(doc["ok"])
         self.assertFalse(doc["agyAvailable"])
         self.assertEqual(doc["account"]["status"], "codex_fallback")
-        self.assertIn("tiers --alias astra=codex/<model>", doc["account"]["detail"])
+        self.assertIn("tiers --alias main=codex/<model>", doc["account"]["detail"])
 
         # Text mode (`rway init --auto`) must show actionable next step instead of false "就绪："
         res_txt = self._run_rway("init", "--auto", env=env_codex)
         self.assertEqual(res_txt.returncode, 0, res_txt.stdout + res_txt.stderr)
         self.assertNotIn("就绪：", res_txt.stdout)
         self.assertIn("下一步：", res_txt.stdout)
-        self.assertIn("tiers --alias astra=codex/<model>", res_txt.stdout)
+        self.assertIn("tiers --alias main=codex/<model>", res_txt.stdout)
 
     def test_init_without_agy_prefers_codex_fallback_over_pi(self):
         pi_dir = self.tmp / "pi-only-bin"
@@ -839,7 +839,7 @@ class RwayInitOnboardingTests(unittest.TestCase):
         self.assertTrue(doc_both["ok"])
         self.assertFalse(doc_both["agyAvailable"])
         self.assertEqual(doc_both["account"]["status"], "codex_fallback")
-        self.assertIn("tiers --alias astra=codex/<model>", doc_both["account"]["detail"])
+        self.assertIn("tiers --alias main=codex/<model>", doc_both["account"]["detail"])
 
     def test_init_agy_codex_adaptive_preset_explicit_flag_export_and_privacy(self):
         fake_agy = _write_fake_agy(self.tmp / "bin-dual/agy")
@@ -898,10 +898,13 @@ class RwayInitOnboardingTests(unittest.TestCase):
 
         cfg_dual = json.loads((h_dual / ".config/delegate/config.json").read_text(encoding="utf-8"))
         fit_dual = json.loads((h_dual / ".config/delegate/fit.json").read_text(encoding="utf-8"))
-        self.assertEqual(
-            cfg_dual["models"]["astra"],
-            {"model": "codex/gpt-6.3-astra", "thinking": "high", "cost": "high"},
-        )
+        self.assertEqual(cfg_dual["models"]["astra"]["model"], "codex/gpt-6.3-astra")
+        self.assertEqual(cfg_dual["models"]["astra"]["thinking"], "high")
+        self.assertEqual(cfg_dual["models"]["astra"]["cost"], "high")
+        self.assertEqual(cfg_dual["models"]["astra"]["autoEscalate"], False)
+        self.assertIn("reasoning", cfg_dual["models"]["astra"]["capabilities"])
+        self.assertIn("roles", cfg_dual)
+        self.assertEqual(cfg_dual["models"]["neon-med"]["quotaPool"], "gemini")
         self.assertEqual(cfg_dual["tiers"]["scout"], "neon-med")
         self.assertEqual(cfg_dual["tiers"]["review"], "neon-med")
         self.assertEqual(cfg_dual["tiers"]["write"], "neon-med")
@@ -956,10 +959,11 @@ class RwayInitOnboardingTests(unittest.TestCase):
         exported_res = self._run_rway("init", "--export-preset", env=env_exp)
         self.assertEqual(exported_res.returncode, 0, exported_res.stderr)
         exported = json.loads(exported_res.stdout)
-        self.assertEqual(
-            exported["models"]["astra"],
-            {"model": "codex/gpt-6.3-astra", "thinking": "high", "cost": "high"},
-        )
+        self.assertEqual(exported["models"]["astra"]["model"], "codex/gpt-6.3-astra")
+        self.assertEqual(exported["models"]["astra"]["thinking"], "high")
+        self.assertEqual(exported["models"]["astra"]["cost"], "high")
+        self.assertEqual(exported["models"]["astra"]["autoEscalate"], False)
+        self.assertNotIn("apiKey", exported["models"]["astra"])
         self.assertEqual(exported["classModels"]["hard"], "astra")
         self.assertEqual(exported["classModels"]["design"], "astra")
         self.assertNotIn("private_internal", exported["models"])

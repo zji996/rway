@@ -40,47 +40,122 @@ pub fn recommended_agy_codex_preset() -> Value {
         .expect("presets/recommended-agy-codex.json must be valid JSON")
 }
 
-fn filter_optional_claude_models(doc: &mut Value, available_models: Option<&[AgyModelEntry]>) {
-    let (include_sonnet, include_opus) = match available_models {
-        Some(list) if !list.is_empty() => {
-            let has_sonnet = list.iter().any(|m| {
-                let id = m.id.to_ascii_lowercase();
-                id.contains("claude-sonnet") || id.contains("sonnet")
-            });
-            let has_opus = list.iter().any(|m| {
-                let id = m.id.to_ascii_lowercase();
-                id.contains("claude-opus") || id.contains("opus")
-            });
-            (has_sonnet, has_opus)
+fn collect_referenced_aliases(doc: &Value) -> std::collections::BTreeSet<String> {
+    let mut referenced = std::collections::BTreeSet::new();
+    if let Some(tiers) = doc.get("tiers").and_then(Value::as_object) {
+        for v in tiers.values() {
+            if let Some(a) = v.as_str().filter(|s| !s.is_empty()) {
+                referenced.insert(a.to_string());
+            } else if let Some(arr) = v.as_array() {
+                for item in arr {
+                    if let Some(a) = item
+                        .as_str()
+                        .or_else(|| item.get("model").and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                    {
+                        referenced.insert(a.to_string());
+                    }
+                }
+            }
         }
-        _ => (true, true),
+    }
+    if let Some(classes) = doc.get("classModels").and_then(Value::as_object) {
+        for v in classes.values() {
+            if let Some(a) = v.as_str().filter(|s| !s.is_empty()) {
+                referenced.insert(a.to_string());
+            }
+        }
+    }
+    if let Some(rev) = doc.get("review").and_then(Value::as_object) {
+        for key in ["model", "highRiskModel", "reworkModel"] {
+            if let Some(a) = rev.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                referenced.insert(a.to_string());
+            }
+        }
+    }
+    if let Some(roles) = doc.get("roles").and_then(Value::as_object) {
+        for spec in roles.values() {
+            if let Some(cands) = spec.get("candidates").and_then(Value::as_array) {
+                for c in cands {
+                    if let Some(a) = c.as_str().filter(|s| !s.is_empty()) {
+                        referenced.insert(a.to_string());
+                    }
+                }
+            }
+        }
+    }
+    referenced
+}
+
+fn catalog_matches_agy_model(list: &[AgyModelEntry], model_id: &str) -> bool {
+    let bare = model_id
+        .strip_prefix("agy/")
+        .unwrap_or(model_id)
+        .trim()
+        .to_ascii_lowercase();
+    if bare.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = bare.split('-').filter(|p| !p.is_empty()).collect();
+    let family_prefix = if parts.len() >= 2 {
+        format!("{}-{}", parts[0], parts[1])
+    } else {
+        bare.clone()
     };
-    if let Some(models) = doc.get_mut("models").and_then(Value::as_object_mut) {
-        if !include_sonnet {
-            models.remove("sonnet");
-        }
-        if !include_opus {
-            models.remove("opus");
-        }
+    list.iter().any(|m| {
+        let mid = m.id.trim().to_ascii_lowercase();
+        !mid.is_empty()
+            && (mid == bare || mid.contains(&family_prefix) || bare.contains(&mid))
+    })
+}
+
+/// Filter unreferenced optional `agy/` aliases from a preset when the account's live model
+/// catalog is available. Core aliases referenced by `tiers`, `classModels`, `review`, or `roles`
+/// are always preserved so the resulting config stays valid.
+pub fn filter_optional_agy_models(doc: &mut Value, available_models: Option<&[AgyModelEntry]>) {
+    let Some(list) = available_models.filter(|l| !l.is_empty()) else {
+        return;
+    };
+    let referenced = collect_referenced_aliases(doc);
+    let Some(models) = doc.get_mut("models").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let drop_aliases: Vec<String> = models
+        .iter()
+        .filter_map(|(alias, spec)| {
+            if referenced.contains(alias) {
+                return None;
+            }
+            let model_id = spec
+                .as_str()
+                .or_else(|| spec.get("model").and_then(Value::as_str))?;
+            if !crate::agy::is_agy(model_id) {
+                return None;
+            }
+            (!catalog_matches_agy_model(list, model_id)).then(|| alias.clone())
+        })
+        .collect();
+    for alias in drop_aliases {
+        models.remove(&alias);
     }
 }
 
-/// Build the sanitized recommended `agy` strategy config.json from `presets/recommended-agy.json`.
-/// When `available_models` is non-empty, optional `sonnet`/`opus` aliases are kept only if
-/// the account's catalog exposes matching model families; core routing aliases (`neon`,
-/// `neon-med`, `carbon`, `hydrogen`) are always preserved so tiers/review/classModels stay valid.
-pub fn build_agy_preset_config(available_models: Option<&[AgyModelEntry]>) -> Value {
-    let mut doc = recommended_agy_preset();
-    filter_optional_claude_models(&mut doc, available_models);
+/// Build a sanitized preset config.json from any preset document, filtering unreferenced optional
+/// `agy/` aliases against `available_models` when present.
+pub fn build_preset_config(mut doc: Value, available_models: Option<&[AgyModelEntry]>) -> Value {
+    filter_optional_agy_models(&mut doc, available_models);
     doc
+}
+
+/// Build the sanitized recommended `agy` strategy config.json from `presets/recommended-agy.json`.
+pub fn build_agy_preset_config(available_models: Option<&[AgyModelEntry]>) -> Value {
+    build_preset_config(recommended_agy_preset(), available_models)
 }
 
 /// Build the sanitized recommended dual-backend `agy-codex` strategy config.json from
 /// `presets/recommended-agy-codex.json`.
 pub fn build_agy_codex_preset_config(available_models: Option<&[AgyModelEntry]>) -> Value {
-    let mut doc = recommended_agy_codex_preset();
-    filter_optional_claude_models(&mut doc, available_models);
-    doc
+    build_preset_config(recommended_agy_codex_preset(), available_models)
 }
 
 fn contains_ipv4(val: &str) -> bool {
@@ -153,6 +228,32 @@ pub fn export_sanitized_preset(source: &Value) -> Value {
                             entry.insert("cost".into(), json!(cost));
                         }
                     }
+                    for arr_key in ["capabilities", "modalities"] {
+                        if let Some(arr) = obj.get(arr_key).and_then(Value::as_array) {
+                            let safe: Vec<Value> = arr
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .filter(|s| is_safe_preset_str(s))
+                                .map(|s| json!(s))
+                                .collect();
+                            if !safe.is_empty() {
+                                entry.insert(arr_key.into(), Value::Array(safe));
+                            }
+                        }
+                    }
+                    if let Some(ctx) = obj.get("contextTokens").and_then(Value::as_u64) {
+                        if ctx > 0 {
+                            entry.insert("contextTokens".into(), json!(ctx));
+                        }
+                    }
+                    if let Some(ae) = obj.get("autoEscalate").and_then(Value::as_bool) {
+                        entry.insert("autoEscalate".into(), json!(ae));
+                    }
+                    if let Some(qp) = obj.get("quotaPool").and_then(Value::as_str) {
+                        if is_safe_preset_str(qp) {
+                            entry.insert("quotaPool".into(), json!(qp));
+                        }
+                    }
                     exported_models.insert(alias.clone(), Value::Object(entry));
                 }
                 _ => {}
@@ -161,6 +262,65 @@ pub fn export_sanitized_preset(source: &Value) -> Value {
     }
     if !exported_models.is_empty() {
         out.insert("models".into(), Value::Object(exported_models.clone()));
+    }
+
+    // 1b. `roles`: declarative roles referencing exported standard aliases only.
+    let mut exported_roles = serde_json::Map::new();
+    if let Some(src_roles) = source.get("roles").and_then(Value::as_object) {
+        for (role_name, spec) in src_roles {
+            if !is_safe_preset_str(role_name) {
+                continue;
+            }
+            let Some(obj) = spec.as_object() else {
+                continue;
+            };
+            let cands: Vec<Value> = obj
+                .get("candidates")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|a| exported_models.contains_key(*a))
+                .map(|a| json!(a))
+                .collect();
+            if cands.is_empty() {
+                continue;
+            }
+            let mut role_out = serde_json::Map::new();
+            role_out.insert("candidates".into(), Value::Array(cands));
+            for arr_key in ["require", "modalities"] {
+                if let Some(arr) = obj.get(arr_key).and_then(Value::as_array) {
+                    let safe: Vec<Value> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| is_safe_preset_str(s))
+                        .map(|s| json!(s))
+                        .collect();
+                    if !safe.is_empty() {
+                        role_out.insert(arr_key.into(), Value::Array(safe));
+                    }
+                }
+            }
+            if let Some(min_ctx) = obj.get("minContextTokens").and_then(Value::as_u64) {
+                if min_ctx > 0 {
+                    role_out.insert("minContextTokens".into(), json!(min_ctx));
+                }
+            }
+            if let Some(mc) = obj.get("maxCost").and_then(Value::as_str) {
+                if is_safe_preset_str(mc) {
+                    role_out.insert("maxCost".into(), json!(mc));
+                }
+            }
+            if let Some(pref) = obj.get("prefer").and_then(Value::as_str) {
+                if is_safe_preset_str(pref) {
+                    role_out.insert("prefer".into(), json!(pref));
+                }
+            }
+            exported_roles.insert(role_name.clone(), Value::Object(role_out));
+        }
+    }
+    if !exported_roles.is_empty() {
+        out.insert("roles".into(), Value::Object(exported_roles.clone()));
     }
 
     // 2. `thinking`: top-level default thinking string.
@@ -273,192 +433,118 @@ pub fn export_sanitized_preset(source: &Value) -> Value {
     Value::Object(out)
 }
 
-/// Build the baseline suitability card (`fit.json`) aligned with `presets/recommended-agy.json`
-/// so `rway tiers` reports zero missing-fit hints out of the box.
-pub fn build_agy_preset_fit() -> Res<Value> {
-    let preset = recommended_agy_preset();
-    let build_first = preset["classModels"]["build"]
-        .as_str()
-        .or_else(|| preset["tiers"]["write"].as_str())
-        .unwrap_or("neon-med");
-    let hard_first = preset["classModels"]["hard"]
-        .as_str()
-        .unwrap_or("neon");
-    let review_first = preset["review"]["model"]
-        .as_str()
-        .or_else(|| preset["tiers"]["review"].as_str())
-        .unwrap_or("neon-med");
-    let design_first = preset["classModels"]["design"]
-        .as_str()
-        .unwrap_or("carbon");
+fn preset_class_first_alias<'a>(preset: &'a Value, cls: &str) -> Option<&'a str> {
+    let from_class = preset
+        .get("classModels")
+        .and_then(|c| c.get(cls))
+        .and_then(|v| crate::models::resolve_ref_first_alias(v, preset));
+    let from_role = preset
+        .get("roles")
+        .and_then(|r| r.get(cls))
+        .and_then(|spec| spec.get("candidates"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    match cls {
+        "build" => from_class
+            .or_else(|| preset["tiers"]["write"].as_str())
+            .or(from_role),
+        "review" => preset["review"]["model"]
+            .as_str()
+            .or(from_class)
+            .or_else(|| preset["tiers"]["review"].as_str())
+            .or(from_role),
+        _ => from_class.or(from_role),
+    }
+}
 
+fn fit_first_note(cls: &str, alias: &str) -> String {
+    match cls {
+        "build" => format!("推荐预设：常规按规格实现、改代码与补测试默认主力（{alias}）"),
+        "hard" => format!("推荐预设：并发时序、疑难根因排查与深度审计首选（{alias}）"),
+        "review" => format!("推荐预设：常规写任务交付自动只读审查默认模型（{alias}）"),
+        "design" => format!("推荐预设：架构方案、界面与高杠杆审阅首选（{alias}）"),
+        _ => format!("推荐预设：{cls} 首选模型（{alias}）"),
+    }
+}
+
+fn fit_ok_note(cls: &str, alias: &str) -> String {
+    match cls {
+        "build" => format!("推荐预设：复杂实现或返工升档备选（{alias}）"),
+        "hard" => format!("推荐预设：疑难排障与攻坚备选（{alias}）"),
+        "review" => format!("推荐预设：轻量复核或高危深度核查备选（{alias}）"),
+        "design" => format!("推荐预设：架构审阅或异构第二意见备选（{alias}）"),
+        _ => format!("推荐预设：{cls} 备选模型（{alias}）"),
+    }
+}
+
+/// Build the baseline suitability card (`fit.json`) purely from a preset JSON document
+/// (`classModels`, `tiers`, `review.model`, and `roles.<class>.candidates`), with zero
+/// hardcoded model names.
+pub fn build_preset_fit(preset: &Value) -> Res<Value> {
+    let models_map = preset.get("models").and_then(Value::as_object);
     let mut card = json!({});
-    fit::set(
-        &mut card,
-        "build",
-        build_first,
-        "first",
-        "推荐预设：常规按规格实现、改代码与补测试默认主力（neon-med）",
-        None,
-    )?;
-    if build_first != "neon" {
-        fit::set(
-            &mut card,
-            "build",
-            "neon",
-            "ok",
-            "推荐预设：高思考写手备选（复杂实现或返工升档）",
-            None,
-        )?;
+
+    for cls in fit::CLASSES {
+        let Some(first) = preset_class_first_alias(preset, cls) else {
+            continue;
+        };
+        fit::set(&mut card, cls, first, "first", &fit_first_note(cls, first), None)?;
+
+        if let Some(cands) = preset
+            .get("roles")
+            .and_then(|r| r.get(cls))
+            .and_then(|spec| spec.get("candidates"))
+            .and_then(Value::as_array)
+        {
+            for cand in cands.iter().filter_map(Value::as_str) {
+                if cand.is_empty() || cand == first {
+                    continue;
+                }
+                if models_map.is_some_and(|m| !m.contains_key(cand)) {
+                    continue;
+                }
+                fit::set(&mut card, cls, cand, "ok", &fit_ok_note(cls, cand), None)?;
+            }
+        }
     }
-    fit::set(
-        &mut card,
-        "hard",
-        hard_first,
-        "first",
-        "推荐预设：并发时序、账本与疑难根因排查显式升档首选（--class hard）",
-        None,
-    )?;
-    fit::set(
-        &mut card,
-        "review",
-        review_first,
-        "first",
-        "推荐预设：常规写任务交付自动只读审查默认模型（neon-med）",
-        None,
-    )?;
-    if review_first != "neon" {
-        fit::set(
-            &mut card,
-            "review",
-            "neon",
-            "ok",
-            "推荐预设：高危规则命中或显式深度核查自动升档模型",
-            None,
-        )?;
-    }
-    fit::set(
-        &mut card,
-        "design",
-        design_first,
-        "first",
-        "推荐预设：架构方案、界面与高杠杆审阅首选（--class design）",
-        None,
-    )?;
-    fit::set(
-        &mut card,
-        "design",
-        "neon",
-        "ok",
-        "推荐预设：按已定稿方案落地实现",
-        None,
-    )?;
     Ok(card)
 }
 
-/// Build the baseline suitability card (`fit.json`) aligned with
-/// `presets/recommended-agy-codex.json` (`neon-med` workhorse + `astra` hard/design lead).
-pub fn build_agy_codex_preset_fit() -> Res<Value> {
-    let preset = recommended_agy_codex_preset();
-    let build_first = preset["classModels"]["build"]
-        .as_str()
-        .or_else(|| preset["tiers"]["write"].as_str())
-        .unwrap_or("neon-med");
-    let hard_first = preset["classModels"]["hard"]
-        .as_str()
-        .unwrap_or("astra");
-    let review_first = preset["review"]["model"]
-        .as_str()
-        .or_else(|| preset["tiers"]["review"].as_str())
-        .unwrap_or("neon-med");
-    let design_first = preset["classModels"]["design"]
-        .as_str()
-        .unwrap_or("astra");
+/// Build the baseline suitability card (`fit.json`) aligned with `presets/recommended-agy.json`.
+pub fn build_agy_preset_fit() -> Res<Value> {
+    build_preset_fit(&recommended_agy_preset())
+}
 
-    let mut card = json!({});
-    fit::set(
-        &mut card,
-        "build",
-        build_first,
-        "first",
-        "推荐预设：常规按规格实现、改代码与补测试默认主力（neon-med）",
-        None,
-    )?;
-    if build_first != "neon" {
-        fit::set(
-            &mut card,
-            "build",
-            "neon",
-            "ok",
-            "推荐预设：高思考写手备选（复杂实现或返工升档）",
-            None,
-        )?;
+/// Build the baseline suitability card (`fit.json`) aligned with
+/// `presets/recommended-agy-codex.json`.
+pub fn build_agy_codex_preset_fit() -> Res<Value> {
+    build_preset_fit(&recommended_agy_codex_preset())
+}
+
+/// Format a concise human-readable routing policy summary directly from a preset JSON document.
+pub fn format_preset_policy_summary(preset: &Value) -> String {
+    let scout = preset["tiers"]["scout"].as_str().unwrap_or("-");
+    let write = preset["tiers"]["write"].as_str().unwrap_or("-");
+    let review = preset["tiers"]["review"].as_str().unwrap_or("-");
+    let hard = preset_class_first_alias(preset, "hard").unwrap_or("-");
+    let design = preset_class_first_alias(preset, "design").unwrap_or("-");
+    if scout == write && write == review {
+        format!("scout/write/review={scout} / hard={hard} / design={design}")
+    } else {
+        format!("scout={scout} / write={write} / review={review} / hard={hard} / design={design}")
     }
-    fit::set(
-        &mut card,
-        "build",
-        "astra",
-        "ok",
-        "关键复杂模块与3D核心实现可靠；日常批量实现交 neon",
-        None,
-    )?;
-    fit::set(
-        &mut card,
-        "hard",
-        hard_first,
-        "first",
-        "推荐预设：疑难根因、状态机并发与安全审计首选，先探路再上",
-        None,
-    )?;
-    fit::set(
-        &mut card,
-        "hard",
-        "neon",
-        "ok",
-        "推荐预设：高思考攻坚备选（常规复杂排障与返工升档）",
-        None,
-    )?;
-    fit::set(
-        &mut card,
-        "design",
-        design_first,
-        "first",
-        "推荐预设：3D/交互与复杂系统设计定案首选；纯平面排版或第二意见可备选 carbon",
-        None,
-    )?;
-    fit::set(
-        &mut card,
-        "design",
-        "carbon",
-        "ok",
-        "推荐预设：纯平面排版或异构第二意见审阅备选",
-        None,
-    )?;
-    fit::set(
-        &mut card,
-        "review",
-        review_first,
-        "first",
-        "推荐预设：常规写任务交付自动只读审查默认模型（neon-med）",
-        None,
-    )?;
-    fit::set(
-        &mut card,
-        "review",
-        "hydrogen",
-        "ok",
-        "推荐预设：低成本只读复核与轻量审查备选",
-        None,
-    )?;
-    fit::set(
-        &mut card,
-        "review",
-        "astra",
-        "ok",
-        "高危架构与安全终审参照；成本较高仅用于核心模块深度审计",
-        None,
-    )?;
-    Ok(card)
+}
+
+fn format_preset_hard_design_pair(preset: &Value) -> String {
+    let hard = preset_class_first_alias(preset, "hard").unwrap_or("-");
+    let design = preset_class_first_alias(preset, "design").unwrap_or("-");
+    if hard == design {
+        format!("hard/design={hard}")
+    } else {
+        format!("hard={hard}, design={design}")
+    }
 }
 
 fn write_preset_docs(
@@ -908,7 +994,7 @@ pub fn command(args: &[String]) -> Res<i32> {
                 "no_backend"
             };
             account_detail = if codex_available {
-                format!("未检测到 agy，检测到本机已安装 codex；可用 `{cli} tiers --alias astra=codex/<model> --scout astra --review astra --write astra` 配置，或安装 agy 后运行 `{cli} init`")
+                format!("未检测到 agy，检测到本机已安装 codex；可用 `{cli} tiers --alias main=codex/<model> --scout main --review main --write main` 配置，或安装 agy 后运行 `{cli} init`")
             } else if pi_available {
                 format!("未检测到 agy，检测到已配置的 Pi 模型；可用 `{cli} tiers` 配置或安装 agy 后运行 `{cli} init`")
             } else {
@@ -1023,18 +1109,20 @@ pub fn command(args: &[String]) -> Res<i32> {
     };
     let policy_line = match (selected_preset, preset_report.config_action) {
         (Some("agy-codex"), "written" | "reset") => {
-            "scout/write/review=neon-med / hard=astra / design=astra（已写入 agy-codex 双后端推荐预设）"
-                .to_string()
+            let summary = format_preset_policy_summary(&recommended_agy_codex_preset());
+            format!("{summary}（已写入 agy-codex 双后端推荐预设）")
         }
         (Some("agy-codex"), "dry_run") => {
-            "将写入 agy-codex 双后端推荐预设（scout/write/review=neon-med / hard=astra / design=astra）"
-                .to_string()
+            let summary = format_preset_policy_summary(&recommended_agy_codex_preset());
+            format!("将写入 agy-codex 双后端推荐预设（{summary}）")
         }
         (_, "written" | "reset") => {
-            "scout/write/review=neon-med / hard=neon / design=carbon（已写入推荐预设）".to_string()
+            let summary = format_preset_policy_summary(&recommended_agy_preset());
+            format!("{summary}（已写入推荐预设）")
         }
         (_, "dry_run") => {
-            "将写入推荐预设（scout/write/review=neon-med / hard=neon / design=carbon）".to_string()
+            let summary = format_preset_policy_summary(&recommended_agy_preset());
+            format!("将写入推荐预设（{summary}）")
         }
         (_, "kept") => "保留已有用户配置（未覆盖）".to_string(),
         _ => format!("暂未写入（可运行 `{cli} init --preset agy` 或 `{cli} init --preset agy-codex`）"),
@@ -1060,7 +1148,7 @@ pub fn command(args: &[String]) -> Res<i32> {
             println!("下一步：运行 `{cli} tiers` 配置分档，或安装 `agy` 后运行 `{cli} init`。");
         }
         "codex_fallback" if preset_report.config_action != "kept" => {
-            println!("下一步：运行 `{cli} tiers --alias astra=codex/<model> --scout astra --review astra --write astra` 配置分档，或安装 `agy` 后运行 `{cli} init`。");
+            println!("下一步：运行 `{cli} tiers --alias main=codex/<model> --scout main --review main --write main` 配置分档，或安装 `agy` 后运行 `{cli} init`。");
         }
         "login_failed" => {
             println!("下一步：登录未完成，稍后重试 `{cli} init` 或 `{cli} agy account add`。");
@@ -1076,13 +1164,14 @@ pub fn command(args: &[String]) -> Res<i32> {
         }
     }
     if preset.is_none() && agy_available && selected_preset == Some("agy") {
+        let dual_pair = format_preset_hard_design_pair(&recommended_agy_codex_preset());
         if codex_installed {
             println!(
-                "可选升级：检测到 codex 但 ~/.codex 尚未配置登录态；登录后可运行 `{cli} init --preset agy-codex --reset-preset` 启用双后端预设（hard/design=astra）。"
+                "可选升级：检测到 codex 但 ~/.codex 尚未配置登录态；登录后可运行 `{cli} init --preset agy-codex --reset-preset` 启用双后端预设（{dual_pair}）。"
             );
         } else {
             println!(
-                "可选升级：安装并登录 codex 后可运行 `{cli} init --preset agy-codex --reset-preset` 启用双后端预设（hard/design=astra）。"
+                "可选升级：安装并登录 codex 后可运行 `{cli} init --preset agy-codex --reset-preset` 启用双后端预设（{dual_pair}）。"
             );
         }
     }
@@ -1328,5 +1417,98 @@ mod tests {
         for forbidden in ["private_codex", "192.168.1.9", "10.0.0.8", "/mnt/private", "/home/bob", "maxActive", "baseUrl"] {
             assert!(!text.contains(forbidden), "leaked {forbidden} in exported preset: {text}");
         }
+    }
+
+    #[test]
+    fn fictional_codename_preset_initializes_validates_and_builds_fit_data_driven() {
+        let fictional = json!({
+            "models": {
+                "zephyr": {
+                    "model": "agy/acme-zephyr-9",
+                    "thinking": "high",
+                    "cost": "main",
+                    "capabilities": ["code", "review", "reasoning"],
+                    "modalities": ["text", "image"],
+                    "autoEscalate": true,
+                    "quotaPool": "gemini"
+                },
+                "zephyr-med": {
+                    "model": "agy/acme-zephyr-9",
+                    "thinking": "medium",
+                    "cost": "main",
+                    "capabilities": ["code", "review", "scout"],
+                    "modalities": ["text", "image"],
+                    "autoEscalate": true,
+                    "quotaPool": "gemini"
+                },
+                "obsidian": {
+                    "model": "agy/acme-obsidian-3",
+                    "thinking": "medium",
+                    "cost": "high",
+                    "capabilities": ["design", "architecture"],
+                    "modalities": ["text", "image"],
+                    "autoEscalate": false,
+                    "quotaPool": "gemini"
+                },
+                "quasar": {
+                    "model": "agy/acme-quasar-7",
+                    "thinking": "high",
+                    "cost": "high",
+                    "capabilities": ["reasoning"],
+                    "modalities": ["text"],
+                    "autoEscalate": false,
+                    "quotaPool": "claude"
+                }
+            },
+            "roles": {
+                "build": { "candidates": ["zephyr-med", "zephyr"], "require": ["code"], "prefer": "ordered" },
+                "hard": { "candidates": ["zephyr"], "require": ["reasoning"], "prefer": "ordered" },
+                "review": { "candidates": ["zephyr-med", "zephyr"], "require": ["review"], "prefer": "ordered" },
+                "design": { "candidates": ["obsidian", "zephyr"], "require": ["design"], "prefer": "ordered" }
+            },
+            "thinking": "medium",
+            "tiers": {
+                "scout": "zephyr-med",
+                "review": "zephyr-med",
+                "write": "zephyr-med"
+            },
+            "classModels": {
+                "build": "zephyr-med",
+                "hard": "zephyr",
+                "review": "zephyr-med",
+                "design": "obsidian"
+            },
+            "review": {
+                "enabled": true,
+                "model": "zephyr-med",
+                "thinking": "medium",
+                "highRiskModel": "zephyr"
+            },
+            "defaults": { "worktree": true },
+            "checkIn": "30m"
+        });
+
+        // Filter optional unreferenced `quasar` when catalog only exposes `acme-zephyr-9`.
+        let catalog = vec![AgyModelEntry {
+            id: "acme-zephyr-9".to_string(),
+            name: "Acme Zephyr 9".to_string(),
+        }];
+        let built = build_preset_config(fictional.clone(), Some(&catalog));
+        config::validate(&built, Path::new("fictional-preset.json"), false)
+            .expect("fictional codename preset must validate");
+        assert!(built["models"].get("quasar").is_none(), "unreferenced optional model not in catalog should be filtered");
+        assert!(built["models"].get("obsidian").is_some(), "referenced core alias must be preserved");
+
+        let fit_doc = build_preset_fit(&built).expect("fit card must build from fictional preset");
+        assert_eq!(fit_doc["build"]["zephyr-med"]["verdict"], "first");
+        assert_eq!(fit_doc["build"]["zephyr"]["verdict"], "ok");
+        assert_eq!(fit_doc["hard"]["zephyr"]["verdict"], "first");
+        assert_eq!(fit_doc["review"]["zephyr-med"]["verdict"], "first");
+        assert_eq!(fit_doc["review"]["zephyr"]["verdict"], "ok");
+        assert_eq!(fit_doc["design"]["obsidian"]["verdict"], "first");
+        assert_eq!(fit_doc["design"]["zephyr"]["verdict"], "ok");
+
+        let summary = format_preset_policy_summary(&built);
+        assert_eq!(summary, "scout/write/review=zephyr-med / hard=zephyr / design=obsidian");
     }
 }

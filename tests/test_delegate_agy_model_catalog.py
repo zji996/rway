@@ -162,8 +162,8 @@ class DelegateAgyModelCatalogTests(unittest.TestCase):
         self.write_user_config(
             {
                 "models": {
-                    "neon": "agy/gemini-4-neon",
-                    "hydrogen": "agy/gemini-4-hydrogen",
+                    "neon": {"model": "agy/gemini-4-neon", "quotaPool": "gemini"},
+                    "hydrogen": {"model": "agy/gemini-4-hydrogen", "quotaPool": "gemini"},
                 },
                 "tiers": {"scout": "neon", "review": "neon", "write": "neon"},
             }
@@ -563,7 +563,7 @@ class DelegateAgyModelCatalogTests(unittest.TestCase):
         self.write_user_config(
             {
                 "models": {
-                    "neon": {"model": "agy/gemini-4-neon", "thinking": "high"},
+                    "neon": {"model": "agy/gemini-4-neon", "thinking": "high", "quotaPool": "gemini"},
                 },
                 "tiers": {"scout": "neon", "review": "neon", "write": "neon"},
             }

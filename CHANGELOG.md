@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `rway`：新增统一纯函数路由决策模块 `route`（`resolve(request, config, availability)`），支持单别名/角色/任务类/档位目标归一化、能力/模态/上下文窗口/预算与单价上限/升档授权（含 `cost=high` 显式预算护栏与防重复升档排除）/运行时可用性（冷却、配额池、并发与时间窗）严格失败关闭过滤、`ordered`/`cheapest` 选型与 `100k_in_10k_out_0_cache` 参考成本估算、稳定 SHA-256 `config_digest` 及逐候选审计诊断（W1011 M2）。
+- `rway`：消灭 `agy_accounts` 按型号词根猜测配额池的硬编码逻辑，改为严格读取 `models.<alias>.quotaPool`（缺省 fail-closed 关闭该模型 `autoSwitch` 并提示迁移）；新增幂等且带时间戳备份+`fsync`+原子重命名的 `rway config migrate-models [--dry-run | --apply]` 迁移器；升级 `presets/recommended-agy*.json` 为带完整画像与 `roles` 的版本化预设，并将 `init.rs` 的可选模型过滤、基线 `fit.json` 与策略摘要改为纯预设 JSON 数据驱动（W1012 M5）。
 - `rway`：`work add` / `work wait` 新增首选价值分类参数 `--kind feat|unblock|infra|docs` 以消除与 `start --class build|hard|review|design` 的语义冲突；保留 `--class` 为 100% 向后兼容别名（两者同时传入且值不同时报错拒绝），并保持 `work ask --kind nod|act|card|direction` 与存储/JSON 字段零变化。
 - `rway`：`events --follow --redact` 新增按文件元数据签名（存在性、`len`、纳秒 `mtime` 及 Unix `dev`/`ino`/`ctime`/`mode`）缓存的 `CachedPublicWorkContext`，文件未变时复用缓存避免重复读取解析 `work.jsonl`/`index.json`，任一文件变更立即失效，IO/权限/JSON 损坏时严格 fail-closed 清空缓存并向上传播错误。
 - `rway`：扩展模型注册表 `models.<alias>`（可选 `capabilities`/`modalities`/`contextTokens`/`price`/`autoEscalate`/`quotaPool`）并新增顶层声明式 `roles` 段与统一引用类型 `ModelOrRoleRef`（`classModels.*`、`review.highRiskModel` 与新增 `review.reworkModel` 同时支持旧 alias 字符串与 `{"role": "<name>"}`），补齐严格 schema/跨层引用校验、用户与仓库配置合并及单元测试（W1008 M1）。

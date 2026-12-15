@@ -243,14 +243,16 @@ pub use headroom::{
 pub use pool_eval::{
     PoolQuotaState, QuotaEta, QuotaPool, QuotaTier, RunningPoolCounts, attempt_agy_404_error,
     attempt_quota_exhausted_error, auto_switch_state_path_in, check_slot_health,
-    classify_model_pool, classify_quota_pool_name, clear_pool_current_slot_in,
-    clear_slot_auth_failed_in, count_running_pool_tasks, count_running_pool_tasks_in,
-    count_running_totals_in, count_running_writers, count_running_writers_in,
-    current_account_for_model, current_account_for_model_in, evaluate_pool_quota,
-    evaluate_slot_pool, health_cache_path_in, is_agy_entity_not_found_404_error,
-    is_auth_failure_error, is_auto_mode_enabled, is_auto_mode_state, is_quota_exhausted_error,
-    load_health_cache_in, load_pool_current_in, mark_slot_auth_failed, mark_slot_auth_failed_in,
-    mark_slot_quota_exhausted_passive, mark_slot_quota_exhausted_passive_in,
+    classify_model_pool, classify_model_pool_in_config, classify_quota_pool_name,
+    clear_pool_current_slot_in, clear_slot_auth_failed_in, count_running_pool_tasks,
+    count_running_pool_tasks_in, count_running_totals_in, count_running_writers,
+    count_running_writers_in, current_account_for_model, current_account_for_model_in,
+    evaluate_pool_quota, evaluate_slot_pool, health_cache_path_in,
+    is_agy_entity_not_found_404_error, is_auth_failure_error, is_auto_mode_enabled,
+    is_auto_mode_state, is_quota_exhausted_error, load_health_cache_in, load_pool_current_in,
+    mark_slot_auth_failed, mark_slot_auth_failed_in, mark_slot_quota_exhausted_passive,
+    mark_slot_quota_exhausted_passive_for_pool_in, mark_slot_quota_exhausted_passive_in,
+    resolve_model_quota_pool_in_config,
     save_pool_current_in, set_all_pool_currents_in, set_pool_current_in,
 };
 #[allow(unused_imports)]
@@ -270,7 +272,8 @@ pub use auto_switch::{
     build_pick_report_with_thinking_in, build_pick_report_with_totals_in,
     format_account_switch_line, select_account_for_missing_model,
     select_account_for_missing_model_in, select_account_for_new_session,
-    select_account_for_new_session_in, select_account_for_new_session_with_totals_in,
+    select_account_for_new_session_in, select_account_for_new_session_with_config_in,
+    select_account_for_new_session_with_pool_in, select_account_for_new_session_with_totals_in,
     select_handoff_target, select_handoff_target_with_thinking_in,
 };
 pub use overlay::AgyCredOverlay;
@@ -293,14 +296,18 @@ pub(crate) use store::{home_has_core_token, live_email};
 use store::{accounts_meta_path, pending_host_login_path, slot_dir, ensure_dir_mode, write_secret_0600, write_executable_0755, acquire_accounts_lock, load_state, save_state, load_pending_host_login, effective_pending_host_login, save_pending_host_login, clear_pending_host_login, collect_home_cred_emails, slot_email, slot_token_expiry, slot_present_files, slot_has_core_token, home_has_any_live_creds, path_basename, RunningAgyScanMode, find_slot_by_email, running_agy_to_json, cred_file_valid_for_email, prepare_slot_file_writeback, save_live_to_slot, cred_file_carries_email, save_live_to_slot_checked, install_slot_to_home, format_running_proc_line, should_strip_dbus, TempHome, symlink_dir_entries_except};
 use quota::{strip_ansi, load_raw_quota_cache_in, models_timeout_secs, preserve_real_toolchain_envs, run_agy_models_cmd, IDENTITY_MISMATCH_MSG, push_unique_email_ci, extract_identity_emails_from_output, extract_identity_emails_from_agy_logs, verify_slot_identity, seed_keyring_markers, slot_needs_refresh, find_duplicate_quota_slot_groups};
 use quota_alerts::{find_acct_pool_window_entry, find_acct_pool_window_entry_meta, acct_pool_tier, format_cli_quota_estimate_line, snapshot_json_opts};
-use pool_eval::{slot_is_auth_failed, aggregate_running_totals, load_health_cache_raw_in, migrate_legacy_health_if_needed, clear_slot_health_on_quota_ok_in};
+use pool_eval::{
+    aggregate_running_totals, classify_model_pool_for_root, clear_slot_health_on_quota_ok_in,
+    load_health_cache_raw_in, migrate_legacy_health_if_needed, missing_quota_pool_hint,
+    slot_is_auth_failed,
+};
 use model_catalog::{MODEL_CATALOG_KEYS, copy_preserved_model_catalog, load_models_cache_raw_in, migrate_legacy_models_if_needed};
 use auto_switch::{resolve_pick_model_alias, format_pick_pool_eval_cell, format_pick_header_line};
 use cli::{is_executable_file, format_bare_agy_running_error, detect_bare_running_agy_for_home, current_process_shell_wrapper_ancestors, cmd_list, cmd_status, cmd_use, cmd_remove, cmd_note, cmd_pick, cmd_login_dispatch, cmd_account_dispatch};
 use host_login::{cmd_add, cmd_login};
 use cli_import::{cmd_import, cmd_import_agy_swap, cmd_restore_entry};
 #[cfg(test)]
-pub use pool_eval::{model_matches_pool};
+pub use pool_eval::model_matches_pool_in_config;
 #[cfg(test)]
 use store::{is_agy_argv, extract_running_agy_meta, parse_delegate_run_dir, parse_delegate_agy_home_pid};
 #[cfg(test)]

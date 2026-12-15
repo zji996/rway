@@ -15,6 +15,7 @@ mod colab;
 mod common;
 mod completion;
 mod config;
+mod config_migrate;
 mod dag_queue;
 mod deny;
 mod disk;
@@ -4521,7 +4522,15 @@ fn main_inner(args: &[String]) -> Res<i32> {
             ))
         }
         "config" => {
-            if !rest.is_empty() { return Err(format!("usage: {} config", crate::common::cli_name())); }
+            if let Some(sub) = rest.first().map(String::as_str) {
+                if sub == "migrate-models" {
+                    return config_migrate::run_migrate_models_cli(&rest[1..]);
+                }
+                return Err(format!(
+                    "usage: {cli} config [migrate-models [--dry-run | --apply] [--config <path>] [--json]]",
+                    cli = crate::common::cli_name()
+                ));
+            }
             let cwd = env::current_dir().map_err(|e| e.to_string())?;
             let cfg = config::load(git_top(&cwd).as_deref())?;
             println!("{}", serde_json::to_string_pretty(&cfg.value).map_err(|e| e.to_string())?);

@@ -200,8 +200,8 @@ class DelegateAgyAutoSwitchTests(unittest.TestCase):
         self.env["PATH"] = f"{bin_dir}:{self.env.get('PATH', '')}"
         cfg = {
             "models": {
-                "neon": "agy/gemini-4-neon",
-                "opus": "agy/claude-opus-4-6-thinking",
+                "neon": {"model": "agy/gemini-4-neon", "quotaPool": "gemini"},
+                "opus": {"model": "agy/claude-opus-4-6-thinking", "quotaPool": "claude"},
             },
             "tiers": {"scout": "neon", "review": "neon", "write": "neon"},
             "agy": {

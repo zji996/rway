@@ -698,7 +698,9 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
             ("new-accept-cmd", "Optional replacement acceptance command; omit to reuse the run's existing acceptance command."),
             ("--json", "Emit structured JSON outcome instead of human output."),
         ]),
-        "config" => ("", "Show merged effective configuration (including the remote host).", &[]),
+        "config" => ("[migrate-models [--dry-run | --apply] [--config <path>] [--json]]", "Show merged effective configuration (including the remote host), or migrate legacy implicit model rules to explicit quotaPool / autoEscalate / review.highRiskModel fields.", &[
+            ("migrate-models [--dry-run | --apply] [--config <path>] [--json]", "Scan user config.json (read-only --dry-run by default) and migrate legacy implicit model semantics to explicit fields; --apply creates a timestamped backup and writes atomically (idempotent)."),
+        ]),
         "remote" => ("check", "Test SSH, rsync and remote program versions; never falls back locally.", &[]),
         "gpu" => ("[status|list|show|pick|exec|drain|disable|enable|check] [options]", "Machine-wide single-GPU compute node table backed by user config `gpus[]` (~/.config/delegate/config.json), `<state>/gpu/admin.json`, per-card flock lanes, and `~/.cache/delegate/gpu-status.json`. Unlisted GPUs are never exposed or routed; PCI Bus ID mismatches and systemd-run limit failures fail closed (exit 75); owned GPU exhaustion fails closed with a `colab pick` hint without silently crossing to paid cloud pools.", &[
             ("[status|list] [--all] [--tag T] [--min-vram GB] [--cached] [--json]", "Show L0 summary + 7-column GPU table (live concurrent probe by default, --cached reads gpu-status.json without subprocesses; folds disabled cards unless --all)."),

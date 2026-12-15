@@ -181,11 +181,80 @@ pub fn select_account_for_new_session_with_totals_in(
     cfg: &AgyAutoSwitchConfig,
     now_ep: i64,
 ) -> AutoSwitchDecision {
+    let pool = classify_model_pool_for_root(root, model);
+    select_account_for_new_session_with_pool_in(
+        root,
+        state,
+        quota_cache,
+        pool_current,
+        running_writers,
+        running_totals,
+        model,
+        thinking,
+        pool,
+        check_catalog,
+        cfg,
+        now_ep,
+    )
+}
+
+/// Variant of `select_account_for_new_session_with_totals_in` that resolves `quotaPool`
+/// strictly from an explicit `model_cfg` JSON document (zero filesystem reads).
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn select_account_for_new_session_with_config_in(
+    root: &Path,
+    state: &Value,
+    quota_cache: &Value,
+    pool_current: &BTreeMap<QuotaPool, String>,
+    running_writers: &BTreeMap<(String, QuotaPool), usize>,
+    running_totals: &BTreeMap<String, usize>,
+    model: &str,
+    thinking: &str,
+    model_cfg: &Value,
+    check_catalog: bool,
+    cfg: &AgyAutoSwitchConfig,
+    now_ep: i64,
+) -> AutoSwitchDecision {
+    let pool = classify_model_pool_in_config(model, model_cfg);
+    select_account_for_new_session_with_pool_in(
+        root,
+        state,
+        quota_cache,
+        pool_current,
+        running_writers,
+        running_totals,
+        model,
+        thinking,
+        pool,
+        check_catalog,
+        cfg,
+        now_ep,
+    )
+}
+
+/// Core selector taking an already-resolved `Option<QuotaPool>`.
+/// Fail-closed: when `pool` is `None` (no explicit `quotaPool` configured), disables
+/// `autoSwitch` for this model, stays on `active_id`, never mutates `poolCurrent`,
+/// and returns a migration hint pointing to `rway config migrate-models --dry-run`.
+#[allow(clippy::too_many_arguments)]
+pub fn select_account_for_new_session_with_pool_in(
+    root: &Path,
+    state: &Value,
+    quota_cache: &Value,
+    pool_current: &BTreeMap<QuotaPool, String>,
+    running_writers: &BTreeMap<(String, QuotaPool), usize>,
+    running_totals: &BTreeMap<String, usize>,
+    model: &str,
+    thinking: &str,
+    pool: Option<QuotaPool>,
+    check_catalog: bool,
+    cfg: &AgyAutoSwitchConfig,
+    now_ep: i64,
+) -> AutoSwitchDecision {
     let active_id = state["active"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let pool = classify_model_pool(model);
     let eff_model = if check_catalog {
         effective_agy_model_id(model, thinking)
     } else {
@@ -250,6 +319,36 @@ pub fn select_account_for_new_session_with_totals_in(
         };
     }
 
+    // Fail-closed (P7): without an explicit `quotaPool`, disable autoSwitch for this model,
+    // keep `active_id`, never mutate `poolCurrent`, and surface a clear migration hint.
+    // Still honor catalog preflight when `check_catalog` is true and no healthy account has the model.
+    let Some(pool) = pool else {
+        if check_catalog && !eff_model.is_empty() {
+            let any_has_model = all_ids.iter().any(|id| {
+                check_slot_health(root, state, quota_cache, id).is_ok()
+                    && !acct_known_missing_model(&quota_cache["accounts"][id.as_str()], model, thinking, now_ep)
+            });
+            if !any_has_model {
+                return AutoSwitchDecision {
+                    selected_id: None,
+                    current_before: active_id,
+                    pool: None,
+                    pointer_changed: false,
+                    switched: None,
+                    reason: format!("全部健康账号均不含 {eff_model}"),
+                };
+            }
+        }
+        return AutoSwitchDecision {
+            selected_id: active_id.clone(),
+            current_before: active_id,
+            pool: None,
+            pointer_changed: false,
+            switched: None,
+            reason: missing_quota_pool_hint(model),
+        };
+    };
+
     let all_healthy: Vec<String> = all_ids
         .iter()
         .filter(|id| check_slot_health(root, state, quota_cache, id).is_ok())
@@ -260,7 +359,7 @@ pub fn select_account_for_new_session_with_totals_in(
         return AutoSwitchDecision {
             selected_id: active_id.clone(),
             current_before: active_id,
-            pool,
+            pool: Some(pool),
             pointer_changed: false,
             switched: None,
             reason: "无健康可用账号，沿用活跃号".to_string(),
@@ -283,15 +382,16 @@ pub fn select_account_for_new_session_with_totals_in(
         return AutoSwitchDecision {
             selected_id: None,
             current_before: active_id,
-            pool,
+            pool: Some(pool),
             pointer_changed: false,
             switched: None,
             reason: format!("全部健康账号均不含 {eff_model}"),
         };
     }
 
-    let prior_ptr = pool
-        .and_then(|p| pool_current.get(&p).cloned())
+    let prior_ptr = pool_current
+        .get(&pool)
+        .cloned()
         .filter(|id| all_healthy.iter().any(|h| h == id))
         .or_else(|| active_id.clone());
     let prior_missing_model = check_catalog
@@ -306,7 +406,7 @@ pub fn select_account_for_new_session_with_totals_in(
             return AutoSwitchDecision {
                 selected_id: Some(only.clone()),
                 current_before: Some(only),
-                pool,
+                pool: Some(pool),
                 pointer_changed: false,
                 switched: None,
                 reason: "仅 1 个可用健康账号，保持不变".to_string(),
@@ -317,7 +417,7 @@ pub fn select_account_for_new_session_with_totals_in(
             return AutoSwitchDecision {
                 selected_id: Some(only.clone()),
                 current_before: Some(only),
-                pool,
+                pool: Some(pool),
                 pointer_changed: false,
                 switched: None,
                 reason: "仅 1 个可用健康账号，保持不变".to_string(),
@@ -331,15 +431,15 @@ pub fn select_account_for_new_session_with_totals_in(
         return AutoSwitchDecision {
             selected_id: Some(only.clone()),
             current_before: Some(from.clone()),
-            pool,
-            pointer_changed: pool.is_some(),
+            pool: Some(pool),
+            pointer_changed: true,
             switched: Some(AgyAccountSwitch {
                 kind: "auto".to_string(),
                 from,
                 to: only,
                 model: prior_missing_model.then(|| eff_model.clone()),
                 reason: reason.clone(),
-                pool: pool.map(|p| p.key().to_string()),
+                pool: Some(pool.key().to_string()),
                 from_quota: None,
                 to_quota: None,
                 cache_age_secs: None,
@@ -347,128 +447,6 @@ pub fn select_account_for_new_session_with_totals_in(
             reason,
         };
     }
-
-    // Unknown model: stay on `active_id` unless it is at 0% (or excluded by catalog) or another
-    // healthy non-0% candidate has strictly lower `running_total`; NEVER overwrite `poolCurrent`.
-    let Some(pool) = pool else {
-        let base = active_id
-            .as_ref()
-            .filter(|a| healthy.iter().any(|h| h == *a))
-            .cloned()
-            .unwrap_or_else(|| healthy[0].clone());
-        let base_zero = slot_has_any_zero_entry(&quota_cache["accounts"][&base], now_ep);
-        let base_running = running_of(&base);
-        let mut non_zero_alts: Vec<&String> = healthy
-            .iter()
-            .filter(|id| *id != &base && !slot_has_any_zero_entry(&quota_cache["accounts"][id.as_str()], now_ep))
-            .collect();
-        non_zero_alts.sort_by(|a, b| running_of(a).cmp(&running_of(b)).then_with(|| a.cmp(b)));
-
-        if !base_zero {
-            if let Some(alt) = non_zero_alts.first().copied().filter(|id| running_of(id) < base_running) {
-                let alt_running = running_of(alt);
-                let from = if prior_missing_model {
-                    prior_ptr.unwrap_or_else(|| base.clone())
-                } else {
-                    base.clone()
-                };
-                let reason = if prior_missing_model {
-                    format!(
-                        "未知模型池：{from} 不含 {eff_model}，并发负载均衡分流至非 0% 槽位 {alt}（在跑 {alt_running}）"
-                    )
-                } else {
-                    format!(
-                        "未知模型池并发负载均衡：{from}（在跑 {base_running}），分流至非 0% 槽位 {alt}（在跑 {alt_running}）"
-                    )
-                };
-                return AutoSwitchDecision {
-                    selected_id: Some(alt.clone()),
-                    current_before: Some(from.clone()),
-                    pool: None,
-                    pointer_changed: false,
-                    switched: Some(AgyAccountSwitch {
-                        kind: "auto".to_string(),
-                        from,
-                        to: alt.clone(),
-                        model: prior_missing_model.then_some(eff_model),
-                        reason: reason.clone(),
-                        pool: None,
-                        from_quota: None,
-                        to_quota: None,
-                        cache_age_secs: None,
-                    }),
-                    reason,
-                };
-            }
-            if prior_missing_model {
-                let from = prior_ptr.unwrap_or_else(|| base.clone());
-                let reason = format!("未知模型池：{from} 不含 {eff_model}，分流至 {base}");
-                return AutoSwitchDecision {
-                    selected_id: Some(base.clone()),
-                    current_before: Some(from.clone()),
-                    pool: None,
-                    pointer_changed: false,
-                    switched: Some(AgyAccountSwitch {
-                        kind: "auto".to_string(),
-                        from,
-                        to: base,
-                        model: Some(eff_model),
-                        reason: reason.clone(),
-                        pool: None,
-                        from_quota: None,
-                        to_quota: None,
-                        cache_age_secs: None,
-                    }),
-                    reason,
-                };
-            }
-            return AutoSwitchDecision {
-                selected_id: Some(base.clone()),
-                current_before: Some(base),
-                pool: None,
-                pointer_changed: false,
-                switched: None,
-                reason: "未知模型池，沿用当前可用号".to_string(),
-            };
-        }
-        if let Some(alt) = non_zero_alts.first().copied() {
-            let from = if prior_missing_model {
-                prior_ptr.unwrap_or_else(|| base.clone())
-            } else {
-                base.clone()
-            };
-            let alt_running = running_of(alt);
-            let reason = format!(
-                "未知模型池：{from} 不可用/存在 0% 池，分流至 {alt}（在跑 {alt_running}）"
-            );
-            return AutoSwitchDecision {
-                selected_id: Some(alt.clone()),
-                current_before: Some(from.clone()),
-                pool: None,
-                pointer_changed: false,
-                switched: Some(AgyAccountSwitch {
-                    kind: "auto".to_string(),
-                    from,
-                    to: alt.clone(),
-                    model: prior_missing_model.then_some(eff_model),
-                    reason: reason.clone(),
-                    pool: None,
-                    from_quota: None,
-                    to_quota: None,
-                    cache_age_secs: None,
-                }),
-                reason,
-            };
-        }
-        return AutoSwitchDecision {
-            selected_id: Some(base.clone()),
-            current_before: Some(base),
-            pool: None,
-            pointer_changed: false,
-            switched: None,
-            reason: "未知模型池，无更优非 0% 槽位，沿用活跃号".to_string(),
-        };
-    };
 
     // Known pool: resolve current pointer (defaulting to active_id if unset or unhealthy/missing model).
     let stored_ptr = pool_current.get(&pool).cloned();
@@ -875,11 +853,8 @@ pub fn select_handoff_target_with_thinking_in(
     if candidates.is_empty() {
         return None;
     }
-    let Some(pool) = classify_model_pool(model) else {
-        return candidates
-            .into_iter()
-            .find(|id| !slot_has_any_zero_entry(&quota_cache["accounts"][id.as_str()], now_ep));
-    };
+    // Fail-closed: do not auto-handoff when the model lacks an explicit `quotaPool`.
+    let pool = classify_model_pool_for_root(root, model)?;
     let mut scored: Vec<(String, PoolQuotaState)> = candidates
         .into_iter()
         .map(|id| {
@@ -1006,7 +981,7 @@ pub fn select_account_for_missing_model_in(
         return Some(candidates[0].clone());
     }
 
-    let Some(pool) = classify_model_pool(model) else {
+    let Some(pool) = classify_model_pool_for_root(root, model) else {
         if let Some(ref act) = active_id {
             if candidates.iter().any(|c| c == act)
                 && !slot_has_any_zero_entry(&quota_cache["accounts"][act], now_ep)
@@ -1410,19 +1385,16 @@ pub fn build_pick_report_with_totals_in(
 
     let mut picks_map = Map::new();
     for pool in QuotaPool::ALL {
-        let probe_model = match pool {
-            QuotaPool::Gemini => "agy/gemini",
-            QuotaPool::ClaudeGpt => "agy/claude",
-        };
-        let dec = select_account_for_new_session_with_totals_in(
+        let dec = select_account_for_new_session_with_pool_in(
             root,
             state,
             quota_cache,
             pool_current,
             running_writers,
             running_totals,
-            probe_model,
             "",
+            "",
+            Some(pool),
             false,
             cfg,
             now_ep,

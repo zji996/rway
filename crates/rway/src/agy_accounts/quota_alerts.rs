@@ -882,19 +882,16 @@ pub(super) fn snapshot_json_opts(
         if let Some(id) = cur {
             pool_cur_json.insert(pool.key().to_string(), json!(id));
         }
-        let probe_model = match pool {
-            QuotaPool::Gemini => "agy/gemini",
-            QuotaPool::ClaudeGpt => "agy/claude",
-        };
-        let dec = select_account_for_new_session_with_totals_in(
+        let dec = select_account_for_new_session_with_pool_in(
             &root,
             &auto_eval_state,
             &quota_cache,
             &pool_cur,
             &running_writers,
             &running_totals,
-            probe_model,
             "",
+            "",
+            Some(pool),
             false,
             &auto_cfg,
             now_ep,

@@ -44,38 +44,127 @@ pub fn classify_quota_pool_name(pool: &str) -> Option<QuotaPool> {
     }
 }
 
-/// Single canonical classifier mapping a model string/alias (e.g. `"agy/gemini-4-neon"`,
-/// `"agy/claude-opus-4-6-thinking"`, `"carbon"`, `"hydrogen"`, `"haiku"`, `"codex"`) to its quota pool.
-pub fn classify_model_pool(model: &str) -> Option<QuotaPool> {
-    let m = model.trim().to_ascii_lowercase();
-    if m.is_empty() {
+/// Explicit `models.<alias>.quotaPool` lookup from a parsed config JSON value.
+///
+/// Looks up `model` strictly via configured `models` entries (exact alias match first,
+/// then exact/case-insensitive `model` ID match, or `agy/`-stripped model ID match).
+/// Never guesses a quota pool from model name substrings. Returns `None` (fail-closed)
+/// if unconfigured or if multiple aliases for the same model ID specify conflicting pools.
+pub fn resolve_model_quota_pool_in_config(model: &str, cfg: &Value) -> Option<String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let id = m.rsplit('/').next().unwrap_or(&m);
-    if ["claude", "gpt", "sonnet", "opus", "haiku", "codex"]
-        .iter()
-        .any(|k| id.contains(k) || m.contains(k))
-    {
-        return Some(QuotaPool::ClaudeGpt);
+    let models = cfg.get("models").and_then(Value::as_object)?;
+
+    // 1. Exact alias lookup.
+    if let Some(spec) = models.get(trimmed) {
+        return crate::models::ModelProfile::from_value(trimmed, spec)
+            .ok()
+            .and_then(|p| p.quota_pool)
+            .map(|q| q.trim().to_string())
+            .filter(|q| !q.is_empty());
     }
-    if m.contains("gemini")
-        || ["gemini", "neon", "carbon", "hydrogen", "flash", "pro"]
-            .iter()
-            .any(|k| id.contains(k))
-    {
-        return Some(QuotaPool::Gemini);
+
+    // 2. Match by configured `model` ID (exact first, then case-insensitive / `agy/`-stripped).
+    let mut exact_pools: Vec<String> = Vec::new();
+    let mut loose_pools: Vec<String> = Vec::new();
+    for (alias, spec) in models {
+        let Ok(profile) = crate::models::ModelProfile::from_value(alias, spec) else {
+            continue;
+        };
+        let Some(qp) = profile
+            .quota_pool
+            .map(|q| q.trim().to_string())
+            .filter(|q| !q.is_empty())
+        else {
+            continue;
+        };
+        if profile.model == trimmed {
+            if !exact_pools.iter().any(|existing| existing.eq_ignore_ascii_case(&qp)) {
+                exact_pools.push(qp);
+            }
+        } else if (profile.model.eq_ignore_ascii_case(trimmed)
+            || (!trimmed.contains('/')
+                && profile
+                    .model
+                    .strip_prefix("agy/")
+                    .is_some_and(|id| id.eq_ignore_ascii_case(trimmed))))
+            && !loose_pools.iter().any(|existing| existing.eq_ignore_ascii_case(&qp))
+        {
+            loose_pools.push(qp);
+        }
+    }
+    if exact_pools.len() == 1 {
+        return exact_pools.into_iter().next();
+    }
+    if exact_pools.len() > 1 {
+        // Conflicting explicit quotaPool definitions for the same model ID -> fail-closed.
+        return None;
+    }
+    if loose_pools.len() == 1 {
+        return loose_pools.into_iter().next();
     }
     None
 }
 
-/// Unified matcher used by `agy_accounts`, `usage`, and `review` to check whether a model
-/// belongs to a `/usage` quota pool.
+/// Map a model string/alias to its canonical `QuotaPool` using ONLY explicit `models.<alias>.quotaPool`
+/// from `cfg`. Returns `None` (fail-closed) when `quotaPool` is missing or unrecognized.
+pub fn classify_model_pool_in_config(model: &str, cfg: &Value) -> Option<QuotaPool> {
+    let raw = resolve_model_quota_pool_in_config(model, cfg)?;
+    classify_quota_pool_name(&raw)
+}
+
+fn load_effective_models_config() -> Option<Value> {
+    let cwd = std::env::current_dir().ok();
+    let top = cwd.as_deref().and_then(git_top);
+    if let Ok(cfg) = crate::config::load(top.as_deref()) {
+        return Some(cfg.value);
+    }
+    crate::config::read_file(&crate::config::user_path())
+        .ok()
+        .flatten()
+}
+
+/// Canonical classifier mapping a model string/alias to its configured `QuotaPool`
+/// by reading `models.<alias>.quotaPool` from the loaded configuration.
+/// Fail-closed: returns `None` when `quotaPool` is not explicitly configured.
+pub fn classify_model_pool(model: &str) -> Option<QuotaPool> {
+    let cfg = load_effective_models_config()?;
+    classify_model_pool_in_config(model, &cfg)
+}
+
+/// Classify a model's pool in the context of an `agy-accounts` root directory.
+/// When `root` is a test/sandbox directory distinct from `accounts_root()`, reads
+/// `<root.parent()>/config.json` directly so unit tests stay isolated from host config.
+pub(super) fn classify_model_pool_for_root(root: &Path, model: &str) -> Option<QuotaPool> {
+    if root != accounts_root() {
+        let cfg_path = root.parent()?.join("config.json");
+        let doc = crate::config::read_file(&cfg_path).ok().flatten()?;
+        return classify_model_pool_in_config(model, &doc);
+    }
+    classify_model_pool(model)
+}
+
+/// Unified matcher used in tests to check whether a model belongs to a `/usage` quota pool
+/// according to an explicit config.
 #[cfg(test)]
-pub fn model_matches_pool(model: &str, pool: &str) -> bool {
-    match (classify_model_pool(model), classify_quota_pool_name(pool)) {
+pub fn model_matches_pool_in_config(model: &str, pool: &str, cfg: &Value) -> bool {
+    match (
+        classify_model_pool_in_config(model, cfg),
+        classify_quota_pool_name(pool),
+    ) {
         (Some(a), Some(b)) => a == b,
         _ => false,
     }
+}
+
+/// Migration hint shown when a model lacks an explicit `quotaPool` and autoSwitch is disabled.
+pub(super) fn missing_quota_pool_hint(model: &str) -> String {
+    let cli = crate::common::cli_name();
+    format!(
+        "模型 {model} 未配置 quotaPool（未知配额池），已关闭 autoSwitch 并沿用当前活跃号；请运行 `{cli} config migrate-models --dry-run` 显式补齐 quotaPool"
+    )
 }
 
 /// Three-tier quota health for auto-switch hysteresis: Green > Yellow > Red.
@@ -878,13 +967,22 @@ pub fn mark_slot_quota_exhausted_passive_in(
     model: &str,
     now_ep: i64,
 ) -> Res<()> {
+    let Some(pool) = classify_model_pool(model) else {
+        return Ok(());
+    };
+    mark_slot_quota_exhausted_passive_for_pool_in(state_root, account_id, pool, now_ep)
+}
+
+pub fn mark_slot_quota_exhausted_passive_for_pool_in(
+    state_root: &Path,
+    account_id: &str,
+    pool: QuotaPool,
+    now_ep: i64,
+) -> Res<()> {
     let account_id = account_id.trim();
     if account_id.is_empty() {
         return Ok(());
     }
-    let Some(pool) = classify_model_pool(model) else {
-        return Ok(());
-    };
     let lock_path = health_lock_path_in(state_root);
     let _lock = crate::locks::acquire(crate::locks::LockKind::AgyHealth, &lock_path, true)
         .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;

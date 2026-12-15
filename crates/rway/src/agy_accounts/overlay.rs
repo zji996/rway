@@ -94,15 +94,18 @@ impl AgyCredOverlay {
 
         // Lazy singleflight quota refresh BEFORE taking `accounts/.lock` (only for new sessions
         // in `auto` mode with >= 2 configured slots).
+        let pool = classify_model_pool_for_root(&root, model);
         if pinned.is_none() && preferred.is_none() && allow_auto_switch {
             let pre_state = load_state(&root);
             let slot_count = pre_state["accounts"].as_object().map_or(0, Map::len);
-            if is_auto_mode_state(&pre_state) && slot_count >= 2 {
+            if is_auto_mode_state(&pre_state) && slot_count >= 2 && pool.is_none() {
+                eprintln!("提示：{}", missing_quota_pool_hint(model));
+            }
+            if is_auto_mode_state(&pre_state) && slot_count >= 2 && pool.is_some() {
                 let pool_cur = load_pool_current_in(&state_root);
                 let running = count_running_writers(&state_root, current_run_dir);
                 let now_ep = epoch() as i64;
                 let min_secs = (cfg.refresh_minutes as i64 * 60).max(60);
-                let pool = classify_model_pool(model);
                 let active_id = pre_state["active"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -376,7 +379,7 @@ impl AgyCredOverlay {
                             to: act,
                             model: None,
                             reason,
-                            pool: classify_model_pool(model).map(|p| p.key().to_string()),
+                            pool: classify_model_pool_for_root(root, model).map(|p| p.key().to_string()),
                             from_quota: None,
                             to_quota: None,
                             cache_age_secs: None,

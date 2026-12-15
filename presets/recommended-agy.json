@@ -3,32 +3,88 @@
     "neon": {
       "model": "agy/gemini-4-neon",
       "thinking": "high",
-      "cost": "main"
+      "cost": "main",
+      "capabilities": ["code", "review", "reasoning", "debug"],
+      "modalities": ["text", "image"],
+      "autoEscalate": true,
+      "quotaPool": "gemini"
     },
     "neon-med": {
       "model": "agy/gemini-4-neon",
       "thinking": "medium",
-      "cost": "main"
+      "cost": "main",
+      "capabilities": ["code", "review", "scout"],
+      "modalities": ["text", "image"],
+      "autoEscalate": true,
+      "quotaPool": "gemini"
     },
     "carbon": {
       "model": "agy/gemini-4-carbon",
       "thinking": "medium",
-      "cost": "high"
+      "cost": "high",
+      "capabilities": ["design", "architecture", "review"],
+      "modalities": ["text", "image"],
+      "autoEscalate": false,
+      "quotaPool": "gemini"
     },
     "hydrogen": {
       "model": "agy/gemini-4-hydrogen",
       "thinking": "high",
-      "cost": "low"
+      "cost": "low",
+      "capabilities": ["scout", "review", "fast"],
+      "modalities": ["text", "image"],
+      "autoEscalate": true,
+      "quotaPool": "gemini"
     },
     "sonnet": {
       "model": "agy/claude-sonnet-5-5",
       "thinking": "high",
-      "cost": "high"
+      "cost": "high",
+      "capabilities": ["code", "review", "reasoning"],
+      "modalities": ["text", "image"],
+      "autoEscalate": false,
+      "quotaPool": "claude"
     },
     "opus": {
       "model": "agy/claude-opus-5-5",
       "thinking": "high",
-      "cost": "high"
+      "cost": "high",
+      "capabilities": ["architecture", "design", "reasoning"],
+      "modalities": ["text", "image"],
+      "autoEscalate": false,
+      "quotaPool": "claude"
+    }
+  },
+  "roles": {
+    "build": {
+      "candidates": ["neon-med", "neon"],
+      "require": ["code"],
+      "prefer": "ordered"
+    },
+    "hard": {
+      "candidates": ["neon"],
+      "require": ["reasoning"],
+      "prefer": "ordered"
+    },
+    "review": {
+      "candidates": ["neon-med", "neon"],
+      "require": ["review"],
+      "prefer": "ordered"
+    },
+    "design": {
+      "candidates": ["carbon", "neon"],
+      "require": ["design"],
+      "prefer": "ordered"
+    },
+    "highRiskReview": {
+      "candidates": ["neon"],
+      "require": ["review", "reasoning"],
+      "prefer": "ordered"
+    },
+    "rework": {
+      "candidates": ["neon"],
+      "require": ["code", "reasoning"],
+      "prefer": "ordered"
     }
   },
   "thinking": "medium",
@@ -46,7 +102,8 @@
   "review": {
     "enabled": true,
     "model": "neon-med",
-    "thinking": "medium"
+    "thinking": "medium",
+    "highRiskModel": "neon"
   },
   "defaults": {
     "worktree": true

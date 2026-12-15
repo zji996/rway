@@ -12,6 +12,8 @@
 use crate::agy_accounts::{
     classify_model_pool, extract_pool_window_history, QuotaPool, QuotaWindow,
 };
+#[cfg(test)]
+use crate::agy_accounts::classify_model_pool_in_config;
 use crate::common::*;
 use crate::usage::{parse_ledger_entries_from, TokenCounts, UsageEntry};
 use serde_json::{json, Map, Value};
@@ -318,6 +320,30 @@ pub fn detect_shifts(
     entries: &[UsageEntry],
     now_ep: i64,
 ) -> Vec<QuotaRateShift> {
+    detect_shifts_with_classifier(quota_cache, entries, now_ep, classify_model_pool)
+}
+
+#[cfg(test)]
+fn detect_shifts_with_config(
+    quota_cache: &Value,
+    entries: &[UsageEntry],
+    now_ep: i64,
+    model_cfg: &Value,
+) -> Vec<QuotaRateShift> {
+    detect_shifts_with_classifier(quota_cache, entries, now_ep, |m| {
+        classify_model_pool_in_config(m, model_cfg)
+    })
+}
+
+fn detect_shifts_with_classifier<F>(
+    quota_cache: &Value,
+    entries: &[UsageEntry],
+    now_ep: i64,
+    classify: F,
+) -> Vec<QuotaRateShift>
+where
+    F: Fn(&str) -> Option<QuotaPool>,
+{
     let Some(accts_map) = quota_cache["accounts"].as_object() else {
         return Vec::new();
     };
@@ -337,7 +363,7 @@ pub fn detect_shifts(
         let Some(acct) = e.account.as_deref().filter(|a| !a.is_empty()) else {
             continue;
         };
-        if classify_model_pool(&e.model) != Some(QuotaPool::Gemini) {
+        if classify(&e.model) != Some(QuotaPool::Gemini) {
             continue;
         }
         by_acct.entry(acct).or_default().push(e);
@@ -443,6 +469,28 @@ pub fn detect_shifts(
 /// Callers MUST NOT hold `.state.lock` when calling this function because `events::emit_in`
 /// acquires `.state.lock`.
 pub fn refresh_and_emit_in(state_root: &Path, now_ep: i64) -> Vec<QuotaRateShift> {
+    refresh_and_emit_in_with_classifier(state_root, now_ep, classify_model_pool)
+}
+
+#[cfg(test)]
+fn refresh_and_emit_in_with_config(
+    state_root: &Path,
+    now_ep: i64,
+    model_cfg: &Value,
+) -> Vec<QuotaRateShift> {
+    refresh_and_emit_in_with_classifier(state_root, now_ep, |m| {
+        classify_model_pool_in_config(m, model_cfg)
+    })
+}
+
+fn refresh_and_emit_in_with_classifier<F>(
+    state_root: &Path,
+    now_ep: i64,
+    classify: F,
+) -> Vec<QuotaRateShift>
+where
+    F: Fn(&str) -> Option<QuotaPool>,
+{
     let qpath = state_root.join("agy-quota.json");
     let upath = state_root.join("agy-usage.jsonl");
     if !qpath.is_file() || !upath.is_file() {
@@ -453,7 +501,7 @@ pub fn refresh_and_emit_in(state_root: &Path, now_ep: i64) -> Vec<QuotaRateShift
         return Vec::new();
     }
     let (entries, _) = parse_ledger_entries_from(&upath, Some(now_ep - BASELINE_LOOKBACK_SECS), false);
-    let shifts = detect_shifts(&quota_cache, &entries, now_ep);
+    let shifts = detect_shifts_with_classifier(&quota_cache, &entries, now_ep, classify);
 
     let cache_path = rate_shift_cache_path(state_root);
     let prev = json(&cache_path);
@@ -1167,7 +1215,8 @@ mod tests {
         let quota_cache = &doc["quotaCache"];
         let entries = parse_fixture_entries(doc["usageEntries"].as_array().unwrap());
 
-        let shifts = detect_shifts(quota_cache, &entries, now_ep);
+        let model_cfg = crate::init::recommended_agy_preset();
+        let shifts = detect_shifts_with_config(quota_cache, &entries, now_ep, &model_cfg);
         assert_eq!(shifts.len(), 1, "expected only acct-alpha to trigger: {shifts:?}");
         let sh = &shifts[0];
         assert_eq!(sh.account, "acct-alpha");
@@ -1204,7 +1253,8 @@ mod tests {
         }
         atomic_write(tmp.join("agy-usage.jsonl"), usage_lines).unwrap();
 
-        let s1 = refresh_and_emit_in(&tmp, now_ep);
+        let model_cfg = crate::init::recommended_agy_preset();
+        let s1 = refresh_and_emit_in_with_config(&tmp, now_ep, &model_cfg);
         assert_eq!(s1.len(), 1);
         let evs1 = crate::events::read_since_in(&tmp, 0);
         let shift_evs1: Vec<&Value> = evs1
@@ -1216,7 +1266,7 @@ mod tests {
         assert_eq!(s(&shift_evs1[0]["payload"], "note"), UNRECORDED_USAGE_NOTE);
 
         // Repeat in same window/day -> MUST NOT emit duplicate event.
-        let s2 = refresh_and_emit_in(&tmp, now_ep + 60);
+        let s2 = refresh_and_emit_in_with_config(&tmp, now_ep + 60, &model_cfg);
         assert_eq!(s2.len(), 1);
         let evs2 = crate::events::read_since_in(&tmp, 0);
         let shift_evs2: Vec<&Value> = evs2
@@ -1309,7 +1359,8 @@ mod tests {
             });
         }
 
-        let shifts = detect_shifts(&quota_cache, &entries, base_ep);
+        let model_cfg = crate::init::recommended_agy_preset();
+        let shifts = detect_shifts_with_config(&quota_cache, &entries, base_ep, &model_cfg);
         assert_eq!(shifts.len(), 1);
         let sh = &shifts[0];
         assert_eq!(sh.baseline_agy_versions, vec![UNKNOWN_AGY_VERSION.to_string()]);
@@ -1368,7 +1419,8 @@ mod tests {
                 live: false,
             });
         }
-        assert!(detect_shifts(&qc_low_drop, &entries, base_ep).is_empty());
+        let model_cfg = crate::init::recommended_agy_preset();
+        assert!(detect_shifts_with_config(&qc_low_drop, &entries, base_ep, &model_cfg).is_empty());
 
         // Case B: 20% drop, only 19 records (< 20) -> must not trigger.
         let qc_low_recs = json!({
@@ -1387,7 +1439,7 @@ mod tests {
             .into_iter()
             .filter(|e| !e.run.starts_with("c-") || e.run[2..].parse::<usize>().unwrap() < 19)
             .collect();
-        assert!(detect_shifts(&qc_low_recs, &entries_19, base_ep).is_empty());
+        assert!(detect_shifts_with_config(&qc_low_recs, &entries_19, base_ep, &model_cfg).is_empty());
     }
 
     #[test]

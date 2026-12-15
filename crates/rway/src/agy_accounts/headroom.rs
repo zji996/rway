@@ -157,7 +157,7 @@ pub fn resolve_start_args_quota_pool(
     if !crate::agy::is_agy(&resolved_model) {
         return None;
     }
-    classify_model_pool(&resolved_model)
+    classify_model_pool_in_config(&resolved_model, &cfg)
 }
 
 /// Compute the median write-task duration (in minutes, min 1) over the past 14 days from
