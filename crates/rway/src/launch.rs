@@ -2092,6 +2092,76 @@ fn should_scout_high_cost_review(o: &Options, in_run: Option<&Path>, config: &Va
     crate::models::model_cost(model_ref, config) == Some("high")
 }
 
+pub(crate) fn high_cost_bare_scan_warning(
+    o: &Options,
+    has_in_run: bool,
+    scout_first_enabled: bool,
+    config: &Value,
+) -> Option<String> {
+    if !o.read_only
+        || o.tier.as_deref() == Some("scout")
+        || o.map.is_some()
+        || !o.images.is_empty()
+        || has_in_run
+        || o.verify_fixes.is_some()
+    {
+        return None;
+    }
+    let model_ref = o
+        .model_name
+        .as_deref()
+        .or(o.model.as_deref())
+        .unwrap_or("");
+    if crate::models::model_cost(model_ref, config) != Some("high") {
+        return None;
+    }
+    let cli = crate::common::cli_name();
+    if o.no_scout {
+        Some(format!(
+            "{cli}: 成本预警：高价只读任务已跳过前置探路（--no-scout），且未附 --map/--image/--in/--verify-fixes，可能直接全仓扫描。建议去掉 --no-scout 自动前置探路，或先用 `{cli} start --tier scout` 生成地图后用 --map 复用。"
+        ))
+    } else if !scout_first_enabled {
+        Some(format!(
+            "{cli}: 成本预警：高价只读任务因配置禁用前置探路（scoutFirst: false），且未附 --map/--image/--in/--verify-fixes，可能直接全仓扫描。建议启用 scoutFirst 自动前置探路，或先用 `{cli} start --tier scout` 生成地图后用 --map 复用。"
+        ))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn minimal_model_costs(
+    model_name: Option<&str>,
+    model: Option<&str>,
+    extra: &Value,
+) -> serde_json::Map<String, Value> {
+    let mut costs = serde_json::Map::new();
+    let cfg = &extra["tierConfig"];
+    if !cfg.is_object() {
+        return costs;
+    }
+    let mut record = |key: &str| {
+        if key.is_empty() || costs.contains_key(key) {
+            return;
+        }
+        if let Some(cost) = crate::models::model_cost(key, cfg) {
+            costs.insert(key.to_string(), json!(cost));
+        }
+    };
+    if let Some(name) = model_name {
+        record(name);
+    }
+    if let Some(model_id) = model {
+        record(model_id);
+    }
+    if let Some(candidates) = extra["tierCandidates"].as_array() {
+        for cand in candidates {
+            record(s(cand, "name"));
+            record(s(cand, "model"));
+        }
+    }
+    costs
+}
+
 fn collect_reusable_map_runs(top: &Path) -> Vec<PathBuf> {
     let mut cand_runs = runs::all_runs();
     let top_runs_dir = top.join(".local/run/delegate");
@@ -3065,6 +3135,8 @@ pub fn start(mut o: Options) -> Res<PathBuf> {
             None,
         )?;
     }
+    let scout_first_cfg = crate::config::scout_first_enabled(&config.value);
+    extra["scoutFirstEnabled"] = json!(scout_first_cfg);
     let is_high_cost_review = should_scout_high_cost_review(&o, in_run.as_deref(), &config.value);
     let wants_auto_scout = (!o.read_only && o.worktree) || is_high_cost_review;
     let mut scout_echo: Option<String> = None;
@@ -5560,6 +5632,18 @@ pub fn launch(
     if !s(extra, "gpuEcho").is_empty() {
         eprintln!("{cli}: {}", s(extra, "gpuEcho"), cli = crate::common::cli_name());
     }
+    if parent_path.is_none() {
+        let has_in_run = extra["worktree"]["in"].is_string();
+        let scout_first_cfg = extra
+            .get("scoutFirstEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if let Some(warning) =
+            high_cost_bare_scan_warning(&o, has_in_run, scout_first_cfg, &extra["tierConfig"])
+        {
+            eprintln!("{warning}");
+        }
+    }
     write(
         run.join("prompt.md"),
         if actual.ends_with('\n') {
@@ -5762,6 +5846,13 @@ pub fn launch(
     meta["configSources"] = extra.get("configSources").cloned().unwrap_or(json!([]));
     meta["configCapacity"] = extra["configCapacity"].clone();
     meta["tierModels"] = extra["tierModels"].clone();
+    let model_costs = minimal_model_costs(o.model_name.as_deref(), o.model.as_deref(), extra);
+    if !model_costs.is_empty() {
+        meta["modelCosts"] = Value::Object(model_costs);
+    }
+    if inherited {
+        meta["standingInherited"] = json!(true);
+    }
     meta["tierCandidates"] = extra["tierCandidates"].clone();
     meta["tierCandidateIndex"] = extra["tierCandidateIndex"].clone();
     meta["tierInferred"] = json!(o.tier_inferred);
@@ -7738,5 +7829,132 @@ mod purpose_tests {
         fs::remove_dir_all(archive_c).unwrap();
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn high_cost_bare_scan_stderr_warning_cases() {
+        let cfg = json!({
+            "models": {
+                "advisor-hi": { "model": "vendor/advisor-v1", "cost": "high" },
+                "builder-std": { "model": "vendor/builder-v1", "cost": "main" },
+                "unknown-x": { "model": "vendor/unknown-v1" }
+            }
+        });
+
+        let mut base_o = Options::new();
+        base_o.read_only = true;
+        base_o.tier = Some("review".into());
+        base_o.model_name = Some("advisor-hi".into());
+        base_o.model = Some("vendor/advisor-v1".into());
+
+        // 1. Explicit --no-scout bare scan triggers warning with actionable next steps
+        let mut o_no_scout = base_o.clone();
+        o_no_scout.no_scout = true;
+        let w = high_cost_bare_scan_warning(&o_no_scout, false, true, &cfg)
+            .expect("expected warning for high-cost bare scan with --no-scout");
+        assert!(w.contains("成本预警"), "{w}");
+        assert!(w.contains("--no-scout"), "{w}");
+        assert!(w.contains("--tier scout"), "{w}");
+        assert!(w.contains("--map"), "{w}");
+
+        // 2. Config scoutFirst: false bare scan triggers warning
+        let w_cfg = high_cost_bare_scan_warning(&base_o, false, false, &cfg)
+            .expect("expected warning for high-cost bare scan with scoutFirst: false");
+        assert!(w_cfg.contains("scoutFirst: false"), "{w_cfg}");
+        assert!(w_cfg.contains("--tier scout"), "{w_cfg}");
+
+        // 3. Enabled scoutFirst without --no-scout -> no bare-scan warning
+        assert!(high_cost_bare_scan_warning(&base_o, false, true, &cfg).is_none());
+
+        // 4. Any location material / isolated target suppresses bare-scan warning
+        let mut o_map = o_no_scout.clone();
+        o_map.map = Some("prev-scout".into());
+        assert!(high_cost_bare_scan_warning(&o_map, false, true, &cfg).is_none());
+
+        let mut o_img = o_no_scout.clone();
+        o_img.images = vec!["shot.png".into()];
+        assert!(high_cost_bare_scan_warning(&o_img, false, true, &cfg).is_none());
+
+        assert!(high_cost_bare_scan_warning(&o_no_scout, true, true, &cfg).is_none());
+
+        let mut o_vf = o_no_scout.clone();
+        o_vf.verify_fixes = Some("prev-review".into());
+        assert!(high_cost_bare_scan_warning(&o_vf, false, true, &cfg).is_none());
+
+        // 5. Normal cost, unknown cost, write mode, scout tier -> no warning
+        let mut o_main = o_no_scout.clone();
+        o_main.model_name = Some("builder-std".into());
+        o_main.model = Some("vendor/builder-v1".into());
+        assert!(high_cost_bare_scan_warning(&o_main, false, true, &cfg).is_none());
+
+        let mut o_unknown = o_no_scout.clone();
+        o_unknown.model_name = Some("unknown-x".into());
+        o_unknown.model = Some("vendor/unknown-v1".into());
+        assert!(high_cost_bare_scan_warning(&o_unknown, false, true, &cfg).is_none());
+
+        let mut o_write = o_no_scout.clone();
+        o_write.read_only = false;
+        assert!(high_cost_bare_scan_warning(&o_write, false, true, &cfg).is_none());
+
+        let mut o_scout = o_no_scout.clone();
+        o_scout.tier = Some("scout".into());
+        assert!(high_cost_bare_scan_warning(&o_scout, false, true, &cfg).is_none());
+    }
+
+    #[test]
+    fn high_cost_minimal_model_costs_excludes_unrelated_models_and_pricing() {
+        let mut o = Options::new();
+        o.model_name = Some("advisor-hi".into());
+        o.model = Some("vendor/advisor-v1".into());
+        let extra = json!({
+            "tierConfig": {
+                "tiers": { "review": ["advisor-hi", "builder-std"] },
+                "thinking": "high",
+                "models": {
+                    "advisor-hi": {
+                        "model": "vendor/advisor-v1",
+                        "cost": "high",
+                        "price": { "input": 15.0, "output": 75.0 }
+                    },
+                    "builder-std": {
+                        "model": "vendor/builder-v1",
+                        "cost": "main",
+                        "price": { "input": 3.0, "output": 15.0 }
+                    },
+                    "unrelated-secret": {
+                        "model": "vendor/unrelated-v9",
+                        "cost": "high",
+                        "price": { "input": 99.0, "output": 199.0 }
+                    }
+                }
+            },
+            "tierCandidates": [
+                { "name": "advisor-hi", "model": "vendor/advisor-v1" },
+                { "name": "builder-std", "model": "vendor/builder-v1" },
+                { "name": "unknown-x", "model": "vendor/unknown-v1" }
+            ]
+        });
+
+        let costs = minimal_model_costs(o.model_name.as_deref(), o.model.as_deref(), &extra);
+        assert_eq!(costs.get("advisor-hi"), Some(&json!("high")));
+        assert_eq!(costs.get("vendor/advisor-v1"), Some(&json!("high")));
+        assert_eq!(costs.get("builder-std"), Some(&json!("main")));
+        assert_eq!(costs.get("vendor/builder-v1"), Some(&json!("main")));
+        assert!(
+            !costs.contains_key("unrelated-secret"),
+            "unrelated models must not be persisted: {costs:?}"
+        );
+        assert!(
+            !costs.contains_key("vendor/unrelated-v9"),
+            "unrelated models must not be persisted: {costs:?}"
+        );
+        assert!(
+            !costs.contains_key("unknown-x"),
+            "models without cost must not be fabricated: {costs:?}"
+        );
+        // Every value is a plain cost string, never pricing or full tierConfig blobs.
+        for v in costs.values() {
+            assert!(v.is_string(), "expected plain cost string, got {v}");
+        }
     }
 }

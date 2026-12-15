@@ -37,13 +37,13 @@ $D colab status                                               # Colab 多账号�
 4. 主控亲自排查某条 run/工作项时用 `$D work claim <run|Wxx> --note "<在做什么>"` 暂标「主控处理中」（免 Stop 催促，合入/续作/结项或 `work unclaim` 自动清除）。
 5. **三档入表与所有者案头边界**：① 默认自推——对终态有益、符合既有原则/ADR、可单提交回退且不花钱/不占大算力/不对外不可逆的项，直接用 `$D work add` 入表并择机推进，无需逐项请示；② 参谋合议——跨模块设计、模型可见文案或小规模对照实验，经 `--tier scout` 扫事实 + `--class design` / `--class review` 审阅一致即立项自推；③ 仅触红线才上所有者案头——对外不可逆（push、发版/部署、对外兼容/协议承诺）、花钱或大算力、产品方向/大改 ADR、破坏性数据操作或与参谋有分歧，发问同时必用 `$D work ask nod "问句" --rec "…" --if-undecided "…" --cost "…" [--blocks Wxx]` 登记 `Qxx`（绝不只留聊天或误用 `work defer`），答复后即 `work close/drop Qxx`。
 6. **工作表入表与 3 条护栏**：凡自发加固、商定后续要做、分阶段延后（如 Phase 1/2/3）或由侦察/审查拆出的下游工程任务，**当回合即用 `$D work add` 入表并串好前置依赖**（`--after-work` / `--after-applied` / `--after-delivered`），拆分完成后再收尾当前母项；入表必带可验证 `--done-when`、同模块微修合卡不拆碎、自发加固标清 `--kind infra|docs` 让路高优主线（详表见 [工作表](references/worktable.md)）。
-7. **大小分级与省额铁律**：同模块同类微修合并一卡派发，减少冷启动开销（跨模块独立改动禁拼单）；边界清楚的常规实现直接走默认 `--class build` / `--tier write`，高价位（`cost: high`）模型仅用于显式指定或配置路由的高杠杆审阅/架构定案（只读审阅路由到 `cost:high` 模型且无 `--map`/`--image`/`--no-scout` 时自动先派 `scout` 探路并复用 24h 高置信热图，免裸扫；先探路定界再拆批派 `write` 档执行），绝不按行数自动升审。
+7. **大小分级与省额铁律**：同模块同类微修合并一卡派发，减少冷启动开销（跨模块独立改动禁拼单）；边界清楚的常规实现直接走默认 `--class build` / `--tier write`，高价位（`cost: high`）模型仅用于显式指定或配置路由的高杠杆审阅/架构定案（只读审阅路由到 `cost:high` 模型且无 `--map`/`--image`/`--no-scout`/`--verify-fixes` 时自动前置探路并复用 24h 热图，跳过探路裸扫印 stderr 成本预警，交付材料后按需追加只读防泛扫尾部附言；修复后用 `--read-only --verify-fixes <prev-run>` 增量复审，详纲见 [高价顾问剧本](references/high-cost-playbook.md)），绝不按行数自动升审。
 
 > 快照对象钉在 `refs/delegate/<run-id>/*`（`clean` 时移除），普通 `git gc` 安全；切勿执行 `git prune` 或 `git gc --prune=now|all`。
 
 ## 按需参考
 
 - 命令与收结果：[命令与选项](references/commands.md)、[示例](references/recipes.md)、[收结果与状态](references/reading-results.md)、[目录与产物](references/output-and-files.md)（另见 `$D --help` / `$D help --all`）
-- 路由、配置与账号：[模型路由与适配卡](references/model-routing.md)、[配置](references/configuration.md)、[运行与远端](references/runtime.md)、[agy 账号与用量](references/agy-accounts.md)
+- 路由、配置与账号：[模型路由与适配卡](references/model-routing.md)、[高价顾问剧本](references/high-cost-playbook.md)、[配置](references/configuration.md)、[运行与远端](references/runtime.md)、[agy 账号与用量](references/agy-accounts.md)
 - 审查、合入与工作表：[审查卡与预合并](references/review-card.md)、[审查要点](references/review-rubric.md)、[并行合入](references/parallel-safety.md)、[合入员与 Radar](references/merge-and-radar.md)、[工作表](references/worktable.md)、[外挂表](references/tables.md)
 - 运维与长跑：[清理与回收](references/cleanup.md)、[磁盘健康](references/disk-health.md)、[容量与工期](references/capacity.md)、[续接与长跑](references/practice.md)、[长时间推进](references/long-run.md)

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rway`：新增高价（`cost: "high"`）只读动态尾部短附言与裸扫成本预警——按最终路由落地模型（含容量溢出换模后）经 `models::model_cost` 判价，在 supervisor 最终拼装 `prompt.md` 时于尾部追加极短中英文防泛扫护栏（前缀字节级不变、区分地图/截图/图文/`--verify-fixes` 与探路失败缺失提示、避让 brief 显式全仓/测试授权、普通/未知价位与写任务/scout/已有会话续谈零注入）；高价只读无定位材料跳过探路（`--no-scout` 或 `scoutFirst: false`）时在 `stderr` 输出一次性成本预警与下一步建议；新增模型无关的高价顾问协作剧本 `skill/references/high-cost-playbook.md` 并扩展 `scripts/check.sh` 静态模型无关守卫覆盖范围。
+
 - `rway`：新增 `--read-only --verify-fixes <prev-run>` 独立增量复审，核对实际快照来源、校验两树引用，同树时跳过模型调用，归档保留上轮与根审查结论。大 diff 索引含复制提示最多 8 KiB，长地图首屏含章节目录、原文路径和脚注最多 6 KiB。
 
 - `rway`：新增只读客观指标聚合子命令 `rway fit stats [--class build|hard|review|design] [--days 30] [--json]`（`fit_stats.rs`）——基于 `history.jsonl` 并按 `runId` 左连接 `agy-usage.jsonl` 补齐缺失费率，严格按 `(class, alias, model, thinking)` 跨代分桶统计样本数（`<10` 显式标 `样本不足`）、首通率、返工率、耗时 P50/P90 及仅计 `known` 样本的 fail-closed 均价/总价，并只读附带 `fit.json` 人工短评，永不改写 `fit.json` 或 `config.json`（W1018 M9）。

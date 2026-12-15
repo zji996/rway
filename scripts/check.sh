@@ -341,6 +341,9 @@ CFG_TEST_MOD_RE = re.compile(r"^\s*#\[cfg\(test\)\]\s*\n\s*(?:pub\s+)?mod\s+", r
 doc_targets = [
     "skill/SKILL.md",
     "skill/references/model-routing.md",
+    "skill/references/high-cost-playbook.md",
+    "skill/references/recipes.md",
+    "skill/references/commands.md",
     "skill/references/configuration.md",
     "skill/references/worktable.md",
     "evals/rway.md",
@@ -349,6 +352,7 @@ rust_targets = [
     "crates/rway/src/route.rs",
     "crates/rway/src/route_ops.rs",
     "crates/rway/src/launch.rs",
+    "crates/rway/src/help.rs",
     "crates/rway/src/review.rs",
     "crates/rway/src/supervise.rs",
     "crates/rway/src/models.rs",

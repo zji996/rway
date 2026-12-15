@@ -4159,6 +4159,308 @@ pub(crate) fn prepare_verify_fixes_in_supervisor(run: &Path, meta: &mut Value) -
     Ok(None)
 }
 
+fn resolve_meta_model_cost(meta: &Value) -> Option<String> {
+    let model_name = s(meta, "modelName");
+    let model_id = s(meta, "model");
+    if model_name.is_empty() && model_id.is_empty() {
+        return None;
+    }
+    if let Some(costs) = meta["modelCosts"].as_object() {
+        if !model_name.is_empty() {
+            if let Some(cost) = costs.get(model_name).and_then(Value::as_str) {
+                return Some(cost.to_string());
+            }
+        }
+        if !model_id.is_empty() {
+            if let Some(cost) = costs.get(model_id).and_then(Value::as_str) {
+                return Some(cost.to_string());
+            }
+        }
+        return None;
+    }
+    let lookup = |cfg: &Value| -> Option<String> {
+        if !model_name.is_empty() {
+            if let Some(cost) = crate::models::model_cost(model_name, cfg) {
+                return Some(cost.to_string());
+            }
+        }
+        if !model_id.is_empty() {
+            if let Some(cost) = crate::models::model_cost(model_id, cfg) {
+                return Some(cost.to_string());
+            }
+        }
+        None
+    };
+    if meta["tierConfig"].is_object() {
+        return lookup(&meta["tierConfig"]);
+    }
+    let top = if !s(&meta["worktree"], "source").is_empty() {
+        Some(PathBuf::from(s(&meta["worktree"], "source")))
+    } else if !s(meta, "top").is_empty() {
+        Some(PathBuf::from(s(meta, "top")))
+    } else {
+        None
+    };
+    crate::config::load(top.as_deref())
+        .ok()
+        .and_then(|cfg| lookup(&cfg.value))
+}
+
+fn brief_authorizes_scope(raw_brief: &str) -> (bool, bool) {
+    let lower = raw_brief.to_ascii_lowercase();
+    let allows_full_scan = [
+        "全仓审计",
+        "全仓扫描",
+        "全仓排查",
+        "全仓检查",
+        "通读全仓",
+        "全面审计",
+        "全仓库审计",
+        "扫描整个仓库",
+        "审计整个仓库",
+        "排查整个仓库",
+        "检查整个仓库",
+        "通读整个仓库",
+        "扫描全仓",
+        "扫描全仓库",
+        "审计全仓",
+        "整仓扫描",
+        "整仓审计",
+        "全项目扫描",
+        "全项目审计",
+        "full-repo audit",
+        "full repo audit",
+        "repo-wide audit",
+        "full-repo scan",
+        "full repo scan",
+        "repo-wide scan",
+        "audit the entire repo",
+        "scan the entire repo",
+        "audit the whole repo",
+        "scan the whole repo",
+        "entire repository",
+        "whole repository",
+        "entire codebase",
+        "whole codebase",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    let allows_build_or_test = [
+        "运行测试",
+        "跑测试",
+        "执行测试",
+        "跑一遍测试",
+        "运行全量测试",
+        "执行全量测试",
+        "跑全量测试",
+        "执行全部测试",
+        "运行全部测试",
+        "跑全部测试",
+        "执行所有测试",
+        "运行所有测试",
+        "跑所有测试",
+        "运行构建",
+        "跑构建",
+        "执行构建",
+        "全量构建",
+        "执行验证",
+        "运行验证",
+        "cargo test",
+        "cargo build",
+        "cargo check",
+        "npm test",
+        "pnpm test",
+        "pytest",
+        "go test",
+        "./scripts/verify.sh",
+        "run tests",
+        "run the tests",
+        "run all tests",
+        "execute all tests",
+        "run full test",
+        "full test suite",
+        "entire test suite",
+        "run build",
+        "run the build",
+        "run full build",
+        "run verification",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    (allows_full_scan, allows_build_or_test)
+}
+
+pub(crate) fn high_cost_read_only_guardrail(
+    meta: &Value,
+    raw_brief: &str,
+) -> Option<(String, &'static str, &'static str)> {
+    if s(meta, "mode") != "read-only"
+        || s(meta, "tier") == "scout"
+        || !meta["fork"].is_null()
+        || b(meta, "standingInherited")
+    {
+        return None;
+    }
+    if resolve_meta_model_cost(meta).as_deref() != Some("high") {
+        return None;
+    }
+
+    let has_verify_fixes = meta["verifyFixes"].is_object();
+    let has_map = s(&meta["scout"], "status") == "accepted";
+    let has_images = meta["images"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty());
+    let scout_dropped = s(&meta["scout"], "status") == "dropped";
+
+    let kind = match (has_verify_fixes, has_map, has_images, scout_dropped) {
+        (true, _, true, _) => "verify_fixes_and_image",
+        (true, _, false, _) => "verify_fixes",
+        (false, true, true, _) => "map_and_image",
+        (false, true, false, _) => "map",
+        (false, false, true, _) => "image",
+        (false, false, false, true) => "missing_material",
+        (false, false, false, false) => return None,
+    };
+
+    let lang_sample = raw_brief.replace("\n\n## 探路交接笔记\n", "\n\n");
+    let zh = lang_sample.chars().any(|c| {
+        (0x3040..=0x30ff).contains(&(c as u32)) || (0x4e00..=0x9fff).contains(&(c as u32))
+    });
+    let lang = if zh { "zh" } else { "en" };
+    let (allows_full_scan, allows_build_or_test) = brief_authorizes_scope(raw_brief);
+
+    let note = if kind == "missing_material" {
+        if zh {
+            let scope_clause = match (allows_full_scan, allows_build_or_test) {
+                (false, false) => "请先围绕本轮问题收敛最小检索范围；除非本轮任务明确要求，避免无目标全仓泛扫，不触发全量构建或测试。",
+                (true, false) => "请按本轮要求核对相关源码；除非本轮任务明确要求，不触发全量构建或测试。",
+                (false, true) => "请先围绕本轮问题收敛最小检索范围；除非本轮任务明确要求，避免无目标全仓泛扫，如需验证仅运行本轮要求的最小命令。",
+                (true, true) => "请按本轮要求核对相关源码并控制检索成本。",
+            };
+            format!("前置探路未产出可用定位材料，当前无预置地图。{scope_clause}无法静态确认的结论请注明验证缺口。")
+        } else {
+            let scope_clause = match (allows_full_scan, allows_build_or_test) {
+                (false, false) => "Keep lookups narrowly scoped to this question; unless explicitly requested above, avoid repo-wide sweeps and do not trigger full builds or tests.",
+                (true, false) => "Inspect relevant source files as requested; unless explicitly requested above, do not trigger full builds or tests.",
+                (false, true) => "Keep lookups narrowly scoped to this question; unless explicitly requested above, avoid repo-wide sweeps and run only the minimal verification requested.",
+                (true, true) => "Inspect relevant source files as requested while keeping lookup cost bounded.",
+            };
+            format!("Pre-scout produced no usable location material; no map is attached. {scope_clause} Note verification gaps for anything that cannot be confirmed statically.")
+        }
+    } else if zh {
+        let lead = match kind {
+            "verify_fixes_and_image" => "已附上轮结论、本轮增量与截图。",
+            "verify_fixes" => "已附上轮结论与本轮增量。",
+            "map_and_image" => "已附定位材料与截图。",
+            "map" => "已附定位材料。",
+            "image" => "已附截图。",
+            _ => unreachable!(),
+        };
+        let guard_clause = match (allows_full_scan, allows_build_or_test) {
+            (false, false) => "除非本轮任务明确要求，避免全仓泛扫，不触发全量构建或测试。",
+            (true, false) => "除非本轮任务明确要求，不触发全量构建或测试。",
+            (false, true) => "除非本轮任务明确要求，避免全仓泛扫；如需验证，仅运行本轮要求的最小命令。",
+            (true, true) => "",
+        };
+        format!("{lead}以本轮问题为范围，证据不足时按需核对相关源码。{guard_clause}无法静态确认的结论请注明验证缺口。")
+    } else {
+        let lead = match kind {
+            "verify_fixes_and_image" => "Previous findings, this round's diff, and screenshots are attached.",
+            "verify_fixes" => "Previous findings and this round's diff are attached.",
+            "map_and_image" => "Location material and screenshots are attached.",
+            "map" => "Location material is attached.",
+            "image" => "Screenshots are attached.",
+            _ => unreachable!(),
+        };
+        let guard_clause = match (allows_full_scan, allows_build_or_test) {
+            (false, false) => " Unless explicitly requested above, avoid repo-wide sweeps and do not trigger full builds or tests.",
+            (true, false) => " Unless explicitly requested above, do not trigger full builds or tests.",
+            (false, true) => " Unless explicitly requested above, avoid repo-wide sweeps; run only the minimal verification requested.",
+            (true, true) => "",
+        };
+        format!("{lead} Stay scoped to this question and inspect relevant source files only as needed.{guard_clause} Note verification gaps for anything that cannot be confirmed statically.")
+    };
+
+    Some((note, kind, lang))
+}
+
+const HIGH_COST_GUARDRAIL_PROMPT_FILE: &str = "high-cost-guardrail-prompt.md";
+
+pub(crate) fn prepare_high_cost_guardrail_in_supervisor(run: &Path, meta: &mut Value) -> Res<bool> {
+    let default_prompt_path = run.join("prompt.md");
+    let guardrail_prompt_path = run.join(HIGH_COST_GUARDRAIL_PROMPT_FILE);
+    let agent_pf = s(meta, "agentPromptFile").to_string();
+    let prev_base_pf = s(meta, "highCostGuardrailBasePromptFile").to_string();
+
+    let base_prompt_path = if !agent_pf.is_empty()
+        && Path::new(&agent_pf) != guardrail_prompt_path
+        && Path::new(&agent_pf).is_file()
+    {
+        PathBuf::from(&agent_pf)
+    } else if !prev_base_pf.is_empty() && Path::new(&prev_base_pf).is_file() {
+        PathBuf::from(&prev_base_pf)
+    } else {
+        default_prompt_path.clone()
+    };
+
+    if !base_prompt_path.is_file() {
+        return Ok(false);
+    }
+
+    let base_prompt_text = read(&base_prompt_path);
+    let raw_brief = {
+        let rb = read(run.join("raw-brief.md"));
+        if !rb.trim().is_empty() {
+            rb
+        } else if let Some(idx) = meta["userPromptLen"]
+            .as_u64()
+            .map(|n| n as usize)
+            .filter(|&idx| idx <= base_prompt_text.len() && base_prompt_text.is_char_boundary(idx))
+        {
+            base_prompt_text[..idx].to_string()
+        } else {
+            base_prompt_text.clone()
+        }
+    };
+
+    let Some((note, kind, lang)) = high_cost_read_only_guardrail(meta, &raw_brief) else {
+        let had_guardrail = meta["highCostGuardrail"].is_object()
+            || Path::new(&agent_pf) == guardrail_prompt_path
+            || !prev_base_pf.is_empty();
+        if had_guardrail {
+            if let Some(obj) = meta.as_object_mut() {
+                obj.remove("highCostGuardrail");
+                obj.remove("highCostGuardrailBasePromptFile");
+                if Path::new(&agent_pf) == guardrail_prompt_path {
+                    if base_prompt_path == default_prompt_path {
+                        obj.remove("agentPromptFile");
+                    } else {
+                        obj.insert("agentPromptFile".into(), json!(&base_prompt_path));
+                    }
+                }
+            }
+            let _ = fs::remove_file(&guardrail_prompt_path);
+            write_meta_preserving_caller(run, meta)?;
+        }
+        return Ok(false);
+    };
+
+    let updated = if base_prompt_text.ends_with('\n') {
+        format!("{base_prompt_text}\n{note}\n")
+    } else {
+        format!("{base_prompt_text}\n\n{note}\n")
+    };
+    write(&guardrail_prompt_path, &updated)?;
+    meta["highCostGuardrailBasePromptFile"] = json!(&base_prompt_path);
+    meta["agentPromptFile"] = json!(&guardrail_prompt_path);
+    meta["highCostGuardrail"] = json!({
+        "kind": kind,
+        "lang": lang,
+    });
+    write_meta_preserving_caller(run, meta)?;
+    Ok(true)
+}
+
 fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> Res<()> {
     let mut meta = json(run.join("meta.json"));
     if !s(&meta, "after").is_empty() {
@@ -4240,6 +4542,7 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
     if prepare_verify_fixes_in_supervisor(run, &mut meta)?.is_some() {
         return Ok(());
     }
+    let _ = prepare_high_cost_guardrail_in_supervisor(run, &mut meta)?;
     let started = epoch();
     let mut setup_error = None;
     let claimed_slot = b(&meta["worktree"], "pooled")
@@ -4409,6 +4712,7 @@ fn inner(run: &Path, holder: Arc<AtomicI32>, grace: Arc<Mutex<Option<f64>>>) -> 
                 run,
                 json!({"e":"escalate","from":original_model,"to":model_label(&meta),"after":pre.state}),
             );
+            let _ = prepare_high_cost_guardrail_in_supervisor(run, &mut meta)?;
             (verdict, answer, attempts) =
                 attempts_from(&meta, run, attempts + 1, holder.clone(), grace.clone());
             pre = settle_pre_accept(
@@ -7142,6 +7446,356 @@ mod token_tests {
         assert!(git_text(&repo, &["rev-parse", "--verify", "refs/delegate/run-in-vf/verify-from"]).is_err());
 
         let _ = git(&repo, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn high_cost_test_model_costs() -> Value {
+        json!({
+            "advisor-hi": "high",
+            "vendor/advisor-v1": "high",
+            "builder-std": "main",
+            "vendor/builder-v1": "main"
+        })
+    }
+
+    #[test]
+    fn high_cost_guardrail_tail_variants_and_lang_switch() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-high-cost-guardrail-variants-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let model_costs = high_cost_test_model_costs();
+
+        // 1. Explicit --map (zh) + byte-identical original prompt.md & prefix + idempotency
+        let run_map_zh = base.join("run-map-zh");
+        fs::create_dir_all(&run_map_zh).unwrap();
+        let orig_zh = "请核查状态机边界条件。\n\n---\n只读任务。\n";
+        write(run_map_zh.join("prompt.md"), orig_zh).unwrap();
+        write(run_map_zh.join("raw-brief.md"), "请核查状态机边界条件。").unwrap();
+        let mut meta = json!({
+            "run": "run-map-zh",
+            "mode": "read-only",
+            "tier": "review",
+            "modelName": "advisor-hi",
+            "model": "vendor/advisor-v1",
+            "fork": Value::Null,
+            "modelCosts": model_costs,
+            "scout": { "status": "accepted", "reused": true, "mapSource": "prev-scout" }
+        });
+        assert!(meta.get("tierConfig").is_none());
+        write_json(run_map_zh.join("meta.json"), &meta).unwrap();
+        assert!(prepare_high_cost_guardrail_in_supervisor(&run_map_zh, &mut meta).unwrap());
+        // Original prompt.md remains byte-for-byte untouched
+        assert_eq!(read(run_map_zh.join("prompt.md")), orig_zh);
+        let effective_path = PathBuf::from(s(&meta, "agentPromptFile"));
+        assert_eq!(effective_path, run_map_zh.join(HIGH_COST_GUARDRAIL_PROMPT_FILE));
+        let after = read(&effective_path);
+        assert!(after.starts_with(orig_zh), "prefix must stay byte-identical");
+        assert!(after.contains("已附定位材料。以本轮问题为范围，证据不足时按需核对相关源码。除非本轮任务明确要求，避免全仓泛扫，不触发全量构建或测试。无法静态确认的结论请注明验证缺口。"));
+        assert_eq!(meta["highCostGuardrail"]["kind"], json!("map"));
+        assert_eq!(meta["highCostGuardrail"]["lang"], json!("zh"));
+        // Re-running on same high-cost candidate synthesizes cleanly from base prompt without duplication
+        assert!(prepare_high_cost_guardrail_in_supervisor(&run_map_zh, &mut meta).unwrap());
+        assert_eq!(read(&effective_path), after);
+        assert_eq!(after.matches("已附定位材料。").count(), 1);
+
+        // 2. Auto-reused hot map (en)
+        let mut meta_auto_en = json!({
+            "mode": "read-only",
+            "tier": "review",
+            "modelName": "advisor-hi",
+            "fork": Value::Null,
+            "modelCosts": model_costs,
+            "scout": { "status": "accepted", "reused": true, "autoReused": true }
+        });
+        let (note_en, kind_en, lang_en) =
+            high_cost_read_only_guardrail(&meta_auto_en, "Review the scheduler retry boundaries.").unwrap();
+        assert_eq!(kind_en, "map");
+        assert_eq!(lang_en, "en");
+        assert!(note_en.starts_with("Location material is attached."));
+        assert!(note_en.contains("Unless explicitly requested above, avoid repo-wide sweeps and do not trigger full builds or tests."));
+
+        // 3. Pre-scout map (zh)
+        meta_auto_en["scout"] = json!({ "status": "accepted", "run": "scout-01" });
+        let (note_scout, kind_scout, _) =
+            high_cost_read_only_guardrail(&meta_auto_en, "核查队列重试边界。").unwrap();
+        assert_eq!(kind_scout, "map");
+        assert!(note_scout.starts_with("已附定位材料。"));
+
+        // 4. Image-only (zh & en)
+        let meta_img = json!({
+            "mode": "read-only",
+            "tier": "review",
+            "modelName": "advisor-hi",
+            "fork": Value::Null,
+            "modelCosts": model_costs,
+            "images": ["/tmp/shot-1.png"]
+        });
+        let (note_img_zh, kind_img_zh, _) =
+            high_cost_read_only_guardrail(&meta_img, "审阅移动端布局。").unwrap();
+        assert_eq!(kind_img_zh, "image");
+        assert!(note_img_zh.starts_with("已附截图。"));
+        let (note_img_en, kind_img_en, _) =
+            high_cost_read_only_guardrail(&meta_img, "Inspect the mobile layout.").unwrap();
+        assert_eq!(kind_img_en, "image");
+        assert!(note_img_en.starts_with("Screenshots are attached."));
+
+        // 5. Mixed map + image (zh & en)
+        let meta_mixed = json!({
+            "mode": "read-only",
+            "tier": "review",
+            "modelName": "advisor-hi",
+            "fork": Value::Null,
+            "modelCosts": model_costs,
+            "scout": { "status": "accepted" },
+            "images": ["/tmp/shot-1.png"]
+        });
+        let (note_mix_zh, kind_mix_zh, _) =
+            high_cost_read_only_guardrail(&meta_mixed, "核查弹窗层级与源码。").unwrap();
+        assert_eq!(kind_mix_zh, "map_and_image");
+        assert!(note_mix_zh.starts_with("已附定位材料与截图。"));
+        let (note_mix_en, _, _) =
+            high_cost_read_only_guardrail(&meta_mixed, "Inspect modal z-index and source.").unwrap();
+        assert!(note_mix_en.starts_with("Location material and screenshots are attached."));
+
+        // 6. --verify-fixes incremental re-review (zh & en)
+        let meta_vf = json!({
+            "mode": "read-only",
+            "tier": "review",
+            "modelName": "advisor-hi",
+            "fork": Value::Null,
+            "modelCosts": model_costs,
+            "verifyFixes": { "prevRun": "rev-1", "round": 2 }
+        });
+        let (note_vf_zh, kind_vf_zh, _) =
+            high_cost_read_only_guardrail(&meta_vf, "核验上一轮阻塞问题是否闭环。").unwrap();
+        assert_eq!(kind_vf_zh, "verify_fixes");
+        assert!(note_vf_zh.starts_with("已附上轮结论与本轮增量。"));
+        let (note_vf_en, _, _) =
+            high_cost_read_only_guardrail(&meta_vf, "Verify previous blockers are resolved.").unwrap();
+        assert!(note_vf_en.starts_with("Previous findings and this round's diff are attached."));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn high_cost_guardrail_honest_on_dropped_scout_and_scope_auth() {
+        let model_costs = high_cost_test_model_costs();
+        let meta_dropped = json!({
+            "mode": "read-only",
+            "tier": "review",
+            "modelName": "advisor-hi",
+            "fork": Value::Null,
+            "modelCosts": model_costs,
+            "scout": { "status": "dropped", "dropCode": "scout_failed" }
+        });
+        let (note_zh, kind, _) =
+            high_cost_read_only_guardrail(&meta_dropped, "审查核心调度逻辑。").unwrap();
+        assert_eq!(kind, "missing_material");
+        assert!(!note_zh.contains("已附定位材料"), "must not falsely claim map attached: {note_zh}");
+        assert!(note_zh.contains("前置探路未产出可用定位材料，当前无预置地图。"));
+        assert!(note_zh.contains("除非本轮任务明确要求，避免无目标全仓泛扫"));
+
+        let (note_en, kind_en, _) =
+            high_cost_read_only_guardrail(&meta_dropped, "Review core scheduler logic.").unwrap();
+        assert_eq!(kind_en, "missing_material");
+        assert!(!note_en.contains("Location material is attached"), "{note_en}");
+        assert!(note_en.contains("no map is attached"));
+        assert!(note_en.contains("unless explicitly requested above"));
+
+        // Explicit full-repo audit authorization in brief must not be mechanically suppressed.
+        let meta_map = json!({
+            "mode": "read-only",
+            "tier": "review",
+            "modelName": "advisor-hi",
+            "fork": Value::Null,
+            "modelCosts": model_costs,
+            "scout": { "status": "accepted" }
+        });
+        let (note_full, _, _) =
+            high_cost_read_only_guardrail(&meta_map, "请做一次全仓审计，重点检查权限边界。").unwrap();
+        assert!(!note_full.contains("避免全仓泛扫"), "{note_full}");
+        assert!(note_full.contains("不触发全量构建或测试"), "{note_full}");
+
+        // Explicit build/test authorization in brief must not be mechanically suppressed.
+        let (note_test, _, _) =
+            high_cost_read_only_guardrail(&meta_map, "核对修复并运行测试 cargo test -p rway 验证。").unwrap();
+        assert!(note_test.contains("避免全仓泛扫"), "{note_test}");
+        assert!(!note_test.contains("不触发全量构建或测试"), "{note_test}");
+
+        // Natural phrasing: "请扫描整个仓库并执行全部测试" & English variant must drop both restrictions.
+        let (note_both_zh, _, _) =
+            high_cost_read_only_guardrail(&meta_map, "请扫描整个仓库并执行全部测试。").unwrap();
+        assert!(!note_both_zh.contains("避免全仓泛扫"), "{note_both_zh}");
+        assert!(!note_both_zh.contains("不触发全量构建或测试"), "{note_both_zh}");
+
+        let (note_both_en, _, _) = high_cost_read_only_guardrail(
+            &meta_map,
+            "Please scan the entire repository and run all tests.",
+        )
+        .unwrap();
+        assert!(!note_both_en.contains("avoid repo-wide sweeps"), "{note_both_en}");
+        assert!(!note_both_en.contains("do not trigger full builds or tests"), "{note_both_en}");
+    }
+
+    #[test]
+    fn high_cost_guardrail_respects_final_overflow_model_cost_and_exclusions() {
+        let base = std::env::temp_dir().join(format!(
+            "delegate-high-cost-guardrail-excl-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let model_costs = high_cost_test_model_costs();
+        let orig = "原提示词前缀\n\n---\n只读约束。\n";
+
+        // 1. High-cost candidate fails and escalates/switches to normal-cost candidate:
+        //    high-cost attempt gets guardrail in separate file; normal-cost attempt gets ZERO guardrail
+        //    and original prompt.md stays byte-for-byte intact.
+        let run_down = base.join("high-to-main");
+        fs::create_dir_all(&run_down).unwrap();
+        write(run_down.join("prompt.md"), orig).unwrap();
+        let mut meta_down = json!({
+            "run": "high-to-main",
+            "mode": "read-only",
+            "tier": "review",
+            "modelName": "advisor-hi",
+            "model": "vendor/advisor-v1",
+            "tierCandidateIndex": 0,
+            "fork": Value::Null,
+            "modelCosts": model_costs,
+            "scout": { "status": "accepted" }
+        });
+        assert!(meta_down.get("tierConfig").is_none());
+        write_json(run_down.join("meta.json"), &meta_down).unwrap();
+        assert!(prepare_high_cost_guardrail_in_supervisor(&run_down, &mut meta_down).unwrap());
+        let hi_prompt = read(PathBuf::from(s(&meta_down, "agentPromptFile")));
+        assert!(hi_prompt.starts_with(orig));
+        assert!(hi_prompt.contains("已附定位材料。"));
+        assert_eq!(read(run_down.join("prompt.md")), orig);
+
+        // Now switch candidate to normal-cost model (simulating escalate_checked).
+        meta_down["modelName"] = json!("builder-std");
+        meta_down["model"] = json!("vendor/builder-v1");
+        meta_down["tierCandidateIndex"] = json!(1);
+        assert!(!prepare_high_cost_guardrail_in_supervisor(&run_down, &mut meta_down).unwrap());
+        assert!(
+            meta_down.get("agentPromptFile").is_none(),
+            "normal candidate must revert to clean base prompt.md: {meta_down}"
+        );
+        assert!(meta_down.get("highCostGuardrail").is_none());
+        assert!(!run_down.join(HIGH_COST_GUARDRAIL_PROMPT_FILE).exists());
+        assert_eq!(read(run_down.join("prompt.md")), orig);
+
+        // 2. Overflow/escalation from main -> high: final landed model is high, must inject.
+        let run_up = base.join("overflow-to-high");
+        fs::create_dir_all(&run_up).unwrap();
+        write(run_up.join("prompt.md"), orig).unwrap();
+        let mut meta_up = json!({
+            "run": "overflow-to-high",
+            "mode": "read-only",
+            "tier": "review",
+            "modelName": "builder-std",
+            "model": "vendor/builder-v1",
+            "tierCandidateIndex": 0,
+            "fork": Value::Null,
+            "modelCosts": model_costs,
+            "scout": { "status": "accepted" }
+        });
+        write_json(run_up.join("meta.json"), &meta_up).unwrap();
+        assert!(!prepare_high_cost_guardrail_in_supervisor(&run_up, &mut meta_up).unwrap());
+        assert_eq!(read(run_up.join("prompt.md")), orig);
+        // Escalate to high-cost candidate
+        meta_up["modelName"] = json!("advisor-hi");
+        meta_up["model"] = json!("vendor/advisor-v1");
+        meta_up["tierCandidateIndex"] = json!(1);
+        assert!(prepare_high_cost_guardrail_in_supervisor(&run_up, &mut meta_up).unwrap());
+        let up_prompt = read(PathBuf::from(s(&meta_up, "agentPromptFile")));
+        assert!(up_prompt.starts_with(orig));
+        assert!(up_prompt.contains("已附定位材料。"));
+        assert_eq!(read(run_up.join("prompt.md")), orig);
+
+        // 3. Exclusion cases: all must leave prompt.md byte-for-byte unchanged and zero guardrail.
+        let cases: Vec<(&str, Value)> = vec![
+            (
+                "overflow-to-main",
+                json!({
+                    "mode": "read-only", "tier": "review", "modelName": "builder-std",
+                    "model": "vendor/builder-v1", "fork": Value::Null,
+                    "modelCosts": model_costs, "scout": { "status": "accepted" }
+                }),
+            ),
+            (
+                "unknown-cost",
+                json!({
+                    "mode": "read-only", "tier": "review", "modelName": "unknown-x",
+                    "model": "vendor/unknown-v1", "fork": Value::Null,
+                    "modelCosts": model_costs, "scout": { "status": "accepted" }
+                }),
+            ),
+            (
+                "write-mode",
+                json!({
+                    "mode": "write", "tier": "write", "modelName": "advisor-hi",
+                    "model": "vendor/advisor-v1", "fork": Value::Null,
+                    "modelCosts": model_costs, "scout": { "status": "accepted" }
+                }),
+            ),
+            (
+                "scout-tier",
+                json!({
+                    "mode": "read-only", "tier": "scout", "modelName": "advisor-hi",
+                    "model": "vendor/advisor-v1", "fork": Value::Null,
+                    "modelCosts": model_costs, "scout": { "status": "accepted" }
+                }),
+            ),
+            (
+                "reply-fork",
+                json!({
+                    "mode": "read-only", "tier": "review", "modelName": "advisor-hi",
+                    "model": "vendor/advisor-v1", "fork": "session-123",
+                    "modelCosts": model_costs, "scout": { "status": "accepted" }
+                }),
+            ),
+            (
+                "reply-standing-inherited",
+                json!({
+                    "mode": "read-only", "tier": "review", "modelName": "advisor-hi",
+                    "model": "vendor/advisor-v1", "fork": Value::Null,
+                    "standingInherited": true,
+                    "modelCosts": model_costs, "scout": { "status": "accepted" }
+                }),
+            ),
+            (
+                "bare-no-material",
+                json!({
+                    "mode": "read-only", "tier": "review", "modelName": "advisor-hi",
+                    "model": "vendor/advisor-v1", "fork": Value::Null,
+                    "modelCosts": model_costs
+                }),
+            ),
+        ];
+
+        for (name, mut m) in cases {
+            let dir = base.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            write(dir.join("prompt.md"), orig).unwrap();
+            write_json(dir.join("meta.json"), &m).unwrap();
+            assert!(
+                !prepare_high_cost_guardrail_in_supervisor(&dir, &mut m).unwrap(),
+                "case {name} must NOT inject guardrail"
+            );
+            assert_eq!(
+                read(dir.join("prompt.md")),
+                orig,
+                "case {name} must preserve prompt.md byte-for-byte"
+            );
+            assert!(m.get("highCostGuardrail").is_none());
+            assert!(m.get("agentPromptFile").is_none());
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }
