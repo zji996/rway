@@ -234,7 +234,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
         "table",
         "Inspect, refresh, or snooze repository-level read-only external tables declared in .delegate.json (`tables`).",
     ),
-    ("fit", "Show or update the four-class model suitability & cost card (fit set; fit bench review; fit --json)."),
+    ("fit", "Show or update the four-class model suitability & cost card (fit set; fit bench review; fit stats; fit --json)."),
     (
         "route",
         "Explain, promote, and rollback unified model routing (`route explain ...`, `route promote <role> <alias>`, `route rollback`).",
@@ -745,12 +745,15 @@ pub(crate) fn command_spec(command: &str) -> Option<CommandSpec> {
         ]),
         "init" => ("[--auto] [--yes] [--preset agy] [--reset-preset] [--export-preset] [--no-probe] [--dry-run] [--import-agy-swap] [--agy-bin PATH] [--json]", "Initialize {cli} on a fresh machine: detect/import host agy credentials (disk ~/.gemini or desktop Keyring/Keychain/ADC), write the recommended agy strategy preset (config.json + fit.json) without overwriting existing user files, or export a strictly whitelisted preset (--export-preset).", &[]),
         "tiers" => ("[--preset agy] [--scout ALIAS] [--review ALIAS] [--write ALIAS] [--alias NAME=provider/id[,cost=low|main|high][,thinking=LEVEL]] [--thinking LEVEL] [--json]", "Print each purpose's rules (alias, full id, thinking), registered aliases with cost tier (low|main|high|—) and backend capabilities, and advisory hints when review/scout costs more than write or write lacks a build fit record. Pass --preset agy to apply the recommended agy preset, or --json for structured output including hints. Settings validate and atomically update user config; --alias is repeatable.", &[]),
-        "fit" => ("[--json] | set CLASS ALIAS first|ok|avoid NOTE [--sample FILE] | bench review ALIAS [--since 30d] [-n 10] [--estimate] [--yes] [--json]", "Four fixed classes (build/hard/review/design) plus each alias's configured cost tier (low|main|high|—); user-local fit.json stores only the latest verdict per alias/class, with an 80-character one-line note. Setting first demotes the previous first to ok. Missing evaluations are listed; --json shows full notes, samples, and cost. `fit bench review` replays historical runs with known review outcomes (missed/caught) on a candidate alias using archived snapshots, estimates cost first (--estimate or requires --yes), and records a summary note in fit.json.", &[
+        "fit" => ("[--json] | set CLASS ALIAS first|ok|avoid NOTE [--sample FILE] | bench review ALIAS [--since 30d] [-n 10] [--estimate] [--yes] [--json] | stats [--class build|hard|review|design] [--days 30] [--json]", "Four fixed classes (build/hard/review/design) plus each alias's configured cost tier (low|main|high|—); user-local fit.json stores only the latest verdict per alias/class, with an 80-character one-line note. Setting first demotes the previous first to ok. Missing evaluations are listed; --json shows full notes, samples, and cost. `fit bench review` replays historical runs with known review outcomes (missed/caught) on a candidate alias using archived snapshots, estimates cost first (--estimate or requires --yes), and records a summary note in fit.json. `fit stats` is strictly read-only and aggregates objective history/usage ledger metrics grouped by (class, alias, model, thinking) without modifying fit.json or config.json.", &[
             ("bench review ALIAS", "Replay historical write runs with known review outcomes against candidate ALIAS."),
             ("--since DURATION|all", "History window for bench sampling (default: 30d)."),
             ("-n N", "Maximum number of historical runs to sample (default: 10, balanced missed/caught)."),
             ("--estimate", "Estimate tokens and duration from original review usage without invoking any model."),
             ("--yes", "Confirm dispatching candidate model calls after printing the estimate."),
+            ("stats [--class CLASS] [--days N] [--json]", "Read-only aggregation of objective ledger metrics (first-pass rate, rework rate, P50/P90 elapsed, fail-closed USD cost) grouped by (class, alias, model, thinking)."),
+            ("--class build|hard|review|design", "Filter `fit stats` to a single task class."),
+            ("--days N", "Lookback window in days for `fit stats` (default: 30; must be a positive integer)."),
             ("--json", "Print structured JSON output."),
         ]),
         "probe" => ("[--tier scout|review|write] [--model ALIAS] [--timeout SECONDS]", "Probe only registered models, deduplicated by full id, through the same Pi binary/environment/providers as start. Show ok/FAIL, elapsed/first-token time, matching tier rules and Pi's first error. No worktree, run directory or capacity slot. Exit 1 if an inferred-purpose pick fails, 0 otherwise, 2 for usage.", &[

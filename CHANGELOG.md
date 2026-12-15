@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rway`：新增只读客观指标聚合子命令 `rway fit stats [--class build|hard|review|design] [--days 30] [--json]`（`fit_stats.rs`）——基于 `history.jsonl` 并按 `runId` 左连接 `agy-usage.jsonl` 补齐缺失费率，严格按 `(class, alias, model, thinking)` 跨代分桶统计样本数（`<10` 显式标 `样本不足`）、首通率、返工率、耗时 P50/P90 及仅计 `known` 样本的 fail-closed 均价/总价，并只读附带 `fit.json` 人工短评，永不改写 `fit.json` 或 `config.json`（W1018 M9）。
+
 - `rway`：完成模型无关路由收官（W1016 M7）——`skill/SKILL.md`、`skill/references/{model-routing,configuration,worktable}.md`、`evals/rway.md` 及核心运行时注释/提示全面去固定代际型号脱钩，确立按 `--class`/`--tier` 经配置 `roles`/`classModels`/`tiers` 派发及 `route explain`/`promote`/`rollback` + `config migrate-models` 工作流；在 `scripts/check.sh` 新增静态回归守卫防止硬编码型号回流（豁免 `config_migrate.rs`、`presets/*.json`、测试代码与历史 `CHANGELOG.md`），并新增 `tests/test_rway_model_agnostic.py` 以全新虚构型号与别名纯改配置端到端验收常规委派、高危升审、返工升档、显式 `quotaPool` 自动切池与 fail-closed、试飞晋级及秒级回滚与在途隔离。
 - `rway`：新增跨后端通用模型级限流冷却账本 `cooldown.rs`（持久化至 `<state>/model-cooldowns.json`，原子写入与到期清理），按 `(backend, account_or_default, scope: model|pool, target)` 精确隔离范围（`agy` 仅在显式配置 `quotaPool` 时按池冷却，未知池仅按模型 ID 冷却不猜池），仅对明确 429/`RESOURCE_EXHAUSTED`/`rate_limit`/`Too Many Requests` 及 `Retry-After`/`reset_at` 写入冷却（默认 120s，严禁对 500/网络/超时/工具错误误写）；接入 `route::live_availability()`（`route explain` 支持 `--state-dir` 与 `launch.rs` 角色路由共用）自动跳过冷却中候选、全冷却时 fail-closed 返回最早恢复秒数，并在 `supervise.rs` 失败收口点回写明确限流记录（W1019 O3）。
 

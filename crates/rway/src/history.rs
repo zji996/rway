@@ -1125,7 +1125,7 @@ pub fn load_entries_readonly(key: &str) -> Vec<HistoryEntry> {
     load_entries_from_text(&text)
 }
 
-fn load_entries_from_text(content: &str) -> Vec<HistoryEntry> {
+pub(crate) fn load_entries_from_text(content: &str) -> Vec<HistoryEntry> {
     let mut map: HashMap<String, HistoryEntry> = HashMap::new();
     for line in content.lines() {
         let line = line.trim();

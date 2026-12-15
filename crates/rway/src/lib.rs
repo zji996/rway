@@ -26,6 +26,7 @@ mod events;
 mod fill;
 mod fit;
 mod fit_bench;
+pub mod fit_stats;
 mod gc;
 mod gpu;
 mod handoff;

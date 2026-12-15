@@ -148,10 +148,12 @@ pub fn command(args: &[String]) -> Res<i32> {
         println!("已记录 {} × {}；查看：{cli} fit", args[1], args[2], cli = crate::common::cli_name());
     } else if args.first().is_some_and(|a| a == "bench") {
         return crate::fit_bench::command(&args[1..], &config.value);
+    } else if args.first().is_some_and(|a| a == "stats") {
+        return crate::fit_stats::command(&args[1..], &config.value);
     } else {
         if !args.is_empty() && args != ["--json"] {
             return Err(
-                format!("use {cli} fit [--json] | {cli} fit set … | {cli} fit bench review …", cli = crate::common::cli_name()),
+                format!("use {cli} fit [--json] | {cli} fit set … | {cli} fit bench review … | {cli} fit stats [--class <c>] [--days <N>] [--json]", cli = crate::common::cli_name()),
             );
         }
         let card = load()?;
