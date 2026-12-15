@@ -40,7 +40,7 @@ SSH host 只认用户配置；仓库 `remote.host` 始终报错。
 `measure` 是 argv 前缀数组，例如 `{"measure":[["cargo","xtask","bench-concurrency"]]}`；仓库配置覆盖用户配置。`measureCpus` 是预约核列表（如 `"8-11"`），未设置时取最后 `max(2, nproc/3)` 个在线逻辑核。匹配的同事、验收、证据和 lane 命令自动排队到机器级测量预约；预约开始时在跑的 lane 命令会让出预约核，预约期间普通 lane 命令使用其余核。
 
 - 标量：仓库 > 用户 > 内置默认；`DELEGATE_MAX_ACTIVE`/`MAX_HEAVY`/`HEAVY_JOBS`/`REPO_MAX_ACTIVE` 最高，`0` 不限（`heavyJobs` 须 ≥1）。整机/仓库默认 32/0；编译并发按可用线程自动推导（`budget = max(1, 线程 − 2)`，`maxHeavy` 默认 `max(2, budget / 12)`），由 `<state>/jobserver.fifo` 共享令牌池按资历权重动态公平分配给各 `lane` 进程（注入 `MAKEFLAGS`/`CARGO_MAKEFLAGS`/`CARGO_BUILD_JOBS`，显式上限用 `heavyJobs`；远端按远端线程 `budget / remote.maxHeavy` 注入，不含 `cargo test`/链接器线程）。写入默认 `accept`/`acceptTimeout`/`evidence` 仓库优先、CLI 覆盖或关闭；只读不继承。
-- 模型选择分为 `tiers.scout/review/write`、`models` 别名、`classModels`（如 `{"design":"carbon"}`，按键合并，显式 `--model` 永远优先）与 `thinking`；models/tiers/classModels 按键合并，详见 [用途、模型与思维长度](model-routing.md)。
+- 模型选择分为 `tiers.scout/review/write`、`models` 别名与画像、`roles` 声明式候选、`classModels`（如 `{"design":{"role":"design"}}` 或 `{"design":"advisor"}`，按键合并，显式 `--model` 永远优先）与 `thinking`；models/roles/tiers/classModels 按键合并，详见 [用途、模型与思维长度](model-routing.md)。
 - 任务测试用可重复的 `--accept-also COMMAND` 以 `&&` 追加到生效 `--accept` 或默认命令（与 `--no-accept` 冲突退出 2）；`--accept` 替换默认命令时 start 提示原命令。
 - `env` 按键合并（仓库优先）；`agentDeny` 按 `(argv, exact)` 去重（缺省 `exact: false`），仓库同键覆盖 hint，仓库可用 `allow: true` 撤销完全匹配的用户规则（用户级禁用 `allow`）。
 - `sourceBuild` 整对象按仓库 > 用户 > 默认覆盖（`paths: []` 关闭），相对路径独立校验越界与外部符号链接（退出 2）；仅写入收尾测一次，阈值 `DELEGATE_SOURCE_BUILD_WARN_GIB`（默认 60 GiB，0 关闭），见 [清理](cleanup.md)。

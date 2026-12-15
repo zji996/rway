@@ -1769,7 +1769,7 @@ pub(crate) const COLD_CACHE_TTL_SECS: f64 = 300.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReworkPlan {
-    /// Escalate model/thinking to the configured higher-tier non-carbon target.
+    /// Escalate model/thinking to the configured higher-tier `autoEscalate`-eligible target.
     pub escalate: bool,
     /// Open a fresh compact session (`freshAgySession: true`, `fork: null`) instead of
     /// resuming the previous `--conversation`.
@@ -1817,7 +1817,7 @@ pub(crate) fn decide_review_rework_plan(
 /// - First `accept` failure (`rejected`, `prior_reworks == 0`) within hot cache (`<240s`):
 ///   stay on the same model and session (no escalation, preserve KV cache).
 /// - Repeat failure (`rejected` with `prior_reworks >= 1`) or cold cache (`>300s`):
-///   escalate to the configured higher non-carbon tier (unless `--model` pinned) and reopen a
+///   escalate to the configured higher `autoEscalate`-eligible tier (unless `--model` pinned) and reopen a
 ///   fresh compact session.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decide_reply_rework_plan(

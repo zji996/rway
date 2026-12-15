@@ -495,7 +495,7 @@ impl RoleSpec {
 }
 
 /// Unified reference used by policy entries (`classModels.*`, `review.highRiskModel`, `review.reworkModel`):
-/// either a direct model alias/id string (`"neon-med"`) or an explicit role object (`{"role": "implement"}`).
+/// either a direct model alias/id string (`"builder"`) or an explicit role object (`{"role": "implement"}`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelOrRoleRef {
     Alias(String),
@@ -795,7 +795,7 @@ pub fn model_cost<'a>(alias_or_model: &str, config: &'a Value) -> Option<&'a str
     config["models"].get(alias).and_then(alias_cost)
 }
 
-/// Parse `<backend>/<alias>` display syntax (e.g. `agy/neon-med`, `codex/astra`, or `pi/sol`).
+/// Parse `<backend>/<alias>` display syntax (e.g. `agy/builder`, `codex/advisor`, or `pi/scout`).
 /// Matches ONLY when `<backend>` is `agy`, `codex`, or `pi` AND `<alias>` exists in `config["models"]`.
 /// Enforces strict backend consistency; conflicts return `Some(Err(...))` without silent fallback.
 fn parse_backend_alias<'a>(
@@ -825,7 +825,7 @@ fn parse_backend_alias<'a>(
     Some(Ok((alias_name.as_str(), id)))
 }
 
-/// Normalize `<backend>/<alias>` display syntax (e.g. `agy/neon-med` -> `neon-med`)
+/// Normalize `<backend>/<alias>` display syntax (e.g. `agy/builder` -> `builder`)
 /// for storing in `meta["modelName"]`, while preserving explicit `provider/id` inputs.
 pub fn normalize_model_name<'a>(input: &'a str, config: &'a Value) -> &'a str {
     if config["models"]

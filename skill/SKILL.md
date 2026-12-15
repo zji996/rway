@@ -31,13 +31,13 @@ $D colab status                                               # Colab 多账号�
 
 ## 规则
 
-1. 推荐预设默认三档均走 `neon-med`（常规写/探路/自动审查）；纯 `agy` 预设下 `--class hard` 走 `neon(high)`、`--class design` 走 `carbon`，若同时装并登录了 `codex`，`rway init` 自动启用 `agy-codex` 双后端预设（`--class hard` / `--class design` 均优先 `astra`，`carbon` 保留为异构第二意见备选）；自动审查按分级漏斗路由（`<50` 行零风险且验收通过免 LLM 直通，高危规则命中自动升 `neon(high)`，绝不按行数自动升 `carbon`/`astra`），多行说明用 `--prompt-file -` 加 heredoc。
+1. **按角色/类别委派（不硬编码具体型号）**：常规委派按 `--class build|hard|review|design` 或 `--tier scout|review|write`（让配置中的 `roles` / `classModels` / `tiers` 生效），仅在人工显式点名、复现回归或新模型试飞时传 `--model`。自动审查按分级漏斗路由（`<50` 行零风险且验收通过免 LLM 直通，高危规则命中走配置的 `review.highRiskModel` 且须满足 `autoEscalate: true`，缺合格目标严格 fail-closed 暂停交主控，绝不按行数自动升审）；试飞对照与角色切流/回滚用 `$D route explain [--candidate <别名>]`、`$D route promote <角色> <别名>`、`$D route rollback`，旧配置迁移用 `$D config migrate-models`。多行说明用 `--prompt-file -` 加 heredoc。
 2. 同事看不到你的上下文：写清目标、范围、验收命令和已知事实；看到 `提问` 状态用 `reply` 回答（不算返工）。
 3. `land`/`apply` 末行是结论，`FAILED（未合入）` 按提示处理，勿在旧代码上跑测试，勿套短 `timeout`。
 4. 主控亲自排查某条 run/工作项时用 `$D work claim <run|Wxx> --note "<在做什么>"` 暂标「主控处理中」（免 Stop 催促，合入/续作/结项或 `work unclaim` 自动清除）。
-5. **三档入表与所有者案头边界**：① 默认自推——对终态有益、符合既有原则/ADR、可单提交回退且不花钱/不占大算力/不对外不可逆的项，直接用 `$D work add` 入表并择机推进，无需逐项请示；② 参谋合议——跨模块设计、模型可见文案或小规模对照实验，经 `neon-med` 扫事实 + `carbon` 审阅一致即立项自推；③ 仅触红线才上所有者案头——对外不可逆（push、发版/部署、对外兼容/协议承诺）、花钱或大算力、产品方向/大改 ADR、破坏性数据操作或与参谋有分歧，发问同时必用 `$D work ask nod "问句" --rec "…" --if-undecided "…" --cost "…" [--blocks Wxx]` 登记 `Qxx`（绝不只留聊天或误用 `work defer`），答复后即 `work close/drop Qxx`。
+5. **三档入表与所有者案头边界**：① 默认自推——对终态有益、符合既有原则/ADR、可单提交回退且不花钱/不占大算力/不对外不可逆的项，直接用 `$D work add` 入表并择机推进，无需逐项请示；② 参谋合议——跨模块设计、模型可见文案或小规模对照实验，经 `--tier scout` 扫事实 + `--class design` / `--class review` 审阅一致即立项自推；③ 仅触红线才上所有者案头——对外不可逆（push、发版/部署、对外兼容/协议承诺）、花钱或大算力、产品方向/大改 ADR、破坏性数据操作或与参谋有分歧，发问同时必用 `$D work ask nod "问句" --rec "…" --if-undecided "…" --cost "…" [--blocks Wxx]` 登记 `Qxx`（绝不只留聊天或误用 `work defer`），答复后即 `work close/drop Qxx`。
 6. **工作表入表与 3 条护栏**：凡自发加固、商定后续要做、分阶段延后（如 Phase 1/2/3）或由侦察/审查拆出的下游工程任务，**当回合即用 `$D work add` 入表并串好前置依赖**（`--after-work` / `--after-applied` / `--after-delivered`），拆分完成后再收尾当前母项；入表必带可验证 `--done-when`、同模块微修合卡不拆碎、自发加固标清 `--kind infra|docs` 让路高优主线（详表见 [工作表](references/worktable.md)）。
-7. **大小分级与省额铁律**：同模块同类微修合并一卡派发，减少冷启动开销（跨模块独立改动禁拼单）；边界清楚的常规实现直接走默认 `neon-med`，`carbon` 仅用于显式指定的高杠杆审阅/架构定案（只读审阅路由到 `cost:high` 模型且无 `--map`/`--image`/`--no-scout` 时自动先派 `scout` 探路并复用 24h 高置信热图，免裸扫；先探路定界再拆批派 `write` 档执行），绝不按行数自动升审。
+7. **大小分级与省额铁律**：同模块同类微修合并一卡派发，减少冷启动开销（跨模块独立改动禁拼单）；边界清楚的常规实现直接走默认 `--class build` / `--tier write`，高价位（`cost: high`）模型仅用于显式指定或配置路由的高杠杆审阅/架构定案（只读审阅路由到 `cost:high` 模型且无 `--map`/`--image`/`--no-scout` 时自动先派 `scout` 探路并复用 24h 高置信热图，免裸扫；先探路定界再拆批派 `write` 档执行），绝不按行数自动升审。
 
 > 快照对象钉在 `refs/delegate/<run-id>/*`（`clean` 时移除），普通 `git gc` 安全；切勿执行 `git prune` 或 `git gc --prune=now|all`。
 

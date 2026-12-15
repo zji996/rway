@@ -1,4 +1,4 @@
-//! Atomic role promotion (`rway route promote`) and rollback (`rway route rollback`) (Astra §二.4).
+//! Atomic role promotion (`rway route promote`) and rollback (`rway route rollback`).
 //!
 //! Guarantees:
 //! - P7 fail-closed preflight via [`crate::route::resolve`] with `candidate_override = Some(alias)`

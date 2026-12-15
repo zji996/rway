@@ -1,4 +1,4 @@
-//! Unified pure-function model routing decision engine (Astra §二.2).
+//! Unified pure-function model routing decision engine.
 //!
 //! Pure data in, deterministic decision out: zero hidden filesystem, environment,
 //! or wall-clock IO. All runtime state (active counts, cooldowns, quota pool

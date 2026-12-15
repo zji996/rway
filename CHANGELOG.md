@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rway`：完成模型无关路由收官（W1016 M7）——`skill/SKILL.md`、`skill/references/{model-routing,configuration,worktable}.md`、`evals/rway.md` 及核心运行时注释/提示全面去固定代际型号脱钩，确立按 `--class`/`--tier` 经配置 `roles`/`classModels`/`tiers` 派发及 `route explain`/`promote`/`rollback` + `config migrate-models` 工作流；在 `scripts/check.sh` 新增静态回归守卫防止硬编码型号回流（豁免 `config_migrate.rs`、`presets/*.json`、测试代码与历史 `CHANGELOG.md`），并新增 `tests/test_rway_model_agnostic.py` 以全新虚构型号与别名纯改配置端到端验收常规委派、高危升审、返工升档、显式 `quotaPool` 自动切池与 fail-closed、试飞晋级及秒级回滚与在途隔离。
+
 - `rway`：新增 `rway route promote <role> <alias> [--config <path>] [--dry-run] [--json]` 与 `rway route rollback [--config <path>] [--dry-run] [--json]` 原子角色切流与秒级回滚（`route_ops.rs`）——晋级前经 `route::resolve()` 以 `candidate_override` 严格 fail-closed 预检静态能力/模态/上下文/预算与高危或返工角色 `autoEscalate=true`、全量复核配置合法性并保持首位幂等不覆写快照；采用单份 `<config_dir>/route-rollback.json` 快照 + 同目录临时文件/`fsync`/原子重命名落盘，回滚前严格比对磁盘 `configDigest` 与 `afterDigest` 拒绝覆盖并发手工修改，且对在途任务已落盘 `meta.json` 完全零干扰（W1015 M6）。
 
 - `rway`：`review.rs` 与 `supervise.rs` 接入统一纯函数路由决策器 `route::resolve()` 与 `review.reworkModel`（支持别名与 `{"role": "..."}` 角色展开），彻底移除旧版 `"carbon"` 子串守卫与未配置 `review.highRiskModel` 时的 `"neon"` 硬编码兜底；高危审查缺合格目标时严格 fail-closed 暂停并进入 `NEEDS_CONTROLLER` 待主控处理（附迁移提示），返工升档强制校验 `autoEscalate: true`、`cost=high` 显式预算上限与 `exclude_aliases` 防重复升档（W1014 M4）。

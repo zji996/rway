@@ -490,7 +490,7 @@ fn format_high_risk_no_eligible_detail(err: &crate::route::NoEligibleModel) -> S
 
 /// Resolve `review.highRiskModel` (string alias or `{"role": "..."}`) through `route::resolve()`.
 ///
-/// Strictly fail-closed: never falls back to hardcoded `"neon"` and enforces
+/// Strictly fail-closed: never falls back to a hardcoded default model and enforces
 /// `require_auto_escalate = true` + `cost == High` budget guardrails.
 pub fn resolve_high_risk_target(
     config_val: &Value,
@@ -501,7 +501,7 @@ pub fn resolve_high_risk_target(
     if hr_val.is_null() || hr_val.as_str().is_some_and(|m| m.trim().is_empty()) {
         return Err(HighRiskTargetError {
             code: "high_risk_model_not_configured".to_string(),
-            detail: "未配置 review.highRiskModel（已移除旧版隐式 \"neon\" 兜底）；请在配置中显式设置 review.highRiskModel（模型别名或 {\"role\": \"...\"}），并确保目标模型声明 autoEscalate: true".to_string(),
+            detail: "未配置 review.highRiskModel（无隐式默认模型兜底）；请在配置中显式设置 review.highRiskModel（模型别名或 {\"role\": \"...\"}），并确保目标模型声明 autoEscalate: true".to_string(),
         });
     }
     let hr_ref = models::ModelOrRoleRef::from_value(hr_val, "review.highRiskModel").map_err(
@@ -813,7 +813,7 @@ pub fn resolve_launch_config(
 
     // Resolve high-risk escalation target (`review.highRiskModel`: alias or `{"role": "..."}`)
     // strictly through `route::resolve()` with `require_auto_escalate = true`.
-    // Never falls back to hardcoded `"neon"` or substring heuristics; missing/ineligible targets
+    // Never falls back to a hardcoded default model or substring heuristics; missing/ineligible targets
     // are recorded so high-risk review fails closed (P7) into controller handoff.
     let hr_avail = crate::route::RouteAvailability::default();
     match resolve_high_risk_target(config_val, &hr_avail) {
@@ -2488,7 +2488,7 @@ pub enum ReviewRouteDecision {
 /// 2. High/critical rule risks, `controllerReviewPaths`, or explicit high-risk markers escalate to
 ///    the `route::resolve()`-validated `review.highRiskModel` (`autoEscalate: true` + budget guard).
 /// 3. If high-risk review triggers without an eligible target, fail closed (`PauseHighRisk`) into
-///    controller handoff instead of silently downgrading to standard review or guessing `"neon"`.
+///    controller handoff instead of silently downgrading to standard review or guessing a default model.
 #[allow(clippy::too_many_arguments)]
 pub fn decide_review_route(
     review_cfg: &Value,
@@ -2630,7 +2630,7 @@ pub fn decide_review_route(
         let detail = {
             let d = s(review_cfg, "highRiskError");
             if d.is_empty() {
-                "高危审查已暂停（fail-closed）：命中高危审查条件，但未配置合格的 review.highRiskModel（已移除旧版隐式 \"neon\" 兜底）；请在配置中显式设置 review.highRiskModel（模型别名或 {\"role\": \"...\"}）并确保候选模型声明 autoEscalate: true".to_string()
+                "高危审查已暂停（fail-closed）：命中高危审查条件，但未配置合格的 review.highRiskModel（无隐式默认模型兜底）；请在配置中显式设置 review.highRiskModel（模型别名或 {\"role\": \"...\"}）并确保候选模型声明 autoEscalate: true".to_string()
             } else {
                 format!("高危审查已暂停（fail-closed）：{d}")
             }
@@ -5134,7 +5134,7 @@ pub fn run_accept_and_review(
 
         // Evaluate tiered review routing funnel on round 1 (or current diff risks):
         // - Zero-risk small diff (<50 net lines, 0 high & 0 medium risk, acceptance passed) -> zero-LLM PASS
-        // - High-risk rule hits / controllerReviewPaths / explicit high risk -> escalate to `neon` (`high`), never `carbon`
+        // - High-risk rule hits / controllerReviewPaths / explicit high risk -> escalate via configured `review.highRiskModel` (`autoEscalate: true`) or fail closed into `NEEDS_CONTROLLER`
         let route_risks = crate::card::evaluate_diff_rule_risks(meta, &route_total_diff);
         let route_net_lines = count_diff_net_lines(&route_total_diff);
         let has_accept_plan = !plan.fast.is_empty() || !plan.slow.is_empty();

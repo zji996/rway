@@ -322,4 +322,78 @@ PY
 then
   exit 1
 fi
+
+# Static model-agnostic regression guard: prevent hardcoded generation model names
+# from creeping back into skill routing docs or core runtime scheduling code.
+# Explicitly exempted: crates/rway/src/config_migrate.rs, presets/*.json,
+# Rust #[cfg(test)] mod blocks & tests/ fixtures, and historical CHANGELOG.md.
+if ! python3 - "$REPO_ROOT" <<'PY'
+import re, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+FORBIDDEN_MODEL_RE = re.compile(
+    r"\b(?:neon-med|neon|carbon|hydrogen|astra|gemini-4-neon|gemini-4-carbon|gemini-4-hydrogen|gpt-6\.3-astra)\b",
+    re.I,
+)
+CFG_TEST_MOD_RE = re.compile(r"^\s*#\[cfg\(test\)\]\s*\n\s*(?:pub\s+)?mod\s+", re.M)
+
+doc_targets = [
+    "skill/SKILL.md",
+    "skill/references/model-routing.md",
+    "skill/references/configuration.md",
+    "skill/references/worktable.md",
+    "evals/rway.md",
+]
+rust_targets = [
+    "crates/rway/src/route.rs",
+    "crates/rway/src/route_ops.rs",
+    "crates/rway/src/launch.rs",
+    "crates/rway/src/review.rs",
+    "crates/rway/src/supervise.rs",
+    "crates/rway/src/models.rs",
+    "crates/rway/src/agy_accounts/pool_eval.rs",
+]
+
+errors = []
+is_rway_repo = (root / "crates" / "rway").is_dir()
+checked_docs = 0
+checked_rust = 0
+
+for rel in doc_targets:
+    path = root / rel
+    if not path.is_file():
+        if is_rway_repo:
+            errors.append(f"missing expected doc target: {rel}")
+        continue
+    checked_docs += 1
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        m = FORBIDDEN_MODEL_RE.search(line)
+        if m:
+            errors.append(f"{rel}:{lineno}: hardcoded generation model name '{m.group(0)}' in routing/skill doc")
+
+for rel in rust_targets:
+    path = root / rel
+    if not path.is_file():
+        if is_rway_repo:
+            errors.append(f"missing expected runtime target: {rel}")
+        continue
+    checked_rust += 1
+    src = path.read_text(encoding="utf-8")
+    mod_match = CFG_TEST_MOD_RE.search(src)
+    prod_src = src[: mod_match.start()] if mod_match else src
+    for lineno, line in enumerate(prod_src.splitlines(), 1):
+        m = FORBIDDEN_MODEL_RE.search(line)
+        if m:
+            errors.append(f"{rel}:{lineno}: hardcoded generation model name '{m.group(0)}' in core runtime code")
+
+for err in errors:
+    print(f"  [FAIL] {err}", file=sys.stderr)
+if not errors:
+    print(f"  [PASS] Model-agnostic static guard ({checked_docs} docs, {checked_rust} core runtime files)")
+sys.exit(bool(errors))
+PY
+then
+  exit 1
+fi
 echo "All checks passed successfully."
