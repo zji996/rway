@@ -1,17 +1,19 @@
-//! Repository-level read-only external tables (`.delegate.json` `"tables"`).
+//! Repository-level (`.delegate.json` `"tables"`) and user-level
+//! (`<state>/user-tables.d/*.json`) read-only external tables.
 //!
 //! Strictly adheres to:
-//! - P8 (single write entry): `delegate` NEVER writes back to `snapshotPath`. Cooldown and
-//!   time-bounded `snooze` live exclusively in `<state>/table-remind.json`.
+//! - P8 (single write entry): `rway` NEVER writes back to `snapshotPath` or `healthPath`.
+//!   Cooldown, health transition fingerprints, and time-bounded `snooze` live exclusively
+//!   in `<state>/table-remind.json`.
 //! - P7 (fail-safe degradation): `fs::metadata` (`is_file()`) + `take(256 KiB)` prevents
 //!   blocking on FIFOs or OOM on huge files; missing/broken/stale snapshots never crash
 //!   `hook check`, `status`, or `board`.
-//! - Zero subprocesses on read-only paths: `refreshCmd` runs ONLY on explicit
-//!   `delegate table refresh [<id>]` or `delegate table <id> --refresh`.
+//! - Zero subprocesses on read-only paths: `refreshCmd` is strictly forbidden on user-level
+//!   tables and runs ONLY on explicit repo-level `rway table refresh [<id>]` or `--refresh`.
 
 use crate::common::*;
 use crate::config;
-use crate::owner_drop;
+use crate::repo_scope;
 use crate::work::{self, WorkItem};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -81,8 +83,30 @@ pub struct TableConfig {
     pub id: String,
     pub title: String,
     pub snapshot_path: String,
+    pub health_path: Option<String>,
     pub refresh_cmd: Option<String>,
+    pub refresh_hint: Option<String>,
     pub hook: HookLevel,
+    pub is_user_level: bool,
+    pub source: Option<String>,
+    pub ignored_refresh_cmd: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableHealthDoc {
+    pub last_attempt_at: Option<String>,
+    pub last_success_at: Option<String>,
+    pub last_error: Option<String>,
+    pub refresh_hint: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableHealthStatus {
+    Ok,
+    Missing,
+    Stale { age_seconds: i64 },
+    Invalid { reason: String },
+    SyncError { error: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,11 +203,132 @@ pub struct LoadedTable {
     pub config: TableConfig,
     pub resolved_path: PathBuf,
     pub state: TableLoadState,
+    pub health: Option<TableHealthDoc>,
 }
 
 impl LoadedTable {
     pub fn table_key(&self) -> String {
         table_key(&self.repo_key, &self.config.id)
+    }
+
+    pub fn tracks_health(&self) -> bool {
+        self.config.is_user_level || self.config.health_path.is_some()
+    }
+
+    pub fn effective_refresh_hint(&self) -> Option<String> {
+        self.health
+            .as_ref()
+            .and_then(|h| h.refresh_hint.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.config
+                    .refresh_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                self.config.refresh_cmd.as_ref().map(|_| {
+                    format!("{} table refresh {}", crate::common::cli_name(), self.config.id)
+                })
+            })
+    }
+
+    pub fn sync_error(&self) -> Option<&str> {
+        self.health
+            .as_ref()
+            .and_then(|h| h.last_error.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn health_status(&self) -> TableHealthStatus {
+        match &self.state {
+            TableLoadState::Invalid { reason } => TableHealthStatus::Invalid {
+                reason: reason.clone(),
+            },
+            _ => {
+                if let Some(err) = self.sync_error() {
+                    return TableHealthStatus::SyncError {
+                        error: err.to_string(),
+                    };
+                }
+                match &self.state {
+                    TableLoadState::Missing => TableHealthStatus::Missing,
+                    TableLoadState::Ok(snap) if snap.is_stale => TableHealthStatus::Stale {
+                        age_seconds: snap.age_seconds,
+                    },
+                    TableLoadState::Ok(_) => TableHealthStatus::Ok,
+                    TableLoadState::Invalid { reason } => TableHealthStatus::Invalid {
+                        reason: reason.clone(),
+                    },
+                }
+            }
+        }
+    }
+
+    pub fn health_status_str(&self) -> &'static str {
+        match self.health_status() {
+            TableHealthStatus::Ok => "ok",
+            TableHealthStatus::Missing => "missing",
+            TableHealthStatus::Stale { .. } => "stale",
+            TableHealthStatus::Invalid { .. } => "invalid",
+            TableHealthStatus::SyncError { .. } => "sync_error",
+        }
+    }
+
+    pub fn health_fingerprint(&self) -> String {
+        match self.health_status() {
+            TableHealthStatus::Ok => "ok".to_string(),
+            TableHealthStatus::Missing => "missing".to_string(),
+            TableHealthStatus::Stale { .. } => "stale".to_string(),
+            TableHealthStatus::Invalid { reason } => format!("invalid:{}", clean_inline(&reason)),
+            TableHealthStatus::SyncError { error } => {
+                format!("sync_error:{}", clean_inline(&error))
+            }
+        }
+    }
+
+    pub fn format_health_notice(&self, is_current: bool, recovered: bool) -> String {
+        let repo_prefix = if is_current || self.repo_label.is_empty() {
+            String::new()
+        } else {
+            format!("[{}] ", self.repo_label)
+        };
+        if recovered {
+            return format!("✓ 外挂表 {repo_prefix}[{}] 已恢复正常", self.config.title);
+        }
+        let hint_suffix = self
+            .effective_refresh_hint()
+            .map(|h| format!("，刷新：{}", clean_inline(&h)))
+            .unwrap_or_default();
+        match self.health_status() {
+            TableHealthStatus::SyncError { error } => format!(
+                "⚠ 外挂表 {repo_prefix}[{}] 同步异常（{}）{hint_suffix}",
+                self.config.title,
+                clean_inline(&error)
+            ),
+            TableHealthStatus::Stale { age_seconds } => format!(
+                "⚠ 外挂表 {repo_prefix}[{}] 快照过旧（已过期 {}）{hint_suffix}",
+                self.config.title,
+                format_age_compact(age_seconds)
+            ),
+            TableHealthStatus::Missing => format!(
+                "⚠ 外挂表 {repo_prefix}[{}] 快照缺失（{}）{hint_suffix}",
+                self.config.title, self.config.snapshot_path
+            ),
+            TableHealthStatus::Invalid { reason } => format!(
+                "⚠ 外挂表 {repo_prefix}[{}] 快照损坏（{}）{hint_suffix}",
+                self.config.title,
+                clean_inline(&reason)
+            ),
+            TableHealthStatus::Ok => {
+                format!("✓ 外挂表 {repo_prefix}[{}] 已恢复正常", self.config.title)
+            }
+        }
     }
 
     pub fn is_visible_in_resume(&self) -> bool {
@@ -205,6 +350,14 @@ impl LoadedTable {
         let snooze_part = snooze
             .map(|sn| format!(" · 已暂缓至 {}", short_until_display(&sn.until)))
             .unwrap_or_default();
+        let hint_part = self
+            .effective_refresh_hint()
+            .map(|h| format!(" · 刷新：{}", clean_inline(&h)))
+            .unwrap_or_default();
+        let sync_err_part = self
+            .sync_error()
+            .map(|e| format!(" (同步失败：{})", clean_inline(e)))
+            .unwrap_or_default();
         match &self.state {
             TableLoadState::Ok(snap) => {
                 let summary = clean_inline(&snap.summary);
@@ -222,36 +375,33 @@ impl LoadedTable {
                 };
                 let stale_part = if snap.is_stale {
                     let age = format_age_compact(snap.age_seconds);
-                    if self.config.refresh_cmd.is_some() {
-                        format!(
-                            "（过旧 {age} · 刷新：{cli} table refresh {}）",
-                            self.config.id, cli = crate::common::cli_name()
-                        )
+                    if let Some(hint) = self.effective_refresh_hint() {
+                        format!(" (过旧 {age} · 刷新：{})", clean_inline(&hint))
                     } else {
-                        format!("（过旧 {age}）")
+                        format!(" (过旧 {age})")
                     }
                 } else {
                     String::new()
                 };
-                format!(
-                    "[{}] {}{repo_part} · {body}{alert_part}{snooze_part}{stale_part} · {cli} table {}",
-                    self.config.id, self.config.title, self.config.id, cli = crate::common::cli_name()
-                )
-            }
-            TableLoadState::Missing => {
-                let refresh_hint = if self.config.refresh_cmd.is_some() {
-                    format!(" · 刷新：{cli} table refresh {}", self.config.id, cli = crate::common::cli_name())
+                let extra_hint = if !snap.is_stale && !sync_err_part.is_empty() {
+                    hint_part
                 } else {
                     String::new()
                 };
                 format!(
-                    "[{}] {}{repo_part} · 快照不存在（{}）{refresh_hint}",
+                    "[{}] {}{repo_part} · {body}{alert_part}{snooze_part}{stale_part}{sync_err_part}{extra_hint} · {cli} table {}",
+                    self.config.id, self.config.title, self.config.id, cli = crate::common::cli_name()
+                )
+            }
+            TableLoadState::Missing => {
+                format!(
+                    "[{}] {}{repo_part} · (缺失) 快照不存在（{}）{sync_err_part}{hint_part}",
                     self.config.id, self.config.title, self.config.snapshot_path
                 )
             }
             TableLoadState::Invalid { reason } => {
                 format!(
-                    "[{}] {}{repo_part} · ⚠ 快照异常（{}）",
+                    "[{}] {}{repo_part} · ⚠ 快照异常（{}）{sync_err_part}{hint_part}",
                     self.config.id,
                     self.config.title,
                     clean_inline(reason)
@@ -269,9 +419,25 @@ impl LoadedTable {
             "snapshotPath": self.config.snapshot_path,
             "resolvedPath": self.resolved_path.to_string_lossy(),
             "hook": self.config.hook.as_str(),
+            "healthStatus": self.health_status_str(),
         });
         if let Some(ref cmd) = self.config.refresh_cmd {
             obj["refreshCmd"] = json!(cmd);
+        }
+        if let Some(hint) = self.effective_refresh_hint() {
+            obj["refreshHint"] = json!(hint);
+        }
+        if self.config.is_user_level {
+            obj["userLevel"] = json!(true);
+        }
+        if let Some(ref src) = self.config.source {
+            obj["source"] = json!(src);
+        }
+        if let Some(err) = self.sync_error() {
+            obj["syncError"] = json!(err);
+        }
+        if self.config.ignored_refresh_cmd {
+            obj["ignoredRefreshCmd"] = json!(true);
         }
         match &self.state {
             TableLoadState::Ok(snap) => {
@@ -317,6 +483,7 @@ impl LoadedTable {
             "title": self.config.title,
             "snapshotPath": self.config.snapshot_path,
             "hook": self.config.hook.as_str(),
+            "healthStatus": self.health_status_str(),
             "summary": "",
             "stale": false,
             "error": Value::Null,
@@ -326,6 +493,15 @@ impl LoadedTable {
         });
         if let Some(ref cmd) = self.config.refresh_cmd {
             obj["refreshCmd"] = json!(cmd);
+        }
+        if let Some(hint) = self.effective_refresh_hint() {
+            obj["refreshHint"] = json!(hint);
+        }
+        if self.config.is_user_level {
+            obj["userLevel"] = json!(true);
+        }
+        if let Some(err) = self.sync_error() {
+            obj["syncError"] = json!(err);
         }
         if let Some(sn) = remind.active_table_snooze(&self.repo_key, &self.config.id, now) {
             obj["snooze"] = sn.to_json();
@@ -405,7 +581,7 @@ where
     let target_ref = format!("{table_id}:{}", alert.id);
     work_items.iter().any(|w| {
         w.state != "done"
-            && crate::owner_drop::canonical_repo_key(&w.repo) == repo_key
+            && repo_scope::canonical_repo_key(&w.repo) == repo_key
             && w.external_refs.iter().any(|r| r == &target_ref)
     })
 }
@@ -516,7 +692,17 @@ pub fn validate_tables_config(v: Option<&Value>) -> Res<()> {
             return Err(format!("{ctx} must be an object"));
         };
         for key in obj.keys() {
-            if !["id", "title", "snapshotPath", "refreshCmd", "hook"].contains(&key.as_str()) {
+            if ![
+                "id",
+                "title",
+                "snapshotPath",
+                "healthPath",
+                "refreshCmd",
+                "refreshHint",
+                "hook",
+            ]
+            .contains(&key.as_str())
+            {
                 return Err(format!("{ctx}: unknown field '{key}'"));
             }
         }
@@ -550,12 +736,33 @@ pub fn validate_tables_config(v: Option<&Value>) -> Res<()> {
             ));
         };
         validate_snapshot_path(sp_raw, &format!("{ctx}.snapshotPath"))?;
+        match obj.get("healthPath") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(hp)) => {
+                validate_snapshot_path(hp, &format!("{ctx}.healthPath"))?;
+            }
+            Some(_) => {
+                return Err(format!(
+                    "{ctx}.healthPath must be a file path string or null"
+                ));
+            }
+        }
         match obj.get("refreshCmd") {
             None | Some(Value::Null) => {}
             Some(Value::String(cmd)) if !cmd.trim().is_empty() && !cmd.contains('\0') => {}
             Some(_) => {
                 return Err(format!(
                     "{ctx}.refreshCmd must be a non-empty command string or null"
+                ));
+            }
+        }
+        match obj.get("refreshHint") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(h))
+                if !h.trim().is_empty() && !h.contains(['\0', '\n', '\r']) => {}
+            Some(_) => {
+                return Err(format!(
+                    "{ctx}.refreshHint must be a non-empty single-line string or null"
                 ));
             }
         }
@@ -596,19 +803,35 @@ pub fn parse_tables_config(v: Option<&Value>) -> Vec<TableConfig> {
         let Ok(snapshot_path) = validate_snapshot_path(sp_raw, "tables.snapshotPath") else {
             continue;
         };
+        let health_path = obj
+            .get("healthPath")
+            .and_then(Value::as_str)
+            .and_then(|hp| validate_snapshot_path(hp, "tables.healthPath").ok());
         let refresh_cmd = obj
             .get("refreshCmd")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.contains('\0'))
             .map(str::to_string);
+        let refresh_hint = obj
+            .get("refreshHint")
+            .and_then(Value::as_str)
+            .filter(|s| !s.contains(['\0', '\n', '\r']))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let hook = parse_hook_level(obj.get("hook"), "tables").unwrap_or(HookLevel::Normal);
         out.push(TableConfig {
             id: id_raw.to_string(),
             title: title.to_string(),
             snapshot_path,
+            health_path,
             refresh_cmd,
+            refresh_hint,
             hook,
+            is_user_level: false,
+            source: None,
+            ignored_refresh_cmd: false,
         });
     }
     out
@@ -624,6 +847,190 @@ pub fn load_repo_tables_config(repo_root: &Path) -> Vec<TableConfig> {
         return Vec::new();
     };
     parse_tables_config(val.get("tables"))
+}
+
+pub fn user_tables_dir(state: &Path) -> PathBuf {
+    state.join("user-tables.d")
+}
+
+/// Safe bounded JSON file reader (P7: regular file only, <= 256 KiB, zero locks/subprocesses).
+fn read_bounded_json_file(path: &Path) -> Result<Value, String> {
+    let md = fs::metadata(path).map_err(|e| format!("无法访问文件：{e}"))?;
+    if !md.file_type().is_file() {
+        return Err("路径不是普通文件（拒绝读取管道/目录/特殊设备）".to_string());
+    }
+    if md.len() > MAX_SNAPSHOT_BYTES {
+        return Err(format!(
+            "文件超过 {} KiB 上限（当前 {}）",
+            MAX_SNAPSHOT_BYTES / 1024,
+            format_bytes(md.len())
+        ));
+    }
+    let file = File::open(path).map_err(|e| format!("无法打开文件：{e}"))?;
+    let mut buf = Vec::with_capacity((md.len() as usize).min(MAX_SNAPSHOT_BYTES as usize));
+    file.take(MAX_SNAPSHOT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取文件失败：{e}"))?;
+    if buf.len() as u64 > MAX_SNAPSHOT_BYTES {
+        return Err(format!("文件超过 {} KiB 上限", MAX_SNAPSHOT_BYTES / 1024));
+    }
+    let text = String::from_utf8(buf).map_err(|e| format!("文件不是有效 UTF-8：{e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("JSON 解析失败：{e}"))
+}
+
+/// Load all user-level read-only table declarations from `<state>/user-tables.d/*.json`.
+///
+/// Security red lines:
+/// - Regular files only, <= 256 KiB each, sorted by filename.
+/// - Bad JSON or missing directory never fails/crashes callers.
+/// - `refreshCmd` is NEVER accepted or stored on user-level entries (ignored with diagnostic flag).
+pub fn load_user_tables_index(state: &Path) -> BTreeMap<String, Vec<TableConfig>> {
+    let mut by_repo: BTreeMap<String, Vec<TableConfig>> = BTreeMap::new();
+    let dir = user_tables_dir(state);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return by_repo;
+    };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+
+    for path in files {
+        let Ok(doc) = read_bounded_json_file(&path) else {
+            continue;
+        };
+        let Some(obj) = doc.as_object() else {
+            continue;
+        };
+        if obj.get("version").and_then(Value::as_u64) != Some(1) {
+            continue;
+        }
+        let source = obj
+            .get("source")
+            .and_then(Value::as_str)
+            .filter(|s| !s.contains(['\0', '\n', '\r']))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let top_refresh_hint = obj
+            .get("refreshHint")
+            .and_then(Value::as_str)
+            .filter(|s| !s.contains(['\0', '\n', '\r']))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let Some(repos_obj) = obj.get("repos").and_then(Value::as_object) else {
+            continue;
+        };
+        for (raw_repo, raw_entries) in repos_obj {
+            let repo_key = repo_scope::canonical_repo_key(raw_repo);
+            if repo_key.is_empty() {
+                continue;
+            }
+            let Some(arr) = raw_entries.as_array() else {
+                continue;
+            };
+            let list = by_repo.entry(repo_key).or_default();
+            for item in arr {
+                if list.len() >= MAX_TABLES_PER_REPO {
+                    break;
+                }
+                let Some(entry_obj) = item.as_object() else {
+                    continue;
+                };
+                let Some(id_raw) = entry_obj.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !is_valid_table_id(id_raw)
+                    || RESERVED_TABLE_IDS.contains(&id_raw)
+                    || list.iter().any(|c| c.id == id_raw)
+                {
+                    continue;
+                }
+                let Some(title_raw) = entry_obj.get("title").and_then(Value::as_str) else {
+                    continue;
+                };
+                let title = title_raw.trim();
+                if title.is_empty() || title_raw.contains(['\0', '\n', '\r']) {
+                    continue;
+                }
+                let Some(sp_raw) = entry_obj.get("snapshotPath").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Ok(snapshot_path) = validate_snapshot_path(sp_raw, "user-tables.snapshotPath")
+                else {
+                    continue;
+                };
+                let health_path = entry_obj
+                    .get("healthPath")
+                    .and_then(Value::as_str)
+                    .and_then(|hp| validate_snapshot_path(hp, "user-tables.healthPath").ok());
+                let entry_refresh_hint = entry_obj
+                    .get("refreshHint")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.contains(['\0', '\n', '\r']))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| top_refresh_hint.clone());
+                let hook =
+                    parse_hook_level(entry_obj.get("hook"), "user-tables").unwrap_or(HookLevel::Normal);
+                let ignored_refresh_cmd = entry_obj
+                    .get("refreshCmd")
+                    .is_some_and(|v| !v.is_null());
+                list.push(TableConfig {
+                    id: id_raw.to_string(),
+                    title: title.to_string(),
+                    snapshot_path,
+                    health_path,
+                    refresh_cmd: None, // Security red line: NEVER accept user-level refreshCmd
+                    refresh_hint: entry_refresh_hint,
+                    hook,
+                    is_user_level: true,
+                    source: source.clone(),
+                    ignored_refresh_cmd,
+                });
+            }
+        }
+    }
+    by_repo
+}
+
+/// Merge repo-level `.delegate.json` tables with user-level `<state>/user-tables.d/*.json`.
+/// Repo-level declarations override user-level declarations with the same `id`.
+fn merge_repo_and_user_tables(
+    repo_root: &Path,
+    repo_key: &str,
+    user_index: &BTreeMap<String, Vec<TableConfig>>,
+) -> Vec<TableConfig> {
+    let mut out = load_repo_tables_config(repo_root);
+    let mut seen: BTreeSet<String> = out.iter().map(|c| c.id.clone()).collect();
+    if let Some(user_entries) = user_index.get(repo_key) {
+        for cfg in user_entries {
+            if out.len() >= MAX_TABLES_PER_REPO {
+                break;
+            }
+            if seen.insert(cfg.id.clone()) {
+                out.push(cfg.clone());
+            }
+        }
+    }
+    out
+}
+
+pub fn load_repo_tables_config_in(state: &Path, repo_root: &Path) -> Vec<TableConfig> {
+    if repo_root.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let repo_key = repo_scope::canonical_repo_key(&repo_root.to_string_lossy());
+    if repo_key.is_empty() {
+        return Vec::new();
+    }
+    let canon_root = PathBuf::from(&repo_key);
+    let user_index = load_user_tables_index(state);
+    merge_repo_and_user_tables(&canon_root, &repo_key, &user_index)
 }
 
 pub fn resolve_snapshot_path(repo_root: &Path, raw: &str) -> PathBuf {
@@ -939,23 +1346,127 @@ fn parse_snapshot_doc(doc: &Value, now: i64) -> TableLoadState {
     })
 }
 
-pub fn load_repo_tables_readonly(repo_root: &Path, now: i64) -> Vec<LoadedTable> {
-    let configs = load_repo_tables_config(repo_root);
+fn load_health_readonly(path: &Path, repo_key: &str) -> Option<TableHealthDoc> {
+    let md = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(TableHealthDoc {
+                last_error: Some(format!("无法访问健康文件：{e}")),
+                ..Default::default()
+            });
+        }
+    };
+    if !md.file_type().is_file() {
+        return Some(TableHealthDoc {
+            last_error: Some("健康文件路径不是普通文件".to_string()),
+            ..Default::default()
+        });
+    }
+    if md.len() > MAX_SNAPSHOT_BYTES {
+        return Some(TableHealthDoc {
+            last_error: Some(format!(
+                "健康文件超过 {} KiB 上限",
+                MAX_SNAPSHOT_BYTES / 1024
+            )),
+            ..Default::default()
+        });
+    }
+    let doc = match read_bounded_json_file(path) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(TableHealthDoc {
+                last_error: Some(format!("健康文件解析失败：{e}")),
+                ..Default::default()
+            });
+        }
+    };
+    let Some(obj) = doc.as_object() else {
+        return Some(TableHealthDoc {
+            last_error: Some("健康文件根节点必须为 JSON 对象".to_string()),
+            ..Default::default()
+        });
+    };
+    if obj.get("version").and_then(Value::as_u64) != Some(1) {
+        return Some(TableHealthDoc {
+            last_error: Some("不支持的健康文件版本（需为 version=1）".to_string()),
+            ..Default::default()
+        });
+    }
+    let str_opt = |m: &Map<String, Value>, k: &str| -> Option<String> {
+        m.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.contains('\0'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let single_line_opt = |m: &Map<String, Value>, k: &str| -> Option<String> {
+        m.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.contains(['\0', '\n', '\r']))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let mut out = TableHealthDoc {
+        last_attempt_at: str_opt(obj, "lastAttemptAt"),
+        last_success_at: str_opt(obj, "lastSuccessAt"),
+        last_error: str_opt(obj, "lastError"),
+        refresh_hint: single_line_opt(obj, "refreshHint"),
+    };
+    if let Some(repos_obj) = obj.get("repos").and_then(Value::as_object) {
+        for (raw_k, raw_v) in repos_obj {
+            if repo_scope::canonical_repo_key(raw_k) == repo_key {
+                if let Some(ro) = raw_v.as_object() {
+                    if let Some(v) = str_opt(ro, "lastAttemptAt") {
+                        out.last_attempt_at = Some(v);
+                    }
+                    if let Some(v) = str_opt(ro, "lastSuccessAt") {
+                        out.last_success_at = Some(v);
+                    }
+                    if ro.contains_key("lastError") {
+                        out.last_error = str_opt(ro, "lastError");
+                    }
+                    if let Some(v) = single_line_opt(ro, "refreshHint") {
+                        out.refresh_hint = Some(v);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn load_repo_tables_with_index(
+    repo_root: &Path,
+    user_index: &BTreeMap<String, Vec<TableConfig>>,
+    now: i64,
+) -> Vec<LoadedTable> {
+    let repo_key = repo_scope::canonical_repo_key(&repo_root.to_string_lossy());
+    if repo_key.is_empty() {
+        return Vec::new();
+    }
+    let canon_root = PathBuf::from(&repo_key);
+    let configs = merge_repo_and_user_tables(&canon_root, &repo_key, user_index);
     if configs.is_empty() {
         return Vec::new();
     }
-    let repo_key = owner_drop::canonical_repo_key(&repo_root.to_string_lossy());
     let repo_label = Path::new(&repo_key)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(&repo_key)
         .to_string();
-    let canon_root = PathBuf::from(&repo_key);
     configs
         .into_iter()
         .map(|cfg| {
             let resolved_path = resolve_snapshot_path(&canon_root, &cfg.snapshot_path);
             let state = load_snapshot_readonly(&resolved_path, now);
+            let health = cfg.health_path.as_deref().and_then(|hp| {
+                let hpath = resolve_snapshot_path(&canon_root, hp);
+                load_health_readonly(&hpath, &repo_key)
+            });
             LoadedTable {
                 repo_root: canon_root.clone(),
                 repo_key: repo_key.clone(),
@@ -963,9 +1474,20 @@ pub fn load_repo_tables_readonly(repo_root: &Path, now: i64) -> Vec<LoadedTable>
                 config: cfg,
                 resolved_path,
                 state,
+                health,
             }
         })
         .collect()
+}
+
+pub fn load_repo_tables_readonly_in(state: &Path, repo_root: &Path, now: i64) -> Vec<LoadedTable> {
+    let user_index = load_user_tables_index(state);
+    load_repo_tables_with_index(repo_root, &user_index, now)
+}
+
+#[allow(dead_code)]
+pub fn load_repo_tables_readonly(repo_root: &Path, now: i64) -> Vec<LoadedTable> {
+    load_repo_tables_with_index(repo_root, &BTreeMap::new(), now)
 }
 
 pub fn collect_target_repos(
@@ -976,13 +1498,13 @@ pub fn collect_target_repos(
 ) -> Vec<PathBuf> {
     let mut set: BTreeSet<String> = BTreeSet::new();
     if let Some(p) = current_repo {
-        let k = owner_drop::canonical_repo_key(&p.to_string_lossy());
+        let k = repo_scope::canonical_repo_key(&p.to_string_lossy());
         if !k.is_empty() {
             set.insert(k);
         }
     }
     for p in extra_repos {
-        let k = owner_drop::canonical_repo_key(&p.to_string_lossy());
+        let k = repo_scope::canonical_repo_key(&p.to_string_lossy());
         if !k.is_empty() {
             set.insert(k);
         }
@@ -991,15 +1513,21 @@ pub fn collect_target_repos(
         if w.state == "done" {
             continue;
         }
-        let k = owner_drop::canonical_repo_key(&w.repo);
+        let k = repo_scope::canonical_repo_key(&w.repo);
         if !k.is_empty() {
             set.insert(k);
         }
         for r in &w.repos {
-            let rk = owner_drop::canonical_repo_key(r);
+            let rk = repo_scope::canonical_repo_key(r);
             if !rk.is_empty() {
                 set.insert(rk);
             }
+        }
+    }
+    // User-level mapped repos in `<state>/user-tables.d/*.json`
+    for k in load_user_tables_index(state).into_keys() {
+        if !k.is_empty() {
+            set.insert(k);
         }
     }
     // Registered repos in `<state>/repos.json`
@@ -1007,7 +1535,7 @@ pub fn collect_target_repos(
     if let Some(arr) = repos_doc.as_array() {
         for item in arr {
             if let Some(p) = item.as_str() {
-                let k = owner_drop::canonical_repo_key(p);
+                let k = repo_scope::canonical_repo_key(p);
                 if !k.is_empty() {
                     set.insert(k);
                 }
@@ -1031,14 +1559,14 @@ pub fn collect_target_repos(
                     k_raw.clone()
                 }
             };
-            let k = owner_drop::canonical_repo_key(&candidate);
+            let k = repo_scope::canonical_repo_key(&candidate);
             if !k.is_empty() {
                 set.insert(k);
             }
         }
     } else if let Some(map) = repos_doc.as_object() {
         for (k_raw, _) in map {
-            let k = owner_drop::canonical_repo_key(k_raw);
+            let k = repo_scope::canonical_repo_key(k_raw);
             if !k.is_empty() {
                 set.insert(k);
             }
@@ -1047,11 +1575,18 @@ pub fn collect_target_repos(
     set.into_iter().map(PathBuf::from).collect()
 }
 
-pub fn inspect_repos_readonly(repos: &[PathBuf], now: i64) -> Vec<LoadedTable> {
+pub fn inspect_repos_readonly(state: &Path, repos: &[PathBuf], now: i64) -> Vec<LoadedTable> {
+    let user_index = load_user_tables_index(state);
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
     for repo in repos {
-        if config::repo_config_path(repo).is_file() {
-            out.extend(load_repo_tables_readonly(repo, now));
+        let key = repo_scope::canonical_repo_key(&repo.to_string_lossy());
+        if key.is_empty() || !seen_keys.insert(key.clone()) {
+            continue;
+        }
+        let canon = PathBuf::from(&key);
+        if config::repo_config_path(&canon).is_file() || user_index.contains_key(&key) {
+            out.extend(load_repo_tables_with_index(&canon, &user_index, now));
         }
     }
     out
@@ -1123,6 +1658,7 @@ impl SnoozeEntry {
 pub struct TableRemindState {
     pub reminded: BTreeMap<String, BTreeMap<String, i64>>,
     pub snoozes: BTreeMap<String, SnoozeEntry>,
+    pub health_fingerprints: BTreeMap<String, String>,
 }
 
 impl TableRemindState {
@@ -1168,7 +1704,23 @@ impl TableRemindState {
                 }
             }
         }
-        Self { reminded, snoozes }
+        let mut health_fingerprints = BTreeMap::new();
+        if let Some(hmap) = doc["healthFingerprints"].as_object() {
+            for (k, v) in hmap {
+                let kt = k.trim();
+                if kt.is_empty() {
+                    continue;
+                }
+                if let Some(fp) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    health_fingerprints.insert(kt.to_string(), fp.to_string());
+                }
+            }
+        }
+        Self {
+            reminded,
+            snoozes,
+            health_fingerprints,
+        }
     }
 
     pub fn save(&self, state: &Path, now: i64) -> Res<()> {
@@ -1195,11 +1747,56 @@ impl TableRemindState {
                 sroot.insert(k.clone(), se.to_json());
             }
         }
+        let mut hroot = Map::new();
+        for (k, fp) in &self.health_fingerprints {
+            if !k.trim().is_empty() && !fp.trim().is_empty() {
+                hroot.insert(k.clone(), json!(fp));
+            }
+        }
         let doc = json!({
             "reminded": Value::Object(rroot),
             "snoozes": Value::Object(sroot),
+            "healthFingerprints": Value::Object(hroot),
         });
         write_json(remind_path(state), &doc)
+    }
+
+    /// Evaluate one-shot health transition notices for user-level or `healthPath`-tracked tables.
+    ///
+    /// - Abnormal transition (`ok`/unseen -> `missing|stale|invalid|sync_error`, or error change):
+    ///   emits one warning notice and records the new fingerprint.
+    /// - Same abnormal state on consecutive calls: silent (no repeat spam).
+    /// - Recovery (`abnormal -> ok`): emits one recovery notice and records `"ok"`.
+    pub fn evaluate_health_transitions(
+        &mut self,
+        tables: &[LoadedTable],
+        cur_repo_key: &str,
+    ) -> (Vec<String>, bool) {
+        let mut notices = Vec::new();
+        let mut changed = false;
+        for lt in tables {
+            if !lt.tracks_health() {
+                continue;
+            }
+            let tk = lt.table_key();
+            let curr = lt.health_fingerprint();
+            let prev = self.health_fingerprints.get(&tk).map(String::as_str);
+            let is_cur = cur_repo_key.is_empty() || lt.repo_key == cur_repo_key;
+            if curr == "ok" {
+                if let Some(p) = prev {
+                    if p != "ok" {
+                        notices.push(lt.format_health_notice(is_cur, true));
+                        self.health_fingerprints.insert(tk, curr);
+                        changed = true;
+                    }
+                }
+            } else if prev != Some(curr.as_str()) {
+                notices.push(lt.format_health_notice(is_cur, false));
+                self.health_fingerprints.insert(tk, curr);
+                changed = true;
+            }
+        }
+        (notices, changed)
     }
 
     pub fn active_table_snooze(&self, repo_key: &str, table_id: &str, now: i64) -> Option<&SnoozeEntry> {
@@ -1322,7 +1919,7 @@ pub fn inspect_for_status(
     work_items: &[WorkItem],
     now: i64,
 ) -> StatusTablesReport {
-    let loaded = inspect_repos_readonly(repos, now);
+    let loaded = inspect_repos_readonly(state, repos, now);
     if loaded.is_empty() {
         return StatusTablesReport {
             warning_lines: Vec::new(),
@@ -1331,7 +1928,7 @@ pub fn inspect_for_status(
     }
     let remind = TableRemindState::load(state);
     let cur_key = current_repo
-        .map(|p| owner_drop::canonical_repo_key(&p.to_string_lossy()))
+        .map(|p| repo_scope::canonical_repo_key(&p.to_string_lossy()))
         .unwrap_or_default();
     let work_by_id: HashMap<&str, &WorkItem> = work_items
         .iter()
@@ -1487,6 +2084,17 @@ fn run_refresh_for_table(
     state: &Path,
     timeout_secs: u64,
 ) -> Res<RefreshOutcome> {
+    if cfg.is_user_level {
+        let hint_part = cfg
+            .refresh_hint
+            .as_deref()
+            .map(|h| format!(" (refresh manually: {h})"))
+            .unwrap_or_default();
+        return Err(format!(
+            "table '{}' is a user-level read-only table and does not allow refreshCmd{hint_part}",
+            cfg.id
+        ));
+    }
     let Some(ref cmd_str) = cfg.refresh_cmd else {
         return Err(format!(
             "table '{}' has no refreshCmd configured in .delegate.json",
@@ -1568,7 +2176,7 @@ fn run_refresh_for_table(
 
     let mut resolved_alerts = 0usize;
     if ok && matches!(after_state, TableLoadState::Ok(_)) {
-        let repo_key = owner_drop::canonical_repo_key(&repo_root.to_string_lossy());
+        let repo_key = repo_scope::canonical_repo_key(&repo_root.to_string_lossy());
         let mut remind = TableRemindState::load(state);
         let mut remind_changed = false;
         let has_stop_log = crate::hook::stop_log_path(state).is_file();
@@ -1616,7 +2224,8 @@ fn run_refresh_for_table(
 // ---------------------------------------------------------------------------
 
 fn resolve_current_repo_for_cli() -> Option<PathBuf> {
-    owner_drop::current_repo_fast()
+    let cwd = std::env::current_dir().ok()?;
+    repo_scope::main_repo_root_fast(&cwd)
 }
 
 pub fn command(args: &[String]) -> Res<i32> {
@@ -1659,8 +2268,8 @@ fn list_tables_cmd(args: &[String]) -> Res<i32> {
         return Ok(0);
     };
     let now = epoch() as i64;
-    let loaded = load_repo_tables_readonly(&repo_root, now);
     let state = state_dir();
+    let loaded = load_repo_tables_readonly_in(&state, &repo_root, now);
     let remind = TableRemindState::load(&state);
 
     if json_mode {
@@ -1677,7 +2286,7 @@ fn list_tables_cmd(args: &[String]) -> Res<i32> {
         println!(
             "{}",
             json!({
-                "repo": owner_drop::canonical_repo_key(&repo_root.to_string_lossy()),
+                "repo": repo_scope::canonical_repo_key(&repo_root.to_string_lossy()),
                 "tables": items,
             })
         );
@@ -1685,7 +2294,7 @@ fn list_tables_cmd(args: &[String]) -> Res<i32> {
     }
 
     if loaded.is_empty() {
-        println!("当前仓库未配置外挂表（可在 .delegate.json 的 \"tables\" 中声明）。");
+        println!("当前仓库未配置外挂表（可在 .delegate.json 的 \"tables\" 或 <state>/user-tables.d/*.json 中声明）。");
         return Ok(0);
     }
     println!("本仓外挂表（{} 张）：", loaded.len());
@@ -1749,13 +2358,14 @@ fn show_table_or_row_cmd(table_id: &str, args: &[String]) -> Res<i32> {
     }
 
     let repo_root = resolve_current_repo_for_cli()
-        .ok_or_else(|| format!("{} table requires a git repository with .delegate.json", crate::common::cli_name()))?;
-    let configs = load_repo_tables_config(&repo_root);
+        .ok_or_else(|| format!("{} table requires a git repository", crate::common::cli_name()))?;
+    let state = state_dir();
+    let configs = load_repo_tables_config_in(&state, &repo_root);
     let Some(cfg) = configs.iter().find(|c| c.id == table_id) else {
         let avail: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
         if avail.is_empty() {
             return Err(format!(
-                "unknown table '{table_id}' (no tables configured in .delegate.json)"
+                "unknown table '{table_id}' (no tables configured for this repository)"
             ));
         }
         return Err(format!(
@@ -1764,7 +2374,6 @@ fn show_table_or_row_cmd(table_id: &str, args: &[String]) -> Res<i32> {
         ));
     };
 
-    let state = state_dir();
     if do_refresh {
         let res = run_refresh_for_table(&repo_root, cfg, &state, DEFAULT_REFRESH_TIMEOUT_SECS)?;
         if !res.ok {
@@ -1786,7 +2395,7 @@ fn show_table_or_row_cmd(table_id: &str, args: &[String]) -> Res<i32> {
     }
 
     let now = epoch() as i64;
-    let repo_key = owner_drop::canonical_repo_key(&repo_root.to_string_lossy());
+    let repo_key = repo_scope::canonical_repo_key(&repo_root.to_string_lossy());
     let repo_label = Path::new(&repo_key)
         .file_name()
         .and_then(|n| n.to_str())
@@ -1794,25 +2403,31 @@ fn show_table_or_row_cmd(table_id: &str, args: &[String]) -> Res<i32> {
         .to_string();
     let resolved_path = resolve_snapshot_path(&repo_root, &cfg.snapshot_path);
     let load_state = load_snapshot_readonly(&resolved_path, now);
+    let health = cfg.health_path.as_deref().and_then(|hp| {
+        let hpath = resolve_snapshot_path(&repo_root, hp);
+        load_health_readonly(&hpath, &repo_key)
+    });
+    let loaded_table = LoadedTable {
+        repo_root: repo_root.clone(),
+        repo_key: repo_key.clone(),
+        repo_label: repo_label.clone(),
+        config: cfg.clone(),
+        resolved_path: resolved_path.clone(),
+        state: load_state.clone(),
+        health,
+    };
     let remind = TableRemindState::load(&state);
 
     if let Some(ref target_row_id) = row_id {
         return render_row_detail(
-            cfg,
-            &repo_key,
-            &resolved_path,
-            &load_state,
+            &loaded_table,
             target_row_id,
             json_mode,
         );
     }
 
     render_table_l1(
-        cfg,
-        &repo_key,
-        &repo_label,
-        &resolved_path,
-        &load_state,
+        &loaded_table,
         &remind,
         now,
         show_all,
@@ -1821,68 +2436,86 @@ fn show_table_or_row_cmd(table_id: &str, args: &[String]) -> Res<i32> {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_table_l1(
-    cfg: &TableConfig,
-    repo_key: &str,
-    repo_label: &str,
-    resolved_path: &Path,
-    load_state: &TableLoadState,
+    lt: &LoadedTable,
     remind: &TableRemindState,
     now: i64,
     show_all: bool,
     state_filter: Option<&str>,
     json_mode: bool,
 ) -> Res<i32> {
+    let cfg = &lt.config;
+    let repo_key = lt.repo_key.as_str();
+    let repo_label = lt.repo_label.as_str();
+    let resolved_path = lt.resolved_path.as_path();
+    let load_state = &lt.state;
     let table_snooze = remind.active_table_snooze(repo_key, &cfg.id, now);
+    let refresh_hint = lt.effective_refresh_hint();
+    let sync_err = lt.sync_error();
     match load_state {
         TableLoadState::Missing => {
             if json_mode {
-                println!(
-                    "{}",
-                    json!({
-                        "id": cfg.id,
-                        "title": cfg.title,
-                        "repo": repo_key,
-                        "snapshotPath": cfg.snapshot_path,
-                        "resolvedPath": resolved_path.to_string_lossy(),
-                        "hook": cfg.hook.as_str(),
-                        "status": "missing",
-                    })
-                );
+                let mut doc = json!({
+                    "id": cfg.id,
+                    "title": cfg.title,
+                    "repo": repo_key,
+                    "snapshotPath": cfg.snapshot_path,
+                    "resolvedPath": resolved_path.to_string_lossy(),
+                    "hook": cfg.hook.as_str(),
+                    "status": "missing",
+                    "healthStatus": lt.health_status_str(),
+                });
+                if let Some(ref hint) = refresh_hint {
+                    doc["refreshHint"] = json!(hint);
+                }
+                if let Some(err) = sync_err {
+                    doc["syncError"] = json!(err);
+                }
+                println!("{doc}");
             } else {
                 println!(
-                    "[{}] {} · 快照文件不存在：{}",
+                    "[{}] {} (缺失) · 快照文件不存在：{}",
                     cfg.id,
                     cfg.title,
                     resolved_path.display()
                 );
-                if cfg.refresh_cmd.is_some() {
-                    println!("刷新：{cli} table refresh {}", cfg.id, cli = crate::common::cli_name());
+                if let Some(err) = sync_err {
+                    println!("(同步失败：{})", clean_inline(err));
+                }
+                if let Some(ref hint) = refresh_hint {
+                    println!("刷新：{}", clean_inline(hint));
                 }
             }
             Ok(0)
         }
         TableLoadState::Invalid { reason } => {
             if json_mode {
-                println!(
-                    "{}",
-                    json!({
-                        "id": cfg.id,
-                        "title": cfg.title,
-                        "repo": repo_key,
-                        "snapshotPath": cfg.snapshot_path,
-                        "resolvedPath": resolved_path.to_string_lossy(),
-                        "hook": cfg.hook.as_str(),
-                        "status": "invalid",
-                        "error": reason,
-                    })
-                );
+                let mut doc = json!({
+                    "id": cfg.id,
+                    "title": cfg.title,
+                    "repo": repo_key,
+                    "snapshotPath": cfg.snapshot_path,
+                    "resolvedPath": resolved_path.to_string_lossy(),
+                    "hook": cfg.hook.as_str(),
+                    "status": "invalid",
+                    "healthStatus": lt.health_status_str(),
+                    "error": reason,
+                });
+                if let Some(ref hint) = refresh_hint {
+                    doc["refreshHint"] = json!(hint);
+                }
+                if let Some(err) = sync_err {
+                    doc["syncError"] = json!(err);
+                }
+                println!("{doc}");
             } else {
                 println!("⚠ 外挂表 [{}] 快照异常（{}）", cfg.id, clean_inline(reason));
                 println!("路径：{}", resolved_path.display());
-                if cfg.refresh_cmd.is_some() {
-                    println!("刷新：{cli} table refresh {}", cfg.id, cli = crate::common::cli_name());
+                if let Some(err) = sync_err {
+                    println!("(同步失败：{})", clean_inline(err));
+                }
+                if let Some(ref hint) = refresh_hint {
+                    println!("刷新：{}", clean_inline(hint));
                 }
             }
             Ok(0)
@@ -1942,6 +2575,7 @@ fn render_table_l1(
                     "resolvedPath": resolved_path.to_string_lossy(),
                     "hook": cfg.hook.as_str(),
                     "status": if snap.is_stale { "stale" } else { "ok" },
+                    "healthStatus": lt.health_status_str(),
                     "version": snap.version,
                     "updatedAt": snap.updated_at,
                     "staleAfterSeconds": snap.stale_after_seconds,
@@ -1955,6 +2589,12 @@ fn render_table_l1(
                 });
                 if let Some(ref cmd) = cfg.refresh_cmd {
                     doc["refreshCmd"] = json!(cmd);
+                }
+                if let Some(ref hint) = refresh_hint {
+                    doc["refreshHint"] = json!(hint);
+                }
+                if let Some(err) = sync_err {
+                    doc["syncError"] = json!(err);
                 }
                 if let Some(sn) = table_snooze {
                     doc["snooze"] = sn.to_json();
@@ -1971,16 +2611,19 @@ fn render_table_l1(
             };
             let stale_tag = if snap.is_stale {
                 let age = format_age_compact(snap.age_seconds);
-                if cfg.refresh_cmd.is_some() {
-                    format!("（快照过旧 {age} · 刷新：{cli} table refresh {}）", cfg.id, cli = crate::common::cli_name())
+                if let Some(ref hint) = refresh_hint {
+                    format!(" (过旧 {age} · 刷新：{})", clean_inline(hint))
                 } else {
-                    format!("（快照过旧 {age}）")
+                    format!(" (过旧 {age})")
                 }
             } else {
                 format!("（更新于 {updated_hm}）")
             };
+            let sync_tag = sync_err
+                .map(|e| format!(" (同步失败：{})", clean_inline(e)))
+                .unwrap_or_default();
             println!(
-                "[{}] {} · {summary_text}{stale_tag}",
+                "[{}] {} · {summary_text}{stale_tag}{sync_tag}",
                 cfg.id, cfg.title
             );
             if let Some(sn) = table_snooze {
@@ -2058,8 +2701,8 @@ fn render_table_l1(
                 format!("详情：{cli} table {} <行ID>", cfg.id, cli = crate::common::cli_name()),
                 format!("全部：{cli} table {} --all", cfg.id, cli = crate::common::cli_name()),
             ];
-            if cfg.refresh_cmd.is_some() {
-                footer.push(format!("刷新：{cli} table refresh {}", cfg.id, cli = crate::common::cli_name()));
+            if let Some(ref hint) = refresh_hint {
+                footer.push(format!("刷新：{}", clean_inline(hint)));
             }
             println!("{}", footer.join(" · "));
             Ok(0)
@@ -2068,13 +2711,14 @@ fn render_table_l1(
 }
 
 fn render_row_detail(
-    cfg: &TableConfig,
-    repo_key: &str,
-    resolved_path: &Path,
-    load_state: &TableLoadState,
+    lt: &LoadedTable,
     target_row_id: &str,
     json_mode: bool,
 ) -> Res<i32> {
+    let cfg = &lt.config;
+    let repo_key = lt.repo_key.as_str();
+    let resolved_path = lt.resolved_path.as_path();
+    let load_state = &lt.state;
     let snap = match load_state {
         TableLoadState::Ok(s) => s,
         TableLoadState::Missing => {
@@ -2137,11 +2781,8 @@ fn render_row_detail(
     }
     if snap.is_stale {
         let age = format_age_compact(snap.age_seconds);
-        if cfg.refresh_cmd.is_some() {
-            println!(
-                "（快照过旧 {age} · 刷新：{cli} table refresh {}）",
-                cfg.id, cli = crate::common::cli_name()
-            );
+        if let Some(hint) = lt.effective_refresh_hint() {
+            println!("（快照过旧 {age} · 刷新：{}）", clean_inline(&hint));
         } else {
             println!("（快照过旧 {age}）");
         }
@@ -2198,10 +2839,11 @@ fn refresh_cmd(args: &[String]) -> Res<i32> {
     }
 
     let repo_root = resolve_current_repo_for_cli()
-        .ok_or_else(|| format!("{} table refresh requires a git repository with .delegate.json", crate::common::cli_name()))?;
-    let configs = load_repo_tables_config(&repo_root);
+        .ok_or_else(|| format!("{} table refresh requires a git repository", crate::common::cli_name()))?;
+    let state = state_dir();
+    let configs = load_repo_tables_config_in(&state, &repo_root);
     if configs.is_empty() {
-        return Err("no tables configured in .delegate.json".into());
+        return Err("no tables configured for this repository".into());
     }
 
     let targets: Vec<&TableConfig> = if let Some(ref tid) = target_id {
@@ -2212,6 +2854,16 @@ fn refresh_cmd(args: &[String]) -> Res<i32> {
                 avail.join(", ")
             ));
         };
+        if cfg.is_user_level {
+            let hint_part = cfg
+                .refresh_hint
+                .as_deref()
+                .map(|h| format!(" (refresh manually: {h})"))
+                .unwrap_or_default();
+            return Err(format!(
+                "table '{tid}' is a user-level read-only table and does not allow refreshCmd{hint_part}"
+            ));
+        }
         if cfg.refresh_cmd.is_none() {
             return Err(format!(
                 "table '{tid}' has no refreshCmd configured in .delegate.json"
@@ -2219,7 +2871,10 @@ fn refresh_cmd(args: &[String]) -> Res<i32> {
         }
         vec![cfg]
     } else {
-        configs.iter().filter(|c| c.refresh_cmd.is_some()).collect()
+        configs
+            .iter()
+            .filter(|c| !c.is_user_level && c.refresh_cmd.is_some())
+            .collect()
     };
 
     if targets.is_empty() {
@@ -2231,7 +2886,6 @@ fn refresh_cmd(args: &[String]) -> Res<i32> {
         return Ok(0);
     }
 
-    let state = state_dir();
     let mut outcomes = Vec::new();
     let mut any_failed = false;
     for cfg in targets {
@@ -2373,13 +3027,14 @@ fn snooze_cmd(args: &[String]) -> Res<i32> {
         ))?;
 
     let repo_root = resolve_current_repo_for_cli()
-        .ok_or_else(|| format!("{} table snooze requires a git repository with .delegate.json", crate::common::cli_name()))?;
-    let configs = load_repo_tables_config(&repo_root);
+        .ok_or_else(|| format!("{} table snooze requires a git repository", crate::common::cli_name()))?;
+    let state = state_dir();
+    let configs = load_repo_tables_config_in(&state, &repo_root);
     let Some(cfg) = configs.iter().find(|c| c.id == table_id) else {
         let avail: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
         if avail.is_empty() {
             return Err(format!(
-                "unknown table '{table_id}' (no tables configured in .delegate.json)"
+                "unknown table '{table_id}' (no tables configured for this repository)"
             ));
         }
         return Err(format!(
@@ -2398,8 +3053,7 @@ fn snooze_cmd(args: &[String]) -> Res<i32> {
         ));
     }
 
-    let state = state_dir();
-    let repo_key = owner_drop::canonical_repo_key(&repo_root.to_string_lossy());
+    let repo_key = repo_scope::canonical_repo_key(&repo_root.to_string_lossy());
     let key = match alert_id.as_deref() {
         Some(aid) => alert_key(&repo_key, &table_id, aid),
         None => table_key(&repo_key, &table_id),
@@ -2474,7 +3128,8 @@ pub fn list_current_repo_table_ids_for_completion() -> Vec<String> {
     let Some(repo_root) = resolve_current_repo_for_cli() else {
         return Vec::new();
     };
-    load_repo_tables_config(&repo_root)
+    let state = state_dir();
+    load_repo_tables_config_in(&state, &repo_root)
         .into_iter()
         .map(|c| c.id)
         .collect()
@@ -2484,7 +3139,8 @@ pub fn list_current_repo_row_ids_for_completion(table_id: &str) -> Vec<String> {
     let Some(repo_root) = resolve_current_repo_for_cli() else {
         return Vec::new();
     };
-    let configs = load_repo_tables_config(&repo_root);
+    let state = state_dir();
+    let configs = load_repo_tables_config_in(&state, &repo_root);
     let Some(cfg) = configs.iter().find(|c| c.id == table_id) else {
         return Vec::new();
     };
@@ -2850,7 +3506,7 @@ mod tests {
         assert!(r_claimed.warning_lines.is_empty());
 
         // 6. Snoozed alert -> suppresses alert warning
-        let repo_key = owner_drop::canonical_repo_key(&repo.to_string_lossy());
+        let repo_key = repo_scope::canonical_repo_key(&repo.to_string_lossy());
         let mut rem = TableRemindState::default();
         rem.snoozes.insert(
             alert_key(&repo_key, "gpu-queue", "idle-0"),
@@ -2911,10 +3567,15 @@ mod tests {
             id: "gpu-queue".into(),
             title: "GPU 队列".into(),
             snapshot_path: "state.json".into(),
+            health_path: None,
             refresh_cmd: Some(format!(
                 "printf '{{\"version\":1,\"updatedAt\":\"{now_str}\",\"summary\":\"已派 1\",\"alerts\":[]}}' > state.json"
             )),
+            refresh_hint: None,
             hook: HookLevel::High,
+            is_user_level: false,
+            source: None,
+            ignored_refresh_cmd: false,
         };
         let out = run_refresh_for_table(&repo, &cfg, &state, 5).unwrap();
         assert!(out.ok);
@@ -2929,8 +3590,13 @@ mod tests {
             id: "slow".into(),
             title: "Slow".into(),
             snapshot_path: "state.json".into(),
+            health_path: None,
             refresh_cmd: Some("sleep 5".into()),
+            refresh_hint: None,
             hook: HookLevel::Normal,
+            is_user_level: false,
+            source: None,
+            ignored_refresh_cmd: false,
         };
         let timed = run_refresh_for_table(&repo, &slow_cfg, &state, 1).unwrap();
         assert!(!timed.ok);
@@ -3028,6 +3694,246 @@ mod tests {
             &[w_other_ref],
             now
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_tables_d_loads_shares_worktree_overrides_by_id_and_forbids_refresh_cmd() {
+        let dir = temp_dir("user-tables-d");
+        let state = dir.join("state");
+        let main_repo = dir.join("main-repo");
+        let wt_repo = dir.join("wt-repo");
+        let sub_repo = main_repo.join("submod");
+        fs::create_dir_all(state.join("user-tables.d")).unwrap();
+        fs::create_dir_all(main_repo.join(".git/worktrees/wt1")).unwrap();
+        fs::create_dir_all(main_repo.join(".git/modules/submod")).unwrap();
+        fs::create_dir_all(&wt_repo).unwrap();
+        fs::create_dir_all(&sub_repo).unwrap();
+        fs::write(
+            wt_repo.join(".git"),
+            format!("gitdir: {}\n", main_repo.join(".git/worktrees/wt1").display()),
+        )
+        .unwrap();
+        fs::write(main_repo.join(".git/worktrees/wt1/commondir"), "../..\n").unwrap();
+        fs::write(
+            sub_repo.join(".git"),
+            format!("gitdir: {}\n", main_repo.join(".git/modules/submod").display()),
+        )
+        .unwrap();
+
+        let snap_path = dir.join("proposals.json");
+        let health_path = dir.join("health.json");
+        let main_canon = repo_scope::canonical_repo_key(&main_repo.to_string_lossy());
+        let sub_canon = repo_scope::canonical_repo_key(&sub_repo.to_string_lossy());
+
+        // Bad JSON file + valid user-tables.d file (with forbidden refreshCmd)
+        fs::write(state.join("user-tables.d/00-broken.json"), "{not-json").unwrap();
+        write_json(
+            state.join("user-tables.d/10-proposals.json"),
+            &json!({
+                "version": 1,
+                "source": "repoctl-proposals",
+                "refreshHint": "repoctl proposal sync",
+                "repos": {
+                    main_canon.clone(): [
+                        {
+                            "id": "proposals",
+                            "title": "跨仓提案",
+                            "snapshotPath": snap_path.to_string_lossy(),
+                            "healthPath": health_path.to_string_lossy(),
+                            "refreshCmd": "touch SHOULD_NEVER_RUN",
+                            "hook": "normal"
+                        },
+                        {
+                            "id": "override-me",
+                            "title": "用户级默认",
+                            "snapshotPath": snap_path.to_string_lossy()
+                        }
+                    ],
+                    sub_canon.clone(): [
+                        {
+                            "id": "sub-only",
+                            "title": "子模块表",
+                            "snapshotPath": snap_path.to_string_lossy()
+                        }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+
+        // Repo-level .delegate.json overrides `override-me`
+        write_json(
+            main_repo.join(".delegate.json"),
+            &json!({
+                "tables": [
+                    {
+                        "id": "override-me",
+                        "title": "仓内优先覆盖",
+                        "snapshotPath": snap_path.to_string_lossy(),
+                        "hook": "high"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        // Linked worktree resolves to main repo and inherits both tables
+        let wt_cfgs = load_repo_tables_config_in(&state, &wt_repo);
+        assert_eq!(wt_cfgs.len(), 2);
+        let ov = wt_cfgs.iter().find(|c| c.id == "override-me").unwrap();
+        assert_eq!(ov.title, "仓内优先覆盖");
+        assert!(!ov.is_user_level);
+
+        let prop = wt_cfgs.iter().find(|c| c.id == "proposals").unwrap();
+        assert!(prop.is_user_level);
+        assert_eq!(prop.refresh_cmd, None);
+        assert!(prop.ignored_refresh_cmd);
+        assert_eq!(prop.refresh_hint.as_deref(), Some("repoctl proposal sync"));
+
+        // Explicit refresh on user-level table is rejected (never spawns subprocess)
+        let err = run_refresh_for_table(&main_repo, prop, &state, 5)
+            .err()
+            .expect("user-level table refresh must be rejected");
+        assert!(err.contains("user-level"), "{err}");
+        assert!(err.contains("repoctl proposal sync"), "{err}");
+        assert!(!main_repo.join("SHOULD_NEVER_RUN").exists());
+
+        // Submodule matches only its own table, not main repo's
+        let sub_cfgs = load_repo_tables_config_in(&state, &sub_repo);
+        assert_eq!(sub_cfgs.len(), 1);
+        assert_eq!(sub_cfgs[0].id, "sub-only");
+
+        // collect_target_repos discovers repos declared solely in user-tables.d
+        let discovered = collect_target_repos(&state, &[], None, &[]);
+        assert!(discovered.iter().any(|p| p == Path::new(&main_canon)));
+        assert!(discovered.iter().any(|p| p == Path::new(&sub_canon)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn health_doc_and_l0_formatting_surface_missing_stale_and_sync_error() {
+        let dir = temp_dir("health-l0");
+        let state = dir.join("state");
+        let repo = dir.join("alpha");
+        fs::create_dir_all(state.join("user-tables.d")).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let repo_canon = repo_scope::canonical_repo_key(&repo.to_string_lossy());
+        let snap_path = dir.join("proposals.json");
+        let health_path = dir.join("health.json");
+        let now = parse_rfc3339_str("2026-12-16T12:00:00Z").unwrap();
+
+        write_json(
+            state.join("user-tables.d/proposals.json"),
+            &json!({
+                "version": 1,
+                "source": "repoctl-proposals",
+                "refreshHint": "repoctl proposal sync",
+                "repos": {
+                    repo_canon.clone(): [{
+                        "id": "proposals",
+                        "title": "跨仓提案",
+                        "snapshotPath": snap_path.to_string_lossy(),
+                        "healthPath": health_path.to_string_lossy(),
+                        "hook": "normal"
+                    }]
+                }
+            }),
+        )
+        .unwrap();
+
+        // 1. Missing snapshot
+        let loaded = inspect_repos_readonly(&state, std::slice::from_ref(&repo), now);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].health_status(), TableHealthStatus::Missing);
+        let l0_missing = loaded[0].format_l0_line(true, None);
+        assert!(l0_missing.contains("(缺失)"), "{l0_missing}");
+        assert!(l0_missing.contains("repoctl proposal sync"), "{l0_missing}");
+
+        // 2. Sync error from health.json per-repo override
+        write_json(
+            &health_path,
+            &json!({
+                "version": 1,
+                "lastError": null,
+                "refreshHint": "repoctl proposal sync",
+                "repos": {
+                    repo_canon.clone(): {
+                        "lastError": "SSH connection refused"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let loaded_err = inspect_repos_readonly(&state, std::slice::from_ref(&repo), now);
+        assert_eq!(
+            loaded_err[0].health_status(),
+            TableHealthStatus::SyncError {
+                error: "SSH connection refused".into()
+            }
+        );
+        let l0_err = loaded_err[0].format_l0_line(true, None);
+        assert!(l0_err.contains("(同步失败：SSH connection refused)"), "{l0_err}");
+
+        // 2b. Per-repo explicit `lastError: null` overrides a top-level summary error from another repo
+        write_json(
+            &snap_path,
+            &json!({
+                "version": 1,
+                "updatedAt": "2026-12-16T11:59:00Z",
+                "staleAfterSeconds": 900,
+                "summary": "待分诊 0"
+            }),
+        )
+        .unwrap();
+        write_json(
+            &health_path,
+            &json!({
+                "version": 1,
+                "lastError": "other-repo: HTTP 403",
+                "refreshHint": "repoctl proposal sync",
+                "repos": {
+                    repo_canon.clone(): {
+                        "lastError": null
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let loaded_repo_ok = inspect_repos_readonly(&state, std::slice::from_ref(&repo), now);
+        assert_eq!(loaded_repo_ok[0].health_status(), TableHealthStatus::Ok);
+
+        // 3. Stale snapshot (health cleared)
+        write_json(
+            &health_path,
+            &json!({"version": 1, "lastError": null, "refreshHint": "repoctl proposal sync"}),
+        )
+        .unwrap();
+        write_json(
+            &snap_path,
+            &json!({
+                "version": 1,
+                "updatedAt": "2026-12-16T08:00:00Z",
+                "staleAfterSeconds": 900,
+                "summary": "待分诊 2",
+                "alerts": [{"id": "p1", "severity": "high", "message": "stale alert", "next": "check"}]
+            }),
+        )
+        .unwrap();
+        let loaded_stale = inspect_repos_readonly(&state, std::slice::from_ref(&repo), now);
+        assert!(matches!(
+            loaded_stale[0].health_status(),
+            TableHealthStatus::Stale { .. }
+        ));
+        let l0_stale = loaded_stale[0].format_l0_line(true, None);
+        assert!(l0_stale.contains("(过旧"), "{l0_stale}");
+        assert!(l0_stale.contains("repoctl proposal sync"), "{l0_stale}");
+
+        // Stale business alerts stay silent in inspect_for_status
+        let st_rep = inspect_for_status(&state, std::slice::from_ref(&repo), Some(&repo), &[], now);
+        assert!(st_rep.warning_lines.is_empty(), "{:?}", st_rep.warning_lines);
 
         let _ = fs::remove_dir_all(&dir);
     }

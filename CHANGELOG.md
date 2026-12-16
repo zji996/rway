@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rway`：落地跨仓主控通用优化建议通道标准 v1（W1070）——① 支持用户级只读外挂表映射 `<state>/user-tables.d/*.json`（按文件名排序、验普通文件与 `256 KiB` 上限、按 `repo_scope` 规范主仓路径匹配并共享 linked worktree、仓内 `.delegate.json` 同 `id` 优先覆盖、严禁接受或执行用户级 `refreshCmd`，`hook check`/`board --resume`/`status`/`table`/`snapshot`/`tui` 全程零锁零子进程）；② 新增外挂表健康态追踪（可选 `healthPath` 与快照缺失/过旧/损坏），在 `board --resume` 尾部输出一次性异常/恢复跃迁提示并持久化指纹至 `<state>/table-remind.json`（不回写快照或健康文件、过旧业务告警继续静默），并在 `rway table` L0/L1 标出 `(缺失)` / `(过旧)` / `(同步失败)` 与 `refreshHint`；③ 新增已绑定 git 仓下 `work add --repo` / `work wait --repo` 指向他仓的硬拦截护栏，非零退出并输出 `repoctl proposal create` 引导文案（同主仓 linked worktree 与非 git 未绑定目录放行）。
+
 ## rway 7.6.0 - 2026-12-16
 
 - `rway` 7.6.0：新增上下文来源归因与收益统计——`history.jsonl` 增补可选字段 `verifyFixesFrom`/`imageCount`/`modelCost`/`contextSource`（及 `scoutForWrite`，旧记录缺字段保持 `None`/`unknown`，已清理/归档 run 支持回退分类）；修复 `usage --by scout` 将只读 `--map`/`self-scout` 误归写链并混入写链对比的缺陷，先按根 run `mode` 区分写入链（`reused-map`/`self-scout`/`no-scout`）与只读链（`read-only/{verify-fixes,reused-map,self-scout,image,in,no-context}` 及旧记录回退 `read-only`，失败/丢弃探路地图不误记 `self-scout`，前置自动探路不重复计费）；新增 `rway fit stats --by context [--json]` 按上下文来源汇总样本数、输入/缓存读/输出 token、耗时 P50/P90 与已知/未知费用样本数（只读组严禁展示写入首过率，默认 `fit stats` 完全兼容），并将 `history.rs`/`usage.rs`/`fit_stats.rs` 纳入 `scripts/check.sh` 模型无关静态守卫。

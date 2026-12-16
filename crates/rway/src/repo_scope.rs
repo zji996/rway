@@ -391,6 +391,142 @@ pub fn count_other_repos_open(
     other_open_items + other_unattached_runs
 }
 
+/// Extract `owner/repo` from common git remote URLs (`https://...`, `ssh://...`,
+/// `git@host:owner/repo.git`, `alias:owner/repo.git`) with zero subprocesses.
+pub fn parse_git_remote_owner_repo(raw_url: &str) -> Option<String> {
+    let url = raw_url.trim();
+    if url.is_empty() || url.contains(['\0', '\n', '\r']) {
+        return None;
+    }
+    let path_part = if let Some(pos) = url.find("://") {
+        let rest = &url[pos + 3..];
+        let slash = rest.find('/')?;
+        &rest[slash + 1..]
+    } else if let Some((_, rhs)) = url.split_once(':') {
+        // SCP-like syntax: git@host:owner/repo.git or forgejo-lan:owner/repo.git
+        if url.starts_with('/') {
+            return None;
+        }
+        rhs
+    } else {
+        return None;
+    };
+    let trimmed = path_part.trim().trim_end_matches('/');
+    let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let segs: Vec<&str> = without_git
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.len() < 2 {
+        return None;
+    }
+    let owner = segs[segs.len() - 2];
+    let repo = segs[segs.len() - 1];
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+    };
+    if valid_seg(owner) && valid_seg(repo) {
+        Some(format!("{owner}/{repo}"))
+    } else {
+        None
+    }
+}
+
+/// Resolve a git repository's `config` file path without spawning git.
+fn git_config_path_fast(repo_root: &Path) -> Option<PathBuf> {
+    let dot_git = repo_root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git.join("config"));
+    }
+    if dot_git.is_file() {
+        let text = fs::read_to_string(&dot_git).ok()?;
+        let raw = text
+            .lines()
+            .next()?
+            .trim()
+            .strip_prefix("gitdir:")?
+            .trim();
+        let git_dir = if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            repo_root.join(raw)
+        };
+        if let Ok(common_raw) = fs::read_to_string(git_dir.join("commondir")) {
+            let trimmed = common_raw.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                let resolved = if p.is_absolute() { p } else { git_dir.join(p) };
+                return Some(resolved.join("config"));
+            }
+        }
+        return Some(git_dir.join("config"));
+    }
+    None
+}
+
+/// Human-readable repository identifier (zero subprocesses):
+/// prefers `owner/repo` parsed from `[remote "origin"] url`, falling back to canonical repo short name.
+pub fn repo_display_name_fast(canonical_repo_path: &str) -> String {
+    let trimmed = canonical_repo_path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(cfg_path) = git_config_path_fast(Path::new(trimmed)) {
+        if let Ok(text) = fs::read_to_string(&cfg_path) {
+            let mut in_origin = false;
+            for line in text.lines() {
+                let t = line.trim();
+                if t.starts_with('[') && t.ends_with(']') {
+                    in_origin = t == "[remote \"origin\"]";
+                    continue;
+                }
+                if in_origin {
+                    if let Some((k, v)) = t.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("url") {
+                            if let Some(slug) = parse_git_remote_owner_repo(v) {
+                                return slug;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    crate::speed::short_repo_name(trimmed)
+}
+
+/// Pure testable cross-repo write guard for `work add --repo` / `work wait --repo`.
+pub fn check_cross_repo_work_write(cwd_main_repo: Option<&str>, target_repo: &str) -> Res<()> {
+    let Some(cwd_raw) = cwd_main_repo.map(str::trim).filter(|s| !s.is_empty()) else {
+        // Non-git directory (unbound multi-repo management) -> allow.
+        return Ok(());
+    };
+    let cwd_key = canonical_repo_key(cwd_raw);
+    let target_key = canonical_repo_key(target_repo);
+    if cwd_key.is_empty() || target_key.is_empty() || cwd_key == target_key {
+        return Ok(());
+    }
+    let src = repo_display_name_fast(&cwd_key);
+    let dst = repo_display_name_fast(&target_key);
+    Err(format!(
+        "当前主控属于 {src}，未向 {dst} 写入工作表。跨仓建议可用 repoctl proposal create {dst} --title \"…\" --body-file -"
+    ))
+}
+
+/// Enforce cross-repo hard guard for `work add --repo` and `work wait --repo` (P8).
+pub fn guard_cross_repo_work_write(target_repo: &str) -> Res<()> {
+    if crate::common::setting_opt("ALLOW_CROSS_REPO_WORK_WRITE")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return Ok(());
+    }
+    let cwd_main = current_main_repo_key();
+    check_cross_repo_work_write(cwd_main.as_deref(), target_repo)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,5 +671,65 @@ mod tests {
         });
         assert_eq!(item_effective_repos(&w), vec!["/work/rway".to_string()]);
         assert!(cur.matches_item(&w));
+    }
+
+    #[test]
+    fn parse_git_remote_owner_repo_and_cross_repo_write_guard() {
+        assert_eq!(
+            parse_git_remote_owner_repo("https://forgejo.example.com/zji996/rway.git").as_deref(),
+            Some("zji996/rway")
+        );
+        assert_eq!(
+            parse_git_remote_owner_repo("git@github.com:org/target-repo.git").as_deref(),
+            Some("org/target-repo")
+        );
+        assert_eq!(
+            parse_git_remote_owner_repo("forgejo-lan:zji996/aia-skills.git").as_deref(),
+            Some("zji996/aia-skills")
+        );
+        assert_eq!(
+            parse_git_remote_owner_repo("ssh://git@host:2222/team/app").as_deref(),
+            Some("team/app")
+        );
+        assert_eq!(parse_git_remote_owner_repo("/local/bare/repo.git"), None);
+
+        let dir = mk_temp("cross-guard");
+        let repo_a = dir.join("repo-a");
+        let repo_a_wt = dir.join("repo-a-wt");
+        let repo_b = dir.join("repo-b");
+        fs::create_dir_all(repo_a.join(".git/worktrees/wt1")).unwrap();
+        fs::create_dir_all(&repo_a_wt).unwrap();
+        fs::create_dir_all(repo_b.join(".git")).unwrap();
+        fs::write(
+            repo_a_wt.join(".git"),
+            format!("gitdir: {}\n", repo_a.join(".git/worktrees/wt1").display()),
+        )
+        .unwrap();
+        fs::write(repo_a.join(".git/worktrees/wt1/commondir"), "../..\n").unwrap();
+        fs::write(
+            repo_b.join(".git/config"),
+            "[remote \"origin\"]\n\turl = forgejo-lan:zji996/target-b.git\n",
+        )
+        .unwrap();
+
+        let a_str = repo_a.to_string_lossy().into_owned();
+        let a_wt_str = repo_a_wt.to_string_lossy().into_owned();
+        let b_str = repo_b.to_string_lossy().into_owned();
+
+        // Unbound (non-git cwd) -> allowed
+        assert!(check_cross_repo_work_write(None, &b_str).is_ok());
+
+        // Same canonical main repo (including linked worktree) -> allowed
+        assert!(check_cross_repo_work_write(Some(&a_str), &a_wt_str).is_ok());
+        assert!(check_cross_repo_work_write(Some(&a_wt_str), &a_str).is_ok());
+
+        // Different repo -> hard blocked with exact Astra verbatim message
+        let err = check_cross_repo_work_write(Some(&a_str), &b_str).unwrap_err();
+        assert_eq!(
+            err,
+            "当前主控属于 repo-a，未向 zji996/target-b 写入工作表。跨仓建议可用 repoctl proposal create zji996/target-b --title \"…\" --body-file -"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

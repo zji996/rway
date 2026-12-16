@@ -1776,7 +1776,7 @@ pub(super) fn evaluate_core(
             current_repo.as_deref(),
             &discovered_roots,
         );
-        let loaded_tables = crate::tables::inspect_repos_readonly(&table_repos, now);
+        let loaded_tables = crate::tables::inspect_repos_readonly(state, &table_repos, now);
         if !loaded_tables.is_empty() {
             let table_remind = crate::tables::TableRemindState::load(state);
             for lt in loaded_tables {

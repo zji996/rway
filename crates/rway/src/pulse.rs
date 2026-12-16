@@ -2031,11 +2031,17 @@ mod tests {
                 id: id.to_string(),
                 title: title.to_string(),
                 snapshot_path: format!(".local/{id}.json"),
+                health_path: None,
                 refresh_cmd: None,
+                refresh_hint: None,
                 hook: HookLevel::High,
+                is_user_level: false,
+                source: None,
+                ignored_refresh_cmd: false,
             },
             resolved_path: PathBuf::from(format!("/tmp/repo-a/.local/{id}.json")),
             state,
+            health: None,
         };
 
         let active_table = make_table(

@@ -1369,7 +1369,9 @@ fn collect_snapshot_table_repos(
             extra.push(r.to_path_buf());
         }
     }
-    let cur_repo = crate::owner_drop::current_repo_fast();
+    let cur_repo = std::env::current_dir()
+        .ok()
+        .and_then(|d| crate::repo_scope::main_repo_root_fast(&d));
     crate::tables::collect_target_repos(state, work_items, cur_repo.as_deref(), &extra)
 }
 
@@ -1386,7 +1388,7 @@ pub(crate) fn collect_snapshot_tables_and_alerts(
     if table_repos.is_empty() {
         return Vec::new();
     }
-    let loaded = crate::tables::inspect_repos_readonly(table_repos, now_ts);
+    let loaded = crate::tables::inspect_repos_readonly(state, table_repos, now_ts);
     if loaded.is_empty() {
         return Vec::new();
     }

@@ -226,7 +226,11 @@ pub(super) fn add_cmd(args: &[String]) -> Res<i32> {
     let explicit_repo = extra.get("--repo").and_then(|v| v.last());
     let repo_explicit = explicit_repo.is_some();
     let repo = match explicit_repo {
-        Some(p) => normalize_repo_arg(p)?,
+        Some(p) => {
+            let norm = normalize_repo_arg(p)?;
+            crate::repo_scope::guard_cross_repo_work_write(&norm)?;
+            norm
+        }
         None => current_repo_str(),
     };
     let done_when = extra
@@ -939,7 +943,11 @@ pub(super) fn wait_cmd(args: &[String]) -> Res<i32> {
         .ok_or_else(|| format!("invalid work id '{raw_id}' (expected W001... / Q01...)"))?;
 
     let repo_update = match extra.get("--repo").and_then(|v| v.last()) {
-        Some(raw) => Some(normalize_repo_arg(raw)?),
+        Some(raw) => {
+            let norm = normalize_repo_arg(raw)?;
+            crate::repo_scope::guard_cross_repo_work_write(&norm)?;
+            Some(norm)
+        }
         None => None,
     };
 

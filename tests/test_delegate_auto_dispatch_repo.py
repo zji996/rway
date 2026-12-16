@@ -236,7 +236,8 @@ class DelegateAutoDispatchRepoTests(unittest.TestCase):
             )
         )
 
-        # W002: explicit --repo repo_app on `work add` overrides predecessor's repo_lib.
+        # W002: explicit --repo repo_app on `work add` overrides predecessor's repo_lib
+        # (run from unbound non-git dir to exercise explicit multi-repo dispatch override).
         add_w2 = self.run_delegate(
             [
                 "work",
@@ -252,7 +253,7 @@ class DelegateAutoDispatchRepoTests(unittest.TestCase):
                 "--",
                 "--read-only",
             ],
-            repo_lib,
+            self.work,
             env,
         )
         self.assertEqual(add_w2.returncode, 0, add_w2.stdout + add_w2.stderr)
@@ -277,7 +278,7 @@ class DelegateAutoDispatchRepoTests(unittest.TestCase):
         self.assertEqual(add_w3.returncode, 0, add_w3.stdout + add_w3.stderr)
         move_w3 = self.run_delegate(
             ["work", "wait", "W003", "--repo", str(repo_override), "--json"],
-            repo_app,
+            self.work,
             env,
         )
         self.assertEqual(move_w3.returncode, 0, move_w3.stdout + move_w3.stderr)
@@ -411,10 +412,10 @@ class DelegateAutoDispatchRepoTests(unittest.TestCase):
         self.assertEqual(w_shared.returncode, 0, w_shared.stdout + w_shared.stderr)
         self.assertEqual(w_shared.stderr.strip(), "")
 
-        # Explicit --repo repo_b -> no warning.
+        # Explicit --repo repo_b from unbound non-git dir -> no warning.
         w_explicit = self.run_delegate(
             ["work", "add", "修 crates/tui/src/ui.rs", "--repo", str(repo_b)],
-            repo_a,
+            self.work,
             env,
         )
         self.assertEqual(w_explicit.returncode, 0, w_explicit.stdout + w_explicit.stderr)

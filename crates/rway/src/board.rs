@@ -711,6 +711,7 @@ pub struct ResumeBoard {
     pub colab: ResumeColabSummary,
     pub gpu: Option<ResumeGpuSummary>,
     pub tables: Vec<ResumeTableSummary>,
+    pub table_health_notices: Vec<String>,
     pub other_repos_open_count: usize,
 }
 
@@ -791,6 +792,7 @@ impl ResumeBoard {
             "colab": self.colab.raw,
             "gpu": self.gpu.as_ref().map(|g| g.raw.clone()).unwrap_or_else(|| json!({"configured": false})),
             "tables": self.tables.iter().map(|t| t.raw.clone()).collect::<Vec<_>>(),
+            "tableHealthNotices": self.table_health_notices,
             "otherReposOpenCount": self.other_repos_open_count,
         })
     }
@@ -975,6 +977,13 @@ impl ResumeBoard {
                 self.other_repos_open_count,
                 cli = crate::common::cli_name()
             ));
+        }
+
+        if !self.table_health_notices.is_empty() {
+            out.push('\n');
+            for notice in &self.table_health_notices {
+                out.push_str(&format!("{notice}\n"));
+            }
         }
 
         out
@@ -1436,22 +1445,35 @@ pub fn build_resume_summary_scoped_in(
         },
     };
 
-    let cur_repo = crate::owner_drop::current_repo_fast();
+    let cur_repo = scope.canonical_path().or_else(|| {
+        std::env::current_dir()
+            .ok()
+            .and_then(|d| crate::repo_scope::main_repo_root_fast(&d))
+    });
     let cur_repo_key = cur_repo
         .as_deref()
-        .map(|p| crate::owner_drop::canonical_repo_key(&p.to_string_lossy()))
+        .map(|p| crate::repo_scope::canonical_repo_key(&p.to_string_lossy()))
         .unwrap_or_default();
     let table_repos =
         crate::tables::collect_target_repos(state, &work_items, cur_repo.as_deref(), &[]);
-    let loaded_tables = crate::tables::inspect_repos_readonly(&table_repos, now_epoch);
-    let table_remind = if loaded_tables.is_empty() {
+    let loaded_tables = crate::tables::inspect_repos_readonly(state, &table_repos, now_epoch);
+    let scoped_tables: Vec<crate::tables::LoadedTable> = loaded_tables
+        .into_iter()
+        .filter(|lt| scope.matches_repo(&lt.repo_key, &lt.repo_label))
+        .collect();
+    let mut table_remind = if scoped_tables.is_empty() {
         crate::tables::TableRemindState::default()
     } else {
         crate::tables::TableRemindState::load(state)
     };
-    let tables: Vec<ResumeTableSummary> = loaded_tables
+    let (table_health_notices, health_changed) =
+        table_remind.evaluate_health_transitions(&scoped_tables, &cur_repo_key);
+    if health_changed {
+        let _ = table_remind.save(state, now_epoch);
+    }
+    let tables: Vec<ResumeTableSummary> = scoped_tables
         .into_iter()
-        .filter(|lt| lt.is_visible_in_resume() && scope.matches_repo(&lt.repo_key, &lt.repo_label))
+        .filter(|lt| lt.is_visible_in_resume())
         .map(|lt| {
             let is_cur = cur_repo_key.is_empty() || lt.repo_key == cur_repo_key;
             let sn = table_remind.active_table_snooze(&lt.repo_key, &lt.config.id, now_epoch);
@@ -1485,6 +1507,7 @@ pub fn build_resume_summary_scoped_in(
         colab,
         gpu,
         tables,
+        table_health_notices,
         other_repos_open_count,
     }
 }
@@ -2153,6 +2176,115 @@ mod tests {
         assert_eq!(all.deferred_owner_count, 1);
         assert_eq!(all.unregistered_active.len(), 1);
         assert_eq!(all.other_repos_open_count, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_table_health_notices_fire_once_on_transition_and_once_on_recovery() {
+        let dir = env::temp_dir().join(format!(
+            "delegate-board-health-notices-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let state = dir.join("state");
+        let cache = dir.join("cache");
+        let repo = dir.join("rway-demo");
+        fs::create_dir_all(state.join("user-tables.d")).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let repo_canon = crate::repo_scope::canonical_repo_key(&repo.to_string_lossy());
+        let snap_path = dir.join("proposals.json");
+        let health_path = dir.join("health.json");
+        let now = iso_epoch("2026-12-16T12:00:00Z").unwrap();
+
+        write_json(
+            state.join("user-tables.d/proposals.json"),
+            &json!({
+                "version": 1,
+                "source": "repoctl-proposals",
+                "refreshHint": "repoctl proposal sync",
+                "repos": {
+                    repo_canon.clone(): [{
+                        "id": "proposals",
+                        "title": "跨仓提案",
+                        "snapshotPath": snap_path.to_string_lossy(),
+                        "healthPath": health_path.to_string_lossy(),
+                        "hook": "normal"
+                    }]
+                }
+            }),
+        )
+        .unwrap();
+
+        let scope = crate::repo_scope::RepoScope::CurrentCanonical(repo_canon);
+
+        // 1. Missing snapshot -> fires once
+        let b1 = build_resume_summary_scoped_in(&state, &cache, &[], now, &scope);
+        assert_eq!(b1.table_health_notices.len(), 1, "{:?}", b1.table_health_notices);
+        assert!(b1.table_health_notices[0].contains("跨仓提案"));
+        assert!(b1.table_health_notices[0].contains("快照缺失"));
+        assert!(b1.table_health_notices[0].contains("repoctl proposal sync"));
+        assert!(b1.render_markdown().contains("⚠ 外挂表 [跨仓提案]"));
+
+        // 2. Repeated call in same missing state -> silent (no spam)
+        let b2 = build_resume_summary_scoped_in(&state, &cache, &[], now + 60, &scope);
+        assert!(b2.table_health_notices.is_empty(), "{:?}", b2.table_health_notices);
+
+        // 3. Transition to sync_error -> fires once with error details
+        write_json(
+            &health_path,
+            &json!({"version": 1, "lastError": "401 Unauthorized", "refreshHint": "repoctl proposal sync"}),
+        )
+        .unwrap();
+        let health_before = fs::read_to_string(&health_path).unwrap();
+        let b3 = build_resume_summary_scoped_in(&state, &cache, &[], now + 120, &scope);
+        assert_eq!(b3.table_health_notices.len(), 1);
+        assert!(b3.table_health_notices[0].contains("同步异常"));
+        assert!(b3.table_health_notices[0].contains("401 Unauthorized"));
+        // healthPath is NEVER modified by rway
+        assert_eq!(fs::read_to_string(&health_path).unwrap(), health_before);
+
+        // 4. Transition to stale (health ok, old snapshot) -> fires once
+        write_json(&health_path, &json!({"version": 1, "lastError": null})).unwrap();
+        write_json(
+            &snap_path,
+            &json!({
+                "version": 1,
+                "updatedAt": "2026-12-16T08:00:00Z",
+                "staleAfterSeconds": 900,
+                "summary": "待分诊 1"
+            }),
+        )
+        .unwrap();
+        let snap_before = fs::read_to_string(&snap_path).unwrap();
+        let b4 = build_resume_summary_scoped_in(&state, &cache, &[], now + 180, &scope);
+        assert_eq!(b4.table_health_notices.len(), 1);
+        assert!(b4.table_health_notices[0].contains("快照过旧"));
+        assert_eq!(fs::read_to_string(&snap_path).unwrap(), snap_before);
+
+        // 5. Same stale state next turn -> silent
+        let b5 = build_resume_summary_scoped_in(&state, &cache, &[], now + 240, &scope);
+        assert!(b5.table_health_notices.is_empty());
+
+        // 6. Recover to fresh healthy snapshot -> fires one-shot recovery notice
+        write_json(
+            &snap_path,
+            &json!({
+                "version": 1,
+                "updatedAt": "2026-12-16T12:04:00Z",
+                "staleAfterSeconds": 900,
+                "summary": "待分诊 0"
+            }),
+        )
+        .unwrap();
+        let b6 = build_resume_summary_scoped_in(&state, &cache, &[], now + 300, &scope);
+        assert_eq!(b6.table_health_notices.len(), 1);
+        assert!(b6.table_health_notices[0].contains("✓ 外挂表 [跨仓提案] 已恢复正常"));
+
+        // 7. Subsequent healthy turn -> silent
+        let b7 = build_resume_summary_scoped_in(&state, &cache, &[], now + 360, &scope);
+        assert!(b7.table_health_notices.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
